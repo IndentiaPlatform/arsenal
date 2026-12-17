@@ -94,7 +94,7 @@ jobs:
           # Build the spec via the test harness -- no database or server
           # needed -- compiling only the test shard that holds the export
           # test (see the note on this job).
-          cargo test -p artifact-keeper-backend --lib --features "test-shard-${TEST_SHARD}" \
+          cargo test -p arsenal-backend --lib --features "test-shard-${TEST_SHARD}" \
             export_openapi_spec -- --ignored
 
           # A filter that matches no test still exits 0, so a test module

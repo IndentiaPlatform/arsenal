@@ -25,13 +25,13 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use artifact_keeper_backend::api::handlers::{mcp, mcp_remote, repositories};
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::models::access_scope::AccessScope;
-use artifact_keeper_backend::services::proxy_service::ProxyService;
-use artifact_keeper_backend::services::storage_service::{FilesystemBackend, StorageService};
+use arsenal_backend::api::handlers::{mcp, mcp_remote, repositories};
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::models::access_scope::AccessScope;
+use arsenal_backend::services::proxy_service::ProxyService;
+use arsenal_backend::services::storage_service::{FilesystemBackend, StorageService};
 
 const NOT_FOUND: &str =
     r#"{"detail":"Server not found","status":404,"title":"Not Found","type":"about:blank"}"#;
@@ -115,9 +115,9 @@ impl Harness {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> =
-            Arc::new(artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(&dir));
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(&dir));
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
         ));
@@ -127,13 +127,13 @@ impl Harness {
             Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
                 std::path::PathBuf::from(&dir),
             )))),
-            artifact_keeper_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+            arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
         )));
         if with_age_gate {
             state.set_age_gate_service(Arc::new(
-                artifact_keeper_backend::services::age_gate_service::AgeGateService::new(
+                arsenal_backend::services::age_gate_service::AgeGateService::new(
                     pool.clone(),
-                    Arc::new(artifact_keeper_backend::services::event_bus::EventBus::new(
+                    Arc::new(arsenal_backend::services::event_bus::EventBus::new(
                         4,
                     )),
                 ),
@@ -1040,11 +1040,11 @@ async fn seed_latest_image(h: &mut Harness) -> String {
                        "platform": {"os": "linux", "architecture": "amd64"}}],
     }))
     .unwrap();
-    let hex = artifact_keeper_backend::formats::mcp::sha256_hex(&body);
+    let hex = arsenal_backend::formats::mcp::sha256_hex(&body);
     let digest = format!("sha256:{hex}");
     let file = std::path::Path::new(&dir).join(format!(
         "{}{digest}",
-        artifact_keeper_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX
+        arsenal_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX
     ));
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, &body).unwrap();

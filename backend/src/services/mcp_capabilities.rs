@@ -8,7 +8,7 @@
 //! | `publisher_declared` | `_meta["com.artifactkeeper/capabilities"]` of the server.json, or an MCPB `manifest.json` (`metadata.bundles[*].manifest`) | a claim ("declared, not observed") |
 //! | `ci_reported` | the publisher's pipeline, `POST .../capabilities` | an internal party's observation |
 //! | `gateway_reported` | a Docker MCP Gateway / ToolHive inventory, `POST .../capabilities` or the introspector's `push` | an internal party's observation |
-//! | `remote_probe` | the `ak-mcp-introspector` worker against `remotes[]` | unauthenticated observation |
+//! | `remote_probe` | the `arsenal-mcp-introspector` worker against `remotes[]` | unauthenticated observation |
 //! | `sandbox_run` | the introspector's sandbox runner over stdio | observation of an unconfigured run |
 //!
 //! No snapshot ever marks a server safe: they inform the Tools tab, the

@@ -27,7 +27,7 @@
 services:
   postgres:
     image: postgres:18-alpine
-    container_name: artifact-keeper-dev-db
+    container_name: arsenal-dev-db
     environment:
       POSTGRES_USER: registry
       POSTGRES_PASSWORD: registry
@@ -46,7 +46,7 @@ services:
 
   opensearch:
     image: opensearchproject/opensearch:2.19.6
-    container_name: artifact-keeper-dev-opensearch
+    container_name: arsenal-dev-opensearch
     environment:
       discovery.type: single-node
       OPENSEARCH_JAVA_OPTS: "-Xms256m -Xmx256m"
@@ -66,7 +66,7 @@ services:
 
   trivy:
     image: ghcr.io/aquasecurity/trivy:0.76.0
-    container_name: artifact-keeper-dev-trivy
+    container_name: arsenal-dev-trivy
     command: ["server", "--listen", "0.0.0.0:8090"]
     # Air-gapped variant (#5287): add "--skip-db-update" once the cache volume
     # holds a DB; see the trivy service in docker-compose.yml.
@@ -78,8 +78,8 @@ services:
     restart: unless-stopped
 
   openscap:
-    image: ghcr.io/artifact-keeper/artifact-keeper-openscap:latest
-    container_name: artifact-keeper-dev-openscap
+    image: ghcr.io/indentiaplatform/arsenal-openscap:latest
+    container_name: arsenal-dev-openscap
     ports:
       - "8091:8091"
     volumes:
@@ -93,7 +93,7 @@ services:
 
   dependency-track-apiserver:
     image: dependencytrack/apiserver:4.14.3
-    container_name: artifact-keeper-dev-dtrack-api
+    container_name: arsenal-dev-dtrack-api
     depends_on:
       postgres:
         condition: service_healthy
@@ -121,7 +121,7 @@ services:
 
   jaeger:
     image: jaegertracing/all-in-one:1.62.0
-    container_name: artifact-keeper-dev-jaeger
+    container_name: arsenal-dev-jaeger
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
@@ -136,7 +136,7 @@ services:
   # (issue #2084). Mirrors the dtrack-init fix in docker-compose.yml.
   dtrack-init:
     image: alpine:3.24
-    container_name: artifact-keeper-dev-dtrack-init
+    container_name: arsenal-dev-dtrack-init
     depends_on:
       postgres:
         condition: service_healthy
@@ -164,7 +164,7 @@ services:
   # issue #1563 for the production equivalent.
   scan-workspace-init:
     image: alpine:3.24
-    container_name: artifact-keeper-dev-scan-ws-init
+    container_name: arsenal-dev-scan-ws-init
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -183,7 +183,7 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.backend.dev
-    container_name: artifact-keeper-dev-backend
+    container_name: arsenal-dev-backend
     depends_on:
       postgres:
         condition: service_healthy
@@ -196,7 +196,7 @@ services:
     entrypoint:
       - /bin/sh
       - -c
-      - cargo watch -x 'run --bin artifact-keeper'
+      - cargo watch -x 'run --bin arsenal'
     environment:
       # Reduce peak rustc memory for this large workspace so the compile
       # doesn't get OOM-killed inside the podman VM. line-tables-only keeps
@@ -286,7 +286,7 @@ services:
     build:
       context: ${WEB_PATH:-../artifact-keeper-web}
       dockerfile: Dockerfile.dev
-    container_name: artifact-keeper-dev-web
+    container_name: arsenal-dev-web
     depends_on:
       backend:
         condition: service_healthy
@@ -327,4 +327,4 @@ volumes:
 
 networks:
   default:
-    name: artifact-keeper-dev-network
+    name: arsenal-dev-network

@@ -572,7 +572,7 @@ mod tests {
             let _entered = tracing::info_span!("http_request").entered();
             // Another target with the same fields is ignored.
             tracing::event!(
-                target: "artifact_keeper_backend::db",
+                target: "arsenal_backend::db",
                 tracing::Level::INFO,
                 summary = "SELECT 1",
                 elapsed_secs = 0.01f64,
@@ -600,7 +600,7 @@ mod tests {
                 "\n\nSELECT id, key FROM repositories WHERE key = 'literal'\n",
                 0.01,
             );
-            tracing::info!(target: "artifact_keeper_backend::x", "an ordinary event");
+            tracing::info!(target: "arsenal_backend::x", "an ordinary event");
         });
 
         let db = exported.one("SELECT repositories");

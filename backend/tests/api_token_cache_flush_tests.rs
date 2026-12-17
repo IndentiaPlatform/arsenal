@@ -19,9 +19,9 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::models::user::AuthProvider;
-use artifact_keeper_backend::services::auth_service::{
+use arsenal_backend::config::Config;
+use arsenal_backend::models::user::AuthProvider;
+use arsenal_backend::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
 };
 

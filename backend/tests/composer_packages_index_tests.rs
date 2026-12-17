@@ -30,11 +30,11 @@ use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::{composer, packages};
-use artifact_keeper_backend::api::middleware::auth::optional_auth_middleware;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::handlers::{composer, packages};
+use arsenal_backend::api::middleware::auth::optional_auth_middleware;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
 
 // ===========================================================================
 // Test helpers
@@ -117,7 +117,7 @@ fn test_config(storage_path: &str) -> Config {
         maven_flat_gc_enabled: false,
         blob_gc_sweep_grace_secs: 3600,
         blob_gc_min_age_secs:
-            artifact_keeper_backend::services::storage_gc_service::MIN_BLOB_AGE_SECS,
+            arsenal_backend::services::storage_gc_service::MIN_BLOB_AGE_SECS,
         lifecycle_check_interval_secs: 60,
         stuck_scan_threshold_secs: 1800,
         stuck_scan_check_interval_secs: 600,
@@ -132,8 +132,8 @@ fn test_config(storage_path: &str) -> Config {
         max_upload_size_bytes: 10_737_418_240,
         quotas: Default::default(),
         metrics_port: None,
-        grpc_bind_ip: artifact_keeper_backend::config::DEFAULT_LISTENER_BIND_IP,
-        metrics_bind_ip: artifact_keeper_backend::config::DEFAULT_LISTENER_BIND_IP,
+        grpc_bind_ip: arsenal_backend::config::DEFAULT_LISTENER_BIND_IP,
+        metrics_bind_ip: arsenal_backend::config::DEFAULT_LISTENER_BIND_IP,
         database_max_connections: 20,
         database_min_connections: 5,
         database_acquire_timeout_secs: 30,
@@ -192,16 +192,16 @@ fn test_config(storage_path: &str) -> Config {
         proxy_singleflight_lock_poll_interval_ms: 200,
         proxy_singleflight_lock_wait_timeout_secs: 65,
         proxy_stale_if_error_grace_secs:
-            artifact_keeper_backend::services::cache_classifier::STALE_IF_ERROR_GRACE_SECS,
+            arsenal_backend::services::cache_classifier::STALE_IF_ERROR_GRACE_SECS,
         audit_upstream_fetches: Default::default(),
         oci_virtual_negative_cache_ttl_ms:
-            artifact_keeper_backend::config::DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
+            arsenal_backend::config::DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
         npm_virtual_negative_cache_ttl_ms:
-            artifact_keeper_backend::config::DEFAULT_NPM_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
+            arsenal_backend::config::DEFAULT_NPM_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
         oci_virtual_negative_cache_max_entries:
-            artifact_keeper_backend::config::DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES,
+            arsenal_backend::config::DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES,
         npm_virtual_negative_cache_max_entries:
-            artifact_keeper_backend::config::DEFAULT_NPM_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES,
+            arsenal_backend::config::DEFAULT_NPM_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES,
         smtp_host: None,
         smtp_port: 587,
         smtp_username: None,
@@ -220,7 +220,7 @@ fn test_config(storage_path: &str) -> Config {
         npm_upstream_feed_enabled: false,
         upstream_jobs_paused: false,
         npm_upstream_feed_url:
-            artifact_keeper_backend::services::upstream_feed::NPM_REPLICATION_FEED_DEFAULT_URL
+            arsenal_backend::services::upstream_feed::NPM_REPLICATION_FEED_DEFAULT_URL
                 .to_string(),
     }
 }
@@ -334,11 +334,11 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
 
 /// Build a SharedState for the composer / packages routers.
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: std::sync::Arc<dyn artifact_keeper_backend::storage::StorageBackend> =
+    let storage: std::sync::Arc<dyn arsenal_backend::storage::StorageBackend> =
         std::sync::Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         std::collections::HashMap::new(),
         "filesystem".to_string(),
     ));

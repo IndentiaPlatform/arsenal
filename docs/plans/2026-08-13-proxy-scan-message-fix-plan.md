@@ -85,7 +85,7 @@ Replace the existing `test_artifact_analysis_missing_uses_honest_not_analyzable_
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test --lib -p artifact-keeper-backend capability_messages sbom_visibility_denial 2>&1 | tail -20`
+Run: `cargo test --lib -p arsenal-backend capability_messages sbom_visibility_denial 2>&1 | tail -20`
 
 Expected: FAIL to compile — `cannot find value SBOM_NOT_AVAILABLE_MSG in this scope` (and the other two).
 
@@ -143,7 +143,7 @@ pub(crate) const SIGNING_NOT_AVAILABLE_MSG: &str = "Artifact not found or not el
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cargo test --lib -p artifact-keeper-backend capability_messages sbom_visibility_denial 2>&1 | tail -20`
+Run: `cargo test --lib -p arsenal-backend capability_messages sbom_visibility_denial 2>&1 | tail -20`
 
 Expected: PASS, 2 tests.
 

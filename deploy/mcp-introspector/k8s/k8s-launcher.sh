@@ -1,5 +1,5 @@
 #!/bin/sh
-# ak-mcp-introspector external runner for Kubernetes (#5253).
+# arsenal-mcp-introspector external runner for Kubernetes (#5253).
 # Started as `k8s-launcher.sh '<guest spec JSON>'`; its stdin/stdout become
 # the guest's. One pod per attempt (a fresh name each time) in the
 # ak-mcp-sandbox namespace, gVisor runtime class, the restricted security

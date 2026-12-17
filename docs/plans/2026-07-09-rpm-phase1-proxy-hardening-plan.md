@@ -99,7 +99,7 @@ mod tests {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cargo test -p artifact-keeper-backend --lib ssrf_dns::tests::resolver_rejects_localhost -- --nocapture`
+Run: `cargo test -p arsenal-backend --lib ssrf_dns::tests::resolver_rejects_localhost -- --nocapture`
 Expected: FAIL to compile until `pub mod ssrf_dns;` is added, then the test passes once the module compiles. (If `Name: FromStr` is unavailable in the pinned reqwest, see Step 3 note.)
 
 - [ ] **Step 3: Register the module and confirm the resolver compiles**
@@ -114,7 +114,7 @@ Note: if `Name` does not implement `FromStr` in the pinned reqwest version, chan
 
 - [ ] **Step 4: Run the test to verify it passes**
 
-Run: `cargo test -p artifact-keeper-backend --lib ssrf_dns::tests::resolver_rejects_localhost`
+Run: `cargo test -p arsenal-backend --lib ssrf_dns::tests::resolver_rejects_localhost`
 Expected: PASS.
 
 - [ ] **Step 5: Wire the resolver into `base_client_builder`**
@@ -150,13 +150,13 @@ In `backend/src/services/http_client.rs`, change the builder construction (curre
 
 - [ ] **Step 7: Run the focused + regression tests, then fmt/clippy**
 
-Run: `cargo test -p artifact-keeper-backend --lib ssrf_dns:: http_client::tests::test_client_refuses_host_resolving_to_blocked_ip`
+Run: `cargo test -p arsenal-backend --lib ssrf_dns:: http_client::tests::test_client_refuses_host_resolving_to_blocked_ip`
 Then: `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
 Expected: PASS; no clippy warnings.
 
 - [ ] **Step 8: Run the existing http_client SSRF tests to confirm no regression**
 
-Run: `cargo test -p artifact-keeper-backend --lib http_client::tests`
+Run: `cargo test -p arsenal-backend --lib http_client::tests`
 Expected: PASS (including `test_redirect_to_blocked_ip_is_refused`).
 
 - [ ] **Step 9: Commit**
@@ -208,7 +208,7 @@ RPM currently falls into `cache_classifier::classify`'s conservative `_ => mutab
 
 - [ ] **Step 2: Run to verify it fails**
 
-Run: `cargo test -p artifact-keeper-backend --lib cache_classifier::tests::test_classify_rpm`
+Run: `cargo test -p arsenal-backend --lib cache_classifier::tests::test_classify_rpm`
 Expected: FAIL (RPM currently returns `mutable_default()` for the content-addressed/package cases).
 
 - [ ] **Step 3: Add the `Rpm` arm and `classify_rpm`**
@@ -281,14 +281,14 @@ Update the `_ =>` comment at line 276 to drop `Rpm` from the "Default-format fam
 
 - [ ] **Step 6: Run tests + fmt/clippy**
 
-Run: `cargo test -p artifact-keeper-backend --lib cache_classifier::`
+Run: `cargo test -p arsenal-backend --lib cache_classifier::`
 Then: `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
 Expected: PASS.
 
 - [ ] **Step 7: Regression — the hosted RPM release-immutability guard**
 
 Run the RPM handler + release-guard tests to confirm hosted RPM behavior is unchanged:
-Run: `cargo test -p artifact-keeper-backend --lib rpm`
+Run: `cargo test -p arsenal-backend --lib rpm`
 Expected: PASS.
 
 - [ ] **Step 8: Commit**
@@ -332,7 +332,7 @@ Read `backend/src/services/proxy_service.rs` around the streaming cache writer (
 
 - [ ] **Step 3: Run to verify it fails**
 
-Run: `cargo test -p artifact-keeper-backend --lib cache_classifier::tests::test_expected_sha256_from_path`
+Run: `cargo test -p arsenal-backend --lib cache_classifier::tests::test_expected_sha256_from_path`
 Expected: FAIL (function not defined).
 
 - [ ] **Step 4: Implement the extractor**
@@ -356,7 +356,7 @@ pub fn expected_sha256_from_path(path: &str) -> Option<&str> {
 
 - [ ] **Step 5: Run to verify it passes**
 
-Run: `cargo test -p artifact-keeper-backend --lib cache_classifier::tests::test_expected_sha256_from_path`
+Run: `cargo test -p arsenal-backend --lib cache_classifier::tests::test_expected_sha256_from_path`
 Expected: PASS.
 
 - [ ] **Step 6: Guard the immutable cache write in `proxy_service.rs`**
@@ -380,7 +380,7 @@ a running total against yet). Add a pure helper + unit test for the decision, e.
 - [ ] **Step 9: Run tests + fmt/clippy, then commit**
 
 ```bash
-cargo test -p artifact-keeper-backend --lib cache_classifier:: proxy_service::
+cargo test -p arsenal-backend --lib cache_classifier:: proxy_service::
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings
 git add backend/src/services/cache_classifier.rs backend/src/services/proxy_service.rs
 git commit -m "fix(security): verify content-addressed hash + reject over-quota single objects before caching"
@@ -416,7 +416,7 @@ A Remote RPM repo must point at one concrete baseurl; a mirrorlist/metalink URL 
 
 - [ ] **Step 2: Run to verify it fails**
 
-Run: `cargo test -p artifact-keeper-backend --lib repository_service::tests::test_rpm_remote_rejects_mirrorlist_and_metalink`
+Run: `cargo test -p arsenal-backend --lib repository_service::tests::test_rpm_remote_rejects_mirrorlist_and_metalink`
 Expected: FAIL (signature mismatch — function has no `format` param yet).
 
 - [ ] **Step 3: Add the `format` param + rejection logic**
@@ -467,7 +467,7 @@ Near `:897` (update path): pass the repository's format (fetch from the existing
 
 - [ ] **Step 5: Run tests + fmt/clippy**
 
-Run: `cargo test -p artifact-keeper-backend --lib repository_service::`
+Run: `cargo test -p arsenal-backend --lib repository_service::`
 Then: `cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
 Expected: PASS.
 

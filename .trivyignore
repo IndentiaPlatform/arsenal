@@ -209,7 +209,7 @@
 # DELIBERATELY NOT SUPPRESSED (#3262) — go-git in the PUBLISHED images only.
 #
 # The 2026-08-10 weekly scan reported two findings against
-# ghcr.io/.../artifact-keeper-backend:latest, both at usr/local/bin/grype:
+# ghcr.io/.../arsenal-backend:latest, both at usr/local/bin/grype:
 #
 #   CVE-2026-71556  HIGH    github.com/go-git/go-git/v5 v5.19.1 -> 5.19.2
 #   CVE-2026-71557  MEDIUM  github.com/go-git/go-git/v5 v5.19.1 -> 5.19.2
@@ -223,7 +223,7 @@
 #     re-measured 2026-08-16. No longer true as of v0.118.0 (2026-09-03): the
 #     binary now links go-git v5.19.2, which is the FIXED version, so still no
 #     finding — but the reason changed from "absent" to "patched".
-#   * artifact-keeper-backend:latest is v1.6.3, built 2026-07-24, and
+#   * arsenal-backend:latest is v1.6.3, built 2026-07-24, and
 #     :dev was built 2026-08-07. Both predate the v0.116.0 -> v0.117.0 bump
 #     (#3307), so both still carry the older grype that vendored go-git
 #     v5.19.1 (and grpc-go v1.80.0, which is why GHSA-hrxh-6v49-42gf still
@@ -278,7 +278,7 @@
 # Retired by removing the package rather than by the fix arriving: #6002 gave
 # the OpenSCAP image its own Kerberos-free libcurl, and #6004 gave the backend
 # image its own curl build and moved the image HEALTHCHECK to the
-# `artifact-keeper healthcheck` subcommand. Neither image installs krb5-libs
+# `arsenal healthcheck` subcommand. Neither image installs krb5-libs
 # any more, so there is nothing left to suppress. The 14 .vex/<CVE>.vex.json
 # not_affected statements were deleted with it: with the package gone there
 # is no component for a statement to be about, and the VEX already attached
@@ -349,7 +349,7 @@
 #   exp:2026-12-14) since #5996 because both UBI 9 images shipped
 #   krb5-libs-1.21.1-10.el9_8.1 and the UBI repositories had no fixed build.
 #   #6002 (OpenSCAP: own libcurl without GSSAPI/SSH/LDAP) and #6004 (backend:
-#   own curl build, `artifact-keeper healthcheck` HEALTHCHECK) removed the
+#   own curl build, `arsenal healthcheck` HEALTHCHECK) removed the
 #   package from both images instead. Measured on the first images published
 #   from main with both, sha-e9f1166 (Docker Publish run 43696045728):
 #   backend sha256:85c0efdd..., OpenSCAP sha256:a8429cb6.... trivy 0.76.0,

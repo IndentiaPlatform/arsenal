@@ -32,11 +32,11 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::{rpm, upload};
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::models::access_scope::AccessScope;
+use arsenal_backend::api::handlers::{rpm, upload};
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::models::access_scope::AccessScope;
 
 /// Real minimal noarch RPM built with rpmbuild (Summary/License/URL set).
 const TEST_RPM: &[u8] = include_bytes!("fixtures/ak-meta-test-1.0-1.noarch.rpm");
@@ -56,10 +56,10 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
         setup_password_hint: None,
         ..Default::default()
     };
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));

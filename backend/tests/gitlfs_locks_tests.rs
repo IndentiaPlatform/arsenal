@@ -35,11 +35,11 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::gitlfs;
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::models::access_scope::AccessScope;
+use arsenal_backend::api::handlers::gitlfs;
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::models::access_scope::AccessScope;
 
 const LFS_CT: &str = "application/vnd.git-lfs+json";
 
@@ -48,7 +48,7 @@ const LFS_CT: &str = "application/vnd.git-lfs+json";
 async fn try_pool() -> Option<PgPool> {
     // Skip only when no DB is configured/reachable AND not required; a connect
     // failure under AK_TESTS_REQUIRE_DB panics (no fiction-green, #2924).
-    artifact_keeper_backend::testing::try_pool_with(3).await
+    arsenal_backend::testing::try_pool_with(3).await
 }
 
 fn test_config(storage_path: &str) -> Config {
@@ -62,10 +62,10 @@ fn test_config(storage_path: &str) -> Config {
 }
 
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));

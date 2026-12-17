@@ -65,7 +65,7 @@ export HOST="0.0.0.0"
 export SQLX_OFFLINE="true"
 export AK_WEBHOOK_SECRET_KEY="$(openssl rand -base64 32)"
 
-cargo run --bin artifact-keeper &
+cargo run --bin arsenal &
 BACKEND_PID=$!
 echo "  Backend PID: $BACKEND_PID"
 

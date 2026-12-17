@@ -66,7 +66,7 @@ type Config struct {
 	// (mirror.gcr.io/aquasecurity/trivy-db), which is an anonymous, shared,
 	// rate-limited endpoint that made the release-gate scanner-efficacy check
 	// flaky (#2167). Point this at an AK-controlled mirror (e.g.
-	// ghcr.io/artifact-keeper/trivy-db) to avoid the public mirror entirely.
+	// aquasecurity/trivy-db) to avoid the public mirror entirely.
 	// trivy accepts a comma-separated fallback list.
 	DBRepository string
 	// DBUpdateRetries is how many EXTRA attempts DownloadDB makes after the first

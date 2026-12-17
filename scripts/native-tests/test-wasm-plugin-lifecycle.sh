@@ -17,7 +17,7 @@
 set -euo pipefail
 
 API_URL="${API_URL:-http://localhost:8080}"
-EXAMPLE_PLUGIN_REPO="${EXAMPLE_PLUGIN_REPO:-https://github.com/artifact-keeper/artifact-keeper-example-plugin}"
+EXAMPLE_PLUGIN_REPO="${EXAMPLE_PLUGIN_REPO:-https://github.com/IndentiaPlatform/arsenal-example-plugin}"
 
 # Colors
 RED='\033[0;31m'

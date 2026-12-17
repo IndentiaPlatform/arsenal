@@ -1,5 +1,5 @@
 #!/bin/sh
-# A minimal stdio MCP server for the ak-mcp-introspector sandbox checks
+# A minimal stdio MCP server for the arsenal-mcp-introspector sandbox checks
 # (#5253): the `sandbox-probe` unit test runs it as an external runner, and
 # the `mcp-sandbox` workflow bakes it into an image run under gVisor.
 # It answers `server/discover` with "method not found" (so the probe falls

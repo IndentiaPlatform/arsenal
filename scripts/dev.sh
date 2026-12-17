@@ -18,7 +18,7 @@ case "${1:-start}" in
     docker compose -f "$COMPOSE_FILE" up -d
 
     echo "==> Waiting for Postgres to be ready..."
-    until docker exec artifact-keeper-dev-db pg_isready -U registry -d artifact_registry -q 2>/dev/null; do
+    until docker exec arsenal-dev-db pg_isready -U registry -d artifact_registry -q 2>/dev/null; do
       sleep 1
     done
 
@@ -30,7 +30,7 @@ case "${1:-start}" in
     echo "Postgres is running on localhost:30432"
     echo ""
     echo "Start the backend:"
-    echo "  source .env.local-dev && cargo run -p artifact-keeper-backend"
+    echo "  source .env.local-dev && cargo run -p arsenal-backend"
     echo ""
     ;;
 

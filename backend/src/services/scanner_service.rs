@@ -7417,7 +7417,7 @@ impl AdvisoryClient {
         Self {
             http: crate::services::http_client::base_client_builder()
                 .timeout(Duration::from_secs(30))
-                .user_agent("artifact-keeper-scanner/1.0")
+                .user_agent("arsenal-scanner/1.0")
                 .build()
                 .expect("failed to build HTTP client"),
             cache: RwLock::new(HashMap::new()),

@@ -259,7 +259,7 @@ pub fn check_coordinates(
         return Ok(());
     };
     // The rule publish applies (#5549), so the two cannot drift.
-    if let Err(what) = artifact_keeper_backend::formats::mcp::exact_package_version(kind, v) {
+    if let Err(what) = arsenal_backend::formats::mcp::exact_package_version(kind, v) {
         return Err(invalid(
             "package version",
             &format!("not {what}; a range, tag, URL, path or alias is not allowed"),
@@ -735,7 +735,7 @@ mod tests {
         // Length limits: at the limit renders, one over is refused.
         let npm_at = "a".repeat(MAX_NPM_NAME);
         let pypi_at = "a".repeat(MAX_PYPI_NAME);
-        const MAX_VERSION: usize = artifact_keeper_backend::formats::mcp::MAX_EXACT_VERSION_LEN;
+        const MAX_VERSION: usize = arsenal_backend::formats::mcp::MAX_EXACT_VERSION_LEN;
         let semver_at = format!("1.0.0-{}", "a".repeat(MAX_VERSION - 6));
         let pep_at = format!("1.0+{}", "a".repeat(MAX_VERSION - 4));
         for (k, ok, over) in [

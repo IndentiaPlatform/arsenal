@@ -47,7 +47,7 @@
 #   ADAPTER_SHA          (required) commit being certified (40-hex, must be
 #                        present in the current git repository)
 #   ADAPTER_VERSION      default: docker/scanner-adapter/VERSION at ADAPTER_SHA
-#   ADAPTER_GHCR_IMAGE   default artifact-keeper/artifact-keeper-scanner-adapter
+#   ADAPTER_GHCR_IMAGE   default indentiaplatform/arsenal-scanner-adapter
 #   ADAPTER_HUB_IMAGE    default artifactkeeper/scanner-adapter
 #   ADAPTER_SOURCES      default "docker/scanner-adapter docker/Dockerfile.scanner-adapter"
 #                        (MUST mirror the paths docker-publish.yml diffs)
@@ -59,7 +59,7 @@ set -uo pipefail
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 SHA="${ADAPTER_SHA:-}"
-GHCR_IMAGE="${ADAPTER_GHCR_IMAGE:-artifact-keeper/artifact-keeper-scanner-adapter}"
+GHCR_IMAGE="${ADAPTER_GHCR_IMAGE:-indentiaplatform/arsenal-scanner-adapter}"
 HUB_IMAGE="${ADAPTER_HUB_IMAGE:-artifactkeeper/scanner-adapter}"
 SOURCES="${ADAPTER_SOURCES:-docker/scanner-adapter docker/Dockerfile.scanner-adapter}"
 STATE_CMD="${ADAPTER_TAG_STATE_CMD:-${ROOT}/.github/scripts/registry-tag-state.sh}"

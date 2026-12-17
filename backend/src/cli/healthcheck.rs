@@ -1,4 +1,4 @@
-//! `artifact-keeper healthcheck [URL]`: a health probe built into the binary.
+//! `arsenal healthcheck [URL]`: a health probe built into the binary.
 //!
 //! The image HEALTHCHECK used to run `curl -sf http://localhost:8080/health`.
 //! This subcommand does the same check without any external tool, so the probe
@@ -11,7 +11,7 @@
 //! repeat the server's startup work on every interval. `main` dispatches to it
 //! before any server setup.
 //!
-//! Usage: `artifact-keeper healthcheck [URL]`
+//! Usage: `arsenal healthcheck [URL]`
 //!   - no argument: `GET /health` (what the image HEALTHCHECK has always
 //!     checked: database and storage, 503 when either is down) on the address
 //!     the server binds: `BIND_ADDRESS`, default `0.0.0.0:8080`, read and
@@ -41,7 +41,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs}
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The argument that selects this subcommand: `artifact-keeper healthcheck`.
+/// The argument that selects this subcommand: `arsenal healthcheck`.
 pub const SUBCOMMAND: &str = "healthcheck";
 
 /// `Config::from_env`'s default for `BIND_ADDRESS`.
@@ -265,7 +265,7 @@ fn check(arg: Option<&str>, bind: &str, budget: Duration) -> i32 {
 /// Returns the process exit code: 0 healthy, 1 anything else.
 pub fn run(args: &[String]) -> i32 {
     if args.len() > 1 || args.first().is_some_and(|a| a == "-h" || a == "--help") {
-        eprintln!("usage: artifact-keeper healthcheck [http://HOST[:PORT]/PATH | /PATH]");
+        eprintln!("usage: arsenal healthcheck [http://HOST[:PORT]/PATH | /PATH]");
         return 1;
     }
     let bind = bind_address(std::env::var("BIND_ADDRESS").ok());

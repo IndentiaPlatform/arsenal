@@ -41,7 +41,7 @@
 #      token listed BOTH live and retired is a contradiction and fails.
 #   2. VERSION-SET CONSISTENCY (hard): the workspace version in Cargo.toml,
 #      the OpenAPI info version in backend/src/api/openapi.rs, and the
-#      artifact-keeper-backend entry in Cargo.lock must all agree. A partial
+#      arsenal-backend entry in Cargo.lock must all agree. A partial
 #      bump ships a stale version string (see RELEASING.md step 2).
 #   3. DOCKER-PUBLISH HEALTH FOR THIS COMMIT (hard, when it can be measured):
 #      whether the `Docker Publish` run for the EXACT commit being tagged
@@ -374,7 +374,7 @@ echo
 echo "2) version-set consistency (Cargo.toml == openapi.rs == Cargo.lock)"
 cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 openapi_ver="$(sed -n 's/.*version = "\([0-9][^"]*\)".*/\1/p' backend/src/api/openapi.rs | head -1)"
-lock_ver="$(awk '/^name = "artifact-keeper-backend"$/{getline; if ($0 ~ /^version = /){gsub(/version = "|"/,""); print; exit}}' Cargo.lock)"
+lock_ver="$(awk '/^name = "arsenal-backend"$/{getline; if ($0 ~ /^version = /){gsub(/version = "|"/,""); print; exit}}' Cargo.lock)"
 note "Cargo.toml   = ${cargo_ver:-<none>}"
 note "openapi.rs   = ${openapi_ver:-<none>}"
 note "Cargo.lock   = ${lock_ver:-<none>}"

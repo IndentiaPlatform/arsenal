@@ -68,7 +68,7 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
 # ci-mirror copy of minio/mc: Docker Hub no longer hosts the image and CI pulls
 # every dependency from ghcr.io/artifact-keeper/ci-mirror (#3949). Overridable
 # so the harness can be pointed at a local copy when run outside CI.
-MC_IMAGE="${MC_IMAGE:-ghcr.io/artifact-keeper/ci-mirror/mc:RELEASE.2025-08-13T08-35-41Z}"
+MC_IMAGE="${MC_IMAGE:-minio/mc:RELEASE.2025-08-13T08-35-41Z}"
 
 # Run an `mc` command line inside the compose network and stream its stdout to
 # the host. The mc image's ENTRYPOINT is `mc` and it ships busybox `sh` but NO

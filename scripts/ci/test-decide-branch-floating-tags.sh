@@ -60,7 +60,7 @@ expect() {
       FLOATING_REPO=artifact-keeper/artifact-keeper FLOATING_REVISION_CMD="$WORK/rev.sh" \
       FAKE_REV="${FAKE_REV-none}" FAKE_COMPARE="${FAKE_COMPARE-}" FAKE_COMPARE_FAIL="${FAKE_COMPARE_FAIL-0}" \
       FAKE_LOG="$WORK/compare.log" FAKE_PROBE_LOG="$WORK/probe.log" \
-      bash "$GUARD" artifact-keeper/artifact-keeper-backend >"$WORK/out.txt" 2>&1 ) || got=$?
+      bash "$GUARD" indentiaplatform/arsenal-backend >"$WORK/out.txt" 2>&1 ) || got=$?
   if [ "$got" != 0 ]; then
     fail "$label: expected exit 0, got $got"; sed 's/^/        /' "$WORK/out.txt" >&2
   elif ! grep -qx "move=${want}" "$WORK/gho"; then

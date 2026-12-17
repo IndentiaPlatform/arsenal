@@ -21,7 +21,7 @@ use axum::Router;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::config::Config;
+use arsenal_backend::config::Config;
 
 /// Test context containing shared resources for tests
 pub struct TestContext {

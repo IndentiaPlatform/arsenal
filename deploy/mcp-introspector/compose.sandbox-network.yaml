@@ -1,4 +1,4 @@
-# Reference AK forwarder for ak-mcp-introspector sandbox guests (#5253, #5447).
+# Reference AK forwarder for arsenal-mcp-introspector sandbox guests (#5253, #5447).
 # docs/security/mcp-sandbox.md, "Option A". Run as the worker's rootless user
 # (`podman-compose -f compose.sandbox-network.yaml up -d`, or
 # `docker compose` on a host dedicated to the worker).

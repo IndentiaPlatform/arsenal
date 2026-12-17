@@ -6,7 +6,7 @@ OpenAPI and SDK pipeline, the storage and database layers, the WASM plugin
 runtime, and the invariants that must not be broken. It is not an end-user
 guide; for deployment and format usage see the documentation site.
 
-The backend is a single Rust crate (`artifact-keeper-backend`, binary
+The backend is a single Rust crate (`arsenal-backend`, binary
 `artifact-keeper`) built on Axum, SQLx, and Wasmtime. It serves an HTTP API on
 port 8080 and a gRPC API on port 9090, backed by PostgreSQL and a pluggable
 object store.

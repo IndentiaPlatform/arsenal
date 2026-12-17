@@ -4,7 +4,7 @@
 
 #[cfg(test)]
 mod security_model_tests {
-    use artifact_keeper_backend::models::security::{Grade, Severity};
+    use arsenal_backend::models::security::{Grade, Severity};
 
     #[test]
     fn test_severity_ordering() {

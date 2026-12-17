@@ -64,12 +64,12 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::promotion;
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::models::access_scope::AccessScope;
-use artifact_keeper_backend::services::quality_check_service::QualityCheckService;
+use arsenal_backend::api::handlers::promotion;
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::models::access_scope::AccessScope;
+use arsenal_backend::services::quality_check_service::QualityCheckService;
 
 // ===========================================================================
 // Fixtures
@@ -123,10 +123,10 @@ impl Repo {
 /// `evaluate_gate_once` treats a missing service as `NotEvaluated`, so a state
 /// built the plain way cannot exercise ANY quality-gate case.
 fn build_state(pool: &PgPool, default_storage_root: &str, with_gate: bool) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(default_storage_root),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(default_storage_root),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));

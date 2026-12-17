@@ -68,7 +68,7 @@ services:
 
   # Artifact Keeper backend (uses local build or pulled image)
   backend:
-    image: ghcr.io/artifact-keeper/artifact-keeper-backend:latest
+    image: ghcr.io/indentiaplatform/arsenal-backend:latest
     container_name: sso-test-backend
     depends_on:
       postgres:

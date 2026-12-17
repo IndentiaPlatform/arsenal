@@ -8,10 +8,10 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::routes::create_router;
-use artifact_keeper_backend::api::SharedState;
-use artifact_keeper_backend::models::user::User;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::routes::create_router;
+use arsenal_backend::api::SharedState;
+use arsenal_backend::models::user::User;
+use arsenal_backend::services::auth_service::AuthService;
 
 pub struct McpHarness {
     pub pool: PgPool,

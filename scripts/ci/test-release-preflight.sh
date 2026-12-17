@@ -44,10 +44,10 @@ cp "$SCRIPT" "$REPO_DIR/scripts/ci/release-preflight.sh"
 cp "$(dirname "$SCRIPT")/release-commit-exemptions.sh" "$REPO_DIR/scripts/ci/"
 printf 'version = "9.9.9"\n' > "$REPO_DIR/Cargo.toml"
 printf 'version = "9.9.9"\n' > "$REPO_DIR/backend/src/api/openapi.rs"
-printf 'name = "artifact-keeper-backend"\nversion = "9.9.9"\n' > "$REPO_DIR/Cargo.lock"
+printf 'name = "arsenal-backend"\nversion = "9.9.9"\n' > "$REPO_DIR/Cargo.lock"
 # No .trivyignore => check 1 warns and skips, which is not blocking.
 git -C "$REPO_DIR" init -q
-git -C "$REPO_DIR" remote add origin https://github.com/artifact-keeper/artifact-keeper.git
+git -C "$REPO_DIR" remote add origin https://github.com/IndentiaPlatform/arsenal.git
 git -C "$REPO_DIR" -c user.email=t@t -c user.name=t add -A
 git -C "$REPO_DIR" -c user.email=t@t -c user.name=t commit -qm init
 
@@ -770,19 +770,19 @@ cp "$(dirname "$SCRIPT")/release-commit-exemptions.sh" "$REPO4/scripts/ci/"
 cp "$(dirname "$SCRIPT")/version-pinned-components.txt" "$REPO4/scripts/ci/"
 printf 'version = "9.9.9"\n' > "$REPO4/Cargo.toml"
 printf 'version = "9.9.9"\n' > "$REPO4/backend/src/api/openapi.rs"
-printf 'name = "artifact-keeper-backend"\nversion = "9.9.9"\n' > "$REPO4/Cargo.lock"
+printf 'name = "arsenal-backend"\nversion = "9.9.9"\n' > "$REPO4/Cargo.lock"
 printf '1.2.2\n' > "$REPO4/docker/scanner-adapter/VERSION"
-printf 'FROM ghcr.io/artifact-keeper/trivy@sha256:aaa AS trivy\n' \
+printf 'FROM aquasecurity/trivy@sha256:aaa AS trivy\n' \
   > "$REPO4/docker/Dockerfile.scanner-adapter"
 git -C "$REPO4" init -q
-git -C "$REPO4" remote add origin https://github.com/artifact-keeper/artifact-keeper.git
+git -C "$REPO4" remote add origin https://github.com/IndentiaPlatform/arsenal.git
 git -C "$REPO4" -c user.email=t@t -c user.name=t add -A
 git -C "$REPO4" -c user.email=t@t -c user.name=t commit -qm published
 # The commit the published 1.2.2 image would be annotated with.
 PUBLISHED_REV="$(git -C "$REPO4" rev-parse HEAD)"
 
 # Now re-pin the base image WITHOUT bumping VERSION: the #3315 shape exactly.
-printf 'FROM ghcr.io/artifact-keeper/trivy@sha256:bbb AS trivy\n' \
+printf 'FROM aquasecurity/trivy@sha256:bbb AS trivy\n' \
   > "$REPO4/docker/Dockerfile.scanner-adapter"
 git -C "$REPO4" -c user.email=t@t -c user.name=t add -A
 git -C "$REPO4" -c user.email=t@t -c user.name=t commit -qm 'repin trivy, no VERSION bump'
@@ -907,10 +907,10 @@ cp "$(dirname "$SCRIPT")/release-commit-exemptions.sh" "$REPO5/scripts/ci/"
 cp "$(dirname "$SCRIPT")/changelog-fragments.py" "$REPO5/scripts/ci/"
 printf 'version = "9.9.9"\n' > "$REPO5/Cargo.toml"
 printf 'version = "9.9.9"\n' > "$REPO5/backend/src/api/openapi.rs"
-printf 'name = "artifact-keeper-backend"\nversion = "9.9.9"\n' > "$REPO5/Cargo.lock"
+printf 'name = "arsenal-backend"\nversion = "9.9.9"\n' > "$REPO5/Cargo.lock"
 printf '# Changelog\n\n## [Unreleased]\n' > "$REPO5/CHANGELOG.md"
 git -C "$REPO5" init -q
-git -C "$REPO5" remote add origin https://github.com/artifact-keeper/artifact-keeper.git
+git -C "$REPO5" remote add origin https://github.com/IndentiaPlatform/arsenal.git
 git5() { git -C "$REPO5" -c user.email=t@t -c user.name=t "$@"; }
 git5 add -A; git5 commit -qm "chore(release): prepare 9.9.8 (#100)"
 git5 tag v9.9.8
@@ -1353,7 +1353,7 @@ echo "release-preflight check 8 (nightly full gate result, #6075)"
 # it says.
 REPO8="$WORK/repo8"
 git clone -q "$REPO_DIR" "$REPO8"
-git -C "$REPO8" remote set-url origin https://github.com/artifact-keeper/artifact-keeper.git
+git -C "$REPO8" remote set-url origin https://github.com/IndentiaPlatform/arsenal.git
 c8() { git -C "$REPO8" -c user.email=t@t -c user.name=t commit -qam "$1" && git -C "$REPO8" rev-parse HEAD; }
 echo 'fn a() {}' > "$REPO8/lib.rs"; git -C "$REPO8" add lib.rs
 SHA_GREEN="$(c8 'code: measured green')"

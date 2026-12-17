@@ -18,7 +18,7 @@
 //! * `POST /jobs/{id}/complete`
 //!
 //! Nothing here connects to an MCP server: the worker that does is the
-//! separate `ak-mcp-introspector` binary.
+//! separate `arsenal-mcp-introspector` binary.
 
 use std::collections::HashMap;
 
@@ -740,7 +740,7 @@ pub fn parse_claim(body: &[u8]) -> Result<(Vec<JobKind>, String), Response> {
     let worker = doc
         .get("workerId")
         .and_then(|w| w.as_str())
-        .unwrap_or("ak-mcp-introspector")
+        .unwrap_or("arsenal-mcp-introspector")
         .chars()
         .take(128)
         .collect();
@@ -1221,7 +1221,7 @@ mod tests {
     fn claim_parsing_and_scope() {
         let (k, w) = parse_claim(b"").unwrap();
         assert_eq!(k, JobKind::ALL.to_vec());
-        assert_eq!(w, "ak-mcp-introspector");
+        assert_eq!(w, "arsenal-mcp-introspector");
         let (k, w) =
             parse_claim(br#"{"kinds":["sandbox_run","sandbox_run"],"workerId":"w1"}"#).unwrap();
         assert_eq!(k, vec![JobKind::SandboxRun]);

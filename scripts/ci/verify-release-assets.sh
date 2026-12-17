@@ -10,8 +10,8 @@
 # `actions/attest-build-provenance`, all hard-failing since #3496. The release
 # BINARIES had none of it. Each one shipped with a `<name>.sha256` file next to
 # it, and that file is served from the same place, by the same authority, as the
-# artifact it describes: whoever can replace `artifact-keeper-linux-amd64.tar.gz`
-# on a release can replace `artifact-keeper-linux-amd64.tar.gz.sha256` in the
+# artifact it describes: whoever can replace `arsenal-linux-amd64.tar.gz`
+# on a release can replace `arsenal-linux-amd64.tar.gz.sha256` in the
 # same action. It is a corruption check that is routinely read as an
 # authenticity check.
 #
@@ -66,7 +66,7 @@
 # Env:
 #   ASSETS_DIR              (required) directory holding the release assets
 #   EXPECT_NAMES            (required) whitespace-separated artifact base names,
-#                           e.g. "artifact-keeper-linux-amd64 ...". Empty is
+#                           e.g. "arsenal-linux-amd64 ...". Empty is
 #                           refused: a gate with nothing to check is not a pass.
 #   EXPECT_IDENTITY_REGEXP  (required) pinned Fulcio SAN regexp
 #   EXPECT_OIDC_ISSUER      default https://token.actions.githubusercontent.com

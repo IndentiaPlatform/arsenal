@@ -11,7 +11,7 @@
 # user pulls by tag are the bytes that were signed -- carried across the fact
 # that this project ships the identical bytes through TWO distribution
 # channels. A consumer pulling `docker.io/artifactkeeper/backend:1.8.1` and a
-# consumer pulling `ghcr.io/artifact-keeper/artifact-keeper-backend:1.8.1` get
+# consumer pulling `ghcr.io/indentiaplatform/arsenal-backend:1.8.1` get
 # byte-identical images; only one of them could verify what they got.
 #
 # WHY A STATIC GATE, WHEN THE RUNTIME GATE ALREADY EXISTS

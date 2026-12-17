@@ -145,10 +145,10 @@ SIG_CMD="${AK_AUDIT_SIG_CMD:-${ROOT}/scripts/ci/check-published-image-signature.
 # `<key>=<registry>/<repository>` and an optional `=suspended` marker. See the
 # header: alpine is in the set but publishes nothing today.
 IMAGES="${AK_AUDIT_IMAGES:-\
-backend=ghcr.io/artifact-keeper/artifact-keeper-backend \
-openscap=ghcr.io/artifact-keeper/artifact-keeper-openscap \
-scanner-adapter=ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter \
-backend-alpine=ghcr.io/artifact-keeper/artifact-keeper-backend-alpine=suspended}"
+backend=ghcr.io/indentiaplatform/arsenal-backend \
+openscap=ghcr.io/indentiaplatform/arsenal-openscap \
+scanner-adapter=ghcr.io/indentiaplatform/arsenal-scanner-adapter \
+backend-alpine=ghcr.io/indentiaplatform/arsenal-backend-alpine=suspended}"
 
 RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RST=$'\033[0m'
 [[ -t 1 ]] || { RED=""; GRN=""; YEL=""; RST=""; }

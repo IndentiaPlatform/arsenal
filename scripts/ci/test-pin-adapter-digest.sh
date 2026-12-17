@@ -20,7 +20,7 @@ OWNER=cccccccccccccccccccccccccccccccccccccccc
 D_REBUILD=sha256:1111111111111111111111111111111111111111111111111111111111111111
 D_PUB=sha256:2222222222222222222222222222222222222222222222222222222222222222
 D_OTHER=sha256:9999999999999999999999999999999999999999999999999999999999999999
-IMG=ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter
+IMG=ghcr.io/indentiaplatform/arsenal-scanner-adapter
 
 # A repository with two commits: OLD carries a pre-#4076 verifier, NEW one
 # that understands scanner_adapter_decision.
@@ -83,7 +83,7 @@ DECISION=new REBUILD_DIGEST=unreadable \
 FAKE_CONSISTENT_ARGS="$WORK/args" DECISION=stays OWNER_REV="$OWNER" FAKE_VERSION_DIGEST="$D_PUB" FAKE_OWNER_DIGEST="$D_PUB" \
   expect "stays, provenance and hub agree -> the published :VERSION" 0 "stays" \
   "$(printf 'adapter_digest=%s\nadapter_tag=1.3.0\nadapter_image_ref=%s:1.3.0@%s\nadapter_decision=stays\nadapter_owner_rev=%s' "$D_PUB" "$IMG" "$D_PUB" "$OWNER")"
-if [ "$(cat "$WORK/args" 2>/dev/null)" = "1.3.0 ${D_PUB} ghcr.io|artifact-keeper/artifact-keeper-scanner-adapter docker.io|artifactkeeper/scanner-adapter" ]; then
+if [ "$(cat "$WORK/args" 2>/dev/null)" = "1.3.0 ${D_PUB} ghcr.io|indentiaplatform/arsenal-scanner-adapter docker.io|artifactkeeper/scanner-adapter" ]; then
   pass "stays asks the digest guard about :1.3.0 on both registries"
 else
   fail "digest guard called with '$(cat "$WORK/args" 2>/dev/null)'"

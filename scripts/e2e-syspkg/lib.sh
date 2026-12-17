@@ -2,7 +2,7 @@
 # Shared helper functions for system package E2E tests.
 # Source this file from each test script: source /scripts/lib.sh
 
-BACKEND_URL="${BACKEND_URL:-http://artifact-keeper-backend:8080}"
+BACKEND_URL="${BACKEND_URL:-http://arsenal-backend:8080}"
 AUTH_USER="${AUTH_USER:-admin}"
 AUTH_PASS="${AUTH_PASS:-admin123}"
 TOKEN=""

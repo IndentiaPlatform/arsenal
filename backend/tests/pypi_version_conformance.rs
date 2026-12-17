@@ -14,7 +14,7 @@
 //! canonicalize to the same non-None key; unequal versions must not collide;
 //! syntactically invalid versions must be rejected (None).
 
-use artifact_keeper_backend::formats::pypi::PypiHandler;
+use arsenal_backend::formats::pypi::PypiHandler;
 
 fn canon(v: &str) -> Option<String> {
     PypiHandler::canonical_version(v)

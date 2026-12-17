@@ -28,7 +28,7 @@
 #   ADMIN_USER       - Admin username (default: admin)
 #   ADMIN_PASS       - Admin password (default: $AK_TEST_ADMIN_PASSWORD, see .env.test)
 #   DATABASE_URL     - PostgreSQL URL
-#   DB_CONTAINER     - Docker container for psql fallback (default: artifact-keeper-dev-db)
+#   DB_CONTAINER     - Docker container for psql fallback (default: arsenal-dev-db)
 #   BACKEND_BIN      - Path to backend binary (default: auto-detect from cargo)
 #   STS_DURATION     - STS credential duration in seconds (default: 900)
 #   WAIT_FOR_EXPIRY  - Set to "true" to wait for credential expiry (~16 min)
@@ -76,7 +76,7 @@ BACKEND_BIN="${BACKEND_BIN:-}"
 STS_DURATION="${STS_DURATION:-900}"
 WAIT_FOR_EXPIRY="${WAIT_FOR_EXPIRY:-false}"
 SKIP_CLEANUP="${SKIP_CLEANUP:-false}"
-DB_CONTAINER="${DB_CONTAINER:-artifact-keeper-dev-db}"
+DB_CONTAINER="${DB_CONTAINER:-arsenal-dev-db}"
 
 # For fast credential rotation test (passed by setup-sts-test.sh)
 IAM_ADMIN_ACCESS_KEY_ID="${IAM_ADMIN_ACCESS_KEY_ID:-}"
@@ -194,7 +194,7 @@ pass "S3 bucket accessible: ${S3_BUCKET}"
 # Find backend binary
 if [ -z "$BACKEND_BIN" ]; then
     REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-    for name in artifact-keeper artifact-keeper-backend; do
+    for name in artifact-keeper arsenal-backend; do
         BACKEND_BIN=$(find "$REPO_ROOT/target/release" -name "$name" -type f 2>/dev/null | head -1)
         [ -n "$BACKEND_BIN" ] && break
         BACKEND_BIN=$(find "$REPO_ROOT/target/debug" -name "$name" -type f 2>/dev/null | head -1)

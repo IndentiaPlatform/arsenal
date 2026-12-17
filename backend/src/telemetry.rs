@@ -715,7 +715,7 @@ fn otel_endpoint_if_set(endpoint: Option<&str>) -> Option<&str> {
 }
 
 /// The filter used when `RUST_LOG` is unset or invalid.
-const DEFAULT_RUST_LOG: &str = "artifact_keeper_backend=debug,tower_http=debug,sqlx::query=info";
+const DEFAULT_RUST_LOG: &str = "arsenal_backend=debug,tower_http=debug,sqlx::query=info";
 
 /// The `RUST_LOG` filter, or [`DEFAULT_RUST_LOG`].
 fn rust_log_filter() -> EnvFilter {
@@ -1305,7 +1305,7 @@ mod tests {
     }
 
     const DEFAULT_FILTER_WITH_OTHER_AT_INFO: &str =
-        "artifact_keeper_backend=debug,tower_http=debug,sqlx::query=info,other_crate=info";
+        "arsenal_backend=debug,tower_http=debug,sqlx::query=info,other_crate=info";
 
     #[test]
     fn all_mode_exports_every_statement_without_logging_it() {
@@ -1337,7 +1337,7 @@ mod tests {
         assert!(!stdout.contains("SELECT"), "{stdout}");
 
         let (stdout, exported) = run_db_query_spans(
-            "artifact_keeper_backend=info,sqlx::query=debug,other_crate=info",
+            "arsenal_backend=info,sqlx::query=debug,other_crate=info",
             db_spans::DbQuerySpans::Log,
         );
         assert_eq!(exported.named("SELECT repositories").len(), 1);
@@ -1347,7 +1347,7 @@ mod tests {
     #[test]
     fn off_mode_exports_no_db_spans() {
         let (stdout, exported) = run_db_query_spans(
-            "artifact_keeper_backend=info,sqlx::query=debug,other_crate=info",
+            "arsenal_backend=info,sqlx::query=debug,other_crate=info",
             db_spans::DbQuerySpans::Off,
         );
         assert!(exported.named("SELECT repositories").is_empty());

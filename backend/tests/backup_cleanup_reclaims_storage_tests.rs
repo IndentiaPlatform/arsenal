@@ -12,8 +12,8 @@
 
 use std::sync::Arc;
 
-use artifact_keeper_backend::services::backup_service::BackupService;
-use artifact_keeper_backend::services::storage_service::{FilesystemBackend, StorageService};
+use arsenal_backend::services::backup_service::BackupService;
+use arsenal_backend::services::storage_service::{FilesystemBackend, StorageService};
 use bytes::Bytes;
 use sqlx::PgPool;
 use uuid::Uuid;

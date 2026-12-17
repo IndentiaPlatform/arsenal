@@ -23,8 +23,8 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::repository_service::RepositoryService;
-use artifact_keeper_backend::AppError;
+use arsenal_backend::services::repository_service::RepositoryService;
+use arsenal_backend::AppError;
 
 /// Insert a minimal `repositories` row directly via SQL so the test does
 /// not depend on the higher-level create-repository flow (which has its

@@ -7270,7 +7270,7 @@ mod tests {
     ///
     /// #2126 fixed this in `docker-compose.yml` only. `docker-compose.local-
     /// dev.yml` carried an independent copy of the `dtrack-init` service that
-    /// pulled the same hardened `ghcr.io/.../artifact-keeper-backend` image
+    /// pulled the same hardened `ghcr.io/.../arsenal-backend` image
     /// and drifted back into the identical broken pattern because nothing
     /// checked it. Rather than hardcode that one other file, every
     /// `docker-compose*.yml` at the repo root is scanned for a `dtrack-init`
@@ -7305,7 +7305,7 @@ mod tests {
                 continue;
             }
             assert!(
-                !dtrack_init.contains("artifact-keeper-backend"),
+                !dtrack_init.contains("arsenal-backend"),
                 "dtrack-init in {file_name} must not run the shell-less backend \
                  image (#2084). Offending block:\n{dtrack_init}"
             );

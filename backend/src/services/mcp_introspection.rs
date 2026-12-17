@@ -2,7 +2,7 @@
 //!
 //! The backend never talks to an MCP server. It only records which server
 //! versions should be introspected (`mcp_introspection_jobs`) and hands those
-//! jobs to the separate `ak-mcp-introspector` worker, which claims them over
+//! jobs to the separate `arsenal-mcp-introspector` worker, which claims them over
 //! the HTTP API (`/api/v1/mcp/introspection/jobs/*`), runs them in its own
 //! process (remote probe) or sandbox (stdio run), and posts the result back.
 //!

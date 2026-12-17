@@ -48,7 +48,7 @@ DIGEST=sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333
 
 # One image by default, so a case's output is small enough to read. The
 # multi-image and suspended-image behaviours get their own cases.
-ONE_IMAGE='backend=ghcr.io/artifact-keeper/artifact-keeper-backend'
+ONE_IMAGE='backend=ghcr.io/indentiaplatform/arsenal-backend'
 
 # --- stubs -----------------------------------------------------------------
 STUB="$WORK/bin"; mkdir -p "$STUB"
@@ -173,7 +173,7 @@ CASE_TAGS="sha256:deadbeef"
 expect "a digest argument is refused (the audit starts from tags)" 2 "names a digest"
 
 reset
-CASE_TAGS="ghcr.io/artifact-keeper/artifact-keeper-backend:1.9.0"
+CASE_TAGS="ghcr.io/indentiaplatform/arsenal-backend:1.9.0"
 expect "an image reference is refused" 2 "is not a bare tag"
 
 reset
@@ -213,7 +213,7 @@ expect "neither attached BLOCKS" 1 "provenance=no  signature=no"
 # asked for. `--predicate-type` should have filtered it, so this is a tooling
 # change, not a verdict: INFRA, never a pass.
 reset
-FAKE_GH_PREDICATE="https://github.com/artifact-keeper/artifact-keeper/attestations/release-candidate/v1"
+FAKE_GH_PREDICATE="https://github.com/IndentiaPlatform/arsenal/attestations/release-candidate/v1"
 expect "a predicate of the wrong type is not counted as provenance" 2 "could not measure"
 
 # ---------------------------------------------------------------------------
@@ -256,7 +256,7 @@ expect "a missing manifest on a live image BLOCKS" 1 "does not resolve"
 # ...unless the image is one docker-publish.yml has suspended (`if: false`),
 # where absence is the expected state and must not redden an audit.
 reset
-CASE_IMAGES='backend-alpine=ghcr.io/artifact-keeper/artifact-keeper-backend-alpine=suspended'
+CASE_IMAGES='backend-alpine=ghcr.io/indentiaplatform/arsenal-backend-alpine=suspended'
 FAKE_DIGEST_ANSWER="absent"
 expect "a suspended image with no manifest is skipped, not failed" 0 "image suspended in docker-publish.yml"
 
@@ -265,14 +265,14 @@ expect "a suspended image with no manifest is skipped, not failed" 0 "image susp
 # also skip -- otherwise every release cut goes red on an image this workflow
 # deliberately does not build.
 reset
-CASE_IMAGES='backend-alpine=ghcr.io/artifact-keeper/artifact-keeper-backend-alpine=suspended'
+CASE_IMAGES='backend-alpine=ghcr.io/indentiaplatform/arsenal-backend-alpine=suspended'
 FAKE_DIGEST_ANSWER="indeterminate"
 expect "a suspended image whose package does not exist is skipped" 0 "image suspended in docker-publish.yml"
 
 # But a suspended image that DOES publish gets the full check, so re-enabling
 # the alpine jobs needs no edit here.
 reset
-CASE_IMAGES='backend-alpine=ghcr.io/artifact-keeper/artifact-keeper-backend-alpine=suspended'
+CASE_IMAGES='backend-alpine=ghcr.io/indentiaplatform/arsenal-backend-alpine=suspended'
 FAKE_SIG_RC=1
 expect "a suspended image that resolves is still audited" 1 "provenance=yes  signature=no"
 
@@ -280,13 +280,13 @@ expect "a suspended image that resolves is still audited" 1 "provenance=yes  sig
 # The scanner-adapter is independently versioned: asking it for the AK release
 # version would report every release as missing.
 # ---------------------------------------------------------------------------
-ADAPTER='scanner-adapter=ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter'
+ADAPTER='scanner-adapter=ghcr.io/indentiaplatform/arsenal-scanner-adapter'
 
 reset
 CASE_IMAGES="$ADAPTER"
 CASE_ADAPTER_TAG="0.4.7"
 expect "the adapter is audited at its own version" 0 "provenance=yes  signature=yes"
-if grep -q ' artifact-keeper/artifact-keeper-scanner-adapter 0.4.7$' "$WORK/digest.calls"; then
+if grep -q ' indentiaplatform/arsenal-scanner-adapter 0.4.7$' "$WORK/digest.calls"; then
   pass "the adapter was asked for 0.4.7, not the AK release version"
 else
   fail "the adapter was asked for the wrong tag: $(tr '\n' ';' < "$WORK/digest.calls")"

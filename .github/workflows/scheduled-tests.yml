@@ -38,7 +38,7 @@ jobs:
     # with no build args: the shipped `release` profile (thin LTO, one codegen
     # unit, #3941), no registry cache. Measured from the job logs:
     #   - 2026-09-18 / 09-22 (last green): image build 24.5 / 29.2 min of a
-    #     25.5 / 30.6 min job; the artifact-keeper-backend crate alone took
+    #     25.5 / 30.6 min job; the arsenal-backend crate alone took
     #     13m47s / 16m24s, the smoke suites 20-25 s.
     #   - 2026-09-23 onward (on the rocky pool since #4206): the backend crate
     #     never finished. Run 38862452466 started it at 06:48:21Z and was
@@ -279,18 +279,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/x86_64-pc-windows-gnu/release/artifact-keeper.exe dist/artifact-keeper-windows-amd64.exe
+          cp target/x86_64-pc-windows-gnu/release/arsenal.exe dist/arsenal-windows-amd64.exe
           cd dist
-          sha256sum artifact-keeper-windows-amd64.exe > artifact-keeper-windows-amd64.exe.sha256
-          echo "Built: $(ls -lh artifact-keeper-windows-amd64.exe | awk '{print $5}')"
+          sha256sum arsenal-windows-amd64.exe > arsenal-windows-amd64.exe.sha256
+          echo "Built: $(ls -lh arsenal-windows-amd64.exe | awk '{print $5}')"
 
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: artifact-keeper-windows-amd64
+          name: arsenal-windows-amd64
           path: |
-            dist/artifact-keeper-windows-amd64.exe
-            dist/artifact-keeper-windows-amd64.exe.sha256
+            dist/arsenal-windows-amd64.exe
+            dist/arsenal-windows-amd64.exe.sha256
 
       # Same shape as the nightly-e2e notification above: a broken
       # cross-build used to be visible as a red job on main; now it is a
@@ -380,7 +380,7 @@ jobs:
           platforms: linux/amd64
           push: false
           load: true
-          tags: artifact-keeper-backend:test
+          tags: arsenal-backend:test
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}-backend:buildcache-amd64
           build-args: |
             CARGO_BUILD_JOBS=4
@@ -388,7 +388,7 @@ jobs:
 
       - name: Save image
         run: |
-          docker save artifact-keeper-backend:test | gzip > /tmp/backend-image.tar.gz
+          docker save arsenal-backend:test | gzip > /tmp/backend-image.tar.gz
           ls -lh /tmp/backend-image.tar.gz
 
       - name: Upload image artifact

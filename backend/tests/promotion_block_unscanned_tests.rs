@@ -20,8 +20,8 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::models::sbom::PolicyAction;
-use artifact_keeper_backend::services::promotion_policy_service::PromotionPolicyService;
+use arsenal_backend::models::sbom::PolicyAction;
+use arsenal_backend::services::promotion_policy_service::PromotionPolicyService;
 
 async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
@@ -140,7 +140,7 @@ async fn connect() -> PgPool {
 }
 
 fn has_block_unscanned_violation(
-    result: &artifact_keeper_backend::services::promotion_policy_service::PolicyEvaluationResult,
+    result: &arsenal_backend::services::promotion_policy_service::PolicyEvaluationResult,
 ) -> bool {
     result
         .violations

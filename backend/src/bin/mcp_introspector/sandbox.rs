@@ -32,7 +32,7 @@
 
 use std::time::Duration;
 
-use artifact_keeper_backend::formats::mcp::{host_of, parse_oci_reference, OciRefError};
+use arsenal_backend::formats::mcp::{host_of, parse_oci_reference, OciRefError};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -677,7 +677,7 @@ impl Default for OciRunner {
             pids_limit: 256,
             tmpfs_size: "512m".into(),
             allow_default_runtime: false,
-            owner: "ak-mcp-introspector".into(),
+            owner: "arsenal-mcp-introspector".into(),
         }
     }
 }
@@ -1717,7 +1717,7 @@ mod tests {
             "--timeout=130",
             "--http-proxy=false",
             "--label=com.artifactkeeper.mcp-sandbox=j1",
-            "--label=com.artifactkeeper.mcp-sandbox.owner=ak-mcp-introspector",
+            "--label=com.artifactkeeper.mcp-sandbox.owner=arsenal-mcp-introspector",
         ] {
             assert!(
                 plan.args.iter().any(|a| a == want),
@@ -1984,7 +1984,7 @@ mod tests {
                             "create",
                             "--internal",
                             "--label=com.artifactkeeper.mcp-sandbox=j1",
-                            "--label=com.artifactkeeper.mcp-sandbox.owner=ak-mcp-introspector",
+                            "--label=com.artifactkeeper.mcp-sandbox.owner=arsenal-mcp-introspector",
                             &net,
                         ]
                     ),

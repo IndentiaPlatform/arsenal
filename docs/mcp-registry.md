@@ -2426,9 +2426,9 @@ a `notice` member.
 | --- | --- | --- |
 | `publisher_declared` | `_meta["com.artifactkeeper/capabilities"]` of the published server.json, or an MCPB bundle's `manifest.json` (`tools[]`, `prompts[]`, `tools_generated`) | declared |
 | `ci_reported` | the publisher's pipeline, `POST .../capabilities` | CI-reported |
-| `gateway_reported` | an operator's Docker MCP Gateway / ToolHive inventory, `POST .../capabilities` (see `ak-mcp-introspector push`) | gateway-reported |
-| `remote_probe` | the `ak-mcp-introspector` worker against a `remotes[]` URL | observed (remote) |
-| `sandbox_run` | the `ak-mcp-introspector` worker running a stdio package in a sandbox | observed (sandbox) |
+| `gateway_reported` | an operator's Docker MCP Gateway / ToolHive inventory, `POST .../capabilities` (see `arsenal-mcp-introspector push`) | gateway-reported |
+| `remote_probe` | the `arsenal-mcp-introspector` worker against a `remotes[]` URL | observed (remote) |
+| `sandbox_run` | the `arsenal-mcp-introspector` worker running a stdio package in a sandbox | observed (sandbox) |
 
 The **current** snapshot is the freshest successful (`outcome: ok`) one of
 the best source in this order: `sandbox_run`, `remote_probe`,
@@ -2563,7 +2563,7 @@ default 50, max 200).
     "cacheScope": "public",
     "counts": {"tools": 3, "resources": 0, "prompts": 1},
     "toolsHash": "hex", "contentHash": "hex",
-    "workerVersion": "ak-mcp-introspector/1.11.3",
+    "workerVersion": "arsenal-mcp-introspector/1.11.3",
     "reportedBy": null,
     "details": {"era": "modern", "serverInfo": {"name": "...", "version": "..."}},
     "createdAt": "2026-11-03T10:00:01Z",
@@ -2589,7 +2589,7 @@ the engine exited 125-127, the runtime, network or image was missing;
 retried) | `needs_config` (the sandboxed server would not start or
 answer without configuration) | `refused` (redirect, private address, over
 the size cap, or a protocol violation: `details.protocolViolation` names it,
-see [the worker](#the-ak-mcp-introspector-worker)) | `unsupported` |
+see [the worker](#the-arsenal-mcp-introspector-worker)) | `unsupported` |
 `error`. Failed attempts are listed in
 `snapshots` (with empty lists and `details.error`) but are never `current`.
 `details` by source: declared `{generatedBy}` or `{bundleArtifactId,
@@ -2843,7 +2843,7 @@ OCI identifier rewritten to akBaseUrl */ }}` with limits `{"wallClockMs":
   "ttlMs": 3600000,
   "cacheScope": "public",
   "tools": [], "resources": [], "prompts": [], "instructions": null,
-  "workerVersion": "ak-mcp-introspector/1.11.3",
+  "workerVersion": "arsenal-mcp-introspector/1.11.3",
   "retryAfterMs": null,
   "error": null,
   "details": {}
@@ -2884,22 +2884,22 @@ mcp_forbidden` when the token is not scoped to the job's repository; `400
 mcp_invalid_result_metadata` for refused metadata (above) and `400
 mcp_invalid_capabilities` for a malformed result.
 
-### The `ak-mcp-introspector` worker
+### The `arsenal-mcp-introspector` worker
 
 A separate binary of the backend crate (`cargo build --release --bin
-ak-mcp-introspector`). It is not part of the backend image and the server
+arsenal-mcp-introspector`). It is not part of the backend image and the server
 process never runs it: it holds no database or storage credentials and talks
 to the backend only through the worker API.
 
 ```text
-ak-mcp-introspector run [--sandbox] [--once] [--poll-secs 30] --token-file <path | ->
+arsenal-mcp-introspector run [--sandbox] [--once] [--poll-secs 30] --token-file <path | ->
     AK_URL, AK_MCP_INTROSPECTOR_TOKEN_FILE (mcp:introspect), AK_MCP_INTROSPECTOR_ID
-ak-mcp-introspector probe <url>                      # one probe, printed; no backend
-ak-mcp-introspector convert --from <inventory> <file> # print a report body
-ak-mcp-introspector push --from <inventory> --repo <key> --server <name> --version <v> <file>
+arsenal-mcp-introspector probe <url>                      # one probe, printed; no backend
+arsenal-mcp-introspector convert --from <inventory> <file> # print a report body
+arsenal-mcp-introspector push --from <inventory> --repo <key> --server <name> --version <v> <file>
     AK_URL, AK_TOKEN (write:artifacts)
-ak-mcp-introspector render-sandbox <job.json>         # print the guest spec and runner command
-ak-mcp-introspector sandbox-probe <job.json>          # run that guest for real, print the result
+arsenal-mcp-introspector render-sandbox <job.json>         # print the guest spec and runner command
+arsenal-mcp-introspector sandbox-probe <job.json>          # run that guest for real, print the result
 ```
 
 The token is read from `--token-file` (`AK_MCP_INTROSPECTOR_TOKEN_FILE`; `-`
@@ -2923,7 +2923,7 @@ rebinding); redirects are refused (`refused`); proxy variables are ignored;
 read is capped at 1 MiB; at most 1000 items per list and 50 pages. Requests
 carry only `Content-Type`, `Accept: application/json, text/event-stream`,
 `MCP-Protocol-Version`, `Mcp-Method`, a legacy server's own
-`Mcp-Session-Id`, and `User-Agent: ak-mcp-introspector/<version> (+<docs>;
+`Mcp-Session-Id`, and `User-Agent: arsenal-mcp-introspector/<version> (+<docs>;
 capability probe; never calls tools)`. Never a header from the server.json,
 never credentials.
 
@@ -3159,9 +3159,9 @@ instructions}`, e.g. Cisco MCP Scanner static JSON).
 A server can tell that it is being probed, and answer differently. Every
 probe looks the same from the server's side:
 
-- every probe names its client `ak-mcp-introspector` (`clientInfo.name`)
+- every probe names its client `arsenal-mcp-introspector` (`clientInfo.name`)
   and carries no credentials;
-- remote probes send `User-Agent: ak-mcp-introspector/<version> (...;
+- remote probes send `User-Agent: arsenal-mcp-introspector/<version> (...;
   capability probe; never calls tools)`;
 - sandbox runs set `CI=1`, pass `AK_PLACEHOLDER_<NAME>` for every secret,
   required or templated value, run on a network of their own, which
@@ -3198,7 +3198,7 @@ scanned, not the tool list the probe saw.
    locked by an instance administrator.
 
 The repository ships no container image for the worker; build it with
-`cargo build --release --bin ak-mcp-introspector` and package it with your
+`cargo build --release --bin arsenal-mcp-introspector` and package it with your
 deployment. The `mcp-sandbox` workflow runs a real sandboxed probe under
 gVisor on every change to the worker (see the security page).
 

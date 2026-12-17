@@ -6,7 +6,7 @@ members = ["backend"]
 version = "1.12.3"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/yourorg/artifact-keeper"
+repository = "https://github.com/IndentiaPlatform/arsenal"
 
 # Release codegen settings. All three are about the SIZE of the shipped binary
 # and none of them changes what it does (issue #3637).
@@ -53,7 +53,7 @@ codegen-units = 1
 # smoke/E2E jobs and are never published. Inherits release, so `strip` is
 # kept, but drops LTO, uses 16 codegen units and opt-level 2 instead of 3:
 # thin LTO over a single codegen unit is where the release build spends its
-# time. Measured on this tree, `cargo build --bin artifact-keeper` at -j8,
+# time. Measured on this tree, `cargo build --bin arsenal` at -j8,
 # cold, aarch64: 317 s vs 601 s for `release` (the LTO'd bin step alone
 # 191 s -> 13 s), peak rustc RSS 12.1 vs 11.4 GiB (16 codegen units in flight,
 # not LTO), stripped binary 97 MiB vs 81 MiB. opt-level 1 was measured too: a
@@ -77,7 +77,7 @@ opt-level = 2
 # builds dependencies under the test profile too, so the profile-wide
 # CARGO_PROFILE_TEST_CODEGEN_UNITS recompiles ~650 crates (and shifts the
 # dependency cache key) for the same saving; this touches only this crate.
-[profile.test.package.artifact-keeper-backend]
+[profile.test.package.arsenal-backend]
 codegen-units = 256
 
 [workspace.dependencies]

@@ -6,7 +6,7 @@
 //! copied). Any run of non-alphanumerics folds to a single `-`, the result is
 //! lowercased, and leading/trailing separators are dropped.
 
-use artifact_keeper_backend::formats::pypi::PypiHandler;
+use arsenal_backend::formats::pypi::PypiHandler;
 
 fn norm(name: &str) -> String {
     PypiHandler::normalize_name(name)

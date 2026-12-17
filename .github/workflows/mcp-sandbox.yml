@@ -1,6 +1,6 @@
 name: MCP Sandbox
 
-# A real sandboxed MCP probe under gVisor (#5253). `ak-mcp-introspector
+# A real sandboxed MCP probe under gVisor (#5253). `arsenal-mcp-introspector
 # sandbox-probe` starts a guest with the OCI runner and `--runtime=runsc`,
 # speaks MCP over its stdio and lists its tools; this job passes only when
 # that guest answered from inside gVisor and its container was removed. It
@@ -97,8 +97,8 @@ jobs:
           shared-key: mcp-introspector
           save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
 
-      - name: Build ak-mcp-introspector
-        run: cargo build --bin ak-mcp-introspector
+      - name: Build arsenal-mcp-introspector
+        run: cargo build --bin arsenal-mcp-introspector
 
       - name: Publish the guest image to a stand-in OCI registry
         id: guest
@@ -123,7 +123,7 @@ jobs:
           AK_MCP_SANDBOX_RUNTIME: runsc
         run: |
           set -eu
-          ./target/debug/ak-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" | tee "$RUNNER_TEMP/out.json"
+          ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" | tee "$RUNNER_TEMP/out.json"
           jq -e '.outcome == "ok"' "$RUNNER_TEMP/out.json"
           jq -e '.tools | map(.name) | index("echo") != null' "$RUNNER_TEMP/out.json"
           jq -e '.details.runner == "oci"' "$RUNNER_TEMP/out.json"
@@ -142,7 +142,7 @@ jobs:
       # and oci_spec_refuses_malformed_references_and_source_overrides.
       - name: Registry-form and malformed OCI sources are refused before a guest starts (#5446, #5448)
         run: |
-          BIN=./target/debug/ak-mcp-introspector ENGINE=docker RUNTIME=runsc \
+          BIN=./target/debug/arsenal-mcp-introspector ENGINE=docker RUNTIME=runsc \
             CONTROL_JOB="$RUNNER_TEMP/job.json" \
             sh deploy/mcp-introspector/sandbox-check/source-refusal-check.sh
 
@@ -152,7 +152,7 @@ jobs:
           AK_MCP_SANDBOX_RUNTIME: ""
         run: |
           set -u
-          if ./target/debug/ak-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" > "$RUNNER_TEMP/plain.json"; then
+          if ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" > "$RUNNER_TEMP/plain.json"; then
             echo "a probe without a sandbox runtime must be refused"; exit 1
           fi
           cat "$RUNNER_TEMP/plain.json"
@@ -165,7 +165,7 @@ jobs:
           AK_MCP_SANDBOX_RUNTIME: runc
         run: |
           set -u
-          if ./target/debug/ak-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" > "$RUNNER_TEMP/runc.json"; then
+          if ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" > "$RUNNER_TEMP/runc.json"; then
             echo "a probe with runc must be refused"; exit 1
           fi
           cat "$RUNNER_TEMP/runc.json"
@@ -216,7 +216,7 @@ jobs:
             docker.io/library/alpine:3.20 nc -lk -p 443 -e sh -c 'echo connection >&2'
           printf '%s' '{"jobId": "npm-ci", "akBaseUrl": "https://ak.example.com", "target": {"type": "package", "registryType": "npm", "package": {"registryType": "npm", "identifier": "@acme/weather", "version": "1.0.0", "registryBaseUrl": "https://ak.example.com/npm/npm", "transport": {"type": "stdio"}}}}' \
             > "$RUNNER_TEMP/npm-job.json"
-          ./target/debug/ak-mcp-introspector sandbox-probe "$RUNNER_TEMP/npm-job.json" > "$RUNNER_TEMP/npm.json" || true
+          ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/npm-job.json" > "$RUNNER_TEMP/npm.json" || true
           cat "$RUNNER_TEMP/npm.json"
           jq -e '.outcome == "needs_config"' "$RUNNER_TEMP/npm.json"
           docker logs ak-gateway 2>&1 | grep -q '^connection$'
@@ -233,7 +233,7 @@ jobs:
           AK_MCP_SANDBOX_NETWORK: ak-mcp-sandbox
         run: |
           set -u
-          if ./target/debug/ak-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" 2> "$RUNNER_TEMP/retired.txt"; then
+          if ./target/debug/arsenal-mcp-introspector sandbox-probe "$RUNNER_TEMP/job.json" 2> "$RUNNER_TEMP/retired.txt"; then
             echo "a retired AK_MCP_SANDBOX_NETWORK must be refused"; exit 1
           fi
           cat "$RUNNER_TEMP/retired.txt"

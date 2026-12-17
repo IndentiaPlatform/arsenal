@@ -17,7 +17,7 @@ services:
     networks: [fsnet]
 
   backend:
-    image: artifact-keeper-backend:fix-2504
+    image: arsenal-backend:fix-2504
     container_name: ak-2504fs-backend
     depends_on:
       postgres:

@@ -24,11 +24,11 @@ use axum::Extension;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::repositories::{
+use arsenal_backend::api::handlers::repositories::{
     list_artifacts, ArtifactListResponse, ListArtifactsQuery,
 };
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
 
 mod common;
 
@@ -43,10 +43,10 @@ fn test_config(storage_path: &str) -> Config {
 }
 
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));

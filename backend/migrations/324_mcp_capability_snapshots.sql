@@ -14,7 +14,7 @@
 -- same hash advertise the same surface.
 --
 -- The backend only ever STORES these rows. Snapshots observed by talking to a
--- server come from the separate `ak-mcp-introspector` worker, which claims
+-- server come from the separate `arsenal-mcp-introspector` worker, which claims
 -- `mcp_introspection_jobs` rows over the HTTP API; nothing in the backend
 -- process connects to an MCP server.
 --

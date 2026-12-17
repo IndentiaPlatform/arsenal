@@ -17,7 +17,7 @@
 #   Docker Hub:         docker.io/artifactkeeper/{backend,web,openscap}
 #
 # To use Docker Hub instead, replace image references below. For example:
-#   ghcr.io/artifact-keeper/artifact-keeper-backend:${ARTIFACT_KEEPER_VERSION:-latest}
+#   ghcr.io/indentiaplatform/arsenal-backend:${ARTIFACT_KEEPER_VERSION:-latest}
 #     -> docker.io/artifactkeeper/backend:${ARTIFACT_KEEPER_VERSION:-latest}
 #
 # Pin a specific release by setting ARTIFACT_KEEPER_VERSION in a .env file
@@ -208,8 +208,8 @@ services:
   # For S3-compatible object storage, set S3_BUCKET, S3_REGION, S3_ACCESS_KEY,
   # S3_SECRET_KEY, and STORAGE_BACKEND=s3. See .env.example for all options.
   backend:
-    image: ghcr.io/artifact-keeper/artifact-keeper-backend:${ARTIFACT_KEEPER_VERSION:-latest}
-    container_name: artifact-keeper-backend
+    image: ghcr.io/indentiaplatform/arsenal-backend:${ARTIFACT_KEEPER_VERSION:-latest}
+    container_name: arsenal-backend
     depends_on:
       postgres:
         condition: service_healthy
@@ -244,7 +244,7 @@ services:
       # If unset, a random password is generated and written to
       # /data/storage/admin.password, and regenerated on boot while that file
       # is missing and the password has not been changed.
-      # Read it with: docker exec artifact-keeper-backend cat /data/storage/admin.password
+      # Read it with: docker exec arsenal-backend cat /data/storage/admin.password
       # Applied only when the admin account is FIRST created (#4313): editing
       # it afterwards changes nothing (the backend logs that it is ignored).
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
@@ -356,7 +356,7 @@ services:
       # from the host, which causes health checks and API calls to route through
       # corporate proxies instead of the compose network. We append internal
       # service names so they always resolve directly.
-      # ref: https://github.com/artifact-keeper/artifact-keeper/issues/395
+      # ref: https://github.com/IndentiaPlatform/arsenal/issues/395
       no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,db,postgres,opensearch,trivy,openscap,dependency-track-apiserver"
       HOST: 0.0.0.0
       PORT: 8080
@@ -437,8 +437,8 @@ services:
   # Without it, container images are still scanned by grype (registry mode) but
   # no Trivy image report is produced. See docker/scanner-adapter/README.md.
   # scanner-adapter:
-  #   image: ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter:1  # or artifactkeeper/scanner-adapter:1
-  #   container_name: artifact-keeper-scanner-adapter
+  #   image: ghcr.io/indentiaplatform/arsenal-scanner-adapter:1  # or artifactkeeper/scanner-adapter:1
+  #   container_name: arsenal-scanner-adapter
   #   environment:
   #     SCANNER_ADAPTER_ADDR: ":8080"
   #     # Pull image manifests/blobs from the AK registry over the compose
@@ -490,8 +490,8 @@ services:
   openscap:
     # Same release tag as the backend: both are published by every backend
     # release (#4481).
-    image: ghcr.io/artifact-keeper/artifact-keeper-openscap:${ARTIFACT_KEEPER_VERSION:-latest}  # or artifactkeeper/openscap:${ARTIFACT_KEEPER_VERSION:-latest}
-    container_name: artifact-keeper-openscap
+    image: ghcr.io/indentiaplatform/arsenal-openscap:${ARTIFACT_KEEPER_VERSION:-latest}  # or artifactkeeper/openscap:${ARTIFACT_KEEPER_VERSION:-latest}
+    container_name: arsenal-openscap
     # Not published (#4480): the backend calls openscap:8091 on the compose
     # network. For host-side debugging, opt in on loopback only:
     # ports:

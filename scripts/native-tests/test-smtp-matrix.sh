@@ -40,8 +40,8 @@
 # timeout. SMTP_MATRIX_ONLY narrows it.
 #
 # Usage:
-#   AK_BIN=target/release/artifact-keeper ./scripts/native-tests/test-smtp-matrix.sh
-#   AK_IMAGE=ghcr.io/artifact-keeper/artifact-keeper-backend:dev ./scripts/native-tests/test-smtp-matrix.sh
+#   AK_BIN=target/release/arsenal ./scripts/native-tests/test-smtp-matrix.sh
+#   AK_IMAGE=ghcr.io/indentiaplatform/arsenal-backend:dev ./scripts/native-tests/test-smtp-matrix.sh
 #
 #   ./test-smtp-matrix.sh up      start the SMTP servers (and Postgres) and leave them running
 #   ./test-smtp-matrix.sh run     run the matrix (default; starts servers if needed, stops them after)

@@ -27,8 +27,8 @@ use uuid::Uuid;
 /// measure it as a delta must not run interleaved with each other.
 static BLOCKED_COUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-use artifact_keeper_backend::models::security::{RawFinding, Severity};
-use artifact_keeper_backend::services::scan_result_service::ScanResultService;
+use arsenal_backend::models::security::{RawFinding, Severity};
+use arsenal_backend::services::scan_result_service::ScanResultService;
 
 async fn connect_db() -> PgPool {
     let url = std::env::var("DATABASE_URL")
@@ -123,7 +123,7 @@ async fn create_scans_with_findings(
                     source: Some("test".to_string()),
                     source_url: None,
                     finding_class:
-                        artifact_keeper_backend::models::security::FindingClass::Vulnerability,
+                        arsenal_backend::models::security::FindingClass::Vulnerability,
                 }
             })
             .collect();

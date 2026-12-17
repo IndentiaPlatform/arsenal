@@ -30,18 +30,18 @@ use crate::protocol::{
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `ak-mcp-introspector/<version> (+<docs>; capability probe; never calls tools)`.
+/// `arsenal-mcp-introspector/<version> (+<docs>; capability probe; never calls tools)`.
 pub fn user_agent() -> String {
     format!(
-        "ak-mcp-introspector/{} (+https://github.com/artifact-keeper/artifact-keeper/blob/main/docs/mcp-registry.md; \
+        "arsenal-mcp-introspector/{} (+https://github.com/artifact-keeper/artifact-keeper/blob/main/docs/mcp-registry.md; \
          capability probe; never calls tools)",
-        artifact_keeper_backend::build_info::VERSION
+        arsenal_backend::build_info::VERSION
     )
 }
 
 /// Refuse a probe target that is not a public http(s) URL.
 pub fn check_url(url: &str) -> Result<(), String> {
-    artifact_keeper_backend::api::validation::validate_outbound_url(url, "MCP remote")
+    arsenal_backend::api::validation::validate_outbound_url(url, "MCP remote")
         .map_err(|e| e.to_string())
 }
 
@@ -60,11 +60,11 @@ pub fn private_override_set(get: impl Fn(&str) -> Option<String>) -> Option<&'st
 
 /// The production client: SSRF-guarded resolver, no redirects, no proxy.
 pub fn guarded_client() -> reqwest::Client {
-    artifact_keeper_backend::services::http_client::plain_client_builder()
+    arsenal_backend::services::http_client::plain_client_builder()
         .user_agent(user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .dns_resolver(artifact_keeper_backend::services::ssrf_dns::ssrf_guard_resolver())
+        .dns_resolver(arsenal_backend::services::ssrf_dns::ssrf_guard_resolver())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
@@ -481,7 +481,7 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .starts_with("ak-mcp-introspector/"));
+                .starts_with("arsenal-mcp-introspector/"));
         }
     }
 

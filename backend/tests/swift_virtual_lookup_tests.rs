@@ -20,7 +20,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::swift::{
+use arsenal_backend::api::handlers::swift::{
     query_release_metadata_virtual, query_release_versions_virtual,
 };
 

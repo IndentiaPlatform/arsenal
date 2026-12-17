@@ -70,9 +70,9 @@ contain different SHA-256 checksums for every binary.
 |---|---|---|
 | `artifact-keeper-darwin-amd64.tar.gz` | `d65a4e2642a0908c576edbba7243632993c402d90ff490dd911d5154c684255e` | `d43f29d170ba50ee7cd0ec22b130e831ce5cdfb0243694597a1b8ffafcff8340` |
 | `artifact-keeper-darwin-arm64.tar.gz` | `bd3979d16abf5c526ce04f5bc63faa7297959fb2236588fd183582e94d656a80` | `a9638d24d8e7801d0e34be82874d5e228c9baf8ca6c2fd5a8cd460b79d987166` |
-| `artifact-keeper-linux-amd64.tar.gz` | `29bef4a091f633c2ac2e0c320fc21f9b622e46a1bb80f97757c21fec87035096` | `63bc1604454418e0fd0a290d90ed99311d5617fba6673159bde03fe7b0c635c7` |
-| `artifact-keeper-linux-arm64.tar.gz` | `cf9f7fe717bba377f05114b04438b89b31bd1eadf7c098291a391b59bcf20482` | `bf62a1aab18fe7ea47d9432295509c3839378bcd16fe5c5a1cc6741851fe4a3d` |
-| `artifact-keeper-windows-amd64.exe` | `4e646c4ddff3270c12b97ad8ce477b385353e8945c55d7549afc14b75a782675` | `844500e9c0f768472cba6fd9271f55e1b5446588c48bdbede32fe058f5887373` |
+| `arsenal-linux-amd64.tar.gz` | `29bef4a091f633c2ac2e0c320fc21f9b622e46a1bb80f97757c21fec87035096` | `63bc1604454418e0fd0a290d90ed99311d5617fba6673159bde03fe7b0c635c7` |
+| `arsenal-linux-arm64.tar.gz` | `cf9f7fe717bba377f05114b04438b89b31bd1eadf7c098291a391b59bcf20482` | `bf62a1aab18fe7ea47d9432295509c3839378bcd16fe5c5a1cc6741851fe4a3d` |
+| `arsenal-windows-amd64.exe` | `4e646c4ddff3270c12b97ad8ce477b385353e8945c55d7549afc14b75a782675` | `844500e9c0f768472cba6fd9271f55e1b5446588c48bdbede32fe058f5887373` |
 
 The release action had `overwrite_files: true` by default/effective behavior.
 Its log explicitly shows deletion of the ten existing binary/checksum assets

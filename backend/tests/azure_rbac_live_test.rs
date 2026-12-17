@@ -23,7 +23,7 @@ async fn test_azure_rbac_put_get_exists_delete() {
     println!("Testing Azure RBAC against {}/{}", account, container);
 
     // Build config without access key to trigger RBAC mode
-    let config = artifact_keeper_backend::storage::azure::AzureConfig {
+    let config = arsenal_backend::storage::azure::AzureConfig {
         account_name: account,
         container_name: container,
         access_key: None,
@@ -31,13 +31,13 @@ async fn test_azure_rbac_put_get_exists_delete() {
         public_endpoint: None,
         redirect_downloads: false,
         sas_expiry: std::time::Duration::from_secs(3600),
-        path_format: artifact_keeper_backend::storage::StoragePathFormat::Native,
+        path_format: arsenal_backend::storage::StoragePathFormat::Native,
         copy_timeout_floor: std::time::Duration::ZERO,
     };
 
-    use artifact_keeper_backend::storage::StorageBackend;
+    use arsenal_backend::storage::StorageBackend;
 
-    let backend = artifact_keeper_backend::storage::azure::AzureBackend::new(config)
+    let backend = arsenal_backend::storage::azure::AzureBackend::new(config)
         .await
         .expect("Failed to create Azure RBAC backend");
 

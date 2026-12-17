@@ -70,9 +70,9 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::SharedState;
-use artifact_keeper_backend::services::audit_service::AuditService;
-use artifact_keeper_backend::services::auth_config_service::{
+use arsenal_backend::api::SharedState;
+use arsenal_backend::services::audit_service::AuditService;
+use arsenal_backend::services::auth_config_service::{
     AuthConfigService, CreateSamlConfigRequest,
 };
 
@@ -1610,7 +1610,7 @@ async fn test_saml_disabled_provider_cannot_log_in() {
     AuthConfigService::toggle_saml(
         &pool,
         provider_id,
-        artifact_keeper_backend::services::auth_config_service::ToggleRequest { enabled: false },
+        arsenal_backend::services::auth_config_service::ToggleRequest { enabled: false },
     )
     .await
     .expect("disable saml provider");
@@ -1753,7 +1753,7 @@ async fn test_saml_acs_challenges_a_totp_enrolled_user_5484() {
     assert_eq!(*ex_cookies, 0);
     assert_eq!(body["totp_required"], true, "{body}");
     assert_eq!(body["access_token"], "", "{body}");
-    let claims = artifact_keeper_backend::services::auth_service::AuthService::new(
+    let claims = arsenal_backend::services::auth_service::AuthService::new(
         pool.clone(),
         std::sync::Arc::new(common::sso_support::test_config()),
     )

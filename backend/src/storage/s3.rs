@@ -9294,7 +9294,7 @@ mod integration_tests {
     /// presign, and serve a `proxy-cache/...` key at the bucket root with NO
     /// `S3_PREFIX`. Run with:
     ///   AK_S3_E2E=1 S3_BUCKET=<test> S3_REGION=us-east-1 S3_REDIRECT_DOWNLOADS=true \
-    ///   cargo test -p artifact-keeper-backend test_proxy_cache_presign_no_prefix_live_1555 -- --ignored --nocapture
+    ///   cargo test -p arsenal-backend test_proxy_cache_presign_no_prefix_live_1555 -- --ignored --nocapture
     #[tokio::test]
     #[ignore]
     async fn test_proxy_cache_presign_no_prefix_live_1555() {

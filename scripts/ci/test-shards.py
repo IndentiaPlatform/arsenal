@@ -147,7 +147,7 @@ OVERRIDES = {
 }
 
 # The bin targets' sources: main.rs (the `artifact-keeper` binary) and
-# bin/** (ak-mcp-introspector). Their tests are the bin-target tests, which
+# bin/** (arsenal-mcp-introspector). Their tests are the bin-target tests, which
 # ci.yml builds and runs in ONE leg (BIN_SHARD) with `--bins`. That leg also
 # builds the non-test library, about 7 min on a hosted runner, so they go to
 # the leg with the least other work: router, a median 9.6 min per job

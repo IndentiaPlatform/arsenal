@@ -17,23 +17,23 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::error::AppError;
-use artifact_keeper_backend::models::access_scope::AccessScope;
-use artifact_keeper_backend::models::sbom::CveStatus;
-use artifact_keeper_backend::models::security::{FindingClass, RawFinding, ScanResult, Severity};
-use artifact_keeper_backend::services::finding_acknowledgements::{
+use arsenal_backend::error::AppError;
+use arsenal_backend::models::access_scope::AccessScope;
+use arsenal_backend::models::sbom::CveStatus;
+use arsenal_backend::models::security::{FindingClass, RawFinding, ScanResult, Severity};
+use arsenal_backend::services::finding_acknowledgements::{
     AckActor, AcknowledgeOptions, AcknowledgementFilter, AcknowledgementScope, CarryOutcome,
     CarryPrincipal, FindingAcknowledgementService,
 };
-use artifact_keeper_backend::services::open_findings::{severity_counts, FindingScope};
-use artifact_keeper_backend::services::policy_service::PolicyService;
-use artifact_keeper_backend::services::promotion_policy_service::{
+use arsenal_backend::services::open_findings::{severity_counts, FindingScope};
+use arsenal_backend::services::policy_service::PolicyService;
+use arsenal_backend::services::promotion_policy_service::{
     PromotionGateContext, PromotionPolicyService,
 };
-use artifact_keeper_backend::services::promotion_rule_service::PromotionRuleService;
-use artifact_keeper_backend::services::quarantine_service::enforce_download_gate;
-use artifact_keeper_backend::services::sbom_service::SbomService;
-use artifact_keeper_backend::services::scan_result_service::{
+use arsenal_backend::services::promotion_rule_service::PromotionRuleService;
+use arsenal_backend::services::quarantine_service::enforce_download_gate;
+use arsenal_backend::services::sbom_service::SbomService;
+use arsenal_backend::services::scan_result_service::{
     FindingListFilter, ScanResultService,
 };
 
@@ -1501,7 +1501,7 @@ async fn carry(
     fx: &Fx,
     source: Uuid,
     target: Uuid,
-) -> artifact_keeper_backend::error::Result<CarryOutcome> {
+) -> arsenal_backend::error::Result<CarryOutcome> {
     FindingAcknowledgementService::new(fx.pool.clone())
         .carry_to_promoted_artifact(source, target, fx.admin_principal())
         .await

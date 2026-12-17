@@ -126,7 +126,7 @@ jobs:
           context: .
           file: docker/Dockerfile.backend
           load: true
-          tags: artifact-keeper-backend:test
+          tags: arsenal-backend:test
           # Read-only registry cache warmed by docker-publish.yml on main;
           # this workflow only has contents:read, so it cannot (and should
           # not) push cache back to GHCR.

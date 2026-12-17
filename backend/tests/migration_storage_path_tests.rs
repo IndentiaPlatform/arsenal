@@ -11,7 +11,7 @@
 //! repo fell back to the column default `filesystem` — silently stranding
 //! S3/GCS/Azure deployments' migrated artifacts on local disk.
 
-use artifact_keeper_backend::services::migration_service::{
+use arsenal_backend::services::migration_service::{
     FormatCompatibility, MigrationService, RepositoryMigrationConfig, RepositoryType,
 };
 use sqlx::PgPool;

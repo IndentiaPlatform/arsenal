@@ -6,4 +6,4 @@
 mkdir -p /data/storage /data/backups 2>/dev/null || true
 
 # Run the application
-exec artifact-keeper "$@"
+exec arsenal "$@"

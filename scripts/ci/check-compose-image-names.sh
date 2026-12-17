@@ -6,7 +6,7 @@
 # A short name such as `postgres:18-alpine` is resolved by the container
 # engine, not by the compose file. Under podman with the Fedora default
 # `short-name-mode = "enforcing"` it matched a locally cached
-# `ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine` before any registry
+# `postgres:18-alpine` before any registry
 # was consulted, and on hosts with several `unqualified-search-registries` it
 # needs an alias or a TTY prompt that compose does not have. Naming the
 # registry (`docker.io/library/postgres:18-alpine`) makes every host pull the

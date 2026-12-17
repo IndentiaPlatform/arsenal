@@ -62,7 +62,7 @@ it.
 # docker-compose.yml, on the rolled-back backend service
 services:
   backend:
-    image: ghcr.io/artifact-keeper/artifact-keeper-backend:1.7.1
+    image: ghcr.io/indentiaplatform/arsenal-backend:1.7.1
     environment:
       SKIP_MIGRATIONS: "true"
 ```

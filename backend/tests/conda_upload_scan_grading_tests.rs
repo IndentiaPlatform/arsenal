@@ -31,8 +31,8 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::AppState;
-use artifact_keeper_backend::services::scanner_service::{AdvisoryClient, ScannerService};
+use arsenal_backend::api::AppState;
+use arsenal_backend::services::scanner_service::{AdvisoryClient, ScannerService};
 use common::conda_support as cs;
 
 /// Insert the repository's scan configuration with `scan_on_upload` set
@@ -58,12 +58,12 @@ fn build_scan_state(
     pool: PgPool,
     storage_path: &str,
     scan_workspace: &str,
-) -> artifact_keeper_backend::api::SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+) -> arsenal_backend::api::SharedState {
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
     let registry = Arc::new(
-        artifact_keeper_backend::storage::StorageRegistry::new(
+        arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
             "filesystem".to_string(),
         )
@@ -73,12 +73,12 @@ fn build_scan_state(
         pool.clone(),
         Arc::new(AdvisoryClient::new(None)),
         Arc::new(
-            artifact_keeper_backend::services::scan_result_service::ScanResultService::new(
+            arsenal_backend::services::scan_result_service::ScanResultService::new(
                 pool.clone(),
             ),
         ),
         Arc::new(
-            artifact_keeper_backend::services::scan_config_service::ScanConfigService::new(
+            arsenal_backend::services::scan_config_service::ScanConfigService::new(
                 pool.clone(),
             ),
         ),
@@ -93,7 +93,7 @@ fn build_scan_state(
         None,
         String::new(),
         Arc::new(
-            artifact_keeper_backend::services::auth_service::AuthService::new(
+            arsenal_backend::services::auth_service::AuthService::new(
                 pool.clone(),
                 Arc::new(cs::test_config(storage_path)),
             ),

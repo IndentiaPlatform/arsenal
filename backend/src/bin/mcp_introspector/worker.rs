@@ -13,7 +13,7 @@ use crate::http::{check_url, HttpTransport};
 use crate::protocol::{probe, ProbeReport};
 use crate::sandbox::{guest_spec, run_and_probe, Images, SandboxError, SandboxRunner};
 
-use artifact_keeper_backend::services::mcp_capabilities as caps;
+use arsenal_backend::services::mcp_capabilities as caps;
 
 /// The backend's limits, so a result the backend would refuse is refused
 /// here, with the reason, instead of being posted, rejected, and left to
@@ -40,7 +40,7 @@ impl Backend {
     }
 
     fn builder() -> reqwest::ClientBuilder {
-        artifact_keeper_backend::services::http_client::plain_client_builder()
+        arsenal_backend::services::http_client::plain_client_builder()
             .user_agent(crate::http::user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
@@ -275,8 +275,8 @@ impl Worker {
         let mut body = within_backend_limits(report).to_result_json();
         body["claimToken"] = job["claimToken"].clone();
         body["workerVersion"] = json!(format!(
-            "ak-mcp-introspector/{}",
-            artifact_keeper_backend::build_info::VERSION
+            "arsenal-mcp-introspector/{}",
+            arsenal_backend::build_info::VERSION
         ));
         within_body_limit(body)
     }
@@ -402,7 +402,7 @@ mod tests {
         assert!(r["workerVersion"]
             .as_str()
             .unwrap()
-            .starts_with("ak-mcp-introspector/"));
+            .starts_with("arsenal-mcp-introspector/"));
         let r = w.run_job(&json!({"kind": "nope"})).await;
         assert_eq!(r["outcome"], "unsupported");
         let r = w

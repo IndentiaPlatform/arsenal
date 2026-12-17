@@ -1,4 +1,4 @@
-//! `ak-mcp-introspector`: the isolated MCP introspection worker (#5253).
+//! `arsenal-mcp-introspector`: the isolated MCP introspection worker (#5253).
 //!
 //! It is deliberately a separate binary: the backend server process never
 //! connects to an MCP server, never starts one, and does not link this code.
@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "ak-mcp-introspector",
+    name = "arsenal-mcp-introspector",
     version,
     about = "Artifact Keeper MCP introspection worker"
 )]
@@ -63,7 +63,7 @@ enum Command {
         #[arg(
             long,
             env = "AK_MCP_INTROSPECTOR_ID",
-            default_value = "ak-mcp-introspector"
+            default_value = "arsenal-mcp-introspector"
         )]
         worker_id: String,
         /// Also run `sandbox_run` jobs (configure the runner with
@@ -114,7 +114,7 @@ fn env(k: &str) -> Option<String> {
 
 /// The worker id outside `run` (`render-sandbox`, `sandbox-probe`).
 fn default_owner() -> String {
-    env("AK_MCP_INTROSPECTOR_ID").unwrap_or_else(|| "ak-mcp-introspector".into())
+    env("AK_MCP_INTROSPECTOR_ID").unwrap_or_else(|| "arsenal-mcp-introspector".into())
 }
 
 /// Refuse to probe with an override that would admit private addresses.
@@ -259,7 +259,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 images: sandbox::images_from_env(env),
                 http: http::guarded_client(),
             };
-            tracing::info!(kinds = ?w.kinds(), "ak-mcp-introspector started");
+            tracing::info!(kinds = ?w.kinds(), "arsenal-mcp-introspector started");
             if w.runner.is_some() {
                 // Guests a crashed or killed earlier run left behind.
                 w.reap().await;
@@ -358,7 +358,7 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
     if let Err(e) = dispatch(Cli::parse()).await {
-        eprintln!("ak-mcp-introspector: {e}");
+        eprintln!("arsenal-mcp-introspector: {e}");
         std::process::exit(1);
     }
 }

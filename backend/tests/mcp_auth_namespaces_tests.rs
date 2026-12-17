@@ -55,7 +55,7 @@ async fn github_oidc_login_then_namespace_conditioned_publish() {
     };
     let Some(issuer) = MockCiIssuer::start().await else {
         assert!(
-            std::env::var(artifact_keeper_backend::testing::REQUIRE_DB_ENV).is_err(),
+            std::env::var(arsenal_backend::testing::REQUIRE_DB_ENV).is_err(),
             "no non-loopback address for the mock issuer under a required run"
         );
         return;

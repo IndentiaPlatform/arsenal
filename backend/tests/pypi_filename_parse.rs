@@ -5,7 +5,7 @@
 //! distribution name is normalized (PEP 503); the version is taken verbatim
 //! from the filename.
 
-use artifact_keeper_backend::formats::pypi::PypiHandler;
+use arsenal_backend::formats::pypi::PypiHandler;
 
 #[test]
 fn wheel_filename_yields_normalized_name_and_version() {

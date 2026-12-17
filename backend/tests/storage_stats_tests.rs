@@ -19,7 +19,7 @@ use common::require_db_pool;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::storage_stats_service::StorageStatsService;
+use arsenal_backend::services::storage_stats_service::StorageStatsService;
 
 fn unique(prefix: &str) -> String {
     format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..8])

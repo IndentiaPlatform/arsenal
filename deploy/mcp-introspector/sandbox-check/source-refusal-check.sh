@@ -1,6 +1,6 @@
 #!/bin/sh
 # Sandbox sources the worker must refuse BEFORE any guest starts (#5446,
-# #5448), checked end to end through `ak-mcp-introspector sandbox-probe`.
+# #5448), checked end to end through `arsenal-mcp-introspector sandbox-probe`.
 #
 #   #5446  an npm or PyPI guest installs only from this AK instance: a
 #          registryBaseUrl on another origin, with userinfo, a query, dot
@@ -25,12 +25,12 @@
 #     (AK_MCP_SANDBOX_COMMAND) logs every launch it is asked for; a canonical
 #     npm job is the control.
 #
-# Usage: BIN=target/debug/ak-mcp-introspector [ENGINE=docker RUNTIME=runsc
+# Usage: BIN=target/debug/arsenal-mcp-introspector [ENGINE=docker RUNTIME=runsc
 #        CONTROL_JOB=job.json] sh source-refusal-check.sh
 # Exit 0 when every case is refused without a guest and the control starts.
 set -u
 
-BIN="${BIN:?set BIN to the ak-mcp-introspector binary}"
+BIN="${BIN:?set BIN to the arsenal-mcp-introspector binary}"
 ENGINE="${ENGINE:-}"
 AK="https://ak.example.com"
 LABEL="com.artifactkeeper.mcp-sandbox"

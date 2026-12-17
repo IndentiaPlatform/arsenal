@@ -55,4 +55,4 @@ RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser \
     && chown appuser:appuser /target /sccache /app
 USER appuser
 
-CMD ["cargo", "watch", "-x", "run --bin artifact-keeper"]
+CMD ["cargo", "watch", "-x", "run --bin arsenal"]

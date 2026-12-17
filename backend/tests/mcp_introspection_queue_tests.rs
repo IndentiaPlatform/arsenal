@@ -18,9 +18,9 @@ mod common;
 use axum::http::StatusCode;
 use uuid::Uuid;
 
-use artifact_keeper_backend::models::access_scope::AccessScope;
-use artifact_keeper_backend::services::mcp_capabilities::sha256_hex;
-use artifact_keeper_backend::services::mcp_introspection::{
+use arsenal_backend::models::access_scope::AccessScope;
+use arsenal_backend::services::mcp_capabilities::sha256_hex;
+use arsenal_backend::services::mcp_introspection::{
     claim, complete, get_job, parse_result, Completed, JobKind, WorkerResult,
 };
 use common::mcp_support::McpHarness;
@@ -110,7 +110,7 @@ async fn time_out(h: &McpHarness, id: Uuid, token: &str) -> Completed {
         parsed,
         h.admin,
         &AccessScope::Admin,
-        || async { artifact_keeper_backend::services::mcp_introspection::GateVerdict::Servable },
+        || async { arsenal_backend::services::mcp_introspection::GateVerdict::Servable },
     )
     .await
     .unwrap()

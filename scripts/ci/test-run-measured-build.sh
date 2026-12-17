@@ -35,7 +35,7 @@ case "$MODE" in
   ok)        exit 0 ;;
   sigkill)   kill -9 $$ ;;
   cargo-oom)
-    echo "error: process didn't exit successfully: \`rustc --crate-name artifact_keeper_backend -C instrument-coverage\` (signal: 9 (SIGKILL))" >&2
+    echo "error: process didn't exit successfully: \`rustc --crate-name arsenal_backend -C instrument-coverage\` (signal: 9 (SIGKILL))" >&2
     exit 101 ;;
   compile-error)
     echo "error[E0425]: cannot find value \`nope\` in this scope" >&2

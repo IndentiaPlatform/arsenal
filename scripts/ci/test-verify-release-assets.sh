@@ -56,7 +56,7 @@ GOOD_ISSUER="https://token.actions.githubusercontent.com"
 GOOD_SIGNER="${REPO}/.github/workflows/release.yml"
 # The pin release.yml actually uses, with the tag regex-escaped.
 GOOD_REGEXP='^https://github\.com/artifact-keeper/artifact-keeper/\.github/workflows/release\.yml@refs/tags/v9\.9\.9$'
-NAMES="artifact-keeper-linux-amd64 artifact-keeper-darwin-arm64 artifact-keeper-windows-amd64"
+NAMES="arsenal-linux-amd64 artifact-keeper-darwin-arm64 arsenal-windows-amd64"
 
 # --- stubs -----------------------------------------------------------------
 STUB="$WORK/bin"; mkdir -p "$STUB"
@@ -149,7 +149,7 @@ make_release() {
     ( cd "$dir" && sha256sum "$archive" > "${archive}.sha256" )
     cat > "$dir/${n}.cdx.json" <<CDX
 {"bomFormat":"CycloneDX","specVersion":"1.5",
- "metadata":{"component":{"type":"application","name":"artifact-keeper-backend","version":"9.9.9"}},
+ "metadata":{"component":{"type":"application","name":"arsenal-backend","version":"9.9.9"}},
  "components":[$(for i in $(seq 1 60); do printf '{"type":"library","name":"c%s","version":"1.0.0"}' "$i"; [ "$i" -lt 60 ] && printf ','; done)]}
 CDX
   done
@@ -218,7 +218,7 @@ expect "complete, signed, attested release -> PASS" 0 \
 #    does not match what shipped, the signature attests to a digest the release
 #    does not contain.
 reset_case
-printf 'tampered after the manifest was written\n' > "$DIR/artifact-keeper-linux-amd64.tar.gz"
+printf 'tampered after the manifest was written\n' > "$DIR/arsenal-linux-amd64.tar.gz"
 sign_checksums "$DIR" "$GOOD_IDENTITY" "$GOOD_ISSUER"
 expect "checksums.txt does not match the assets -> BLOCKED" 1 \
   "sha256sum -c failed"
@@ -319,7 +319,7 @@ expect "missing .cdx.json SBOM asset -> BLOCKED" 1 \
 # 8b. A whole target absent. The signature over the remaining four would be
 #     perfectly valid.
 reset_case
-rm -f "$DIR"/artifact-keeper-windows-amd64.*
+rm -f "$DIR"/arsenal-windows-amd64.*
 regen_checksums "$DIR"; sign_checksums "$DIR" "$GOOD_IDENTITY" "$GOOD_ISSUER"
 expect "a whole target missing from the release -> BLOCKED" 1 \
   "expected release asset(s) are absent"
@@ -327,10 +327,10 @@ expect "a whole target missing from the release -> BLOCKED" 1 \
 # 8c. The legacy per-file .sha256 is still a published asset and is still
 #     required, so its disappearance is a change to the release contract.
 reset_case
-rm -f "$DIR/artifact-keeper-linux-amd64.tar.gz.sha256"
+rm -f "$DIR/arsenal-linux-amd64.tar.gz.sha256"
 regen_checksums "$DIR"; sign_checksums "$DIR" "$GOOD_IDENTITY" "$GOOD_ISSUER"
 expect "missing legacy .sha256 -> BLOCKED" 1 \
-  "artifact-keeper-linux-amd64.tar.gz.sha256"
+  "arsenal-linux-amd64.tar.gz.sha256"
 
 # 9. NO PROVENANCE. cosign and the attestations API fail independently, and
 #    consumers reach for one or the other.
@@ -455,21 +455,21 @@ match_check() {  # <label> <pattern> <candidate> <should-match: y|n>
 }
 
 PAT="$(bash "$BUILDER" artifact-keeper/artifact-keeper release.yml refs/tags/v1.8.2)"
-SAN='https://github.com/artifact-keeper/artifact-keeper/.github/workflows/release.yml@refs/tags/v1.8.2'
+SAN='https://github.com/IndentiaPlatform/arsenal/.github/workflows/release.yml@refs/tags/v1.8.2'
 match_check "accepts this workflow's own identity" "$PAT" "$SAN" y
 match_check "refuses another repository" "$PAT" \
   'https://github.com/attacker/evil/.github/workflows/release.yml@refs/tags/v1.8.2' n
 match_check "refuses another workflow in this repository" "$PAT" \
-  'https://github.com/artifact-keeper/artifact-keeper/.github/workflows/docker-publish.yml@refs/tags/v1.8.2' n
+  'https://github.com/IndentiaPlatform/arsenal/.github/workflows/docker-publish.yml@refs/tags/v1.8.2' n
 match_check "refuses another tag" "$PAT" \
-  'https://github.com/artifact-keeper/artifact-keeper/.github/workflows/release.yml@refs/tags/v1.8.3' n
+  'https://github.com/IndentiaPlatform/arsenal/.github/workflows/release.yml@refs/tags/v1.8.3' n
 match_check "refuses a longer identity that CONTAINS this one" "$PAT" "${SAN}.evil" n
 # The regression itself. Under the old no-op escaper all three of these
 # MATCHED, because an unescaped `.` matches any character.
 match_check "refuses 'releaseXyml' (a dot must not be a wildcard)" "$PAT" \
-  'https://github.com/artifact-keeper/artifact-keeper/.github/workflows/releaseXyml@refs/tags/v1.8.2' n
+  'https://github.com/IndentiaPlatform/arsenal/.github/workflows/releaseXyml@refs/tags/v1.8.2' n
 match_check "refuses 'v1X8X2' (a dot must not be a wildcard)" "$PAT" \
-  'https://github.com/artifact-keeper/artifact-keeper/.github/workflows/release.yml@refs/tags/v1X8X2' n
+  'https://github.com/IndentiaPlatform/arsenal/.github/workflows/release.yml@refs/tags/v1X8X2' n
 match_check "refuses 'githubXcom' (a dot must not be a wildcard)" "$PAT" \
   'https://githubXcom/artifact-keeper/artifact-keeper/.github/workflows/release.yml@refs/tags/v1.8.2' n
 

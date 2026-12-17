@@ -4,11 +4,11 @@
 //!   DATABASE_URL=postgresql://registry:registry@localhost:30432/artifact_registry \
 //!     cargo test --test age_gate_tests -- --ignored
 
-use artifact_keeper_backend::models::repository::{RepositoryFormat, RepositoryType};
-use artifact_keeper_backend::services::age_gate_service::{
+use arsenal_backend::models::repository::{RepositoryFormat, RepositoryType};
+use arsenal_backend::services::age_gate_service::{
     AgeGateDecision, AgeGateRepoParams, AgeGateService, AUTO_APPROVE_REASON,
 };
-use artifact_keeper_backend::services::event_bus::EventBus;
+use arsenal_backend::services::event_bus::EventBus;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;

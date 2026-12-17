@@ -37,11 +37,11 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::routes::create_router;
-use artifact_keeper_backend::api::SharedState;
-use artifact_keeper_backend::models::user::User;
-use artifact_keeper_backend::services::auth_service::AuthService;
-use artifact_keeper_backend::services::ci_oidc_service::CiOidcService;
+use arsenal_backend::api::routes::create_router;
+use arsenal_backend::api::SharedState;
+use arsenal_backend::models::user::User;
+use arsenal_backend::services::auth_service::AuthService;
+use arsenal_backend::services::ci_oidc_service::CiOidcService;
 
 use common::ci_oidc_issuer::{unsigned_alg_none, MockCiIssuer};
 use common::sso_support::{build_state, try_pool};
@@ -77,10 +77,10 @@ impl Fixture {
         let pool = try_pool().await?;
         let Some(issuer) = MockCiIssuer::start().await else {
             assert!(
-                std::env::var(artifact_keeper_backend::testing::REQUIRE_DB_ENV).is_err(),
+                std::env::var(arsenal_backend::testing::REQUIRE_DB_ENV).is_err(),
                 "no non-loopback local address for the mock CI OIDC issuer, and \
                  {} is set: refusing to report a suite that did not run as passed",
-                artifact_keeper_backend::testing::REQUIRE_DB_ENV
+                arsenal_backend::testing::REQUIRE_DB_ENV
             );
             return None;
         };

@@ -11,7 +11,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::lifecycle_service::{
+use arsenal_backend::services::lifecycle_service::{
     CreateLifecyclePolicyRequest, LifecycleService,
 };
 

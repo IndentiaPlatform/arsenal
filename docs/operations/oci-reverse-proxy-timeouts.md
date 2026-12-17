@@ -49,7 +49,7 @@ spec:
         request: 3600s          # "0s" disables the timeout
         # backendRequest, if you set it, must not be shorter than request.
       backendRefs:
-        - name: artifact-keeper-backend
+        - name: arsenal-backend
           port: 8080
 ```
 
@@ -64,7 +64,7 @@ two reads from the backend, which during a completion is the whole completion.
 
 ```nginx
 location /v2/ {
-    proxy_pass              http://artifact-keeper-backend:8080;
+    proxy_pass              http://arsenal-backend:8080;
     proxy_read_timeout      3600s;
     proxy_send_timeout      3600s;
     client_max_body_size    0;      # layer size is enforced by MAX_UPLOAD_SIZE

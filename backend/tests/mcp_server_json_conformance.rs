@@ -7,7 +7,7 @@
 //! refused vectors are one per validation rule of `formats::mcp`, including
 //! the OCI identifier table. Pure functions only; no database.
 
-use artifact_keeper_backend::formats::mcp::{
+use arsenal_backend::formats::mcp::{
     parse_oci_identifier, parse_server_json, validate_server_json, McpError, OciRefError,
 };
 

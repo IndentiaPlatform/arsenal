@@ -44,13 +44,13 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::{
+use arsenal_backend::api::handlers::{
     alpine, debian, incus, maven, npm, pypi, repositories, rpm,
 };
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::models::access_scope::AccessScope;
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::models::access_scope::AccessScope;
 
 /// A real `.apk` built by `abuild -F` (pkgname `dtf-marker`, pkgver `1.0-r0`,
 /// arch `aarch64`).
@@ -101,7 +101,7 @@ impl Ctx {
     /// configured and none is required; PANICS when `AK_TESTS_REQUIRE_DB` is
     /// set and the database is missing or unreachable (no silent skip, #2924).
     async fn setup() -> Option<Self> {
-        let pool = artifact_keeper_backend::testing::try_pool_with(5).await?;
+        let pool = arsenal_backend::testing::try_pool_with(5).await?;
         let user_id = Uuid::new_v4();
         let username = format!("gp5254-{}", &user_id.to_string()[..8]);
         sqlx::query(
@@ -345,11 +345,11 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
         setup_password_hint: None,
         ..Default::default()
     };
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
     let registry = Arc::new(
-        artifact_keeper_backend::storage::StorageRegistry::new(
+        arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
         )

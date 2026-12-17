@@ -1,18 +1,18 @@
 [package]
-name = "artifact-keeper-backend"
+name = "arsenal-backend"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "artifact-keeper"
+name = "arsenal"
 path = "src/main.rs"
 
 # The isolated MCP introspection worker (#5253). A separate binary so the
 # server process never links the probe or the sandbox runner; it talks to the
 # backend over its HTTP API only. Not built into the backend image.
 [[bin]]
-name = "ak-mcp-introspector"
+name = "arsenal-mcp-introspector"
 path = "src/bin/mcp_introspector/main.rs"
 
 [features]

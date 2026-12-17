@@ -48,9 +48,9 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::middleware::auth::{optional_auth_middleware, AuthExtension};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::{
+use arsenal_backend::api::middleware::auth::{optional_auth_middleware, AuthExtension};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
 };
 

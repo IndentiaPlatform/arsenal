@@ -27,7 +27,7 @@
 services:
   postgres:
     # ci-mirror copy (see the minio services below).
-    image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+    image: postgres:18-alpine
     container_name: concurrency-e2e-db
     environment:
       POSTGRES_USER: registry
@@ -46,7 +46,7 @@ services:
   minio:
     # ci-mirror copy: Docker Hub no longer hosts minio/minio, and every image CI
     # depends on is pulled from ghcr.io/artifact-keeper/ci-mirror (#3949).
-    image: ghcr.io/artifact-keeper/ci-mirror/minio:RELEASE.2025-09-07T16-13-09Z
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
     container_name: concurrency-e2e-minio
     command: server /data --console-address ":9001"
     environment:
@@ -67,7 +67,7 @@ services:
 
   minio-init:
     # ci-mirror copy of minio/mc (see the minio service above, #3949).
-    image: ghcr.io/artifact-keeper/ci-mirror/mc:RELEASE.2025-08-13T08-35-41Z
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
     container_name: concurrency-e2e-minio-init
     depends_on:
       minio:
@@ -110,7 +110,7 @@ services:
       - concurrency-e2e-network
 
   backend:
-    image: artifact-keeper-backend:test
+    image: arsenal-backend:test
     build:
       context: .
       dockerfile: docker/Dockerfile.backend

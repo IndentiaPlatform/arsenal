@@ -20,8 +20,8 @@ mod common;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::models::sbom::PolicyAction;
-use artifact_keeper_backend::services::promotion_policy_service::PromotionPolicyService;
+use arsenal_backend::models::sbom::PolicyAction;
+use arsenal_backend::services::promotion_policy_service::PromotionPolicyService;
 use common::conda_support as cs;
 
 /// A conda-format repository.

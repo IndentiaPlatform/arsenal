@@ -37,7 +37,7 @@
 #   CERT_SHA         (required for stays) the certified commit's full sha; its
 #                    tree must be in the current git repository
 #   CERTIFIED_BRANCH the line the commit belongs to, for the error message
-#   ADAPTER_IMAGE    default ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter
+#   ADAPTER_IMAGE    default ghcr.io/indentiaplatform/arsenal-scanner-adapter
 #   ADAPTER_HUB_IMAGE  default artifactkeeper/scanner-adapter
 #   PIN_DIGEST_CMD, PIN_CONSISTENT_CMD  probe overrides for the self-test
 #                    (default .github/scripts/registry-tag-digest.sh and
@@ -50,7 +50,7 @@ set -uo pipefail
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 DIGEST_CMD="${PIN_DIGEST_CMD:-${ROOT}/.github/scripts/registry-tag-digest.sh}"
 CONSISTENT_CMD="${PIN_CONSISTENT_CMD:-${ROOT}/.github/scripts/assert-version-digest-consistent.sh}"
-IMAGE="${ADAPTER_IMAGE:-ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter}"
+IMAGE="${ADAPTER_IMAGE:-ghcr.io/indentiaplatform/arsenal-scanner-adapter}"
 HUB_IMAGE="${ADAPTER_HUB_IMAGE:-artifactkeeper/scanner-adapter}"
 DECISION="${DECISION:-}"
 OWNER_REV="${OWNER_REV:-}"

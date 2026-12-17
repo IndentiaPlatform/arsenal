@@ -356,7 +356,7 @@ jobs:
   # RESOLVE CANDIDATE IMAGE DIGEST  (issues #2696, #2711)
   #
   # docker-publish.yml runs INDEPENDENTLY on the same tag push and publishes
-  # ghcr.io/.../artifact-keeper-backend:${VERSION} as a manifest list. A
+  # ghcr.io/.../arsenal-backend:${VERSION} as a manifest list. A
   # cross-workflow `needs:` is impossible, so this job is the explicit gate:
   # it waits, via the Actions API, for a SUCCESSFUL docker-publish run for
   # this exact commit+tag -- the tag push's own run, or the documented
@@ -477,7 +477,7 @@ jobs:
                 # instead (#3640).
                 V="${GITHUB_REF_NAME#v}"
                 STATE=$(GHCR_TOKEN="${GH_TOKEN}" bash .github/scripts/registry-tag-state.sh \
-                  ghcr.io artifact-keeper/artifact-keeper-backend "${V}" 2>/dev/null || true)
+                  ghcr.io indentiaplatform/arsenal-backend "${V}" 2>/dev/null || true)
                 case "${STATE}" in
                   present)
                     echo "::error title=docker-publish failed (version already published)::Every docker-publish run for ${GITHUB_REF_NAME}@${GITHUB_SHA} completed without success -- and backend:${V} is ALREADY PUBLISHED, so a push-path rebuild will be refused by the immutability guard every time. Recovery: gh workflow run docker-publish.yml --ref ${GITHUB_REF_NAME} -f promote_version=${V} ; when it succeeds, re-run this workflow (the promote re-points tags at the published digest and the next job verifies its sources against this tag)."
@@ -564,7 +564,7 @@ jobs:
           echo ""
           echo "Polling ghcr backend:${VERSION} for its manifest-list digest"
           while true; do
-            BACKEND_DIGEST="$(resolve_ghcr_digest "artifact-keeper/artifact-keeper-backend" "${VERSION}" || true)"
+            BACKEND_DIGEST="$(resolve_ghcr_digest "indentiaplatform/arsenal-backend" "${VERSION}" || true)"
             if [ -n "${BACKEND_DIGEST}" ]; then
               echo "  ✓ backend:${VERSION} -> ${BACKEND_DIGEST}"
               break
@@ -582,7 +582,7 @@ jobs:
           # must not start against a half-published image set. web is a decoupled
           # SDK consumer and is no longer required at :${VERSION} (issue #2708).
           # This is pinned by tag in v1, so we only assert existence, not a digest.
-          for extra in artifact-keeper-openscap; do
+          for extra in arsenal-openscap; do
             echo ""
             echo "Confirming ghcr ${extra}:${VERSION} is present"
             while true; do
@@ -625,7 +625,7 @@ jobs:
             bad=1
           fi
           OPENSCAP_DIGEST="$(GHCR_TOKEN="${GHCR_TOKEN}" bash .github/scripts/registry-tag-digest.sh \
-            ghcr.io artifact-keeper/artifact-keeper-openscap "${VERSION}" 2>/dev/null || true)"
+            ghcr.io indentiaplatform/arsenal-openscap "${VERSION}" 2>/dev/null || true)"
           if [[ "${OPENSCAP_DIGEST}" != "${CERT_OPENSCAP}" ]]; then
             echo "::error title=Published openscap is not the certified openscap::openscap:${VERSION} resolves to ${OPENSCAP_DIGEST:-<unresolvable>} but the certification names ${CERT_OPENSCAP}."
             bad=1
@@ -651,7 +651,7 @@ jobs:
         run: |
           set -euo pipefail
           REV=$(GHCR_TOKEN="${GH_TOKEN}" bash .github/scripts/registry-tag-revision.sh \
-            ghcr.io artifact-keeper/artifact-keeper-backend "${VERSION}" || true)
+            ghcr.io indentiaplatform/arsenal-backend "${VERSION}" || true)
           echo "backend:${VERSION} reports source revision: ${REV}"
           rc=0
           ADOPT_TAG_SHA="${GITHUB_SHA}" \
@@ -798,11 +798,11 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            name: artifact-keeper-linux-amd64
+            name: arsenal-linux-amd64
             features: vendored-openssl,jemalloc
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            name: artifact-keeper-linux-arm64
+            name: arsenal-linux-arm64
             features: vendored-openssl,jemalloc
           - target: x86_64-apple-darwin
             os: macos-latest
@@ -814,7 +814,7 @@ jobs:
             features: vendored-openssl
           - target: x86_64-pc-windows-gnu
             os: ubuntu-latest
-            name: artifact-keeper-windows-amd64
+            name: arsenal-windows-amd64
             features: vendored-openssl
 
     steps:
@@ -953,7 +953,7 @@ jobs:
         #
         # This is what makes the SBOM verifiable FROM THE ARTIFACT. A .cdx.json
         # shipped next to a tarball is a claim about a pairing the consumer
-        # cannot check; `cargo audit bin artifact-keeper-linux-amd64` asks the
+        # cannot check; `cargo audit bin arsenal-linux-amd64` asks the
         # binary itself. It also survives the release profile's `strip = true`
         # (Cargo.toml), which was measured rather than assumed: a release build
         # of a throwaway crate carrying the same `strip = true` reports
@@ -992,7 +992,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/artifact-keeper.exe dist/${{ matrix.name }}.exe
+          cp target/${{ matrix.target }}/release/arsenal.exe dist/${{ matrix.name }}.exe
           cd dist
           zip -9 ${{ matrix.name }}.zip ${{ matrix.name }}.exe
           sha256sum ${{ matrix.name }}.zip > ${{ matrix.name }}.zip.sha256
@@ -1059,7 +1059,7 @@ jobs:
   # When this gate fails, the GitHub Release job does not run.
   #
   # Tracks Hardening Core issue
-  # https://github.com/artifact-keeper/artifact-keeper/issues/882
+  # https://github.com/IndentiaPlatform/arsenal/issues/882
   # ════════════════════════════════════════════════════════════════════════════
 
   verify-images-published:
@@ -1128,8 +1128,8 @@ jobs:
           # it is intentionally omitted — re-add the two `${VERSION}-alpine`
           # entries when that variant is published again.
           IMAGES=(
-            "ghcr.io|artifact-keeper/artifact-keeper-backend:${VERSION}"
-            "ghcr.io|artifact-keeper/artifact-keeper-openscap:${VERSION}"
+            "ghcr.io|indentiaplatform/arsenal-backend:${VERSION}"
+            "ghcr.io|indentiaplatform/arsenal-openscap:${VERSION}"
             "docker.io|artifactkeeper/backend:${VERSION}"
             "docker.io|artifactkeeper/openscap:${VERSION}"
           )
@@ -1146,7 +1146,7 @@ jobs:
           case "${VERSION}" in
             *-*) echo "Prerelease ${VERSION}: scanner-adapter exact tag is not published for prereleases; skipped." ;;
             *)   IMAGES+=(
-                   "ghcr.io|artifact-keeper/artifact-keeper-scanner-adapter:${SCANNER_VERSION}"
+                   "ghcr.io|indentiaplatform/arsenal-scanner-adapter:${SCANNER_VERSION}"
                    "docker.io|artifactkeeper/scanner-adapter:${SCANNER_VERSION}"
                  ) ;;
           esac
@@ -1244,7 +1244,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF#refs/tags/v}"
-          NAME="artifact-keeper/artifact-keeper-backend"
+          NAME="indentiaplatform/arsenal-backend"
           MANIFEST_ACCEPT='-H Accept:application/vnd.oci.image.index.v1+json -H Accept:application/vnd.docker.distribution.manifest.list.v2+json -H Accept:application/vnd.docker.distribution.manifest.v2+json'
 
           token=$(curl -sf "https://ghcr.io/token?service=ghcr.io&scope=repository:${NAME}:pull" \
@@ -1369,7 +1369,7 @@ jobs:
       # Until now the binaries shipped with a `<name>.sha256` next to them and
       # nothing else. That file is served from the same place, by the same
       # authority, as the artifact it describes: whoever can replace
-      # `artifact-keeper-linux-amd64.tar.gz` on the release can replace its
+      # `arsenal-linux-amd64.tar.gz` on the release can replace its
       # `.sha256` in the same action. It detects a corrupted download. It is
       # routinely read as detecting a substituted one.
       #
@@ -1436,7 +1436,7 @@ jobs:
 
       # The images have carried build provenance since #3496; the binaries have
       # not. This is what makes
-      # `gh attestation verify <file> --repo artifact-keeper/artifact-keeper`
+      # `gh attestation verify <file> --repo IndentiaPlatform/arsenal`
       # -- the command SECURITY.md now tells users to run -- return an answer.
       # Same pinned SHA docker-publish.yml uses.
       - name: Generate build provenance for the release assets
@@ -1479,11 +1479,11 @@ jobs:
           # a refusal instead of a shorter release. The cross-check below
           # catches drift in the other direction.
           EXPECT_NAMES: |
-            artifact-keeper-linux-amd64
-            artifact-keeper-linux-arm64
+            arsenal-linux-amd64
+            arsenal-linux-arm64
             artifact-keeper-darwin-amd64
             artifact-keeper-darwin-arm64
-            artifact-keeper-windows-amd64
+            arsenal-windows-amd64
         run: |
           set -euo pipefail
 
@@ -1572,7 +1572,7 @@ jobs:
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
         with:
           token: ${{ secrets.WINDOWS_REPO_PAT }}
-          repository: artifact-keeper/artifact-keeper-windows
+          repository: indentiaplatform/arsenal-windows
           event-type: backend-release
           client-payload: '{"version": "${{ steps.version.outputs.version }}", "tag": "${{ steps.version.outputs.tag }}"}'
 
@@ -1763,7 +1763,7 @@ jobs:
 
           # openscap is pinned by tag rather than digest, so its parity anchor
           # is its own published :${VERSION} rather than a gate-captured digest.
-          EXPECTED_OPENSCAP="$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${VERSION}")"
+          EXPECTED_OPENSCAP="$(ghcr_digest indentiaplatform/arsenal-openscap "${VERSION}")"
           if [ -z "${EXPECTED_OPENSCAP}" ]; then
             echo "::error::could not resolve ghcr openscap:${VERSION}"; exit 1
           fi
@@ -1785,7 +1785,7 @@ jobs:
           if [ -z "${ADAPTER_VERSION}" ]; then
             echo "::error::could not read docker/scanner-adapter/VERSION at ${GITHUB_REF_NAME}"; exit 1
           fi
-          EXPECTED_ADAPTER="$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${ADAPTER_VERSION}")"
+          EXPECTED_ADAPTER="$(ghcr_digest indentiaplatform/arsenal-scanner-adapter "${ADAPTER_VERSION}")"
           if [ -z "${EXPECTED_ADAPTER}" ]; then
             echo "::error::could not resolve ghcr scanner-adapter:${ADAPTER_VERSION}"; exit 1
           fi
@@ -1816,9 +1816,9 @@ jobs:
           }
 
           for tag in "latest" "${SERIES}"; do
-            assert "ghcr backend:${tag}"   "${EXPECTED_BACKEND}"  "$(ghcr_digest artifact-keeper/artifact-keeper-backend "${tag}")"
+            assert "ghcr backend:${tag}"   "${EXPECTED_BACKEND}"  "$(ghcr_digest indentiaplatform/arsenal-backend "${tag}")"
             assert "hub  backend:${tag}"   "${EXPECTED_BACKEND}"  "$(hub_digest artifactkeeper/backend "${tag}")"
-            assert "ghcr openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(ghcr_digest artifact-keeper/artifact-keeper-openscap "${tag}")"
+            assert "ghcr openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(ghcr_digest indentiaplatform/arsenal-openscap "${tag}")"
             assert "hub  openscap:${tag}"  "${EXPECTED_OPENSCAP}" "$(hub_digest artifactkeeper/openscap "${tag}")"
           done
           # A tag this version does not own must still EXIST (the #3775
@@ -1834,10 +1834,10 @@ jobs:
           }
           for tag in "latest" "${ADAPTER_VERSION%.*}" "${ADAPTER_VERSION%%.*}"; do
             if adapter_owns "${tag}"; then
-              assert "ghcr scanner-adapter:${tag}" "${EXPECTED_ADAPTER}" "$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${tag}")"
+              assert "ghcr scanner-adapter:${tag}" "${EXPECTED_ADAPTER}" "$(ghcr_digest indentiaplatform/arsenal-scanner-adapter "${tag}")"
               assert "hub  scanner-adapter:${tag}" "${EXPECTED_ADAPTER}" "$(hub_digest artifactkeeper/scanner-adapter "${tag}")"
             else
-              present "ghcr scanner-adapter:${tag}" "$(ghcr_digest artifact-keeper/artifact-keeper-scanner-adapter "${tag}")"
+              present "ghcr scanner-adapter:${tag}" "$(ghcr_digest indentiaplatform/arsenal-scanner-adapter "${tag}")"
               present "hub  scanner-adapter:${tag}" "$(hub_digest artifactkeeper/scanner-adapter "${tag}")"
             fi
           done

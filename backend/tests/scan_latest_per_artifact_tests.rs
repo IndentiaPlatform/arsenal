@@ -12,7 +12,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::scan_result_service::ScanResultService;
+use arsenal_backend::services::scan_result_service::ScanResultService;
 
 async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();

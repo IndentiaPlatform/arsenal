@@ -133,9 +133,9 @@ func TestBuildArgsOmitsOptionalFlags(t *testing.T) {
 
 func TestBuildArgsIncludesDBRepository(t *testing.T) {
 	cfg := &Config{Severity: "LOW", ScanTimeout: time.Minute, CacheDir: "/c",
-		DBRepository: "ghcr.io/artifact-keeper/trivy-db"}
+		DBRepository: "aquasecurity/trivy-db"}
 	args := strings.Join(NewScanner(cfg).buildArgs("ref", ""), " ")
-	if !strings.Contains(args, "--db-repository ghcr.io/artifact-keeper/trivy-db") {
+	if !strings.Contains(args, "--db-repository aquasecurity/trivy-db") {
 		t.Errorf("expected --db-repository in args; got: %s", args)
 	}
 }
@@ -180,11 +180,11 @@ func TestLoadConfigDefaults(t *testing.T) {
 }
 
 func TestLoadConfigDBRepositoryAndRetryOverrides(t *testing.T) {
-	t.Setenv("SCANNER_TRIVY_DB_REPOSITORY", "ghcr.io/artifact-keeper/trivy-db")
+	t.Setenv("SCANNER_TRIVY_DB_REPOSITORY", "aquasecurity/trivy-db")
 	t.Setenv("SCANNER_TRIVY_DB_UPDATE_RETRIES", "0")
 	t.Setenv("SCANNER_TRIVY_DB_UPDATE_RETRY_DELAY", "500ms")
 	cfg := LoadConfig()
-	if cfg.DBRepository != "ghcr.io/artifact-keeper/trivy-db" {
+	if cfg.DBRepository != "aquasecurity/trivy-db" {
 		t.Errorf("DBRepository override not applied: %q", cfg.DBRepository)
 	}
 	// 0 is a valid "no retries" value and must NOT fall back to the default 3.

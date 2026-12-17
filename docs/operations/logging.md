@@ -10,7 +10,7 @@ startup:
 | `LOG_ANSI` | `auto`, `true`, `false` | `auto` | ANSI colour in the `text` format. |
 
 `RUST_LOG` still selects which events are logged (default
-`artifact_keeper_backend=debug,tower_http=debug,sqlx::query=info`). The audit
+`arsenal_backend=debug,tower_http=debug,sqlx::query=info`). The audit
 stream (`AUDIT_STREAM`) is separate; see [audit-events.md](../audit-events.md).
 
 ## Error responses and their level
@@ -137,7 +137,7 @@ From 1.11.2 (#4674) each line also carries the request fields as **top-level
 keys**; target those in new detection rules.
 
 ```json
-{"timestamp":"2026-10-17T14:12:29.509037Z","level":"INFO","fields":{"message":"Request completed","correlation_id":"3d0f6a52-...","method":"GET","uri":"/api/v1/repositories/npm-local/download/a.tgz","status":"200","user":"alice","ip":"203.0.113.7","latency_ms":42},"target":"artifact_keeper_backend::api::middleware::tracing","span":{"correlation_id":"3d0f6a52-...","http.route":"/api/v1/repositories/:key/download/*path","method":"GET","otel.kind":"server","uri":"/api/v1/repositories/npm-local/download/a.tgz","name":"http_request"},"spans":[{"correlation_id":"3d0f6a52-...","http.route":"/api/v1/repositories/:key/download/*path","method":"GET","otel.kind":"server","uri":"/api/v1/repositories/npm-local/download/a.tgz","name":"http_request"}],"method":"GET","uri":"/api/v1/repositories/npm-local/download/a.tgz","status":200,"correlation_id":"3d0f6a52-...","http.route":"/api/v1/repositories/:key/download/*path","user":"alice","ip":"203.0.113.7","latency_ms":42}
+{"timestamp":"2026-10-17T14:12:29.509037Z","level":"INFO","fields":{"message":"Request completed","correlation_id":"3d0f6a52-...","method":"GET","uri":"/api/v1/repositories/npm-local/download/a.tgz","status":"200","user":"alice","ip":"203.0.113.7","latency_ms":42},"target":"arsenal_backend::api::middleware::tracing","span":{"correlation_id":"3d0f6a52-...","http.route":"/api/v1/repositories/:key/download/*path","method":"GET","otel.kind":"server","uri":"/api/v1/repositories/npm-local/download/a.tgz","name":"http_request"},"spans":[{"correlation_id":"3d0f6a52-...","http.route":"/api/v1/repositories/:key/download/*path","method":"GET","otel.kind":"server","uri":"/api/v1/repositories/npm-local/download/a.tgz","name":"http_request"}],"method":"GET","uri":"/api/v1/repositories/npm-local/download/a.tgz","status":200,"correlation_id":"3d0f6a52-...","http.route":"/api/v1/repositories/:key/download/*path","user":"alice","ip":"203.0.113.7","latency_ms":42}
 ```
 
 ### Top-level request fields (target these)
@@ -191,14 +191,14 @@ descending into the nesting.
 Loki, JSON format:
 
 ```logql
-{app="artifact-keeper-backend"} | json | fields_message = "Request completed" | status >= 500
-{app="artifact-keeper-backend"} | json | fields_message = "Request completed" | user = "alice" | line_format "{{.method}} {{.uri}} {{.status}} {{.ip}}"
+{app="arsenal-backend"} | json | fields_message = "Request completed" | status >= 500
+{app="arsenal-backend"} | json | fields_message = "Request completed" | user = "alice" | line_format "{{.method}} {{.uri}} {{.status}} {{.ip}}"
 ```
 
 Loki, text format (needs `LOG_ANSI` at its default or `false`):
 
 ```logql
-{app="artifact-keeper-backend"} |= "Request completed" |= "status=500"
+{app="arsenal-backend"} |= "Request completed" |= "status=500"
 ```
 
 ## Helm chart

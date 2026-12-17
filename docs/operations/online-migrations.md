@@ -332,7 +332,7 @@ update and none of this is needed
 - [ ] The migration touches `artifacts`, `download_statistics`, `audit_log`,
       `packages`, `scan_results` or another table in `HOT_TABLES`
       (`backend/src/migration_safety.rs`) — if not, none of this applies.
-- [ ] `cargo nextest run -p artifact-keeper-backend --lib -E 'test(migration_safety)'`
+- [ ] `cargo nextest run -p arsenal-backend --lib -E 'test(migration_safety)'`
       passes.
 - [ ] A `-- no-transaction` file starts with that exact line, byte 0, no BOM and
       no blank line before it. sqlx tests it with `starts_with`.

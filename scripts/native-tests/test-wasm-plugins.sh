@@ -59,7 +59,7 @@ info "Checking API connectivity..."
 if ! curl -sf "${API_URL}/health" > /dev/null 2>&1; then
     echo -e "${RED}Error: Cannot connect to API server at ${API_URL}${NC}"
     echo "Make sure the backend is running:"
-    echo "  cargo run --bin artifact-keeper-backend"
+    echo "  cargo run --bin arsenal-backend"
     exit 1
 fi
 pass "API server is running"

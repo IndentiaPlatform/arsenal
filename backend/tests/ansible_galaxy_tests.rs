@@ -55,13 +55,13 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::ansible;
-use artifact_keeper_backend::api::middleware::auth::{
+use arsenal_backend::api::handlers::ansible;
+use arsenal_backend::api::middleware::auth::{
     repo_visibility_middleware, RepoVisibilityState,
 };
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
 
 // ===========================================================================
 // Fixture
@@ -154,10 +154,10 @@ impl Ctx {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(&storage_str),
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(&storage_str),
         );
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
             "filesystem".to_string(),
         ));

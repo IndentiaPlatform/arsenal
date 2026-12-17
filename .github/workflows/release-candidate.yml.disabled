@@ -182,7 +182,7 @@ concurrency:
 env:
   # The in-toto predicate type of the certification. Read back, pinned, by
   # scripts/ci/assert-candidate-certified.sh (its default must match).
-  CERT_PREDICATE_TYPE: https://github.com/artifact-keeper/artifact-keeper/attestations/release-candidate/v1
+  CERT_PREDICATE_TYPE: https://github.com/IndentiaPlatform/arsenal/attestations/release-candidate/v1
   BACKEND_IMAGE: ghcr.io/${{ github.repository }}-backend
   OPENSCAP_IMAGE: ghcr.io/${{ github.repository }}-openscap
   ADAPTER_IMAGE: ghcr.io/${{ github.repository }}-scanner-adapter

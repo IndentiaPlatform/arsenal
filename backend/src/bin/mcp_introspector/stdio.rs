@@ -74,7 +74,7 @@ impl<R: AsyncRead + Unpin + Send, W: AsyncWrite + Unpin + Send> StdioTransport<R
             if is_request {
                 let reply = json!({
                     "jsonrpc": "2.0", "id": msg["id"],
-                    "error": {"code": -32601, "message": "not supported by ak-mcp-introspector"},
+                    "error": {"code": -32601, "message": "not supported by arsenal-mcp-introspector"},
                 });
                 self.write_line(&reply).await?;
                 continue;

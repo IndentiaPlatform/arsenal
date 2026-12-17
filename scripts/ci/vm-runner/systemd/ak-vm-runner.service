@@ -2,7 +2,7 @@
 # Logs: journalctl -u ak-vm-runner; audit trail /home/ak-vm-runner/log/audit.jsonl
 [Unit]
 Description=ak-vm-runner: one throwaway KVM VM per GitHub Actions job
-Documentation=https://github.com/artifact-keeper/artifact-keeper/blob/main/docs/ci/vm-runners.md
+Documentation=https://github.com/IndentiaPlatform/arsenal/blob/main/docs/ci/vm-runners.md
 Wants=libvirtd.service
 After=network-online.target libvirtd.service
 

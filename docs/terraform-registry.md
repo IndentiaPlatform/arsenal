@@ -145,7 +145,7 @@ The proxy in front of Artifact Keeper must forward this one path to the
 backend. A typical nginx rule:
 
 ```nginx
-location = /.well-known/terraform.json { proxy_pass http://artifact-keeper-backend; }
+location = /.well-known/terraform.json { proxy_pass http://arsenal-backend; }
 ```
 
 For an ingress/gateway, route the exact path `/.well-known/terraform.json` to

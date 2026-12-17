@@ -3,7 +3,7 @@
 //! paths, and rejection of anything else. Behaviors from PEP 503 + AK's path
 //! scheme; corpus-credited (no upstream code copied).
 
-use artifact_keeper_backend::formats::pypi::PypiHandler;
+use arsenal_backend::formats::pypi::PypiHandler;
 
 #[test]
 fn root_simple_index_with_or_without_slash() {

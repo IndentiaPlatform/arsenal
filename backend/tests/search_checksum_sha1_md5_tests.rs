@@ -39,9 +39,9 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::error::AppError;
-use artifact_keeper_backend::services::artifact_service::ArtifactService;
-use artifact_keeper_backend::storage::filesystem::FilesystemStorage;
+use arsenal_backend::error::AppError;
+use arsenal_backend::services::artifact_service::ArtifactService;
+use arsenal_backend::storage::filesystem::FilesystemStorage;
 
 async fn connect_db() -> PgPool {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
@@ -100,7 +100,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 fn make_service(pool: PgPool) -> (ArtifactService, std::path::PathBuf) {
     let storage_root =
         std::env::temp_dir().join(format!("ak-checksum-test-{}", Uuid::new_v4().as_simple()));
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> =
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(FilesystemStorage::new(storage_root.clone()));
     (ArtifactService::new(pool, storage), storage_root)
 }

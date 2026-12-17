@@ -30,7 +30,7 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "resources/list",
     "prompts/list",
 ];
-pub const CLIENT_NAME: &str = "ak-mcp-introspector";
+pub const CLIENT_NAME: &str = "arsenal-mcp-introspector";
 /// JSON-RPC error code of `UnsupportedProtocolVersionError`.
 pub const UNSUPPORTED_VERSION: i64 = -32022;
 pub const METHOD_NOT_FOUND: i64 = -32601;
@@ -199,7 +199,7 @@ pub fn modern_meta() -> Value {
         "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
         "io.modelcontextprotocol/clientInfo": {
             "name": CLIENT_NAME,
-            "version": artifact_keeper_backend::build_info::VERSION,
+            "version": arsenal_backend::build_info::VERSION,
         },
         "io.modelcontextprotocol/clientCapabilities": {},
     })
@@ -225,7 +225,7 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 
 /// The longest key the backend stores: a resource `uri`, else a `name`.
 fn key_limit(key: &str) -> usize {
-    use artifact_keeper_backend::services::mcp_capabilities::{MAX_NAME_LEN, MAX_URI_LEN};
+    use arsenal_backend::services::mcp_capabilities::{MAX_NAME_LEN, MAX_URI_LEN};
     if key == "uri" {
         MAX_URI_LEN
     } else {
@@ -570,7 +570,7 @@ async fn initialize(
     let params = json!({
         "protocolVersion": version,
         "capabilities": {},
-        "clientInfo": {"name": CLIENT_NAME, "version": artifact_keeper_backend::build_info::VERSION},
+        "clientInfo": {"name": CLIENT_NAME, "version": arsenal_backend::build_info::VERSION},
     });
     let r = match c.request("initialize", Some(version), params).await {
         Ok(Rpc::Result(r)) => r,
@@ -626,9 +626,9 @@ async fn initialize(
 /// treated as `private`, the safe reading, so the result is stored instead
 /// of being refused on every attempt.
 ///
-/// [`MAX_TTL_MS`]: artifact_keeper_backend::services::mcp_introspection::MAX_TTL_MS
+/// [`MAX_TTL_MS`]: arsenal_backend::services::mcp_introspection::MAX_TTL_MS
 fn note_cache(report: &mut ProbeReport, r: &Value) {
-    use artifact_keeper_backend::services::mcp_introspection::MAX_TTL_MS;
+    use arsenal_backend::services::mcp_introspection::MAX_TTL_MS;
     if let Some(t) = r.get("ttlMs").and_then(|t| t.as_i64()).filter(|t| *t >= 0) {
         let t = t.min(MAX_TTL_MS);
         report.ttl_ms = Some(report.ttl_ms.map_or(t, |cur| cur.min(t)));
@@ -1248,7 +1248,7 @@ pub(crate) mod tests {
     /// huge `ttlMs` is capped at the backend's limit.
     #[test]
     fn remote_cache_hints_are_normalised_for_the_backend() {
-        use artifact_keeper_backend::services::mcp_introspection::MAX_TTL_MS;
+        use arsenal_backend::services::mcp_introspection::MAX_TTL_MS;
         for scope in ["shared", "Public", "PRIVATE", ""] {
             let mut r = ProbeReport {
                 outcome: "ok".into(),
@@ -1281,7 +1281,7 @@ pub(crate) mod tests {
     /// `ttlMs: 1e13` yields a result the backend accepts.
     #[tokio::test]
     async fn a_probe_normalises_the_remotes_cache_hints() {
-        use artifact_keeper_backend::services::mcp_introspection::MAX_TTL_MS;
+        use arsenal_backend::services::mcp_introspection::MAX_TTL_MS;
         // The discovery result advertises the same oversized hint, so the
         // smallest `ttlMs` of the probe is the oversized one.
         let mut discover = discover_ok(json!({"tools": {}}));

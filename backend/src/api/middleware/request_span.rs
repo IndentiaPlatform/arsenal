@@ -42,7 +42,7 @@
 //! The phase spans that pair with these (`authenticate`,
 //! `resolve_virtual_members`, `proxy_fetch`) are INFO, like the storage spans.
 //! DEBUG would not keep them off the default stdout output (the default filter
-//! is `artifact_keeper_backend=debug`), and because the `EnvFilter` is global
+//! is `arsenal_backend=debug`), and because the `EnvFilter` is global
 //! it WOULD drop them from exported traces on any deployment that sets
 //! `RUST_LOG=info`, which defeats their purpose.
 

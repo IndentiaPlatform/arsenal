@@ -1019,7 +1019,7 @@ jobs:
       postgres:
         # GHCR mirror (.github/workflows/mirror-images.yml): Docker Hub
         # anonymous-pull rate limits used to abort jobs before tests compiled.
-        image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: registry
           POSTGRES_PASSWORD: registry
@@ -1335,7 +1335,7 @@ jobs:
       postgres:
         # GHCR mirror (.github/workflows/mirror-images.yml): Docker Hub
         # anonymous-pull rate limits used to abort jobs before tests compiled.
-        image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_USER: registry
           POSTGRES_PASSWORD: registry
@@ -1922,10 +1922,10 @@ jobs:
         run: |
           ok=true
           ./scripts/ci/run-measured-build.sh "lib (services-2, contracts)" \
-            cargo nextest run -p artifact-keeper-backend --lib --no-run --features "test-shard-services-2" || ok=false
+            cargo nextest run -p arsenal-backend --lib --no-run --features "test-shard-services-2" || ok=false
           if [ "$ok" = true ] && [ "$SCAN_GATE" != "false" ]; then
             ./scripts/ci/run-measured-build.sh workflow_scan_gate_tests \
-              cargo nextest run -p artifact-keeper-backend --no-run --test workflow_scan_gate_tests || ok=false
+              cargo nextest run -p arsenal-backend --no-run --test workflow_scan_gate_tests || ok=false
           fi
           if [ "$ok" != true ]; then
             echo "::error title=Contract test BUILD failed — no test ran::cargo could not build the workflow contract tests. This PR changes no Rust input, so main's tip probably fails to build too: check the latest CI run on main."
@@ -1939,9 +1939,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "nextest filter: ${CONTRACT_FILTER}"
-          cargo nextest run -p artifact-keeper-backend --lib --features "test-shard-services-2" -E "$CONTRACT_FILTER" --no-tests=fail --no-fail-fast
+          cargo nextest run -p arsenal-backend --lib --features "test-shard-services-2" -E "$CONTRACT_FILTER" --no-tests=fail --no-fail-fast
           if [ "$SCAN_GATE" != "false" ]; then
-            cargo nextest run -p artifact-keeper-backend --test workflow_scan_gate_tests --no-tests=fail --no-fail-fast
+            cargo nextest run -p arsenal-backend --test workflow_scan_gate_tests --no-tests=fail --no-fail-fast
           fi
 
   # The REQUIRED branch-protection context "🧪 Backend Unit Tests" -- do not
@@ -3437,7 +3437,7 @@ jobs:
       - name: Load backend image
         run: |
           gunzip -c /tmp/backend-image.tar.gz | docker load
-          docker tag artifact-keeper-backend:pr-test artifact-keeper-backend:test
+          docker tag arsenal-backend:pr-test arsenal-backend:test
 
       - name: Start smoke E2E stack
         run: docker compose -f docker-compose.test.yml --profile smoke up -d
@@ -3624,7 +3624,7 @@ jobs:
           platforms: linux/amd64
           push: false
           load: true
-          tags: artifact-keeper-backend:pr-test
+          tags: arsenal-backend:pr-test
           # Read-only registry cache, warmed on main by docker-publish.yml
           # and by the Warm CI Image Cache job below.
           # No cache-to of any kind:
@@ -3671,7 +3671,7 @@ jobs:
         run: |
           docker run --rm -d --name ak-test -p 8080:8080 \
             -e DATABASE_URL=postgresql://test:test@localhost/test \
-            artifact-keeper-backend:pr-test || true
+            arsenal-backend:pr-test || true
           sleep 2
           docker logs ak-test 2>&1 | head -20 || true
           docker rm -f ak-test 2>/dev/null || true
@@ -3680,14 +3680,14 @@ jobs:
         run: |
           echo "## Backend Image" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          docker images artifact-keeper-backend:pr-test --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" >> $GITHUB_STEP_SUMMARY
+          docker images arsenal-backend:pr-test --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           # Disk headroom after the build, for the no-cleanup decision above.
           df -h /
 
       - name: Save image for smoke tests
         run: |
-          docker save artifact-keeper-backend:pr-test | gzip > /tmp/backend-image.tar.gz
+          docker save arsenal-backend:pr-test | gzip > /tmp/backend-image.tar.gz
           ls -lh /tmp/backend-image.tar.gz
 
       - name: Upload image artifact
@@ -3718,7 +3718,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [detect-changes]
-    if: ${{ !cancelled() && github.repository == 'artifact-keeper/artifact-keeper' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.backend == 'true' }}
+    if: ${{ !cancelled() && github.repository == 'IndentiaPlatform/arsenal' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.backend == 'true' }}
     permissions:
       contents: read
       packages: write
@@ -3778,14 +3778,14 @@ jobs:
           platforms: linux/amd64
           push: false
           load: true
-          tags: artifact-keeper-openscap:pr-test
+          tags: arsenal-openscap:pr-test
           # Read-only registry cache — see backend image build for rationale.
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}-openscap:buildcache-amd64
 
       - name: Verify image starts
         run: |
           docker run --rm -d --name oscap-test -p 8091:8091 \
-            artifact-keeper-openscap:pr-test || true
+            arsenal-openscap:pr-test || true
           sleep 3
           docker logs oscap-test 2>&1 | head -20 || true
           docker rm -f oscap-test 2>/dev/null || true
@@ -3794,7 +3794,7 @@ jobs:
         run: |
           echo "## OpenSCAP Image" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          docker images artifact-keeper-openscap:pr-test --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" >> $GITHUB_STEP_SUMMARY
+          docker images arsenal-openscap:pr-test --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
   # ════════════════════════════════════════════════════════════════════════════

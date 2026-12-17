@@ -54,7 +54,7 @@ if docker compose -f "$COMPOSE_FILE" exec -T backend \
     dd if=/dev/zero of=/storage/fill-file bs=1M count=10000 2>/dev/null; then
     echo "Created fill file in backend container"
     DISK_FULL_SIMULATED=true
-elif docker exec artifact-keeper-backend \
+elif docker exec arsenal-backend \
     dd if=/dev/zero of=/storage/fill-file bs=1M count=10000 2>/dev/null; then
     echo "Created fill file in backend container"
     DISK_FULL_SIMULATED=true
@@ -85,8 +85,8 @@ if [ "$DISK_FULL_SIMULATED" = true ]; then
     # Cleanup: Remove fill file or restore permissions
     docker compose -f "$COMPOSE_FILE" exec -T backend rm -f /storage/fill-file 2>/dev/null || true
     docker compose -f "$COMPOSE_FILE" exec -T backend chmod 755 /storage 2>/dev/null || true
-    docker exec artifact-keeper-backend rm -f /storage/fill-file 2>/dev/null || true
-    docker exec artifact-keeper-backend chmod 755 /storage 2>/dev/null || true
+    docker exec arsenal-backend rm -f /storage/fill-file 2>/dev/null || true
+    docker exec arsenal-backend chmod 755 /storage 2>/dev/null || true
 else
     echo "Could not simulate disk full - skipping test"
     DISKFULL_STATUS="skipped"

@@ -154,15 +154,15 @@ registry you already have inside the enclave.
 
 | Service | Image in `docker-compose.yml` |
 | --- | --- |
-| `backend` | `ghcr.io/artifact-keeper/artifact-keeper-backend` |
+| `backend` | `ghcr.io/indentiaplatform/arsenal-backend` |
 | `web` | `ghcr.io/artifact-keeper/artifact-keeper-web` |
-| `openscap` | `ghcr.io/artifact-keeper/artifact-keeper-openscap` |
+| `openscap` | `ghcr.io/indentiaplatform/arsenal-openscap` |
 | `trivy` | `ghcr.io/aquasecurity/trivy:0.76.0` |
 | `postgres` | `docker.io/library/postgres:18-alpine` |
 | `opensearch` | `docker.io/opensearchproject/opensearch:2.19.6` |
 | `caddy` | `docker.io/library/caddy:2-alpine` |
 | `pg-certs`, `scan-workspace-init`, `dtrack-init` | `docker.io/library/alpine:3.24` |
-| `scanner-adapter` (optional) | `ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter:1` |
+| `scanner-adapter` (optional) | `ghcr.io/indentiaplatform/arsenal-scanner-adapter:1` |
 | `dependency-track-*` (`dtrack` profile) | `docker.io/dependencytrack/apiserver` and `frontend`, `4.14.3` |
 
 The Artifact Keeper images are also published on Docker Hub as
@@ -172,14 +172,14 @@ The Artifact Keeper images are also published on Docker Hub as
 and one of `https://registry-1.docker.io`, on a connected Artifact Keeper or
 any other registry, can serve these images to the disconnected host. Rewrite
 the `image:` lines to that registry, for example
-`registry.example.com/ghcr-remote/artifact-keeper/artifact-keeper-backend`.
+`registry.example.com/ghcr-remote/indentiaplatform/arsenal-backend`.
 
 **Pin digests.** `latest` and other tags move. Pin each image by digest so the
 enclave runs exactly what you tested and a re-pull cannot change it:
 
 ```yaml
 backend:
-  image: registry.example.com/ghcr-remote/artifact-keeper/artifact-keeper-backend@sha256:<digest>
+  image: registry.example.com/ghcr-remote/indentiaplatform/arsenal-backend@sha256:<digest>
 ```
 
 At minimum set `ARTIFACT_KEEPER_VERSION` (backend and openscap) and

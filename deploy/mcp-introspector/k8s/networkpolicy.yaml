@@ -41,11 +41,11 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: worker-egress
-  namespace: ak-mcp-introspector
+  namespace: arsenal-mcp-introspector
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: ak-mcp-introspector
+      app.kubernetes.io/name: arsenal-mcp-introspector
   policyTypes: [Ingress, Egress]
   egress:
     - to:

@@ -30,11 +30,11 @@ use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::{oci_v2, packages};
-use artifact_keeper_backend::api::middleware::auth::optional_auth_middleware;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::handlers::{oci_v2, packages};
+use arsenal_backend::api::middleware::auth::optional_auth_middleware;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
 
 // ===========================================================================
 // Test helpers
@@ -96,10 +96,10 @@ async fn create_docker_repo(pool: &PgPool) -> (Uuid, String, PathBuf) {
 }
 
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));

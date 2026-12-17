@@ -70,9 +70,9 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path as wm_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use artifact_keeper_backend::api::SharedState;
-use artifact_keeper_backend::services::audit_service::AuditService;
-use artifact_keeper_backend::services::auth_config_service::{
+use arsenal_backend::api::SharedState;
+use arsenal_backend::services::audit_service::AuditService;
+use arsenal_backend::services::auth_config_service::{
     AuthConfigService, CreateOidcConfigRequest,
 };
 
@@ -1495,7 +1495,7 @@ async fn test_oidc_redirect_uri_forwarded_headers_only_from_trusted_proxy() {
 
     let mut cfg = test_config();
     cfg.rate_limit_trusted_proxy_cidrs = vec![
-        artifact_keeper_backend::api::middleware::rate_limit::CidrRange::parse("10.0.0.0/8")
+        arsenal_backend::api::middleware::rate_limit::CidrRange::parse("10.0.0.0/8")
             .unwrap(),
     ];
     let state = build_state_with_config(pool.clone(), cfg);
@@ -1673,7 +1673,7 @@ async fn set_oidc_enabled(pool: &PgPool, id: Uuid, enabled: bool) {
     AuthConfigService::toggle_oidc(
         pool,
         id,
-        artifact_keeper_backend::services::auth_config_service::ToggleRequest { enabled },
+        arsenal_backend::services::auth_config_service::ToggleRequest { enabled },
     )
     .await
     .expect("toggle oidc provider");
@@ -1725,7 +1725,7 @@ async fn test_oidc_disabled_provider_cannot_log_in() {
 #[tokio::test]
 #[ignore = "requires DATABASE_URL"]
 async fn test_ldap_login_on_disabled_provider_returns_404() {
-    use artifact_keeper_backend::services::auth_config_service::{
+    use arsenal_backend::services::auth_config_service::{
         CreateLdapConfigRequest, ToggleRequest,
     };
     let Some(pool) = try_pool().await else {
@@ -1880,7 +1880,7 @@ async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
     assert_eq!(body["access_token"], "", "{body}");
     assert_eq!(body["refresh_token"], "", "{body}");
     let totp_token = body["totp_token"].as_str().expect("totp_token");
-    let claims = artifact_keeper_backend::services::auth_service::AuthService::new(
+    let claims = arsenal_backend::services::auth_service::AuthService::new(
         pool.clone(),
         std::sync::Arc::new(test_config()),
     )

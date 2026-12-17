@@ -48,7 +48,7 @@ services:
     networks: [s3net]
 
   backend:
-    image: artifact-keeper-backend:fix-2504
+    image: arsenal-backend:fix-2504
     container_name: ak-2504s3-backend
     depends_on:
       postgres:

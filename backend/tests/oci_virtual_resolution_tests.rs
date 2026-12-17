@@ -35,14 +35,14 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path as wm_path};
 use wiremock::{Mock, ResponseTemplate};
 
-use artifact_keeper_backend::api::handlers::oci_v2::{
+use arsenal_backend::api::handlers::oci_v2::{
     resolve_virtual_blob, resolve_virtual_manifest, virtual_negative_cache_clear,
     VirtualBlobResolution,
 };
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::proxy_service::ProxyService;
-use artifact_keeper_backend::services::storage_service::{FilesystemBackend, StorageService};
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::proxy_service::ProxyService;
+use arsenal_backend::services::storage_service::{FilesystemBackend, StorageService};
 
 // ===========================================================================
 // Fixture helpers
@@ -71,10 +71,10 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
 /// [`build_state`] with a caller-supplied [`Config`], so a test can drive the
 /// resolvers with non-default negative-cache bounds (#1424).
 fn build_state_with_config(pool: PgPool, storage_path: &str, config: Config) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));
@@ -89,7 +89,7 @@ fn build_state_with_config(pool: PgPool, storage_path: &str, config: Config) -> 
     state.proxy_service = Some(Arc::new(ProxyService::new(
         pool,
         storage_service,
-        artifact_keeper_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
     )));
 
     Arc::new(state)
@@ -586,11 +586,11 @@ async fn resolve_virtual_manifest_honors_configured_zero_max_entries() {
     // manifest object the resolver reads it back from.
     let storage_key = format!(
         "{}{}",
-        artifact_keeper_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
+        arsenal_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
         digest
     );
-    let backend: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(&storage_path),
+    let backend: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(&storage_path),
     );
     backend
         .put(&storage_key, bytes::Bytes::from(body.clone()))

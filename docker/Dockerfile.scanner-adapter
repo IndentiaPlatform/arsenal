@@ -10,7 +10,7 @@
 #
 # Build (buildx resolves $TARGETPLATFORM per requested arch):
 #   docker buildx build --platform linux/amd64,linux/arm64 \
-#     -f docker/Dockerfile.scanner-adapter -t artifact-keeper-scanner-adapter:dev .
+#     -f docker/Dockerfile.scanner-adapter -t arsenal-scanner-adapter:dev .
 # Context is the repo root; the Go module lives at docker/scanner-adapter.
 
 # ---------- Stage 1: cross-compile the Go adapter ----------
@@ -261,7 +261,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # (read back from the registry for the tag; the build's own CVE gate ran on
 # those exact bytes). docker/scanner-adapter/VERSION stays 1.7.1, still
 # unpublished, so the 1.12.3 cut creates it.
-FROM ghcr.io/artifact-keeper/trivy@sha256:e605c01134a09946b5e3f45e9583a1c1471ad1b59187bfc01371e13ccb0a7248 AS trivy
+FROM aquasecurity/trivy@sha256:e605c01134a09946b5e3f45e9583a1c1471ad1b59187bfc01371e13ccb0a7248 AS trivy
 
 # ---------- Stage 3: minimal runtime ----------
 # alpine 3.20 reached EOL; 3.24 is the current stable with active security
@@ -327,7 +327,7 @@ COPY --from=build /out/scanner-adapter /usr/local/bin/scanner-adapter
 # the download with exponential backoff (SCANNER_TRIVY_DB_UPDATE_RETRIES, default
 # 3). To eliminate the public mirror entirely, set SCANNER_TRIVY_DB_REPOSITORY
 # (chart / release-gate deploy) to an AK-controlled trivy-db mirror, e.g.
-# ghcr.io/artifact-keeper/trivy-db — trivy accepts a comma-separated fallback
+# aquasecurity/trivy-db — trivy accepts a comma-separated fallback
 # list. No default repository is baked in here so the image works out of the box
 # against the public mirror; the mirror is an infra opt-in.
 ENV SCANNER_ADAPTER_ADDR=:8080 \

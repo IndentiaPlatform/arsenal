@@ -11,11 +11,11 @@
 //! refactor splits a check into a helper that bypasses these seams, add a
 //! new test here rather than weakening these.
 
-use artifact_keeper_backend::api::handlers::goproxy::is_sumdb_host_allowed;
-use artifact_keeper_backend::api::handlers::maven::{escape_like_literal, snapshot_like_pattern};
-use artifact_keeper_backend::api::handlers::webhooks::webhook_access_allowed;
-use artifact_keeper_backend::api::middleware::auth::require_auth_basic;
-use artifact_keeper_backend::api::validation::validate_outbound_url;
+use arsenal_backend::api::handlers::goproxy::is_sumdb_host_allowed;
+use arsenal_backend::api::handlers::maven::{escape_like_literal, snapshot_like_pattern};
+use arsenal_backend::api::handlers::webhooks::webhook_access_allowed;
+use arsenal_backend::api::middleware::auth::require_auth_basic;
+use arsenal_backend::api::validation::validate_outbound_url;
 
 // ---------------------------------------------------------------------------
 // Bug 1 — GHSA-mc8p-6758-jfp2 (PR #879)
@@ -363,8 +363,8 @@ fn regression_webhook_object_level_authorization() {
 // pure-helper testing contract).
 // ---------------------------------------------------------------------------
 mod credential_change_grpc {
-    use artifact_keeper_backend::grpc::auth_interceptor::AuthInterceptor;
-    use artifact_keeper_backend::services::auth_service::{invalidate_user_tokens, Claims};
+    use arsenal_backend::grpc::auth_interceptor::AuthInterceptor;
+    use arsenal_backend::services::auth_service::{invalidate_user_tokens, Claims};
     use jsonwebtoken::{encode, EncodingKey, Header};
     use tonic::Request;
     use uuid::Uuid;
@@ -502,11 +502,11 @@ mod qc_metadata_leak_2437 {
     use tower::ServiceExt;
     use uuid::Uuid;
 
-    use artifact_keeper_backend::api::handlers::quality_gates;
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::api::{AppState, SharedState};
-    use artifact_keeper_backend::config::Config;
-    use artifact_keeper_backend::models::access_scope::AccessScope;
+    use arsenal_backend::api::handlers::quality_gates;
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::api::{AppState, SharedState};
+    use arsenal_backend::config::Config;
+    use arsenal_backend::models::access_scope::AccessScope;
 
     use super::common;
 
@@ -518,10 +518,10 @@ mod qc_metadata_leak_2437 {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
         ));
@@ -760,11 +760,11 @@ mod age_gate_config_2264 {
     use tower::ServiceExt;
     use uuid::Uuid;
 
-    use artifact_keeper_backend::api::handlers::age_gate;
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::api::{AppState, SharedState};
-    use artifact_keeper_backend::config::Config;
-    use artifact_keeper_backend::models::access_scope::AccessScope;
+    use arsenal_backend::api::handlers::age_gate;
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::api::{AppState, SharedState};
+    use arsenal_backend::config::Config;
+    use arsenal_backend::models::access_scope::AccessScope;
 
     fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
         let config = Config {
@@ -773,10 +773,10 @@ mod age_gate_config_2264 {
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
         ));
@@ -1001,11 +1001,11 @@ mod scan_sbom_leak_2439 {
     use tower::ServiceExt;
     use uuid::Uuid;
 
-    use artifact_keeper_backend::api::handlers::{sbom, security};
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::api::{AppState, SharedState};
-    use artifact_keeper_backend::config::Config;
-    use artifact_keeper_backend::models::access_scope::AccessScope;
+    use arsenal_backend::api::handlers::{sbom, security};
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::api::{AppState, SharedState};
+    use arsenal_backend::config::Config;
+    use arsenal_backend::models::access_scope::AccessScope;
 
     use super::common;
 
@@ -1017,10 +1017,10 @@ mod scan_sbom_leak_2439 {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
         ));
@@ -1414,11 +1414,11 @@ mod xrepo_authz_2443 {
     use tower::ServiceExt;
     use uuid::Uuid;
 
-    use artifact_keeper_backend::api::handlers::{approval, curation, promotion_rules};
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::api::{AppState, SharedState};
-    use artifact_keeper_backend::config::Config;
-    use artifact_keeper_backend::models::access_scope::AccessScope;
+    use arsenal_backend::api::handlers::{approval, curation, promotion_rules};
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::api::{AppState, SharedState};
+    use arsenal_backend::config::Config;
+    use arsenal_backend::models::access_scope::AccessScope;
 
     use super::common;
 
@@ -1430,10 +1430,10 @@ mod xrepo_authz_2443 {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
         ));
@@ -1708,13 +1708,13 @@ mod guest_access_oci_3854 {
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
-    use artifact_keeper_backend::api::handlers::oci_v2;
-    use artifact_keeper_backend::api::middleware::guest_access::{
+    use arsenal_backend::api::handlers::oci_v2;
+    use arsenal_backend::api::middleware::guest_access::{
         guest_access_guard, GuestAccessState,
     };
-    use artifact_keeper_backend::api::{AppState, SharedState};
-    use artifact_keeper_backend::config::Config;
-    use artifact_keeper_backend::services::auth_service::AuthService;
+    use arsenal_backend::api::{AppState, SharedState};
+    use arsenal_backend::config::Config;
+    use arsenal_backend::services::auth_service::AuthService;
 
     use super::common;
 
@@ -1757,7 +1757,7 @@ mod guest_access_oci_3854 {
         };
         GuestAccessState {
             policy: Arc::new(
-                artifact_keeper_backend::services::guest_access_policy::GuestAccessPolicy::fixed(
+                arsenal_backend::services::guest_access_policy::GuestAccessPolicy::fixed(
                     guest_access_enabled,
                 ),
             ),
@@ -1855,7 +1855,7 @@ mod guest_access_oci_3854 {
         // empty, so this case opens the Tier 1 database. It skips when none is
         // configured and PANICS when `AK_TESTS_REQUIRE_DB` says one must be
         // reachable, so it can never fiction-green (#2924).
-        let Some(pool) = artifact_keeper_backend::testing::try_pool_with(3).await else {
+        let Some(pool) = arsenal_backend::testing::try_pool_with(3).await else {
             return;
         };
         let path = OCI_READ_PATHS[0];
@@ -1929,10 +1929,10 @@ mod guest_access_oci_3854 {
             guest_access_env_pinned: true,
             ..Default::default()
         };
-        let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
-        let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+        let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
             "filesystem".to_string(),
         ));
@@ -1987,7 +1987,7 @@ mod guest_access_oci_3854 {
         // Spec — "Token request without credentials is refused". The guard let
         // this request through; `token()` is what refuses to mint, so no
         // anonymous capability exists to be presented anywhere.
-        let Some(pool) = artifact_keeper_backend::testing::try_pool_with(3).await else {
+        let Some(pool) = arsenal_backend::testing::try_pool_with(3).await else {
             return;
         };
         let dir = std::env::temp_dir().join(format!("ak-3854-{}", uuid::Uuid::new_v4()));
@@ -2058,11 +2058,11 @@ mod guest_access_oci_3854 {
         );
         let storage_key = format!(
             "{}{}",
-            artifact_keeper_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
+            arsenal_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
             digest
         );
-        let backend: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-            artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+        let backend: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
         );
         backend
             .put(&storage_key, bytes::Bytes::from(body))
@@ -2092,7 +2092,7 @@ mod guest_access_oci_3854 {
         // credential lives in the form body. The whole sequence is driven here
         // end to end — login, refresh-grant exchange, manifest pull — against
         // the real routes with the flag off.
-        let Some(pool) = artifact_keeper_backend::testing::try_pool_with(3).await else {
+        let Some(pool) = arsenal_backend::testing::try_pool_with(3).await else {
             return;
         };
         let dir = std::env::temp_dir().join(format!("ak-3854-pull-{}", uuid::Uuid::new_v4()));
@@ -2214,7 +2214,7 @@ mod guest_access_oci_3854 {
     // on the same terms as the case above.
     #[tokio::test]
     async fn regression_3854_registry_login_still_passes_while_guest_access_disabled() {
-        let Some(pool) = artifact_keeper_backend::testing::try_pool_with(3).await else {
+        let Some(pool) = arsenal_backend::testing::try_pool_with(3).await else {
             return;
         };
         let user_id = common::insert_active_user(&pool, "guest-oci-3854").await;

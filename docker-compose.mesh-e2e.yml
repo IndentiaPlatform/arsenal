@@ -15,7 +15,7 @@ services:
   # ==========================================================================
 
   postgres-peer-a:
-    image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+    image: postgres:18-alpine
     container_name: mesh-e2e-db-peer-a
     environment:
       POSTGRES_USER: registry
@@ -36,7 +36,7 @@ services:
   # ==========================================================================
 
   postgres-peer-b:
-    image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+    image: postgres:18-alpine
     container_name: mesh-e2e-db-peer-b
     environment:
       POSTGRES_USER: registry
@@ -59,7 +59,7 @@ services:
   backend-peer-a:
     # Same tag as docker-compose.test.yml: `up --no-build` runs an image that
     # was built (or `docker load`ed) beforehand, as scheduled-tests.yml does.
-    image: artifact-keeper-backend:test
+    image: arsenal-backend:test
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
@@ -114,7 +114,7 @@ services:
   backend-peer-b:
     # Same tag as docker-compose.test.yml: `up --no-build` runs an image that
     # was built (or `docker load`ed) beforehand, as scheduled-tests.yml does.
-    image: artifact-keeper-backend:test
+    image: arsenal-backend:test
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
@@ -167,7 +167,7 @@ services:
   # ==========================================================================
 
   mesh-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/alpine:3.24
+    image: alpine:3.24
     container_name: mesh-e2e-test
     depends_on:
       backend-peer-a:

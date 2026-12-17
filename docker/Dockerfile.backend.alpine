@@ -55,7 +55,7 @@ RUN if [ -n "${APP_VERSION}" ]; then \
     fi && \
     FEATURES="vendored-openssl"; \
     if [ -n "$CARGO_FEATURES" ]; then FEATURES="$FEATURES,$CARGO_FEATURES"; fi && \
-    cargo build --release --features "$FEATURES" --bin artifact-keeper
+    cargo build --release --features "$FEATURES" --bin arsenal
 
 # ---------- Stage 4: Build the grype scanner CLI from source ----------
 # The trivy CLI is intentionally NOT bundled in the runtime image. The backend
@@ -249,7 +249,7 @@ COPY --from=grype-bin /licenses/grype /licenses/grype
 COPY --from=grype-db-seed --chown=1001:1001 /grype-db /home/artifact/.cache/grype
 
 # Copy application binary
-COPY --from=builder /app/target/release/artifact-keeper /usr/local/bin/
+COPY --from=builder /app/target/release/arsenal /usr/local/bin/
 
 WORKDIR /app
 USER 1001
@@ -277,4 +277,4 @@ EXPOSE 8080 9090
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD ["curl", "-sf", "http://localhost:8080/health"]
 
-CMD ["artifact-keeper"]
+CMD ["arsenal"]

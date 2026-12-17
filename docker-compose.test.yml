@@ -30,7 +30,7 @@ services:
   # ==========================================================================
 
   postgres:
-    image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+    image: postgres:18-alpine
     container_name: e2e-test-db
     environment:
       POSTGRES_USER: registry
@@ -47,7 +47,7 @@ services:
       - e2e-test-network
 
   backend:
-    image: artifact-keeper-backend:test
+    image: arsenal-backend:test
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
@@ -117,7 +117,7 @@ services:
 
   # Bootstrap: create test repositories after backend is healthy
   setup:
-    image: ghcr.io/artifact-keeper/ci-mirror/alpine:3.24
+    image: alpine:3.24
     container_name: e2e-test-setup
     depends_on:
       backend:
@@ -143,7 +143,7 @@ services:
 
   # PKI service: uses pre-generated files from .pki/ if available (CI), otherwise generates them (local)
   pki:
-    image: ghcr.io/artifact-keeper/ci-mirror/alpine:3.24
+    image: alpine:3.24
     container_name: e2e-test-pki
     command: >
       sh -c "
@@ -180,7 +180,7 @@ services:
   # ==========================================================================
 
   pypi-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/python:3.14-slim
+    image: python:3.14-slim
     container_name: e2e-test-pypi
     depends_on:
       setup:
@@ -205,7 +205,7 @@ services:
     profiles: ["pypi", "smoke", "all"]
 
   npm-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/node:26-slim
+    image: node:26-slim
     container_name: e2e-test-npm
     depends_on:
       setup:
@@ -230,7 +230,7 @@ services:
     profiles: ["npm", "smoke", "all"]
 
   cargo-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/rust:1.98-slim
+    image: rust:1.98-slim
     container_name: e2e-test-cargo
     depends_on:
       setup:
@@ -507,7 +507,7 @@ services:
   # ==========================================================================
 
   proxy-virtual-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/node:26-slim
+    image: node:26-slim
     container_name: e2e-test-proxy-virtual
     depends_on:
       setup:
@@ -527,7 +527,7 @@ services:
     profiles: ["proxy", "smoke", "all"]
 
   docker-proxy-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/alpine:3.24
+    image: alpine:3.24
     container_name: e2e-test-docker-proxy
     depends_on:
       setup:
@@ -717,7 +717,7 @@ services:
       - e2e-test-network
 
   virtual-resolution-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/python:3.14-slim
+    image: python:3.14-slim
     container_name: e2e-test-virtual-resolution
     profiles: ["cache-correctness"]
     depends_on:
@@ -740,7 +740,7 @@ services:
       - e2e-test-network
 
   cache-correctness-test:
-    image: ghcr.io/artifact-keeper/ci-mirror/alpine:3.24
+    image: alpine:3.24
     container_name: e2e-test-cache-correctness
     profiles: ["cache-correctness"]
     depends_on:

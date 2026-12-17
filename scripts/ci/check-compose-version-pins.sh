@@ -9,7 +9,7 @@
 # "pinned" stack still pulled whatever `latest` was for two of its images.
 #
 # Invariants for docker-compose.yml:
-#   - artifact-keeper-backend and artifact-keeper-openscap images are tagged
+#   - arsenal-backend and arsenal-openscap images are tagged
 #     ${ARTIFACT_KEEPER_VERSION:-latest} (released together, same tag)
 #   - the artifact-keeper-web image is tagged
 #     ${ARTIFACT_KEEPER_WEB_VERSION:-latest} (web releases are decoupled, #2708)
@@ -32,8 +32,8 @@ import yaml
 
 compose_path, env_path = sys.argv[1:3]
 EXPECTED_TAG = {
-    "artifact-keeper-backend": "${ARTIFACT_KEEPER_VERSION:-latest}",
-    "artifact-keeper-openscap": "${ARTIFACT_KEEPER_VERSION:-latest}",
+    "arsenal-backend": "${ARTIFACT_KEEPER_VERSION:-latest}",
+    "arsenal-openscap": "${ARTIFACT_KEEPER_VERSION:-latest}",
     "artifact-keeper-web": "${ARTIFACT_KEEPER_WEB_VERSION:-latest}",
 }
 

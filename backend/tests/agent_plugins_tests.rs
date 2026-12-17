@@ -24,12 +24,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-use artifact_keeper_backend::api::handlers::{agent_plugins, repositories};
-use artifact_keeper_backend::api::middleware::auth::{
+use arsenal_backend::api::handlers::{agent_plugins, repositories};
+use arsenal_backend::api::middleware::auth::{
     auth_middleware, repo_visibility_middleware, RepoVisibilityState,
 };
-use artifact_keeper_backend::api::SharedState;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::SharedState;
+use arsenal_backend::services::auth_service::AuthService;
 
 use common::conda_support as cs;
 

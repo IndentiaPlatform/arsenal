@@ -16,7 +16,7 @@
 
 mod common;
 
-use artifact_keeper_backend::{
+use arsenal_backend::{
     grpc::{
         auth_interceptor::AuthInterceptor,
         generated::{
@@ -291,7 +291,7 @@ async fn test_security_policy_upsert_and_check_compliance() {
 
     // Clean up - delete the test policy
     let delete_request = admin_request(
-        artifact_keeper_backend::grpc::generated::DeleteLicensePolicyRequest {
+        arsenal_backend::grpc::generated::DeleteLicensePolicyRequest {
             id: created_policy.id,
         },
     );
@@ -345,7 +345,7 @@ async fn test_security_policy_check_denied_license() {
 
     // Clean up
     let delete_request = admin_request(
-        artifact_keeper_backend::grpc::generated::DeleteLicensePolicyRequest {
+        arsenal_backend::grpc::generated::DeleteLicensePolicyRequest {
             id: created_policy.id,
         },
     );

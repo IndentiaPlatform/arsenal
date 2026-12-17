@@ -22,7 +22,7 @@ mod common;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
-use artifact_keeper_backend::formats::mcp::NOT_FOUND_BODY;
+use arsenal_backend::formats::mcp::NOT_FOUND_BODY;
 
 use common::mcp_support::McpHarness;
 

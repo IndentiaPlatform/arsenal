@@ -47,4 +47,4 @@ services:
     # (5000 and 8082 here), inside the compose network like Nexus's did
     volumes:
       - /opt/arsenal/data:/data
-    # the image's own HEALTHCHECK (`artifact-keeper healthcheck`, GET /health) applies
+    # the image's own HEALTHCHECK (`arsenal healthcheck`, GET /health) applies

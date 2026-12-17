@@ -63,7 +63,7 @@ mkdir -p "$REPO/scripts/ci" "$REPO/docker/scanner-adapter" "$REPO/backend/src"
 cp "$SCRIPT" "$REPO/scripts/ci/check-version-pin-bump.sh"
 cp "$TABLE" "$REPO/scripts/ci/version-pinned-components.txt"
 printf '1.2.8\n' > "$REPO/docker/scanner-adapter/VERSION"
-printf 'FROM ghcr.io/artifact-keeper/trivy@sha256:aaa AS trivy\n' \
+printf 'FROM aquasecurity/trivy@sha256:aaa AS trivy\n' \
   > "$REPO/docker/Dockerfile.scanner-adapter"
 printf 'v1\n' > "$REPO/backend/src/lib.rs"
 git_ init -q -b main .
@@ -100,7 +100,7 @@ echo "check-version-pin-bump.sh (#3754):"
 # the case the gate exists for, and it must be able to fail: flip the `present`
 # branch to a pass and this goes red.
 git_ checkout -q -b unbumped fork-point
-printf 'FROM ghcr.io/artifact-keeper/trivy@sha256:bbb AS trivy\n' \
+printf 'FROM aquasecurity/trivy@sha256:bbb AS trivy\n' \
   > "$REPO/docker/Dockerfile.scanner-adapter"
 git_ commit -aqm "repoint trivy, no VERSION bump"
 FAKE_TAG_STATE=present \
@@ -115,7 +115,7 @@ FAKE_TAG_STATE=present \
 
 # --- 2. the fix passes ------------------------------------------------------
 git_ checkout -q -b bumped fork-point
-printf 'FROM ghcr.io/artifact-keeper/trivy@sha256:bbb AS trivy\n' \
+printf 'FROM aquasecurity/trivy@sha256:bbb AS trivy\n' \
   > "$REPO/docker/Dockerfile.scanner-adapter"
 printf '1.2.9\n' > "$REPO/docker/scanner-adapter/VERSION"
 git_ commit -aqm "repoint trivy and bump VERSION"
@@ -134,7 +134,7 @@ FAKE_TAG_STATE=present \
 # A whitespace-only difference in the VERSION file is not a bump: the publish
 # job derives the same tag from it either way.
 git_ checkout -q -b whitespace fork-point
-printf 'FROM ghcr.io/artifact-keeper/trivy@sha256:bbb AS trivy\n' \
+printf 'FROM aquasecurity/trivy@sha256:bbb AS trivy\n' \
   > "$REPO/docker/Dockerfile.scanner-adapter"
 printf '  1.2.8  \n\n' > "$REPO/docker/scanner-adapter/VERSION"
 git_ commit -aqm "reformat VERSION, repoint trivy"

@@ -19,12 +19,12 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::models::sbom::PolicyAction;
-use artifact_keeper_backend::services::finding_acknowledgements::{
+use arsenal_backend::models::sbom::PolicyAction;
+use arsenal_backend::services::finding_acknowledgements::{
     AckActor, FindingAcknowledgementService,
 };
-use artifact_keeper_backend::services::promotion_policy_service::PromotionPolicyService;
-use artifact_keeper_backend::services::sbom_service::SbomService;
+use arsenal_backend::services::promotion_policy_service::PromotionPolicyService;
+use arsenal_backend::services::sbom_service::SbomService;
 
 async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();

@@ -35,15 +35,15 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::auth::setup_router;
-use artifact_keeper_backend::api::handlers::users::self_password_router;
-use artifact_keeper_backend::api::middleware::auth::auth_middleware;
-use artifact_keeper_backend::api::middleware::setup::setup_guard;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
-use artifact_keeper_backend::storage::filesystem::FilesystemStorage;
-use artifact_keeper_backend::storage::{StorageBackend, StorageRegistry};
+use arsenal_backend::api::handlers::auth::setup_router;
+use arsenal_backend::api::handlers::users::self_password_router;
+use arsenal_backend::api::middleware::auth::auth_middleware;
+use arsenal_backend::api::middleware::setup::setup_guard;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
+use arsenal_backend::storage::filesystem::FilesystemStorage;
+use arsenal_backend::storage::{StorageBackend, StorageRegistry};
 
 use common::{require_db_pool, test_config_with_default_jwt};
 
@@ -84,7 +84,7 @@ fn build_replica_app(state: SharedState) -> Router {
 /// Mint an access JWT for the bootstrap admin the way a real login with the
 /// initialization password would.
 fn mint_admin_jwt(auth_service: &AuthService, user_id: Uuid, username: &str) -> String {
-    use artifact_keeper_backend::models::user::{AuthProvider, User};
+    use arsenal_backend::models::user::{AuthProvider, User};
     let user = User {
         id: user_id,
         username: username.to_string(),
@@ -146,8 +146,8 @@ async fn insert_pending_admin(pool: &PgPool, username: &str) -> (Uuid, String) {
 /// A fresh, fully migrated database of its own. The gate is keyed on the
 /// built-in `admin` username (#4634), so these tests must start from a
 /// database that holds no admin of any name.
-async fn isolated_db() -> artifact_keeper_backend::testing::IsolatedDb {
-    artifact_keeper_backend::testing::try_isolated_pool()
+async fn isolated_db() -> arsenal_backend::testing::IsolatedDb {
+    arsenal_backend::testing::try_isolated_pool()
         .await
         .expect("isolated test database (DATABASE_URL must be set)")
 }

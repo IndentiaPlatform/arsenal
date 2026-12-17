@@ -52,7 +52,7 @@ sleep 2
 # Kill the backend container (simulate crash)
 echo "==> Simulating server crash..."
 docker compose -f "$COMPOSE_FILE" kill backend 2>/dev/null || \
-    docker kill artifact-keeper-backend 2>/dev/null || \
+    docker kill arsenal-backend 2>/dev/null || \
     echo "Could not kill backend (may not be running in docker)"
 
 # Wait for upload to fail
@@ -67,7 +67,7 @@ echo "Upload response: $UPLOAD_RESULT"
 echo ""
 echo "==> Restarting server..."
 docker compose -f "$COMPOSE_FILE" up -d backend 2>/dev/null || \
-    docker start artifact-keeper-backend 2>/dev/null || \
+    docker start arsenal-backend 2>/dev/null || \
     echo "Could not restart backend - may need manual intervention"
 
 # Wait for server to be healthy

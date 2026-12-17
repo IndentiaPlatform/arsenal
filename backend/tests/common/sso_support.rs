@@ -23,9 +23,9 @@ use bergshamra::{sign, DsigContext, KeysManager};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::audit_service::{AuditLogEntryWithActor, AuditService};
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::audit_service::{AuditLogEntryWithActor, AuditService};
 
 /// `AuthConfigService` encrypts the stored OIDC client secret with a key read
 /// from `SSO_ENCRYPTION_KEY`/`JWT_SECRET` in the *process* environment (not the
@@ -46,7 +46,7 @@ pub fn ensure_sso_encryption_key() {
 pub async fn try_pool() -> Option<PgPool> {
     // Skip only when no DB is configured/reachable AND not required; a connect
     // failure under AK_TESTS_REQUIRE_DB panics (no fiction-green, #2924).
-    artifact_keeper_backend::testing::try_pool_with(3).await
+    arsenal_backend::testing::try_pool_with(3).await
 }
 
 /// Minimal `Config` for building `AppState` in the SSO e2e tests.
@@ -71,10 +71,10 @@ pub fn build_state(pool: PgPool) -> SharedState {
 /// [`build_state`] over a caller-adjusted [`test_config`].
 pub fn build_state_with_config(pool: PgPool, cfg: Config) -> SharedState {
     std::fs::create_dir_all(&cfg.storage_path).expect("create storage dir");
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(&cfg.storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(&cfg.storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));
@@ -85,7 +85,7 @@ pub fn build_state_with_config(pool: PgPool, cfg: Config) -> SharedState {
 /// `state` (OIDC) or AuthnRequest id (SAML) is `sso_state` (#5486): the
 /// binding cookie the login response set, derived the same way.
 pub fn sso_binding_cookie(state: &SharedState, sso_state: &str) -> String {
-    let (name, value) = artifact_keeper_backend::api::handlers::sso_binding::binding_cookie(
+    let (name, value) = arsenal_backend::api::handlers::sso_binding::binding_cookie(
         &state.config.jwt_secret,
         sso_state,
     );
@@ -95,7 +95,7 @@ pub fn sso_binding_cookie(state: &SharedState, sso_state: &str) -> String {
 /// Wrap the public SSO router in `with_state` (no auth layer — these are
 /// pre-auth public endpoints).
 pub fn sso_app(state: SharedState) -> axum::Router {
-    artifact_keeper_backend::api::handlers::sso::router().with_state(state)
+    arsenal_backend::api::handlers::sso::router().with_state(state)
 }
 
 /// Poll an audit query until some returned row satisfies `pred`, or a bounded

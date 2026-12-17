@@ -68,9 +68,9 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::middleware::auth::admin_middleware;
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::middleware::auth::admin_middleware;
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
 
 const JWT_SECRET: &str = "fresh-user-rbac-regression-test-secret-not-for-prod";
 
@@ -175,13 +175,13 @@ async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
         .await;
 }
 
-fn make_user_struct(id: Uuid, username: String) -> artifact_keeper_backend::models::user::User {
-    artifact_keeper_backend::models::user::User {
+fn make_user_struct(id: Uuid, username: String) -> arsenal_backend::models::user::User {
+    arsenal_backend::models::user::User {
         id,
         username: username.clone(),
         email: format!("{}@test.local", username),
         password_hash: None,
-        auth_provider: artifact_keeper_backend::models::user::AuthProvider::Local,
+        auth_provider: arsenal_backend::models::user::AuthProvider::Local,
         external_id: None,
         display_name: None,
         is_active: true,

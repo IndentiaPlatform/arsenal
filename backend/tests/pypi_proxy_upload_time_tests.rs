@@ -32,12 +32,12 @@ use uuid::Uuid;
 use wiremock::matchers::method;
 use wiremock::{Mock, ResponseTemplate};
 
-use artifact_keeper_backend::api::handlers::pypi;
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::proxy_service::ProxyService;
-use artifact_keeper_backend::services::storage_service::{FilesystemBackend, StorageService};
+use arsenal_backend::api::handlers::pypi;
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::proxy_service::ProxyService;
+use arsenal_backend::services::storage_service::{FilesystemBackend, StorageService};
 
 const PEP691_JSON: &str = "application/vnd.pypi.simple.v1+json";
 
@@ -52,10 +52,10 @@ fn test_config(storage_path: &str) -> Config {
 }
 
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));
@@ -68,7 +68,7 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
     state.proxy_service = Some(Arc::new(ProxyService::new(
         pool,
         storage_service,
-        artifact_keeper_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
     )));
 
     Arc::new(state)

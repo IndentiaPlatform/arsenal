@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::image_build_service::{
+use arsenal_backend::services::image_build_service::{
     render_containerfile, run_build, BuildJob, ImageBuildSettings, ImageBuildSpec, ImageBuildStore,
     NewImageBuild, PackageGroup, PackageManager,
 };
@@ -167,7 +167,7 @@ impl Scenario {
 
     async fn record(
         &self,
-    ) -> artifact_keeper_backend::services::image_build_service::ImageBuildRecord {
+    ) -> arsenal_backend::services::image_build_service::ImageBuildRecord {
         ImageBuildStore::new(&self.pool)
             .get(self.repo_id, self.record_id)
             .await

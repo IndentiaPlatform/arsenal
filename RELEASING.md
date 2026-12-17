@@ -633,7 +633,7 @@ names the same commit.
      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
      checksums.txt
    sha256sum -c checksums.txt
-   gh attestation verify artifact-keeper-linux-amd64.tar.gz \
+   gh attestation verify arsenal-linux-amd64.tar.gz \
      --repo artifact-keeper/artifact-keeper \
      --signer-workflow artifact-keeper/artifact-keeper/.github/workflows/release.yml
    ```

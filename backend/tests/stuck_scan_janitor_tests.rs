@@ -32,7 +32,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::scan_result_service::ScanResultService;
+use arsenal_backend::services::scan_result_service::ScanResultService;
 
 async fn connect_db() -> PgPool {
     let url = std::env::var("DATABASE_URL")

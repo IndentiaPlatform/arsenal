@@ -140,7 +140,7 @@ STUBCARGO
 chmod +x "$STUB/cargo"
 
 sbom_with() {  # <path> <n-components> [bomFormat] [subject-name]
-  local path="$1" n="$2" fmt="${3-CycloneDX}" subject="${4-artifact-keeper-backend}"
+  local path="$1" n="$2" fmt="${3-CycloneDX}" subject="${4-arsenal-backend}"
   {
     printf '{"bomFormat":"%s","specVersion":"1.5",' "$fmt"
     printf '"metadata":{"component":{"type":"application","name":"%s","version":"9.9.9"}},' "$subject"
@@ -154,8 +154,8 @@ sbom_with() {  # <path> <n-components> [bomFormat] [subject-name]
   } > "$path"
 }
 
-BIN="$WORK/artifact-keeper-linux-amd64"
-SBOM="$WORK/artifact-keeper-linux-amd64.cdx.json"
+BIN="$WORK/arsenal-linux-amd64"
+SBOM="$WORK/arsenal-linux-amd64.cdx.json"
 
 ARGV_LOG="$WORK/argv.log"
 

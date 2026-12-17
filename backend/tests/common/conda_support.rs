@@ -21,12 +21,12 @@ use axum::Router;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::middleware::auth::{
+use arsenal_backend::api::middleware::auth::{
     auth_middleware, optional_auth_middleware, repo_visibility_middleware, RepoVisibilityState,
 };
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
 
 /// Build a `Config` rooted at `storage_path` with a test-grade JWT secret.
 pub fn test_config(storage_path: &str) -> Config {
@@ -51,11 +51,11 @@ pub async fn require_pool() -> PgPool {
 
 /// Build a `SharedState` over filesystem storage rooted at `storage_path`.
 pub fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
     let registry = Arc::new(
-        artifact_keeper_backend::storage::StorageRegistry::new(
+        arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
             "filesystem".to_string(),
         )
@@ -166,7 +166,7 @@ pub fn conda_full_stack(state: SharedState) -> Router {
     Router::new()
         .nest(
             "/conda",
-            artifact_keeper_backend::api::handlers::conda::router(),
+            arsenal_backend::api::handlers::conda::router(),
         )
         .layer(middleware::from_fn_with_state(
             vis_state(&state),
@@ -186,7 +186,7 @@ pub fn environments_repo_stack(state: SharedState) -> Router {
     Router::new()
         .nest(
             "/api/v1/repositories",
-            artifact_keeper_backend::api::handlers::environments::repo_router(),
+            arsenal_backend::api::handlers::environments::repo_router(),
         )
         .layer(middleware::from_fn_with_state(
             auth_service,
@@ -206,7 +206,7 @@ pub fn environments_global_stack(state: SharedState) -> Router {
     Router::new()
         .nest(
             "/api/v1/environments",
-            artifact_keeper_backend::api::handlers::environments::router(),
+            arsenal_backend::api::handlers::environments::router(),
         )
         .layer(middleware::from_fn_with_state(
             auth_service,

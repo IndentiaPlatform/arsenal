@@ -12,8 +12,8 @@
 //!   DATABASE_URL=postgresql://registry:registry@localhost:5432/artifact_registry \
 //!     cargo test --test scan_policy_validation_tests -- --ignored
 
-use artifact_keeper_backend::error::AppError;
-use artifact_keeper_backend::services::policy_service::PolicyService;
+use arsenal_backend::error::AppError;
+use arsenal_backend::services::policy_service::PolicyService;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use sqlx::PgPool;

@@ -9,7 +9,7 @@
 # `build-binaries` now builds with `cargo auditable`, which embeds the resolved
 # dependency list in the shipped binary (`.dep-v0` on ELF, the equivalent
 # section on Mach-O and PE), so an operator holding only the artifact can ask
-# `cargo audit bin artifact-keeper-linux-amd64` what is in it. That is the whole
+# `cargo audit bin arsenal-linux-amd64` what is in it. That is the whole
 # value: an SBOM that travels separately from the artifact is an SBOM you have
 # to trust someone to have paired correctly.
 #
@@ -60,7 +60,7 @@
 #   `cargo audit bin` refuses, before opening the file, any binary larger than
 #   a default 100 MiB:
 #
-#       error: bad parameter: binary dist/artifact-keeper-linux-amd64 exceeds
+#       error: bad parameter: binary dist/arsenal-linux-amd64 exceeds
 #              max size limit of 104857600 bytes
 #       $ echo $?
 #       2

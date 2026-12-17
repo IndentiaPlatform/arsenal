@@ -23,7 +23,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::proxy_helpers::virtual_non_remote_owns_maven_gav;
+use arsenal_backend::api::handlers::proxy_helpers::virtual_non_remote_owns_maven_gav;
 
 async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
     let id = Uuid::new_v4();

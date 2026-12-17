@@ -25,7 +25,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::search_service::{SearchQuery, SearchService};
+use arsenal_backend::services::search_service::{SearchQuery, SearchService};
 
 async fn connect_db() -> PgPool {
     let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {

@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-use artifact_keeper_backend::services::repository_service::RepositoryService;
+use arsenal_backend::services::repository_service::RepositoryService;
 
 /// Insert a hosted repository row directly. Returns the new repo id.
 async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {

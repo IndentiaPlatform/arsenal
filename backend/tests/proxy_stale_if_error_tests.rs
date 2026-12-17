@@ -33,12 +33,12 @@ use uuid::Uuid;
 use wiremock::matchers::method;
 use wiremock::{Mock, ResponseTemplate};
 
-use artifact_keeper_backend::api::handlers::rubygems;
-use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::proxy_service::ProxyService;
-use artifact_keeper_backend::services::storage_service::{FilesystemBackend, StorageService};
+use arsenal_backend::api::handlers::rubygems;
+use arsenal_backend::api::middleware::auth::AuthExtension;
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::proxy_service::ProxyService;
+use arsenal_backend::services::storage_service::{FilesystemBackend, StorageService};
 
 const CACHE_TTL_SECS: i64 = 1;
 const GRACE_SECS: i64 = 2;
@@ -51,10 +51,10 @@ fn build_state(pool: PgPool, storage_path: &str) -> (SharedState, Arc<ProxyServi
         setup_password_hint: None,
         ..Default::default()
     };
-    let storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = Arc::new(
-        artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
-    let registry = Arc::new(artifact_keeper_backend::storage::StorageRegistry::new(
+    let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
     ));
@@ -65,7 +65,7 @@ fn build_state(pool: PgPool, storage_path: &str) -> (SharedState, Arc<ProxyServi
     let proxy = Arc::new(ProxyService::new(
         pool,
         Arc::new(StorageService::new(proxy_backend)),
-        artifact_keeper_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
     ));
     state.proxy_service = Some(proxy.clone());
     (Arc::new(state), proxy)

@@ -126,7 +126,7 @@ sha256sum -c checksums.txt
 Requires the [GitHub CLI](https://cli.github.com/) (`gh` 2.49+):
 
 ```sh
-gh attestation verify artifact-keeper-linux-amd64.tar.gz \
+gh attestation verify arsenal-linux-amd64.tar.gz \
   --repo artifact-keeper/artifact-keeper \
   --signer-workflow artifact-keeper/artifact-keeper/.github/workflows/release.yml
 ```
@@ -144,8 +144,8 @@ not have to trust that an SBOM file shipped alongside describes the binary next
 to it — you can ask the binary:
 
 ```sh
-tar -xzf artifact-keeper-linux-amd64.tar.gz
-cargo audit bin artifact-keeper-linux-amd64
+tar -xzf arsenal-linux-amd64.tar.gz
+cargo audit bin arsenal-linux-amd64
 ```
 
 Note that `cargo audit bin` **exits 0 on a binary with no embedded data**: it

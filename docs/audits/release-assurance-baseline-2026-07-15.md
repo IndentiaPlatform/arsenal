@@ -69,7 +69,7 @@ Soft/optional evidence was also red:
 - Mesh failed peer registration and failover behavior, but is optional.
 
 The container publication run separately failed its final verification because
-`ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter:1.5.8` was missing.
+`ghcr.io/indentiaplatform/arsenal-scanner-adapter:1.5.8` was missing.
 The backend and OpenSCAP semver tags were already present.
 
 The release job log evaluated the required release result as `failure` and

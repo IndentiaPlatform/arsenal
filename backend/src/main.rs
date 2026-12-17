@@ -38,7 +38,7 @@ const VSCODE_SESSION_ID: HeaderName = HeaderName::from_static("vscode-sessionid"
 const X_MARKET_SEARCH_ACTIVITY_ID: HeaderName =
     HeaderName::from_static("x-market-search-activity-id");
 
-use artifact_keeper_backend::{
+use arsenal_backend::{
     api,
     config::Config,
     db,
@@ -147,20 +147,20 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let otel_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
     let otel_service_name =
         std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "artifact-keeper".into());
-    let _otel_guard = artifact_keeper_backend::telemetry::init_tracing(
+    let _otel_guard = arsenal_backend::telemetry::init_tracing(
         otel_endpoint.as_deref(),
         &otel_service_name,
     );
 
     // Resolve LOG_PROBE_REQUESTS now so a typo warns at startup rather than on
     // the first probe request.
-    artifact_keeper_backend::api::middleware::tracing::init_probe_request_logging();
+    arsenal_backend::api::middleware::tracing::init_probe_request_logging();
 
     // Initialize the structured audit-event stream (#2413) from AUDIT_STREAM,
     // following the same pre-Config env-read pattern as telemetry. Default
     // `off`; `stdout` opts in to NDJSON audit records on stdout.
     let _audit_stream_guard =
-        artifact_keeper_backend::services::audit_export::init_audit_stream_from_env();
+        arsenal_backend::services::audit_export::init_audit_stream_from_env();
     tracing::info!(
         audit_stream = _audit_stream_guard.mode().name(),
         "audit event stream configured"
@@ -168,7 +168,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Load configuration
     let config = Config::from_env()?;
-    artifact_keeper_backend::api::middleware::tracing::warn_if_trace_context_untrusted(&config);
+    arsenal_backend::api::middleware::tracing::warn_if_trace_context_untrusted(&config);
 
     // Log active allocator
     #[cfg(all(feature = "jemalloc", not(target_os = "windows")))]
@@ -184,8 +184,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     tracing::info!("Jemalloc profiling enabled - set _RJEM_MALLOC_CONF=prof:true to activate");
 
     tracing::info!(
-        version = artifact_keeper_backend::build_info::VERSION,
-        git = artifact_keeper_backend::build_info::short_sha(),
+        version = arsenal_backend::build_info::VERSION,
+        git = arsenal_backend::build_info::short_sha(),
         "Starting Artifact Keeper"
     );
 
@@ -210,9 +210,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // v1.5.7/v1.5.8 -> 1.6.0 upgrade aborts (issue #2686) and any later
     // out-of-band `sqlx migrate` hits the same VersionMismatch the repair
     // exists to clear.
-    artifact_keeper_backend::migration_repair::repair_legacy_073_checksum(&db_pool).await?;
-    artifact_keeper_backend::migration_repair::repair_release_1_1_9_divergence(&db_pool).await?;
-    artifact_keeper_backend::migration_repair::repair_release_1_5_x_divergence(&db_pool).await?;
+    arsenal_backend::migration_repair::repair_legacy_073_checksum(&db_pool).await?;
+    arsenal_backend::migration_repair::repair_release_1_1_9_divergence(&db_pool).await?;
+    arsenal_backend::migration_repair::repair_release_1_5_x_divergence(&db_pool).await?;
 
     // Run migrations (skip with SKIP_MIGRATIONS=true for pre-applied migrations)
     let skip_migrations = std::env::var("SKIP_MIGRATIONS")
@@ -243,9 +243,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         // blocked waiter deadlocks a CREATE INDEX CONCURRENTLY in the holder,
         // #5993), repairs INVALID concurrent index leftovers under that lock
         // (#4426, #5993), then applies pending migrations.
-        artifact_keeper_backend::migration_repair::run_startup_migrations(
+        arsenal_backend::migration_repair::run_startup_migrations(
             &mut conn,
-            &artifact_keeper_backend::MIGRATOR,
+            &arsenal_backend::MIGRATOR,
         )
         .await?;
         tracing::info!("Database migrations complete");
@@ -341,7 +341,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                                         // without waiting out the TTL.
                                         let reindex_lease_ttl_secs = 6.0 * 3600.0;
                                         let Some(lease) =
-                                            artifact_keeper_backend::services::cluster_work::try_acquire_scheduler_lease_quiet(
+                                            arsenal_backend::services::cluster_work::try_acquire_scheduler_lease_quiet(
                                                 &pool,
                                                 "opensearch_bootstrap_reindex",
                                                 reindex_lease_ttl_secs,
@@ -416,7 +416,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // remain blocked unconditionally; the validator handles that. The
     // warning is loud because relaxing the SSRF guard is a security
     // tradeoff the operator owns.
-    if let Some(list) = artifact_keeper_backend::api::validation::private_cidr_allowlist_value() {
+    if let Some(list) = arsenal_backend::api::validation::private_cidr_allowlist_value() {
         tracing::warn!(
             target: "security",
             allowlist = %list,
@@ -427,7 +427,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
              widened (issues #976, #1224, #4638)."
         );
     } else {
-        if artifact_keeper_backend::api::validation::upstream_allow_private_ips_enabled() {
+        if arsenal_backend::api::validation::upstream_allow_private_ips_enabled() {
             tracing::warn!(
                 target: "security",
                 "UPSTREAM_ALLOW_PRIVATE_IPS=true; upstream / remote-proxy URLs \
@@ -437,7 +437,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                  narrower SSRF surface (issues #976, #1224, #1435)."
             );
         }
-        if artifact_keeper_backend::api::validation::webhook_allow_private_ips_enabled() {
+        if arsenal_backend::api::validation::webhook_allow_private_ips_enabled() {
             tracing::warn!(
                 target: "security",
                 "WEBHOOK_ALLOW_PRIVATE_IPS=true; webhook delivery URLs may \
@@ -451,12 +451,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     }
 
     // Create primary storage backend based on STORAGE_BACKEND config
-    let primary_storage: Arc<dyn artifact_keeper_backend::storage::StorageBackend> = match config
+    let primary_storage: Arc<dyn arsenal_backend::storage::StorageBackend> = match config
         .storage_backend
         .as_str()
     {
         "s3" => {
-            let s3 = artifact_keeper_backend::storage::s3::S3Backend::from_env().await?;
+            let s3 = arsenal_backend::storage::s3::S3Backend::from_env().await?;
             tracing::info!("S3 storage backend initialized");
             // Issue #981: run a single connectivity probe so users see
             // the root cause (TLS, DNS, 403, region mismatch) at boot
@@ -476,15 +476,15 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             Arc::new(s3)
         }
         "azure" => {
-            let azure_config = artifact_keeper_backend::storage::azure::AzureConfig::from_env()?;
+            let azure_config = arsenal_backend::storage::azure::AzureConfig::from_env()?;
             let azure =
-                artifact_keeper_backend::storage::azure::AzureBackend::new(azure_config).await?;
+                arsenal_backend::storage::azure::AzureBackend::new(azure_config).await?;
             tracing::info!("Azure Blob storage backend initialized");
             Arc::new(azure)
         }
         "gcs" => {
-            let gcs_config = artifact_keeper_backend::storage::gcs::GcsConfig::from_env()?;
-            let gcs = artifact_keeper_backend::storage::gcs::GcsBackend::new(gcs_config).await?;
+            let gcs_config = arsenal_backend::storage::gcs::GcsConfig::from_env()?;
+            let gcs = arsenal_backend::storage::gcs::GcsBackend::new(gcs_config).await?;
             tracing::info!("GCS storage backend initialized");
             Arc::new(gcs)
         }
@@ -494,7 +494,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                 config.storage_path
             );
             Arc::new(
-                artifact_keeper_backend::storage::filesystem::FilesystemStorage::new(
+                arsenal_backend::storage::filesystem::FilesystemStorage::new(
                     &config.storage_path,
                 ),
             )
@@ -508,7 +508,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         use std::collections::HashMap;
         let mut backends: HashMap<
             String,
-            Arc<dyn artifact_keeper_backend::storage::StorageBackend>,
+            Arc<dyn arsenal_backend::storage::StorageBackend>,
         > = HashMap::new();
         // A backend that was configured but could not be initialized is
         // recorded here as well as logged, so a repository on it answers a
@@ -523,7 +523,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         // Try to register additional backends if credentials are available and
         // they are not already the primary backend.
         if config.storage_backend != "s3" {
-            match artifact_keeper_backend::storage::s3::S3Backend::from_env().await {
+            match arsenal_backend::storage::s3::S3Backend::from_env().await {
                 Ok(s3) => {
                     tracing::info!("Additional S3 storage backend registered");
                     backends.insert("s3".to_string(), Arc::new(s3));
@@ -542,9 +542,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             }
         }
         if config.storage_backend != "azure" {
-            match artifact_keeper_backend::storage::azure::AzureConfig::from_env() {
+            match arsenal_backend::storage::azure::AzureConfig::from_env() {
                 Ok(azure_cfg) => {
-                    match artifact_keeper_backend::storage::azure::AzureBackend::new(azure_cfg)
+                    match arsenal_backend::storage::azure::AzureBackend::new(azure_cfg)
                         .await
                     {
                         Ok(azure) => {
@@ -568,9 +568,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             }
         }
         if config.storage_backend != "gcs" {
-            match artifact_keeper_backend::storage::gcs::GcsConfig::from_env() {
+            match arsenal_backend::storage::gcs::GcsConfig::from_env() {
                 Ok(gcs_cfg) => {
-                    match artifact_keeper_backend::storage::gcs::GcsBackend::new(gcs_cfg).await {
+                    match arsenal_backend::storage::gcs::GcsBackend::new(gcs_cfg).await {
                         Ok(gcs) => {
                             tracing::info!("Additional GCS storage backend registered");
                             backends.insert("gcs".to_string(), Arc::new(gcs));
@@ -613,7 +613,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             );
         }
 
-        let mut registry = artifact_keeper_backend::storage::StorageRegistry::new(
+        let mut registry = arsenal_backend::storage::StorageRegistry::new(
             backends,
             config.storage_backend.clone(),
         )
@@ -637,7 +637,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // first successful run, the candidate query returns zero rows and
     // this is a near-instant no-op.
     let _refs_backfill_stats =
-        artifact_keeper_backend::services::oci_manifest_refs_backfill::run_backfill(
+        arsenal_backend::services::oci_manifest_refs_backfill::run_backfill(
             &db_pool,
             storage_registry.clone(),
         )
@@ -665,7 +665,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
             let blob_refs_backfill_stats =
-                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill(
+                arsenal_backend::services::manifest_blob_refs_backfill::run_backfill(
                     &db_pool,
                     storage_registry,
                 )
@@ -706,7 +706,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let db_pool = db_pool.clone();
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
-            artifact_keeper_backend::services::oci_manifests::run_maintenance(
+            arsenal_backend::services::oci_manifests::run_maintenance(
                 db_pool,
                 storage_registry,
             )
@@ -727,7 +727,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
             let repair_stats =
-                artifact_keeper_backend::services::oci_migration_reindex::run_repair(
+                arsenal_backend::services::oci_migration_reindex::run_repair(
                     &db_pool,
                     storage_registry,
                 )
@@ -771,7 +771,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let db_pool = db_pool.clone();
         tokio::spawn(async move {
-            artifact_keeper_backend::services::quarantine_service::warn_unsupported_virtual_quarantine(
+            arsenal_backend::services::quarantine_service::warn_unsupported_virtual_quarantine(
                 &db_pool,
             )
             .await;
@@ -784,7 +784,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let db_pool = db_pool.clone();
         tokio::spawn(async move {
-            artifact_keeper_backend::services::peer_instance_service::warn_inactive_pull_replication(
+            arsenal_backend::services::peer_instance_service::warn_inactive_pull_replication(
                 &db_pool,
             )
             .await;
@@ -798,7 +798,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let db_pool = db_pool.clone();
         tokio::spawn(async move {
-            artifact_keeper_backend::services::lifecycle_service::warn_invalid_lifecycle_regexes(
+            arsenal_backend::services::lifecycle_service::warn_invalid_lifecycle_regexes(
                 &db_pool,
             )
             .await;
@@ -811,7 +811,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let db_pool = db_pool.clone();
         tokio::spawn(async move {
-            artifact_keeper_backend::services::ci_oidc_service::warn_kubernetes_api_server_audiences(
+            arsenal_backend::services::ci_oidc_service::warn_kubernetes_api_server_audiences(
                 &db_pool,
             )
             .await;
@@ -824,7 +824,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // with a fresh key_type='gpg' key. Backgrounded: keygen is slow and this
     // must never delay or fail startup.
     {
-        let signing = artifact_keeper_backend::services::signing_service::SigningService::new(
+        let signing = arsenal_backend::services::signing_service::SigningService::new(
             db_pool.clone(),
             &config.jwt_secret,
         );
@@ -844,7 +844,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         // the system; report detected changes so the leased scheduler tick
         // can re-evaluate stored environments against them.
         client.set_delta_sink(std::sync::Arc::new(
-            artifact_keeper_backend::services::environment_reeval::DbAdvisoryDeltaSink::new(
+            arsenal_backend::services::environment_reeval::DbAdvisoryDeltaSink::new(
                 db_pool.clone(),
             ),
         ));
@@ -960,14 +960,14 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Initialize quality check service for health scoring and quality gates
     let quality_check_service = Arc::new(
-        artifact_keeper_backend::services::quality_check_service::QualityCheckService::new(
+        arsenal_backend::services::quality_check_service::QualityCheckService::new(
             db_pool.clone(),
         )
         .with_storage_registry(storage_registry.clone()),
     );
     app_state.set_quality_check_service(quality_check_service);
     if let Some(search) = search_service {
-        artifact_keeper_backend::services::search_indexer::start_search_indexer(
+        arsenal_backend::services::search_indexer::start_search_indexer(
             app_state.event_bus.clone(),
             app_state.db.clone(),
             search.clone(),
@@ -989,9 +989,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // stable across restarts and upgrades, shared by every replica, and not
     // rewritten when unrelated config (`PEER_INSTANCE_NAME`, endpoints) changes.
     let proxy_cache_scope =
-        artifact_keeper_backend::services::proxy_cache_scope::ProxyCacheScope::from_env_and_identity(
+        arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::from_env_and_identity(
             std::env::var(
-                artifact_keeper_backend::services::proxy_cache_scope::PROXY_CACHE_SCOPE_ENV,
+                arsenal_backend::services::proxy_cache_scope::PROXY_CACHE_SCOPE_ENV,
             )
             .ok()
             .as_deref(),
@@ -1011,7 +1011,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // (`remote_repository_backend_error`), so a single create can no longer
     // turn the next restart into an outage.
     let proxy_cache_backend =
-        artifact_keeper_backend::services::storage_service::proxy_cache_backend_for(
+        arsenal_backend::services::storage_service::proxy_cache_backend_for(
             &config.storage_backend,
         )
         .to_string();
@@ -1042,7 +1042,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             if proxy_cache_backend != config.storage_backend {
                 let remote_repo_count = count_remote_repositories(&db_pool).await?;
                 if remote_repo_count > 0 {
-                    return Err(artifact_keeper_backend::error::AppError::Config(format!(
+                    return Err(arsenal_backend::error::AppError::Config(format!(
                         "STORAGE_BACKEND={} keeps the proxy cache on the local filesystem \
                          under STORAGE_PATH, but that proxy cache could not be initialized \
                          ({}), and {} remote repository(ies) are configured. Refusing to \
@@ -1059,7 +1059,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     }
 
     let age_gate_service = Arc::new(
-        artifact_keeper_backend::services::age_gate_service::AgeGateService::new(
+        arsenal_backend::services::age_gate_service::AgeGateService::new(
             db_pool.clone(),
             app_state.event_bus.clone(),
         ),
@@ -1071,7 +1071,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let pool = db_pool.clone();
         tokio::spawn(async move {
-            match artifact_keeper_backend::services::age_gate_service::rekey_all_legacy_fingerprints(&pool).await {
+            match arsenal_backend::services::age_gate_service::rekey_all_legacy_fingerprints(&pool).await {
                 Ok(0) => {}
                 Ok(moved) => tracing::info!(moved, "age gate: re-keyed legacy upstream fingerprints"),
                 Err(e) => tracing::warn!(error = %e, "age gate: legacy upstream fingerprint re-key failed; retried on next start"),
@@ -1111,9 +1111,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Operators who want to run the backend without webhook support entirely
     // can omit the key by also disabling the producer
     // (WEBHOOKS_V2_PRODUCER_ENABLED=false, the default).
-    match artifact_keeper_backend::services::webhook_secret_crypto::ensure_configured() {
+    match arsenal_backend::services::webhook_secret_crypto::ensure_configured() {
         Ok(()) => tracing::info!("Webhook secret encryption key validated"),
-        Err(artifact_keeper_backend::services::webhook_secret_crypto::WebhookSecretError::KeyMissing) => {
+        Err(arsenal_backend::services::webhook_secret_crypto::WebhookSecretError::KeyMissing) => {
             tracing::warn!(
                 "AK_WEBHOOK_SECRET_KEY is not configured; webhook create and \
                  rotate-secret endpoints will return HTTP 500 until it is set"
@@ -1131,7 +1131,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Start email dispatcher (subscribes to EventBus for email_subscriptions delivery).
     // Webhook delivery goes through the v2 webhook pipeline below; the legacy
     // notification_dispatcher that combined both channels was removed in #920.
-    artifact_keeper_backend::services::email_dispatcher::start_dispatcher(
+    arsenal_backend::services::email_dispatcher::start_dispatcher(
         app_state.event_bus.clone(),
         app_state.db.clone(),
         app_state.smtp_service.clone(),
@@ -1140,7 +1140,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // #4336: recalculate a repository's grade status and coverage when an
     // artifact is deleted from it, not only after the next scan.
-    artifact_keeper_backend::services::scan_result_service::spawn_score_refresher(
+    arsenal_backend::services::scan_result_service::spawn_score_refresher(
         app_state.event_bus.clone(),
         app_state.db.clone(),
         runtime_shutdown_token.clone(),
@@ -1157,7 +1157,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
     if producer_enabled {
-        artifact_keeper_backend::services::webhook_producer::start_webhook_producer(
+        arsenal_backend::services::webhook_producer::start_webhook_producer(
             app_state.event_bus.clone(),
             app_state.db.clone(),
             runtime_shutdown_token.clone(),
@@ -1177,7 +1177,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // growing detached tasks + pool connections without bound. Started before
     // the HTTP servers bind so no request can observe an uninstalled
     // dispatcher. Sizing: DOWNLOAD_EVENT_QUEUE_DEPTH / DOWNLOAD_EVENT_FLUSH_WORKERS.
-    artifact_keeper_backend::services::download_event_dispatch::start_download_event_dispatch(
+    arsenal_backend::services::download_event_dispatch::start_download_event_dispatch(
         app_state.db.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1187,13 +1187,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         .store(setup_required, std::sync::atomic::Ordering::Relaxed);
     let state = Arc::new(app_state);
     // H24 (compat wave rest): system repositories such as jfrog-support-bundle.
-    artifact_keeper_backend::compat::later::system_repos::ensure(&state).await;
+    arsenal_backend::compat::later::system_repos::ensure(&state).await;
 
     // Prime the runtime guest-access handle (#867) with a real read before
     // serving anything. Refuse to start if it fails: an instance an admin
     // locked down through the API must not come up on the default (open).
     let guest_access = state.guest_access_policy.try_refresh().await.map_err(|e| {
-        artifact_keeper_backend::error::AppError::Database(format!(
+        arsenal_backend::error::AppError::Database(format!(
             "failed to read the guest-access setting at startup: {e}"
         ))
     })?;
@@ -1202,7 +1202,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // still exposes nothing because repositories are private unless marked
     // public. Say so, loudly and once, when both are true (#3489).
     {
-        use artifact_keeper_backend::api::middleware::guest_access;
+        use arsenal_backend::api::middleware::guest_access;
         let public_repositories = guest_access::public_repository_count(&state.db).await?;
         if let Some(message) =
             guest_access::startup_notice(guest_access.enabled, public_repositories)
@@ -1238,7 +1238,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #5288: install UPSTREAM_JOBS_PAUSED before the first scheduled upstream
     // job can tick, and say once which jobs the switch holds off.
     {
-        use artifact_keeper_backend::services::upstream_pause;
+        use arsenal_backend::services::upstream_pause;
         upstream_pause::set_env_default(config.upstream_jobs_paused);
         let pause_state = upstream_pause::state(&db_pool).await;
         if let Some(message) = upstream_pause::startup_message(&pause_state) {
@@ -1251,7 +1251,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // via an advisory lock. Detached deliberately: lifecycle is governed by
     // the shutdown token.
     let _upstream_feed_task =
-        artifact_keeper_backend::services::upstream_feed::spawn_npm_feed_consumer(
+        arsenal_backend::services::upstream_feed::spawn_npm_feed_consumer(
             &config,
             db_pool.clone(),
             state.npm_packument_cache.clone(),
@@ -1263,7 +1263,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // packages before the shard tables existed, in bounded, resumable
     // batches. Exits once every repository is done. Detached deliberately:
     // lifecycle is governed by the shutdown token.
-    artifact_keeper_backend::api::handlers::conda::spawn_conda_shard_backfill(
+    arsenal_backend::api::handlers::conda::spawn_conda_shard_backfill(
         db_pool.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1282,14 +1282,14 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // #4311: resume repository delete jobs that are pending or whose replica
     // died mid-delete (their claim lapsed).
-    artifact_keeper_backend::api::handlers::repositories::spawn_repository_delete_resumer(
+    arsenal_backend::api::handlers::repositories::spawn_repository_delete_resumer(
         state.clone(),
         runtime_shutdown_token.clone(),
     );
 
     // #5284: resume proxy-cache seed jobs that are pending or whose replica
     // died or restarted mid-seed (their claim lapsed).
-    artifact_keeper_backend::api::handlers::repositories::spawn_cache_seed_resumer(
+    arsenal_backend::api::handlers::repositories::spawn_cache_seed_resumer(
         state.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1298,7 +1298,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // background and serve it from storage. Every replica ticks; a lease per
     // root lets one of them build it. Detached deliberately: lifecycle is
     // governed by the shutdown token.
-    artifact_keeper_backend::services::rpm_repodata_builder::spawn(
+    arsenal_backend::services::rpm_repodata_builder::spawn(
         state.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1306,7 +1306,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #5253: hourly upstream sync of Remote MCP registries. Every replica
     // ticks; a scheduler lease picks one per tick and a per-repository
     // cluster lock keeps a manual trigger from overlapping a run.
-    artifact_keeper_backend::services::mcp_remote::spawn(
+    arsenal_backend::services::mcp_remote::spawn(
         state.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1314,7 +1314,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #5253: the MCP registry's async package resolver (fills Remote backing
     // repositories for versions published `resolving`). Every replica ticks;
     // jobs are row-claimed.
-    artifact_keeper_backend::services::mcp_resolver::spawn(
+    arsenal_backend::services::mcp_resolver::spawn(
         state.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1334,10 +1334,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Drains the durable scan queue (migration 362) when SCAN_QUEUE_ENABLED and
     // SCAN_WORKER_ENABLED are both on, before the listeners bind
-    artifact_keeper_backend::services::scan_worker::spawn_scan_worker(
+    arsenal_backend::services::scan_worker::spawn_scan_worker(
         match worker_scanner_service {
             Some(scanner) => {
-                artifact_keeper_backend::services::scan_worker::state_with_worker_scanner(
+                arsenal_backend::services::scan_worker::state_with_worker_scanner(
                     &state, scanner,
                 )
             }
@@ -1351,7 +1351,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let migration_db_pool = db_pool.clone();
 
     // Spawn background sync worker for peer replication
-    artifact_keeper_backend::services::sync_worker::spawn_sync_worker(
+    arsenal_backend::services::sync_worker::spawn_sync_worker(
         db_pool,
         storage_registry.clone(),
     )
@@ -1365,7 +1365,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Trusted-proxy ranges for the `http_request` span builder below (#4195),
     // shared into the per-request closure without copying the list.
     let trace_context_trusted_proxies: std::sync::Arc<
-        [artifact_keeper_backend::api::middleware::rate_limit::CidrRange],
+        [arsenal_backend::api::middleware::rate_limit::CidrRange],
     > = config.rate_limit_trusted_proxy_cidrs.clone().into();
 
     // With trusted proxies configured but no XFF_TRUSTED_FOR_AUTHZ
@@ -1387,25 +1387,25 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     }
 
     // Compat system repositories (artifactory-build-info); idempotent.
-    if let Err(e) = artifact_keeper_backend::compat::system_repos::ensure(&state).await {
+    if let Err(e) = arsenal_backend::compat::system_repos::ensure(&state).await {
         tracing::warn!(error = %e, "compat system repositories not ensured");
     }
-    artifact_keeper_backend::compat::replication::exec::spawn_scheduler(state.clone());
+    arsenal_backend::compat::replication::exec::spawn_scheduler(state.clone());
 
     // Build router
     let app = Router::new()
         .merge(api::routes::create_router(state))
         .layer(axum::middleware::from_fn(
-            artifact_keeper_backend::api::middleware::metrics::metrics_middleware,
+            arsenal_backend::api::middleware::metrics::metrics_middleware,
         ))
         // Nexus `pathEnabled` docker repositories at `/v2/<repo>/` (compat hook).
-        .layer(axum::middleware::from_fn(artifact_keeper_backend::compat::nexus::docker::path_form::intercept))
+        .layer(axum::middleware::from_fn(arsenal_backend::compat::nexus::docker::path_form::intercept))
         // Nexus URL space runs without the instance CORS layer (compat hook).
         // Elsewhere a plain OPTIONS (no Access-Control-Request-Method) skips
         // CORS and reaches the routers, which answer it with `Allow`
         // (compat/PLAN-access 0.6).
-        .layer(artifact_keeper_backend::compat::nexus::cors::bypass(
-            artifact_keeper_backend::compat::platform::options::PreflightOnly({
+        .layer(arsenal_backend::compat::nexus::cors::bypass(
+            arsenal_backend::compat::platform::options::PreflightOnly({
             // In production the frontend is served from the same origin, so
             // credentials + same-origin work without an explicit allow-origin.
             // In development the Next.js dev server runs on a different port,
@@ -1494,24 +1494,24 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         // re-rendered as problem+json with `no-store` (and the read routes'
         // CORS headers); every other path passes through untouched.
         .layer(axum::middleware::from_fn(
-            artifact_keeper_backend::api::handlers::mcp::mcp_surface_guard,
+            arsenal_backend::api::handlers::mcp::mcp_surface_guard,
         ))
         // #5253: MCP registry read routes answer cross-origin preflights
         // themselves (any origin, GET only, no credentials); the instance CORS
         // layer above would otherwise answer them same-origin.
         .layer(axum::middleware::from_fn(
-            artifact_keeper_backend::api::handlers::mcp::mcp_cors_preflight,
+            arsenal_backend::api::handlers::mcp::mcp_cors_preflight,
         ))
         .layer(axum::middleware::from_fn(
-            artifact_keeper_backend::api::middleware::security_headers::security_headers_middleware,
+            arsenal_backend::api::middleware::security_headers::security_headers_middleware,
         ))
         // #5623 / #5701: a deliberate 5xx (a member outage's 503, a quota
         // 507) is not logged again as an ERROR `response failed` line.
-        .layer(artifact_keeper_backend::api::middleware::request_span::http_trace_layer().make_span_with(
+        .layer(arsenal_backend::api::middleware::request_span::http_trace_layer().make_span_with(
             move |request: &axum::http::Request<axum::body::Body>| {
                 // Inbound W3C trace context is adopted only from trusted
                 // proxies once RATE_LIMIT_TRUSTED_PROXY_CIDRS is set (#4195).
-                artifact_keeper_backend::api::middleware::tracing::make_http_request_span(
+                arsenal_backend::api::middleware::tracing::make_http_request_span(
                     request,
                     &trace_context_trusted_proxies,
                 )
@@ -1520,18 +1520,18 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         // Status, body size and 5xx error status onto the same span (#4455),
         // then the default DEBUG "finished processing request" event.
         .on_response(
-            artifact_keeper_backend::api::middleware::request_span::RecordResponseOnSpan::default(),
+            arsenal_backend::api::middleware::request_span::RecordResponseOnSpan::default(),
         ));
 
     // #5253: optional host-level MCP registry (`/v0.1/...`, `/v0/...`).
-    let app = artifact_keeper_backend::api::handlers::mcp_edges::mount_default_repo(
+    let app = arsenal_backend::api::handlers::mcp_edges::mount_default_repo(
         app,
-        artifact_keeper_backend::api::handlers::mcp_edges::default_repo_from_env(
+        arsenal_backend::api::handlers::mcp_edges::default_repo_from_env(
             std::env::var("MCP_DEFAULT_REPO").ok().as_deref(),
         ),
     );
     // F0.5b: remotes whose upstream is this server are served in process.
-    artifact_keeper_backend::compat::formats::selfupstream::install(
+    arsenal_backend::compat::formats::selfupstream::install(
         app.clone(),
         &config.bind_address,
     );
@@ -1569,7 +1569,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             .map(|port| SocketAddr::new(config.metrics_bind_ip, port)),
     )
     .map_err(|e| {
-        artifact_keeper_backend::error::AppError::Config(format!(
+        arsenal_backend::error::AppError::Config(format!(
             "Listener configuration: {e}; give each listener its own port"
         ))
     })?;
@@ -1587,7 +1587,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         metrics: metrics_listener,
     } = api::serve::bind_planned_listeners(&listener_plan, grpc_port_configured.is_some())
         .await
-        .map_err(|e| artifact_keeper_backend::error::AppError::Config(e.to_string()))?;
+        .map_err(|e| arsenal_backend::error::AppError::Config(e.to_string()))?;
 
     // Reuse the existing pool instead of creating a second one (PgPool is Arc-backed)
     let sbom_server = SbomGrpcServer::new(grpc_db_pool.clone());
@@ -1600,7 +1600,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // the interceptor would only see in-memory invalidations made on this
     // replica, leaving a stale-token window equal to the JWT lifetime after a
     // password reset / TOTP change on a peer replica.
-    let grpc_auth = artifact_keeper_backend::grpc::auth_interceptor::AuthInterceptor::new(
+    let grpc_auth = arsenal_backend::grpc::auth_interceptor::AuthInterceptor::new(
         &config.jwt_secret,
         Some(grpc_db_pool),
     );
@@ -1686,7 +1686,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                 )
                 .with_state(metrics_state);
             tracing::info!("Metrics listener on {}", metrics_addr);
-            if let Err(e) = artifact_keeper_backend::api::serve::serve(
+            if let Err(e) = arsenal_backend::api::serve::serve(
                 metrics_listener,
                 metrics_app.into_make_service(),
                 header_read_timeout,
@@ -1704,13 +1704,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #4647: the accept queue a CPU-starved process drains slowly. Logged so
     // an operator can see what the kernel actually granted.
     let listen_backlog = config.http_listen_backlog();
-    let somaxconn = artifact_keeper_backend::api::serve::read_somaxconn();
-    let listener = artifact_keeper_backend::api::serve::bind_listener(addr, listen_backlog).await?;
+    let somaxconn = arsenal_backend::api::serve::read_somaxconn();
+    let listener = arsenal_backend::api::serve::bind_listener(addr, listen_backlog).await?;
     tracing::info!("HTTP server listening on {}", addr);
     tracing::info!(
         requested = ?listen_backlog,
         somaxconn = ?somaxconn,
-        effective = ?artifact_keeper_backend::api::serve::effective_listen_backlog(
+        effective = ?arsenal_backend::api::serve::effective_listen_backlog(
             listen_backlog,
             somaxconn
         ),
@@ -1744,7 +1744,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // so unit tests that build the Router directly never trip it.
     assert_connect_info_wired(app.clone()).await;
     // Nexus docker connector ports (compat hook, PLAN-nexus N0.4).
-    artifact_keeper_backend::compat::nexus::docker::connectors::start(
+    arsenal_backend::compat::nexus::docker::connectors::start(
         app.clone(),
         migration_db_pool.clone(),
         addr.ip(),
@@ -1755,7 +1755,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // are bounded by HTTP_HEADER_READ_TIMEOUT_SECS (#4665): axum 0.7 sets no
     // hyper timer, so a client trickling its request head held the socket
     // indefinitely.
-    artifact_keeper_backend::api::serve::serve(
+    arsenal_backend::api::serve::serve(
         listener,
         connect_info_make_service(app),
         config.http_header_read_timeout(),
@@ -1767,9 +1767,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // #6253: a migration worker may be mid-transfer and never reach its next
     // status check before the process exits
-    artifact_keeper_backend::services::migration_service::pause_jobs_on_shutdown(
+    arsenal_backend::services::migration_service::pause_jobs_on_shutdown(
         migration_db_pool,
-        artifact_keeper_backend::services::cluster_work::WorkerIdentity::for_process().as_str(),
+        arsenal_backend::services::cluster_work::WorkerIdentity::for_process().as_str(),
     )
     .await;
 
@@ -1863,11 +1863,11 @@ async fn assert_connect_info_wired(app: Router) {
 // Platform-specific entrypoints
 // ---------------------------------------------------------------------------
 
-/// `artifact-keeper healthcheck [URL]`: the image's HEALTHCHECK probe, run
+/// `arsenal healthcheck [URL]`: the image's HEALTHCHECK probe, run
 /// before any runtime or config is built (see `cli::healthcheck`). Exits the
 /// process when the subcommand is given; returns otherwise.
 fn run_healthcheck_subcommand_if_requested() {
-    use artifact_keeper_backend::cli::healthcheck;
+    use arsenal_backend::cli::healthcheck;
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(healthcheck::SUBCOMMAND) {
         std::process::exit(healthcheck::run(&args[2..]));
@@ -1882,12 +1882,12 @@ fn main() -> std::process::ExitCode {
         .build()
         .expect("Failed to create tokio runtime")
         .block_on(run_server(None));
-    artifact_keeper_backend::telemetry::exit_code(result)
+    arsenal_backend::telemetry::exit_code(result)
 }
 
 #[cfg(windows)]
 fn main() -> Result<()> {
-    use artifact_keeper_backend::error::AppError;
+    use arsenal_backend::error::AppError;
 
     run_healthcheck_subcommand_if_requested();
     let args: Vec<String> = std::env::args().collect();
@@ -1954,7 +1954,7 @@ async fn initialize_wasm_plugins(
 
     // Create plugin registry
     let registry = Arc::new(PluginRegistry::new().map_err(|e| {
-        artifact_keeper_backend::error::AppError::Internal(format!(
+        arsenal_backend::error::AppError::Internal(format!(
             "Failed to create plugin registry: {}",
             e
         ))
@@ -2042,10 +2042,10 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
         sqlx::query_scalar("SELECT peer_instance_id FROM peer_instance_identity LIMIT 1")
             .fetch_optional(db)
             .await
-            .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     let peer_instances =
-        artifact_keeper_backend::services::peer_instance_service::PeerInstanceService::new(
+        arsenal_backend::services::peer_instance_service::PeerInstanceService::new(
             db.clone(),
         );
 
@@ -2059,7 +2059,7 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
             .bind(&config.peer_public_endpoint)
             .execute(db)
             .await
-            .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
             id
         }
         None => {
@@ -2073,7 +2073,7 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
             .bind(&config.peer_public_endpoint)
             .execute(db)
             .await
-            .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
             id
         }
     };
@@ -2097,10 +2097,10 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
 /// boot. If providers already exist but none carries that name, bootstrap skips
 /// creation and warns rather than duplicating a pre-existing provider.
 async fn bootstrap_oidc_from_env(db: &sqlx::PgPool) -> Result<()> {
-    use artifact_keeper_backend::services::auth_config_service::{
+    use arsenal_backend::services::auth_config_service::{
         plan_provider_reconcile, AuthConfigService, ReconcileAction, UpdateOidcConfigRequest,
     };
-    use artifact_keeper_backend::services::oidc_env_bootstrap::{
+    use arsenal_backend::services::oidc_env_bootstrap::{
         plan_admin_group_reconcile, plan_mapping_reconcile, warn_discarded_mapping_keys,
         AdminGroupReconcile,
     };
@@ -2238,7 +2238,7 @@ async fn bootstrap_oidc_from_env(db: &sqlx::PgPool) -> Result<()> {
 /// never the contents — and treat the secret as absent, exactly as if the
 /// variable were unset.
 fn env_secret_or_log(name: &str, on_error: &str) -> Option<String> {
-    match artifact_keeper_backend::config::secret_or_env(name) {
+    match arsenal_backend::config::secret_or_env(name) {
         Ok(secret) => secret,
         Err(e) => {
             tracing::error!(error = %e, "{name}_FILE is set but unusable; {on_error}");
@@ -2255,8 +2255,8 @@ fn env_secret_or_log(name: &str, on_error: &str) -> Option<String> {
 /// covered by the library's unit-test target (the binary target's tests are
 /// not built by `cargo test --lib`).
 fn build_oidc_bootstrap_request(
-) -> Option<artifact_keeper_backend::services::auth_config_service::CreateOidcConfigRequest> {
-    use artifact_keeper_backend::services::oidc_env_bootstrap::{
+) -> Option<arsenal_backend::services::auth_config_service::CreateOidcConfigRequest> {
+    use arsenal_backend::services::oidc_env_bootstrap::{
         build_oidc_request_from_values, OidcEnvVars,
     };
 
@@ -2289,8 +2289,8 @@ fn build_oidc_bootstrap_request(
 /// admin-API-set values for the rest (#3904); the rule lives in
 /// `services::ldap_env_bootstrap`.
 async fn bootstrap_ldap_from_env(db: &sqlx::PgPool) -> Result<()> {
-    use artifact_keeper_backend::services::auth_config_service::AuthConfigService;
-    use artifact_keeper_backend::services::ldap_env_bootstrap::{
+    use arsenal_backend::services::auth_config_service::AuthConfigService;
+    use arsenal_backend::services::ldap_env_bootstrap::{
         reconcile_ldap_from_env, warn_discarded_fields, LdapEnvOutcome,
     };
 
@@ -2353,8 +2353,8 @@ async fn bootstrap_ldap_from_env(db: &sqlx::PgPool) -> Result<()> {
 /// assembly itself lives in `services::ldap_env_bootstrap` so the library's
 /// unit-test target covers it.
 fn build_ldap_bootstrap_request(
-) -> Option<artifact_keeper_backend::services::auth_config_service::CreateLdapConfigRequest> {
-    use artifact_keeper_backend::services::ldap_env_bootstrap::{
+) -> Option<arsenal_backend::services::auth_config_service::CreateLdapConfigRequest> {
+    use arsenal_backend::services::ldap_env_bootstrap::{
         build_ldap_request_from_values, LdapEnvVars,
     };
 
@@ -2410,8 +2410,8 @@ async fn provision_admin_user(
     // (ADMIN_PASSWORD_FILE). Resolve it once so every read below sees the
     // same value; a configured-but-unusable file aborts startup rather than
     // silently degrading to a generated password.
-    let admin_password = artifact_keeper_backend::config::secret_or_env("ADMIN_PASSWORD")
-        .map_err(artifact_keeper_backend::error::AppError::Config)?;
+    let admin_password = arsenal_backend::config::secret_or_env("ADMIN_PASSWORD")
+        .map_err(arsenal_backend::error::AppError::Config)?;
 
     // #2803: a password preset by the deployment (env var, or a mounted
     // secret file) is consulted ONLY on the create branch below, so a restart
@@ -2447,12 +2447,12 @@ async fn provision_admin_user(
     let mut tx = db
         .begin()
         .await
-        .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('admin_password_init'))")
         .execute(&mut *tx)
         .await
-        .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     // #2875: detect installs already affected by the pre-fix collision. A row
     // that is `auth_provider = 'local'` yet still carries a federated
@@ -2466,7 +2466,7 @@ async fn provision_admin_user(
     )
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
     if let Some((n,)) = collided {
         if n > 0 {
             tracing::error!(
@@ -2512,7 +2512,7 @@ async fn provision_admin_user(
     )
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     // No built-in `admin`, but another local admin exists (the operator renamed
     // or removed it): an admin account is already provisioned, so there is
@@ -2525,11 +2525,11 @@ async fn provision_admin_user(
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
         if other_local_admin {
             tx.commit()
                 .await
-                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
             return Ok(false);
         }
     }
@@ -2547,7 +2547,7 @@ async fn provision_admin_user(
         )
         .execute(&mut *tx)
         .await
-        .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
         // #4313: say so when ADMIN_PASSWORD no longer matches the account.
         // It only seeds the admin on first boot, so editing it afterwards (a
@@ -2565,10 +2565,10 @@ async fn provision_admin_user(
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
+                        arsenal_backend::error::AppError::Database(e.to_string())
                     })?;
                     tx.commit().await.map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
+                        arsenal_backend::error::AppError::Database(e.to_string())
                     })?;
                     return Ok(true);
                 }
@@ -2589,7 +2589,7 @@ async fn provision_admin_user(
                      SKIP_ADMIN_PROVISIONING=true for SSO-only deployments."
                 );
                 tx.commit().await.map_err(|e| {
-                    artifact_keeper_backend::error::AppError::Database(e.to_string())
+                    arsenal_backend::error::AppError::Database(e.to_string())
                 })?;
                 return Ok(false);
             }
@@ -2649,13 +2649,13 @@ async fn provision_admin_user(
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
+                        arsenal_backend::error::AppError::Database(e.to_string())
                     })?;
                     // R42: the compat encrypted password is derived from the
                     // hash just replaced; revoke it in the same transaction.
                     if let Some(admin_id) = rotated {
                         revoked_encrypted =
-                            artifact_keeper_backend::compat::system::revoke_encrypted_passwords(
+                            arsenal_backend::compat::system::revoke_encrypted_passwords(
                                 &mut tx, admin_id,
                             )
                             .await?;
@@ -2665,15 +2665,15 @@ async fn provision_admin_user(
             }
             tx.commit()
                 .await
-                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
-            artifact_keeper_backend::compat::system::mark_encrypted_passwords_revoked(
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            arsenal_backend::compat::system::mark_encrypted_passwords_revoked(
                 &revoked_encrypted,
             );
             return Ok(true);
         }
         tx.commit()
             .await
-            .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
         return Ok(false);
     }
 
@@ -2695,7 +2695,7 @@ async fn provision_admin_user(
             // that is configured correctly is not blocked behind us.
             tx.rollback()
                 .await
-                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
             return Err(e);
         }
     };
@@ -2719,8 +2719,8 @@ async fn provision_admin_user(
             // replica or restart will retry.
             tx.rollback()
                 .await
-                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
-            return Err(artifact_keeper_backend::error::AppError::Config(format!(
+                .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+            return Err(arsenal_backend::error::AppError::Config(format!(
                 "Cannot persist admin password file at {}. \
                  Fix file permissions and restart.",
                 password_file.display()
@@ -2754,7 +2754,7 @@ async fn provision_admin_user(
     .bind(must_change)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     let Some(admin_id) = provisioned else {
         // The 'admin' username is held by a federated (external_id IS NOT NULL)
@@ -2763,7 +2763,7 @@ async fn provision_admin_user(
         // continue without a built-in local admin.
         tx.rollback()
             .await
-            .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
         tracing::error!(
             "Refusing to provision the built-in 'admin' user: the username 'admin' is already held \
              by a federated (SSO) account. Overwriting it would merge that identity with the local \
@@ -2777,13 +2777,13 @@ async fn provision_admin_user(
     // an encrypted password derived from the old hash must not outlive it. A
     // freshly inserted row has none, so this is a no-op there.
     let revoked_encrypted =
-        artifact_keeper_backend::compat::system::revoke_encrypted_passwords(&mut tx, admin_id)
+        arsenal_backend::compat::system::revoke_encrypted_passwords(&mut tx, admin_id)
             .await?;
 
     tx.commit()
         .await
-        .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
-    artifact_keeper_backend::compat::system::mark_encrypted_passwords_revoked(&revoked_encrypted);
+        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+    arsenal_backend::compat::system::mark_encrypted_passwords_revoked(&revoked_encrypted);
 
     if must_change {
         if let Some(var) = preset_from {
@@ -2834,7 +2834,7 @@ async fn admin_password_env_ignored(
     )
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?
     .flatten();
     let Some(hash) = hash else {
         return Ok(false);
@@ -3005,8 +3005,8 @@ fn log_admin_setup_banner(password_file: &std::path::Path, password: Option<&str
         \n\
           File:      {}\n\
           Read it by exec'ing into the artifact-keeper backend container:\n\
-            Docker:      docker exec artifact-keeper-backend cat {}\n\
-            Kubernetes:  kubectl exec deploy/artifact-keeper-backend -- cat {}\n\
+            Docker:      docker exec arsenal-backend cat {}\n\
+            Kubernetes:  kubectl exec deploy/arsenal-backend -- cat {}\n\
         \n\
           The API is LOCKED until you change this password.\n\
           Open the web UI and log in -- you will be redirected to\n\
@@ -3185,7 +3185,7 @@ fn decide_initial_admin_credential(
         }
         if !violations.is_empty() {
             // The violation strings describe the *rules*, never the value.
-            return Err(artifact_keeper_backend::error::AppError::Config(format!(
+            return Err(arsenal_backend::error::AppError::Config(format!(
                 "{} does not satisfy the password policy: {}. Refusing to seed a weak built-in \
                  admin; supply a stronger value (the password itself is never logged).",
                 var,
@@ -3209,8 +3209,8 @@ fn decide_initial_admin_credential(
 /// Load active plugins from the database.
 async fn load_active_plugins(
     db_pool: &sqlx::PgPool,
-) -> Result<Vec<artifact_keeper_backend::models::plugin::Plugin>> {
-    use artifact_keeper_backend::models::plugin::Plugin;
+) -> Result<Vec<arsenal_backend::models::plugin::Plugin>> {
+    use arsenal_backend::models::plugin::Plugin;
 
     let plugins = sqlx::query_as::<_, Plugin>(
         r#"
@@ -3228,7 +3228,7 @@ async fn load_active_plugins(
     )
     .fetch_all(db_pool)
     .await
-    .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     Ok(plugins)
 }
@@ -3311,7 +3311,7 @@ mod tests {
         // Runs on its own freshly-migrated database (#3796): the shared
         // unit-test database, where hundreds of tests create admins, could
         // never guarantee the precondition this test needs.
-        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
             return;
         };
         let pool = iso.pool.clone();
@@ -3421,7 +3421,7 @@ mod tests {
         };
         (
             insert(
-                artifact_keeper_backend::compat::system::ENCRYPTED_PASSWORD_TOKEN_NAME,
+                arsenal_backend::compat::system::ENCRYPTED_PASSWORD_TOKEN_NAME,
                 "r42encpw",
             )
             .await,
@@ -3443,7 +3443,7 @@ mod tests {
     /// password derived from the old hash, and only that token.
     #[tokio::test]
     async fn boot_time_admin_password_change_revokes_encrypted_passwords_r42() {
-        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
             return;
         };
         let pool = iso.pool.clone();
@@ -3528,7 +3528,7 @@ mod tests {
     /// before `admin`.
     #[tokio::test]
     async fn provision_admin_user_ignores_other_admins_pending_change_4634() {
-        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
             return;
         };
         let pool = iso.pool.clone();
@@ -3791,7 +3791,7 @@ mod tests {
     /// unset or empty variable, and a missing account are not.
     #[tokio::test]
     async fn changed_admin_password_env_is_reported_as_ignored_4313() {
-        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
             return;
         };
         let pool = iso.pool.clone();
@@ -3845,7 +3845,7 @@ mod tests {
     #[tokio::test]
     async fn preset_initial_admin_password_is_first_boot_only_2803() {
         // Own database, see the #3723 test above for why.
-        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
             return;
         };
         let pool = iso.pool.clone();
@@ -4282,7 +4282,7 @@ mod tests {
     /// exactly as before the gate existed (#4650).
     #[tokio::test]
     async fn enabled_plugins_initialize_runtime_and_create_directory() {
-        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+        let Some(iso) = arsenal_backend::testing::try_isolated_pool().await else {
             return;
         };
         let temp_dir = tempfile::tempdir().unwrap();

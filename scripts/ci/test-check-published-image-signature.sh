@@ -40,7 +40,7 @@ fails=0
 pass() { printf '  \033[32mPASS\033[0m  %s\n' "$*"; }
 fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; fails=$((fails + 1)); }
 
-REF=ghcr.io/artifact-keeper/artifact-keeper-backend:1.9.9
+REF=ghcr.io/indentiaplatform/arsenal-backend:1.9.9
 HUB_REF=docker.io/artifactkeeper/backend:1.9.9
 DIGEST=sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333
 OTHER=sha256:0f73b18c0c4a9b431474dd9ab93aa7a05eaeb9392bd0b82873133a2f2654fda5
@@ -241,7 +241,7 @@ CASE_IDENTITY='.*'
 expect "identity regexp matching everything is refused" 2 "matches any signer"
 
 reset
-CASE_REFS="ghcr.io/artifact-keeper/artifact-keeper-backend@${DIGEST}"
+CASE_REFS="ghcr.io/indentiaplatform/arsenal-backend@${DIGEST}"
 expect "a digest reference is refused (the tag is what users pull)" 2 "pins a digest"
 
 # 16. Retry: a transient resolve failure followed by success must not block.
@@ -265,20 +265,20 @@ expect "a single unsigned tag fails the run" 1 "BLOCKED: 1 published tag(s)"
 #     shape is a red test rather than a gate that quietly stops asserting.
 reset
 FAKE_COSIGN_OUT='
-Verification for ghcr.io/artifact-keeper/artifact-keeper-backend:1.8.1 --
+Verification for ghcr.io/indentiaplatform/arsenal-backend:1.8.1 --
 The following checks were performed on each of these signatures:
   - The cosign claims were validated
   - Existence of the claims in the transparency log was verified offline
   - The code-signing certificate was verified using trusted certificate authority certificates
-[{"critical":{"identity":{"docker-reference":"ghcr.io/artifact-keeper/artifact-keeper-backend:1.8.1"},"image":{"docker-manifest-digest":"sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333"},"type":"https://sigstore.dev/cosign/sign/v1"},"optional":{}},{"critical":{"identity":{"docker-reference":"ghcr.io/artifact-keeper/artifact-keeper-backend:1.8.1"},"image":{"docker-manifest-digest":"sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333"},"type":"https://slsa.dev/provenance/v1"},"optional":{}}]'
+[{"critical":{"identity":{"docker-reference":"ghcr.io/indentiaplatform/arsenal-backend:1.8.1"},"image":{"docker-manifest-digest":"sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333"},"type":"https://sigstore.dev/cosign/sign/v1"},"optional":{}},{"critical":{"identity":{"docker-reference":"ghcr.io/indentiaplatform/arsenal-backend:1.8.1"},"image":{"docker-manifest-digest":"sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333"},"type":"https://slsa.dev/provenance/v1"},"optional":{}}]'
 expect "real 1.8.1 cosign output passes" 0 "signed: 1 cosign signature"
 
 # 19. The same real output with the signature entry removed -- i.e. exactly
 #     what a 1.6.1-shaped image (provenance, no cosign signature) looks like.
 reset
 FAKE_COSIGN_OUT='
-Verification for ghcr.io/artifact-keeper/artifact-keeper-backend:1.8.1 --
-[{"critical":{"identity":{"docker-reference":"ghcr.io/artifact-keeper/artifact-keeper-backend:1.8.1"},"image":{"docker-manifest-digest":"sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333"},"type":"https://slsa.dev/provenance/v1"},"optional":{}}]'
+Verification for ghcr.io/indentiaplatform/arsenal-backend:1.8.1 --
+[{"critical":{"identity":{"docker-reference":"ghcr.io/indentiaplatform/arsenal-backend:1.8.1"},"image":{"docker-manifest-digest":"sha256:44e433bc856b5e8dceb63b803e5ff1d96b0584fbfe3ea676d5d52592555ca333"},"type":"https://slsa.dev/provenance/v1"},"optional":{}}]'
 expect "real output minus the signature BLOCKS" 1 "has no cosign signature"
 
 # ---------------------------------------------------------------------------

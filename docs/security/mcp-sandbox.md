@@ -1,6 +1,6 @@
 # MCP sandbox introspection: reference deployment
 
-Issue #5253. `ak-mcp-introspector run --sandbox` installs and starts an MCP
+Issue #5253. `arsenal-mcp-introspector run --sandbox` installs and starts an MCP
 server package (npm, PyPI, or an OCI image) that a publisher chose, and asks
 it for its tools over stdio. The install scripts and the server are
 attacker-controlled code. This page describes a deployment where that code
@@ -10,7 +10,7 @@ where the worker that starts it holds nothing worth stealing.
 The files are in [`deploy/mcp-introspector/`](../../deploy/mcp-introspector/).
 What the worker does per job (the guest spec, the dropped arguments and
 variables, the 120 s wall clock) is in
-[`docs/mcp-registry.md`](../mcp-registry.md#the-ak-mcp-introspector-worker).
+[`docs/mcp-registry.md`](../mcp-registry.md#the-arsenal-mcp-introspector-worker).
 
 ## Threat model
 
@@ -20,7 +20,7 @@ variables, the 120 s wall clock) is in
 | The container engine | Whoever drives the engine can start privileged containers. A rootful Docker or Podman socket is root on the host. | The worker drives **rootless** Podman as a dedicated user, on a host or VM used for nothing else. No socket is mounted into any container. On Kubernetes the worker has no engine at all: it creates guest pods through the API, limited by RBAC to one namespace. |
 | The internal network, cloud metadata | A guest that can open connections can scan and pivot, or send data out. | Each npm or PyPI guest gets an internal network of its own, created by the worker for that run and removed after it: no route out, no DNS for outside names, and no member but the guest and a TCP forwarder that answers on the AK hostname and forwards to AK's address. On Kubernetes, a NetworkPolicy allows TCP 443 to AK only, and guest pods get no DNS server. OCI guests run with `--network=none`. |
 | Other guests | A guest that can reach another guest can attack the server running in it, or tamper with its install ([#5447](https://github.com/artifact-keeper/artifact-keeper/issues/5447)). | No two guests share a network (see [Guest networks](#guest-networks-option-a)). Membership of a shared bridge is not a boundary: containers on one bridge reach each other. On Kubernetes, the default-deny policy gives guest pods no ingress. |
-| Artifact Keeper credentials | The worker holds an `mcp:introspect` token. In Option A the worker, rootless Podman and the gVisor sentry all run as `ak-sbx`, so a guest that escapes the sentry runs as the worker's user. | The token can only claim jobs and post results. Guests never see it: the worker passes them only placeholder secrets (`AK_PLACEHOLDER_<NAME>`). It is never in the environment: systemd opens the root-only `/etc/ak-mcp-introspector/token` and hands it over as standard input (`--token-file -`), and the worker makes itself non-dumpable (`PR_SET_DUMPABLE=0`), so another `ak-sbx` process can read neither a file holding the token nor the worker's `/proc/<pid>/environ` or memory. Guests install anonymously, so map public, read-only repositories for packages that should be introspected. |
+| Artifact Keeper credentials | The worker holds an `mcp:introspect` token. In Option A the worker, rootless Podman and the gVisor sentry all run as `ak-sbx`, so a guest that escapes the sentry runs as the worker's user. | The token can only claim jobs and post results. Guests never see it: the worker passes them only placeholder secrets (`AK_PLACEHOLDER_<NAME>`). It is never in the environment: systemd opens the root-only `/etc/arsenal-mcp-introspector/token` and hands it over as standard input (`--token-file -`), and the worker makes itself non-dumpable (`PR_SET_DUMPABLE=0`), so another `ak-sbx` process can read neither a file holding the token nor the worker's `/proc/<pid>/environ` or memory. Guests install anonymously, so map public, read-only repositories for packages that should be introspected. |
 | Other jobs | A guest could persist between jobs. | A fresh container and a fresh network per attempt, both removed after the run; jobs run one at a time per worker, and the guest is killed at the wall clock. |
 
 What this deployment does not cover: a guest can still talk to the AK
@@ -153,7 +153,7 @@ problem, retried), not stored as the server's state.
 
 When several workers share one host, give each a unique
 `AK_MCP_INTROSPECTOR_ID`. A worker removes the leftovers labelled with its
-own id; two workers with the same id (the default is `ak-mcp-introspector`)
+own id; two workers with the same id (the default is `arsenal-mcp-introspector`)
 would remove each other's live guests and detach the forwarder from each
 other's guest networks.
 
@@ -170,8 +170,8 @@ on one network, the second guest was reachable. Check your own host with `sandbo
 1. **Host.** A VM or machine used only for the worker. Install Podman (4.4
    or later), gVisor (`runsc`, from <https://gvisor.dev/docs/user_guide/install/>),
    `podman-compose` or the Docker Compose plugin, and the
-   `ak-mcp-introspector` binary (`cargo build --release --bin
-   ak-mcp-introspector`).
+   `arsenal-mcp-introspector` binary (`cargo build --release --bin
+   arsenal-mcp-introspector`).
 2. **User.** Create `ak-sbx` with subuids and subgids, enable lingering
    (`loginctl enable-linger ak-sbx`), and register gVisor for that user's
    Podman in `~ak-sbx/.config/containers/containers.conf`:
@@ -222,11 +222,11 @@ on one network, the second guest was reachable. Check your own host with `sandbo
 4. **Images.** Mirror the guest images (`AK_MCP_SANDBOX_NODE_IMAGE`,
    `AK_MCP_SANDBOX_PYTHON_IMAGE`) through an AK OCI repository, pin them by
    digest, and pull them once as `ak-sbx`. Guests run with `--pull=missing`.
-5. **Service.** Install `systemd/ak-mcp-introspector.service` and
-   `systemd/ak-mcp-introspector.env.example` (as
-   `/etc/ak-mcp-introspector.env`; it holds no secret). Put the
-   `mcp:introspect` token in `/etc/ak-mcp-introspector/token`, mode 0600,
-   owner root (`install -d -m 0700 /etc/ak-mcp-introspector`). The unit runs
+5. **Service.** Install `systemd/arsenal-mcp-introspector.service` and
+   `systemd/arsenal-mcp-introspector.env.example` (as
+   `/etc/arsenal-mcp-introspector.env`; it holds no secret). Put the
+   `mcp:introspect` token in `/etc/arsenal-mcp-introspector/token`, mode 0600,
+   owner root (`install -d -m 0700 /etc/arsenal-mcp-introspector`). The unit runs
    as `ak-sbx` with `AK_MCP_SANDBOX_ENGINE=podman`,
    `AK_MCP_SANDBOX_RUNTIME=runsc` and `AK_MCP_SANDBOX_GATEWAY=ak-gateway`;
    systemd opens the token file before it drops to `ak-sbx` and passes it as
@@ -242,7 +242,7 @@ on one network, the second guest was reachable. Check your own host with `sandbo
 
    ```sh
    sudo -u ak-sbx env AK_MCP_SANDBOX_RUNTIME=runsc \
-     ak-mcp-introspector sandbox-probe deploy/mcp-introspector/sandbox-check/job.example.json
+     arsenal-mcp-introspector sandbox-probe deploy/mcp-introspector/sandbox-check/job.example.json
    ```
 
    It exits `0` only when the guest answered (`"outcome": "ok"`). Then
@@ -279,7 +279,7 @@ socket exists anywhere. The manifests are in `deploy/mcp-introspector/k8s/`:
 
 | File | What it does |
 | --- | --- |
-| `namespace.yaml` | `ak-mcp-introspector` (the worker) and `ak-mcp-sandbox` (guests), with Pod Security `restricted`. |
+| `namespace.yaml` | `arsenal-mcp-introspector` (the worker) and `ak-mcp-sandbox` (guests), with Pod Security `restricted`. |
 | `runtimeclass-gvisor.yaml` | `RuntimeClass gvisor` (handler `runsc`). The nodes need gVisor's containerd shim; GKE Sandbox provides it as `gvisor`. |
 | `rbac.yaml` | A service account that may create, get, delete and attach to pods in `ak-mcp-sandbox`, and nothing else. |
 | `networkpolicy.yaml` | Guests: no ingress, egress only to AK on TCP 443, no DNS. Worker: egress to the API server, AK and public addresses, never to private ranges or metadata. |
@@ -312,8 +312,8 @@ To check the deployment, mount `sandbox-check/job.example.json` as
 and run:
 
 ```sh
-kubectl -n ak-mcp-introspector exec deploy/ak-mcp-introspector -- \
-  ak-mcp-introspector sandbox-probe /opt/ak/job.json
+kubectl -n arsenal-mcp-introspector exec deploy/arsenal-mcp-introspector -- \
+  arsenal-mcp-introspector sandbox-probe /opt/ak/job.json
 ```
 
 ## Continuous integration
@@ -323,10 +323,10 @@ changes to the worker, its fixtures, this deployment or the workflow, weekly
 and on demand. On a GitHub-hosted Ubuntu runner it does the following:
 
 1. It installs gVisor and registers `runsc` with Docker.
-2. It builds `ak-mcp-introspector` and the guest image
+2. It builds `arsenal-mcp-introspector` and the guest image
    `sandbox-check/Dockerfile`, a stdio MCP server in POSIX shell, then pushes
    the image to a local registry that stands in for AK's OCI repository.
-3. It runs `ak-mcp-introspector sandbox-probe` with `AK_MCP_SANDBOX_RUNTIME=runsc`.
+3. It runs `arsenal-mcp-introspector sandbox-probe` with `AK_MCP_SANDBOX_RUNTIME=runsc`.
    The job passes only if the guest answered under gVisor: the outcome is
    `ok`, the tool `echo` was listed, and the kernel the guest reports is not
    the runner's (gVisor implements its own).

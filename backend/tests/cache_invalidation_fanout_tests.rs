@@ -35,13 +35,13 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::{CachedRepo, RepoCache};
-use artifact_keeper_backend::services::auth_service::AuthService;
-use artifact_keeper_backend::services::cache_invalidation::{
+use arsenal_backend::api::{CachedRepo, RepoCache};
+use arsenal_backend::services::auth_service::AuthService;
+use arsenal_backend::services::cache_invalidation::{
     notify_repository_created, parse_invalidation_payload, start_cache_invalidation_listener,
     CacheInvalidationHandles, InvalidationEvent, CACHE_INVALIDATION_CHANNEL,
 };
-use artifact_keeper_backend::services::permission_service::PermissionService;
+use arsenal_backend::services::permission_service::PermissionService;
 
 use common::{insert_active_user, require_db_pool, test_config_with_default_jwt};
 
@@ -214,7 +214,7 @@ async fn warm_repo_cache(cache: &RepoCache, repo_id: Uuid, key: &str) {
         upstream_url: None,
         storage_path: format!("/data/{key}"),
         storage_backend: "filesystem".into(),
-        visibility: artifact_keeper_backend::models::repository::RepositoryVisibility::Public,
+        visibility: arsenal_backend::models::repository::RepositoryVisibility::Public,
         index_upstream_url: None,
         promotion_only: false,
         age_gate_enabled: false,

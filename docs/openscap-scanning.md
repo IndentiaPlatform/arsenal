@@ -1,7 +1,7 @@
 # OpenSCAP compliance scanning
 
 When `OPENSCAP_URL` points the backend at the OpenSCAP sidecar
-(`ghcr.io/artifact-keeper/artifact-keeper-openscap`), every container image
+(`ghcr.io/indentiaplatform/arsenal-openscap`), every container image
 gets an `openscap` scan. The scan evaluates an XCCDF profile against the
 image's own root filesystem. Its failed rules are recorded as policy findings.
 
@@ -44,7 +44,7 @@ A profile that no shipped datastream defines fails the scan, and the error
 lists the profiles that exist. List them yourself with:
 
 ```sh
-docker exec artifact-keeper-openscap \
+docker exec arsenal-openscap \
   oscap info --profiles /usr/share/xml/scap/ssg/content/ssg-rhel9-ds.xml
 ```
 

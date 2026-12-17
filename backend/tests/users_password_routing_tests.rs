@@ -51,15 +51,15 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::users::{
+use arsenal_backend::api::handlers::users::{
     admin_password_router, router as users_admin_router, self_password_router,
 };
-use artifact_keeper_backend::api::middleware::auth::{admin_middleware, auth_middleware};
-use artifact_keeper_backend::api::{AppState, SharedState};
-use artifact_keeper_backend::config::Config;
-use artifact_keeper_backend::services::auth_service::AuthService;
-use artifact_keeper_backend::storage::filesystem::FilesystemStorage;
-use artifact_keeper_backend::storage::{StorageBackend, StorageRegistry};
+use arsenal_backend::api::middleware::auth::{admin_middleware, auth_middleware};
+use arsenal_backend::api::{AppState, SharedState};
+use arsenal_backend::config::Config;
+use arsenal_backend::services::auth_service::AuthService;
+use arsenal_backend::storage::filesystem::FilesystemStorage;
+use arsenal_backend::storage::{StorageBackend, StorageRegistry};
 
 const JWT_SECRET: &str = "users-self-password-routing-test-secret-not-for-prod";
 
@@ -113,7 +113,7 @@ fn build_users_app(state: SharedState, auth_service: Arc<AuthService>) -> Router
 /// `auth_middleware` decodes matches exactly what a normal login would
 /// produce.
 fn mint_user_jwt(auth_service: &AuthService, user_id: Uuid, is_admin: bool) -> String {
-    use artifact_keeper_backend::models::user::{AuthProvider, User};
+    use arsenal_backend::models::user::{AuthProvider, User};
     let user = User {
         id: user_id,
         username: format!("u-{}", &user_id.to_string()[..8]),

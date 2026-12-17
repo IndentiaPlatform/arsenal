@@ -122,9 +122,9 @@ RUN if [ "$(uname -m)" = aarch64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi
       sed -i "s/^version = \".*\"/version = \"${CLEAN_VERSION}\"/" Cargo.toml; \
     fi && \
     if [ -n "$CARGO_FEATURES" ]; then \
-      cargo build --profile "$CARGO_PROFILE" --features "$CARGO_FEATURES" --bin artifact-keeper; \
+      cargo build --profile "$CARGO_PROFILE" --features "$CARGO_FEATURES" --bin arsenal; \
     else \
-      cargo build --profile "$CARGO_PROFILE" --bin artifact-keeper; \
+      cargo build --profile "$CARGO_PROFILE" --bin arsenal; \
     fi
 
 # ---------- Stage 4: Build minimal rootfs ----------
@@ -160,7 +160,7 @@ FROM registry.access.redhat.com/ubi9/ubi:9.8 AS rootfs-builder
 # unsquashfs links zlib/xz/zstd. The `curl` command that compose files,
 # scripts and probes exec inside this container is now built from source in
 # the curl-bin stage below, without Kerberos, LDAP or SSH, and the image
-# HEALTHCHECK is the binary's own `artifact-keeper healthcheck`. libnghttp2
+# HEALTHCHECK is the binary's own `arsenal healthcheck`. libnghttp2
 # is installed for that curl's HTTP/2 support; it needs only glibc.
 # Do not add curl, libcurl or any libcurl consumer RPM back: it re-imports
 # krb5-libs.
@@ -260,7 +260,7 @@ RUN rm -rf /mnt/rootfs/var/cache/* /mnt/rootfs/var/log/* /mnt/rootfs/tmp/*
 # Strip residual setuid/setgid bits (shadow-utils chage/gpasswd/newgrp etc. are
 # pulled transitively and are never used by a non-root, no-login container) and
 # drop interpreters/shells the runtime does not need. The CMD (`artifact-keeper`)
-# and the healthcheck (`artifact-keeper healthcheck`) do not invoke
+# and the healthcheck (`arsenal healthcheck`) do not invoke
 # bash/gawk/sed; jq is referenced only in code comments and never spawned. Removing them shrinks attack surface and
 # clears jq's MEDIUM-CVE load. /bin/sh (coreutils-supplied) is intentionally
 # left in place.
@@ -932,7 +932,7 @@ RUN set -eu; \
 #
 # Uses the GHCR mirror (maintained by .github/workflows/mirror-images.yml) to
 # avoid Docker Hub anonymous-pull rate limits that intermittently break CI.
-FROM ghcr.io/artifact-keeper/ci-mirror/alpine:3.24 AS grype-db-seed
+FROM alpine:3.24 AS grype-db-seed
 RUN apk add --no-cache ca-certificates
 COPY --from=grype-bin /grype /usr/local/bin/grype
 ENV GRYPE_DB_CACHE_DIR=/grype-db
@@ -1052,7 +1052,7 @@ COPY --from=grype-db-seed --chown=1001:0 --chmod=0550 /grype-db /home/artifact/.
 # Copy application binary (from `target/<profile>/`; see CARGO_PROFILE in the
 # deps stage).
 ARG CARGO_PROFILE=release
-COPY --from=builder /app/target/${CARGO_PROFILE}/artifact-keeper /usr/local/bin/
+COPY --from=builder /app/target/${CARGO_PROFILE}/arsenal /usr/local/bin/
 
 # Fail the build if any executable or shared library in the final filesystem
 # has an unresolved dependency: the guard for #5991, where removing the curl
@@ -1082,7 +1082,7 @@ RUN set -eu; \
 # bash removes the only interactive shell. Nothing at runtime needs it: the
 # binary spawns its subprocesses (tar/chmod/grype) directly via Command::new
 # (no `sh -c`), CMD is exec-form `["artifact-keeper"]`, and the HEALTHCHECK is
-# exec-form `artifact-keeper healthcheck`. Done with the real coreutils `rm`
+# exec-form `arsenal healthcheck`. Done with the real coreutils `rm`
 # (exec-form RUN) so it does not depend on the shell being deleted. See issue #1544.
 RUN ["/usr/bin/rm", "-f", \
      "/usr/bin/bash", "/bin/bash", \
@@ -1134,6 +1134,6 @@ EXPOSE 8080 9090
 # The image still ships a curl (the curl-bin stage) for compose files and
 # scripts that exec it here; the HEALTHCHECK itself no longer depends on it.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD ["artifact-keeper", "healthcheck"]
+    CMD ["arsenal", "healthcheck"]
 
-CMD ["artifact-keeper"]
+CMD ["arsenal"]

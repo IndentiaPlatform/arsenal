@@ -40,7 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The scan target is ghcr.io/artifact-keeper/trivy; Trivy reads the
+      # The scan target is aquasecurity/trivy; Trivy reads the
       # docker config this writes.
       - name: Log in to Container Registry
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
@@ -175,7 +175,7 @@ jobs:
               'fixed dependency exists to build against:',
               '',
               '1. Open the dependency override PR in the sibling repository named above',
-              '   (for the trivy stage: `artifact-keeper/trivy`).',
+              '   (for the trivy stage: `aquasecurity/trivy`).',
               '2. Merge and tag it as the next `-rN` (the publish job renders the tag',
               '   without its leading `v`).',
               '3. Repoint the digest in `docker/Dockerfile.scanner-adapter` and bump',

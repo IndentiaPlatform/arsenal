@@ -40,10 +40,10 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::routes::create_router;
-use artifact_keeper_backend::api::SharedState;
-use artifact_keeper_backend::models::user::User;
-use artifact_keeper_backend::services::auth_service::AuthService;
+use arsenal_backend::api::routes::create_router;
+use arsenal_backend::api::SharedState;
+use arsenal_backend::models::user::User;
+use arsenal_backend::services::auth_service::AuthService;
 
 use common::sso_support::{build_state, build_state_with_config, test_config, try_pool};
 
@@ -2602,7 +2602,7 @@ async fn aql_sql_filters_keep_the_in_memory_answer() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
-    use artifact_keeper_backend::storage::StorageLocation;
+    use arsenal_backend::storage::StorageLocation;
 
     let mut fx = fixture!();
     let key = fx.name("ocisz");
@@ -3255,8 +3255,8 @@ async fn encrypted_password_needs_the_password_and_dies_with_it() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn encrypted_password_needs_a_local_password_hash() {
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::compat::system::issue_encrypted_password;
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::compat::system::issue_encrypted_password;
 
     let mut fx = fixture!();
     let tokens = |pool: PgPool, id: Uuid| async move {
@@ -3319,8 +3319,8 @@ async fn encrypted_password_needs_a_local_password_hash() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn encrypted_password_of_a_non_local_user_is_revoked() {
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::compat::system::issue_encrypted_password;
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::compat::system::issue_encrypted_password;
 
     let mut fx = fixture!();
     let (user, _) = fx.user("r45-ldap").await;
@@ -3644,8 +3644,8 @@ async fn internal_repo_reads_ignore_path_excludes_but_changes_do_not() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn a_revoked_encrypted_password_is_not_served_from_the_token_cache() {
-    use artifact_keeper_backend::api::middleware::auth::AuthExtension;
-    use artifact_keeper_backend::compat::system::{
+    use arsenal_backend::api::middleware::auth::AuthExtension;
+    use arsenal_backend::compat::system::{
         issue_encrypted_password, revoke_encrypted_passwords,
     };
 
