@@ -3,15 +3,15 @@
 //! Manages artifact transfers using a piece-based distribution model where
 //! chunks can be sourced from multiple peers simultaneously.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 
 /// Sync status reused from peer instance service
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
-#[sqlx(type_name = "sync_status", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type)]
+#[store(type_name = "sync_status", rename_all = "snake_case")]
 pub enum SyncStatus {
     Pending,
     InProgress,
@@ -69,11 +69,11 @@ pub struct InitTransferRequest {
 
 /// Transfer service for swarm-based chunked distribution
 pub struct TransferService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl TransferService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -83,7 +83,7 @@ impl TransferService {
         let chunk_size = req.chunk_size.unwrap_or(1_048_576); // 1MB default
 
         // Get artifact details
-        let artifact = sqlx::query!(
+        let artifact = arsenal_store::query!(
             r#"SELECT id, size_bytes, checksum_sha256, storage_key FROM artifacts WHERE id = $1"#,
             req.artifact_id
         )
@@ -96,7 +96,7 @@ impl TransferService {
         let total_chunks = ((total_size as f64) / (chunk_size as f64)).ceil() as i32;
 
         // Create session
-        let session = sqlx::query_as!(
+        let session = arsenal_store::query_as!(
             TransferSession,
             r#"
             INSERT INTO transfer_sessions
@@ -132,7 +132,7 @@ impl TransferService {
                 chunk_size
             };
 
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 INSERT INTO transfer_chunks
                     (session_id, chunk_index, byte_offset, byte_length, checksum, status)
@@ -154,7 +154,7 @@ impl TransferService {
 
     /// Get the chunk manifest for a transfer session.
     pub async fn get_chunk_manifest(&self, session_id: Uuid) -> Result<Vec<ChunkManifestEntry>> {
-        let chunks = sqlx::query_as!(
+        let chunks = arsenal_store::query_as!(
             ChunkManifestEntry,
             r#"
             SELECT
@@ -176,7 +176,7 @@ impl TransferService {
 
     /// Get a transfer session by ID.
     pub async fn get_session(&self, session_id: Uuid) -> Result<TransferSession> {
-        let session = sqlx::query_as!(
+        let session = arsenal_store::query_as!(
             TransferSession,
             r#"
             SELECT
@@ -206,7 +206,7 @@ impl TransferService {
         source_peer_id: Option<Uuid>,
     ) -> Result<()> {
         // Update chunk status
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             r#"
             UPDATE transfer_chunks
             SET status = 'completed', checksum = $3, source_peer_id = $4,
@@ -227,7 +227,7 @@ impl TransferService {
         }
 
         // Update session completed_chunks count
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE transfer_sessions
             SET completed_chunks = (
@@ -248,7 +248,7 @@ impl TransferService {
 
     /// Mark a chunk as failed.
     pub async fn fail_chunk(&self, session_id: Uuid, chunk_index: i32, error: &str) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE transfer_chunks
             SET status = 'failed', last_error = $3, attempts = attempts + 1
@@ -267,7 +267,7 @@ impl TransferService {
 
     /// Reset a failed chunk to pending for retry.
     pub async fn retry_chunk(&self, session_id: Uuid, chunk_index: i32) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE transfer_chunks
             SET status = 'pending', source_peer_id = NULL
@@ -286,7 +286,7 @@ impl TransferService {
     /// Complete a transfer session after all chunks are verified.
     pub async fn complete_session(&self, session_id: Uuid) -> Result<()> {
         // Verify all chunks are completed
-        let pending = sqlx::query_scalar!(
+        let pending = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!" FROM transfer_chunks
             WHERE session_id = $1 AND status != 'completed'
@@ -304,7 +304,7 @@ impl TransferService {
             )));
         }
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE transfer_sessions
             SET status = 'completed', completed_at = NOW()
@@ -321,7 +321,7 @@ impl TransferService {
 
     /// Fail a transfer session.
     pub async fn fail_session(&self, session_id: Uuid, error: &str) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE transfer_sessions
             SET status = 'failed', error_message = $2, completed_at = NOW()
@@ -352,7 +352,7 @@ impl TransferService {
             .map(|b| b.count_ones() as i32)
             .sum::<i32>();
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO chunk_availability
                 (peer_instance_id, artifact_id, chunk_bitmap, total_chunks, available_chunks)
@@ -380,7 +380,7 @@ impl TransferService {
         artifact_id: Uuid,
         requesting_peer_id: Uuid,
     ) -> Result<Vec<PeerChunkInfo>> {
-        let peers = sqlx::query_as!(
+        let peers = arsenal_store::query_as!(
             PeerChunkInfo,
             r#"
             SELECT
@@ -408,7 +408,7 @@ impl TransferService {
 
     /// Get pending (resumable) transfer sessions for a peer instance.
     pub async fn get_pending_sessions(&self, peer_id: Uuid) -> Result<Vec<TransferSession>> {
-        let sessions = sqlx::query_as!(
+        let sessions = arsenal_store::query_as!(
             TransferSession,
             r#"
             SELECT

@@ -3,13 +3,13 @@
 //! Service accounts are machine identities managed by admins. They
 //! authenticate only via API tokens (no password, no TOTP, no SSO).
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
-use crate::models::user::{AuthProvider, User};
+use crate::models::user::User;
 
 /// Summary of a service account for list responses.
 #[derive(Debug, Clone, Serialize)]
@@ -24,7 +24,7 @@ pub struct ServiceAccountSummary {
 }
 
 pub struct ServiceAccountService {
-    db: PgPool,
+    db: StorePool,
 }
 
 pub(crate) fn build_service_account_username(name: &str) -> String {
@@ -45,7 +45,7 @@ pub(crate) fn build_service_account_email(username: &str) -> String {
 }
 
 impl ServiceAccountService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -57,7 +57,7 @@ impl ServiceAccountService {
         let email = build_service_account_email(&username);
         let id = Uuid::new_v4();
 
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             INSERT INTO users (
@@ -93,7 +93,7 @@ impl ServiceAccountService {
 
     /// List all service accounts.
     pub async fn list(&self, include_inactive: bool) -> Result<Vec<ServiceAccountSummary>> {
-        let rows = sqlx::query_as!(
+        let rows = arsenal_store::query_as!(
             ServiceAccountSummary,
             r#"
             SELECT
@@ -126,7 +126,7 @@ impl ServiceAccountService {
 
     /// Get a single service account by ID.
     pub async fn get(&self, id: Uuid) -> Result<User> {
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -159,7 +159,7 @@ impl ServiceAccountService {
         // Verify it's a service account
         self.get(id).await?;
 
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             UPDATE users
@@ -188,7 +188,7 @@ impl ServiceAccountService {
 
     /// Delete a service account and all its tokens (via CASCADE).
     pub async fn delete(&self, id: Uuid) -> Result<()> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             "DELETE FROM users WHERE id = $1 AND is_service_account = true",
             id
         )

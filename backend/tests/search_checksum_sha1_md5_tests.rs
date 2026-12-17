@@ -27,32 +27,30 @@
 //!      is uppercase (the handler's `.trim().to_lowercase()` covers
 //!      this).
 //!
-//! Requires PostgreSQL:
+//! Requires an isolated IndentiaDB tenant:
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test search_checksum_sha1_md5_tests -- --ignored
 //! ```
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::error::AppError;
 use arsenal_backend::services::artifact_service::ArtifactService;
 use arsenal_backend::storage::filesystem::FilesystemStorage;
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        "postgresql://registry:registry@localhost:5432/artifact_registry".into()
-    });
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL").unwrap_or_else(|_| "http://127.0.0.1:1".into());
+    StorePool::connect(&url)
         .await
-        .expect("failed to connect to test database (set DATABASE_URL)")
+        .expect("failed to connect to test database (set INDENTIADB_URL)")
 }
 
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     insert_test_repo(pool, false).await
 }
 
@@ -61,15 +59,15 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
 /// `artifact_versions` instead of conflicting, so the HEAD row is refreshed
 /// through the `ON CONFLICT DO UPDATE` upsert -- the only configuration in
 /// which that upsert is reached with changed content.
-async fn create_versioned_test_repo(pool: &PgPool) -> Uuid {
+async fn create_versioned_test_repo(pool: &StorePool) -> Uuid {
     insert_test_repo(pool, true).await
 }
 
-async fn insert_test_repo(pool: &PgPool, versioning_enabled: bool) -> Uuid {
+async fn insert_test_repo(pool: &StorePool, versioning_enabled: bool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("checksum-test-{}", id);
     let storage_path = format!("/tmp/checksum-test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, versioning_enabled) \
          VALUES ($1, $2, $3, $4, 'local', 'generic', $5)",
     )
@@ -84,20 +82,20 @@ async fn insert_test_repo(pool: &PgPool, versioning_enabled: bool) -> Uuid {
     id
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
     // Artifacts cascade-delete via ON DELETE CASCADE on repository_id.
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .expect("failed to clean up test repository");
 }
 
-/// Build an ArtifactService backed by a real PG pool and an isolated
+/// Build an ArtifactService backed by an IndentiaDB tenant and an isolated
 /// temp directory for content. `tempfile::TempDir` is not in the
 /// workspace deps so we use a UUID-suffixed path under /tmp; the dir
 /// is created lazily by `FilesystemStorage::put`.
-fn make_service(pool: PgPool) -> (ArtifactService, std::path::PathBuf) {
+fn make_service(pool: StorePool) -> (ArtifactService, std::path::PathBuf) {
     let storage_root =
         std::env::temp_dir().join(format!("ak-checksum-test-{}", Uuid::new_v4().as_simple()));
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
@@ -106,7 +104,7 @@ fn make_service(pool: PgPool) -> (ArtifactService, std::path::PathBuf) {
 }
 
 /// Row fields read back when verifying the columns directly.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ChecksumColumns {
     checksum_sha256: String,
     checksum_sha1: Option<String>,
@@ -118,7 +116,7 @@ struct ChecksumColumns {
 /// the production query stops returning the row for the indicated
 /// column.
 async fn checksum_search_sql(
-    pool: &PgPool,
+    pool: &StorePool,
     column: &str,
     value: &str,
     accessible_repo_ids: Option<&[Uuid]>,
@@ -134,7 +132,7 @@ async fn checksum_search_sql(
         "#,
         col = column,
     );
-    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+    let count: i64 = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*sql))
         .bind(value)
         .bind(accessible_repo_ids)
         .fetch_one(pool)
@@ -148,7 +146,7 @@ async fn checksum_search_sql(
 // -------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_upload_persists_sha256_sha1_and_md5() {
     let pool = connect_db().await;
     let repo_id = create_test_repo(&pool).await;
@@ -197,7 +195,7 @@ async fn test_upload_persists_sha256_sha1_and_md5() {
 
     // Re-read the row to confirm the columns are non-null at the DB
     // level (not just on the returned Artifact struct).
-    let cols: ChecksumColumns = sqlx::query_as(
+    let cols: ChecksumColumns = arsenal_store::query_as(
         "SELECT checksum_sha256, checksum_sha1, checksum_md5 \
          FROM artifacts WHERE id = $1",
     )
@@ -232,7 +230,7 @@ async fn test_upload_persists_sha256_sha1_and_md5() {
 // -------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_checksum_search_finds_artifact_by_sha1() {
     let pool = connect_db().await;
     let repo_id = create_test_repo(&pool).await;
@@ -272,7 +270,7 @@ async fn test_checksum_search_finds_artifact_by_sha1() {
 // -------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_checksum_search_finds_artifact_by_md5() {
     let pool = connect_db().await;
     let repo_id = create_test_repo(&pool).await;
@@ -309,7 +307,7 @@ async fn test_checksum_search_finds_artifact_by_md5() {
 // -------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_checksum_search_sha1_uppercase_input_matches() {
     let pool = connect_db().await;
     let repo_id = create_test_repo(&pool).await;
@@ -373,7 +371,7 @@ async fn test_checksum_search_sha1_uppercase_input_matches() {
 // -------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_reupload_refreshes_all_three_checksums() {
     let pool = connect_db().await;
     let repo_id = create_versioned_test_repo(&pool).await;
@@ -425,7 +423,7 @@ async fn test_reupload_refreshes_all_three_checksums() {
 
     // The refreshed values must be the ones actually stored, not just the
     // ones handed back by the upsert's RETURNING clause.
-    let cols: ChecksumColumns = sqlx::query_as(
+    let cols: ChecksumColumns = arsenal_store::query_as(
         "SELECT checksum_sha256, checksum_sha1, checksum_md5 \
          FROM artifacts WHERE id = $1",
     )
@@ -456,7 +454,7 @@ async fn test_reupload_refreshes_all_three_checksums() {
 // -------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_reupload_rejected_as_immutable_keeps_stored_checksums() {
     let pool = connect_db().await;
     let repo_id = create_test_repo(&pool).await;
@@ -496,7 +494,7 @@ async fn test_reupload_rejected_as_immutable_keeps_stored_checksums() {
     // A refused upload must leave all three stored checksums describing the
     // original bytes -- a partially-applied rejection would point
     // checksum-search at content the registry no longer serves.
-    let cols: ChecksumColumns = sqlx::query_as(
+    let cols: ChecksumColumns = arsenal_store::query_as(
         "SELECT checksum_sha256, checksum_sha1, checksum_md5 \
          FROM artifacts WHERE id = $1",
     )

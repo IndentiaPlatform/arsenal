@@ -343,7 +343,7 @@ pub fn metrics_text(repos: &[RepoUsage], bin: &Binaries, gc: &GcStats) -> String
 /// Per-repository file count, folder count and bytes of the live artifacts.
 /// Folders are the distinct parent directories of the stored files.
 async fn usage_by_repo(state: &SharedState) -> ApiResult<HashMap<Uuid, (i64, i64, i64)>> {
-    let rows: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(Uuid, i64, i64, i64)> = arsenal_store::query_as(
         "SELECT repository_id, count(*)::bigint, \
                 count(DISTINCT regexp_replace(path, '/[^/]*$', '')) \
                     FILTER (WHERE path LIKE '%/%')::bigint, \
@@ -361,7 +361,7 @@ async fn usage_by_repo(state: &SharedState) -> ApiResult<HashMap<Uuid, (i64, i64
 
 async fn binaries(state: &SharedState) -> ApiResult<Binaries> {
     let (artifacts_count, artifacts_bytes, binaries_count, binaries_bytes): (i64, i64, i64, i64) =
-        sqlx::query_as(
+        arsenal_store::query_as(
             "WITH live AS (SELECT checksum_sha256, size_bytes FROM artifacts \
                            WHERE is_deleted = false), \
                   bin AS (SELECT DISTINCT ON (checksum_sha256) size_bytes FROM live \

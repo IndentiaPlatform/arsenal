@@ -36,7 +36,7 @@ pub fn routes() -> Router<SharedState> {
 
 /// A Nexus role as the diagnostic needs it (the raw description: `None`
 /// when none was given).
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct RoleRow {
     pub id: String,
     pub name: String,
@@ -50,7 +50,7 @@ const ROLE_ROWS: &str = "SELECT r.name AS id, c.name, r.description, c.source, \
         c.privileges, c.child_roles AS roles \
      FROM roles r JOIN nexus_role_config c ON c.role_id = r.id";
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -214,7 +214,7 @@ async fn build(state: &SharedState, id: &str) -> NexusResult<Diagnostic> {
         .find(|u| u.user_id == id)
         .ok_or_else(|| NexusError::siesta(StatusCode::NOT_FOUND))?;
 
-    let rows: Vec<RoleRow> = sqlx::query_as(ROLE_ROWS)
+    let rows: Vec<RoleRow> = arsenal_store::query_as(ROLE_ROWS)
         .fetch_all(&state.db)
         .await
         .map_err(db_err)?;

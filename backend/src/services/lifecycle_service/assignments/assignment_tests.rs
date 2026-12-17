@@ -88,8 +88,8 @@ fn scope_deserialization_is_safe_and_strict_3794() {
 
 #[tokio::test]
 async fn invalid_policy_rejected_before_persistence_3794() {
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+    let pool = arsenal_store::driver::PoolOptions::new()
+        .connect_lazy("http://127.0.0.1:1")
         .unwrap();
     let svc = LifecycleService::new(pool);
     for (kind, config) in [
@@ -126,9 +126,9 @@ async fn invalid_policy_rejected_before_persistence_3794() {
     }
 }
 
-async fn repo(pool: &PgPool) -> Uuid {
+async fn repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id,key,name,storage_path,repo_type,format) \
          VALUES ($1,$2,$2,$2,'local','generic')",
     )
@@ -140,9 +140,9 @@ async fn repo(pool: &PgPool) -> Uuid {
     id
 }
 
-async fn artifact(pool: &PgPool, repository_id: Uuid, version: &str) -> Uuid {
+async fn artifact(pool: &StorePool, repository_id: Uuid, version: &str) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (id,repository_id,name,path,version,size_bytes,checksum_sha256,\
          content_type,storage_key,created_at) \
          VALUES ($1,$2,'package',$3,$4,100,$5,'application/octet-stream',$3,NOW()-INTERVAL '30 days')",
@@ -152,21 +152,21 @@ async fn artifact(pool: &PgPool, repository_id: Uuid, version: &str) -> Uuid {
     id
 }
 
-async fn deleted(pool: &PgPool, id: Uuid) -> bool {
-    sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id=$1")
+async fn deleted(pool: &StorePool, id: Uuid) -> bool {
+    arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id=$1")
         .bind(id)
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
-async fn cleanup(pool: &PgPool, policies: &[Uuid], repos: &[Uuid]) {
-    sqlx::query("DELETE FROM lifecycle_policies WHERE id = ANY($1)")
+async fn cleanup(pool: &StorePool, policies: &[Uuid], repos: &[Uuid]) {
+    arsenal_store::query("DELETE FROM lifecycle_policies WHERE id = ANY($1)")
         .bind(policies)
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(repos)
         .execute(pool)
         .await
@@ -309,7 +309,7 @@ async fn assignments_crud_concurrency_and_projection_3794() {
         .await
         .is_err());
 
-    sqlx::query("DELETE FROM repositories WHERE id=$1")
+    arsenal_store::query("DELETE FROM repositories WHERE id=$1")
         .bind(repos[0])
         .execute(&pool)
         .await
@@ -360,12 +360,13 @@ async fn assignments_crud_concurrency_and_projection_3794() {
         .await
         .unwrap();
     svc.delete_policy(policy.id).await.unwrap();
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM lifecycle_policy_repositories WHERE policy_id=$1")
-            .bind(policy.id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let count: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM lifecycle_policy_repositories WHERE policy_id=$1",
+    )
+    .bind(policy.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(count, 0);
     assert!(matches!(
         svc.get_policy(policy.id).await,
@@ -375,40 +376,29 @@ async fn assignments_crud_concurrency_and_projection_3794() {
 }
 
 #[tokio::test]
-async fn migration_preserves_scope_and_repository_deletion_3794() {
-    let Some(pool) = crate::testing::try_pool_with(2).await else {
+async fn registry_preserves_scope_and_repository_deletion_3794() {
+    let Some(scope) = crate::testing::try_isolated_pool().await else {
         return;
     };
-    let mut tx = pool.begin().await.unwrap();
-    let schema = format!("scope_3794_{}", Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}; \
-         CREATE TABLE repositories(id UUID PRIMARY KEY); \
-         CREATE TABLE lifecycle_policies(id UUID PRIMARY KEY, \
-         repository_id UUID REFERENCES repositories(id) ON DELETE CASCADE, \
-         config JSONB NOT NULL, enabled BOOLEAN NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());"
-    ))).execute(&mut *tx).await.unwrap();
-    let repo_id = Uuid::new_v4();
+    let repo_id = repo(&scope.pool).await;
+    let mut tx = scope.pool.begin().await.unwrap();
     let global = Uuid::new_v4();
     let single = Uuid::new_v4();
-    sqlx::query("INSERT INTO repositories VALUES ($1)")
-        .bind(repo_id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
     let config = json!({"days":14,"exclude":{"versions":["stable"]}});
     for (id, repository_id) in [(global, None), (single, Some(repo_id))] {
-        sqlx::query("INSERT INTO lifecycle_policies(id,repository_id,config,enabled) VALUES ($1,$2,$3,false)")
-            .bind(id).bind(repository_id).bind(&config).execute(&mut *tx).await.unwrap();
+        arsenal_store::query("INSERT INTO lifecycle_policies(id,name,policy_type,repository_id,config,enabled,applies_to_all) VALUES ($1,$2,'max_age_days',$3,$4,false,$5)")
+            .bind(id).bind(id.to_string()).bind(repository_id).bind(&config).bind(repository_id.is_none()).execute(&mut *tx).await.unwrap();
     }
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/233_lifecycle_policy_assignments.sql"
-    ))
+    arsenal_store::query(
+        "INSERT INTO lifecycle_policy_repositories (policy_id, repository_id) VALUES ($1,$2)",
+    )
+    .bind(single)
+    .bind(repo_id)
     .execute(&mut *tx)
     .await
     .unwrap();
     let rows: Vec<(Uuid, bool, serde_json::Value, bool)> =
-        sqlx::query_as("SELECT id,applies_to_all,config,enabled FROM lifecycle_policies")
+        arsenal_store::query_as("SELECT id,applies_to_all,config,enabled FROM lifecycle_policies")
             .fetch_all(&mut *tx)
             .await
             .unwrap();
@@ -417,44 +407,35 @@ async fn migration_preserves_scope_and_repository_deletion_3794() {
         assert_eq!(stored, config);
         assert!(!enabled);
     }
-    let assignments: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("SELECT policy_id,repository_id FROM lifecycle_policy_repositories")
-            .fetch_all(&mut *tx)
-            .await
-            .unwrap();
+    let assignments: Vec<(Uuid, Uuid)> = arsenal_store::query_as(
+        "SELECT policy_id,repository_id FROM lifecycle_policy_repositories",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
     assert_eq!(assignments, vec![(single, repo_id)]);
-    sqlx::query("DELETE FROM repositories WHERE id=$1")
+    arsenal_store::query("DELETE FROM repositories WHERE id=$1")
         .bind(repo_id)
         .execute(&mut *tx)
         .await
         .unwrap();
-    let retained: (bool, Option<Uuid>) =
-        sqlx::query_as("SELECT applies_to_all,repository_id FROM lifecycle_policies WHERE id=$1")
-            .bind(single)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+    let retained: (bool, Option<Uuid>) = arsenal_store::query_as(
+        "SELECT applies_to_all,repository_id FROM lifecycle_policies WHERE id=$1",
+    )
+    .bind(single)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     assert_eq!(retained, (false, None));
     tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
 async fn global_future_repositories_and_automatic_runs_3794() {
-    let Some(admin) = crate::testing::try_pool_with(2).await else {
+    let Some(isolated) = crate::testing::try_isolated_pool().await else {
         return;
     };
-    // execute-all is deliberately cluster-wide; never run it on other tests' fixtures.
-    let database = format!("lifecycle_3794_{}", Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(3)
-        .connect_with(admin.connect_options().as_ref().clone().database(&database))
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = isolated.pool;
     let svc = LifecycleService::new(pool.clone());
     let before = repo(&pool).await;
     let dormant = svc
@@ -530,10 +511,6 @@ async fn global_future_repositories_and_automatic_runs_3794() {
         .is_empty());
     drop(svc);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {database}")))
-        .execute(&admin)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -546,10 +523,10 @@ async fn dormant_and_selected_oci_cascade_scope_3794() {
     let digest = format!("sha256:{}", "b".repeat(64));
     for &repository in &repositories {
         let artifact_id = artifact(&pool, repository, "old").await;
-        sqlx::query("UPDATE artifacts SET name='image:old',path='v2/image/manifests/old',storage_key=$2,is_deleted=true WHERE id=$1")
+        arsenal_store::query("UPDATE artifacts SET name='image:old',path='v2/image/manifests/old',storage_key=$2,is_deleted=true WHERE id=$1")
             .bind(artifact_id).bind(format!("oci-manifests/{digest}")).execute(&pool).await.unwrap();
         // A tag newer than the tombstone is a protected re-push, not a stale reference.
-        sqlx::query("INSERT INTO oci_tags(repository_id,name,tag,manifest_digest,updated_at) VALUES ($1,'image','old',$2,NOW()-INTERVAL '1 day')")
+        arsenal_store::query("INSERT INTO oci_tags(repository_id,name,tag,manifest_digest,updated_at) VALUES ($1,'image','old',$2,NOW()-INTERVAL '1 day')")
             .bind(repository).bind(&digest).execute(&pool).await.unwrap();
     }
     let policy = svc
@@ -557,8 +534,10 @@ async fn dormant_and_selected_oci_cascade_scope_3794() {
         .await
         .unwrap();
     let tags = || {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oci_tags WHERE repository_id=ANY($1)")
-            .bind(repositories)
+        arsenal_store::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id=ANY($1)",
+        )
+        .bind(repositories)
     };
     svc.execute_policy(policy.id, false).await.unwrap();
     assert_eq!(tags().fetch_one(&pool).await.unwrap(), 3);
@@ -574,12 +553,13 @@ async fn dormant_and_selected_oci_cascade_scope_3794() {
     svc.execute_policy(policy.id, true).await.unwrap();
     assert_eq!(tags().fetch_one(&pool).await.unwrap(), 3);
     svc.execute_policy(policy.id, false).await.unwrap();
-    let remaining: Vec<Uuid> =
-        sqlx::query_scalar("SELECT repository_id FROM oci_tags WHERE repository_id=ANY($1)")
-            .bind(repositories)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+    let remaining: Vec<Uuid> = arsenal_store::query_scalar(
+        "SELECT repository_id FROM oci_tags WHERE repository_id=ANY($1)",
+    )
+    .bind(repositories)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert_eq!(remaining, vec![repositories[2]]);
     cleanup(&pool, &[policy.id], &repositories).await;
 }
@@ -596,11 +576,11 @@ async fn repository_deletion_and_policy_mutations_share_lock_order_3794() {
         req.repository_id = Some(repository);
         let policy = svc.create_policy(req).await.unwrap();
         let mut deletion = pool.begin().await.unwrap();
-        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        let blocker: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *deletion)
             .await
             .unwrap();
-        sqlx::query("SELECT id FROM repositories WHERE id=$1 FOR UPDATE")
+        arsenal_store::query("SELECT id FROM repositories WHERE id=$1 FOR UPDATE")
             .bind(repository)
             .execute(&mut *deletion)
             .await
@@ -626,19 +606,19 @@ async fn repository_deletion_and_policy_mutations_share_lock_order_3794() {
         });
         tokio::time::timeout(std::time::Duration::from_secs(5),async {
             loop {
-                let waiting:bool = sqlx::query_scalar(
+                let waiting:bool = arsenal_store::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
                 ).bind(blocker).fetch_one(&pool).await.unwrap();
                 if waiting { break; }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }).await.expect("mutation should wait on repository, without holding the policy lock");
-        sqlx::query("SELECT id FROM lifecycle_policies WHERE id=$1 FOR UPDATE NOWAIT")
+        arsenal_store::query("SELECT id FROM lifecycle_policies WHERE id=$1 FOR UPDATE NOWAIT")
             .bind(policy.id)
             .execute(&mut *deletion)
             .await
             .expect("repository deletion must be able to take the policy lock without a deadlock");
-        sqlx::query("DELETE FROM repositories WHERE id=$1")
+        arsenal_store::query("DELETE FROM repositories WHERE id=$1")
             .bind(repository)
             .execute(&mut *deletion)
             .await
@@ -701,11 +681,12 @@ async fn create_honours_enabled_false_3869() {
     let default = svc.create_policy(default).await.unwrap();
     assert!(default.enabled, "omitting enabled keeps enabled-by-default");
 
-    let stored: bool = sqlx::query_scalar("SELECT enabled FROM lifecycle_policies WHERE id = $1")
-        .bind(disabled.id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let stored: bool =
+        arsenal_store::query_scalar("SELECT enabled FROM lifecycle_policies WHERE id = $1")
+            .bind(disabled.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(!stored, "the persisted row must be disabled");
 
     let scheduled: Vec<Uuid> = svc

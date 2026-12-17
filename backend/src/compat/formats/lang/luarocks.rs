@@ -521,7 +521,7 @@ async fn manifest(state: &SharedState, headers: &HeaderMap, repo: &FmtRepo) -> R
 
 /// The rockspecs and rocks stored at the layout of one repository.
 async fn entries_of(state: &SharedState, repo_id: Uuid) -> Result<Vec<Entry>, String> {
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false \
            AND (path LIKE '%.rockspec' OR path LIKE '%.rock')",
@@ -557,7 +557,7 @@ async fn deploy_target(state: &SharedState, repo: &FmtRepo) -> Result<FmtRepo, R
 
 /// Whether a file is stored (live) at `path` of `repo_id`.
 async fn is_stored(state: &SharedState, repo_id: Uuid, path: &str) -> Result<bool, String> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
     )
@@ -576,7 +576,7 @@ async fn version_id(
     name: &str,
     version: &str,
 ) -> Result<(i64, i64), String> {
-    let id: i64 = sqlx::query_scalar(
+    let id: i64 = arsenal_store::query_scalar(
         "INSERT INTO compat_fmt_luarocks_uploads (repository_id, name, version) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, name, version) DO UPDATE SET name = EXCLUDED.name \
@@ -588,7 +588,7 @@ async fn version_id(
     .fetch_one(&state.db)
     .await
     .map_err(|e| e.to_string())?;
-    let module_id: i64 = sqlx::query_scalar(
+    let module_id: i64 = arsenal_store::query_scalar(
         "SELECT min(id) FROM compat_fmt_luarocks_uploads \
          WHERE repository_id = $1 AND name = $2",
     )
@@ -726,7 +726,7 @@ async fn upload_rock(state: &SharedState, repo: &FmtRepo, id: i64, request: Requ
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let row: Result<Option<(String, String)>, _> = sqlx::query_as(
+    let row: Result<Option<(String, String)>, _> = arsenal_store::query_as(
         "SELECT name, version FROM compat_fmt_luarocks_uploads \
          WHERE id = $1 AND repository_id = $2",
     )

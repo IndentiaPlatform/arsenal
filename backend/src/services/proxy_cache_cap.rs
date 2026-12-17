@@ -41,10 +41,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -85,8 +85,8 @@ pub fn cap_from_config_value(value: Option<&str>) -> Option<i64> {
 }
 
 /// Read the cap of `repository_id` from `repository_config`.
-pub async fn load_cap(db: &PgPool, repository_id: Uuid) -> Result<Option<i64>> {
-    let raw: Option<String> = sqlx::query_scalar(
+pub async fn load_cap(db: &StorePool, repository_id: Uuid) -> Result<Option<i64>> {
+    let raw: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repository_id)
@@ -98,7 +98,7 @@ pub async fn load_cap(db: &PgPool, repository_id: Uuid) -> Result<Option<i64>> {
 }
 
 /// Store (`Some`) or clear (`None`) the cap of `repository_id`.
-pub async fn save_cap(db: &PgPool, repository_id: Uuid, cap_bytes: Option<i64>) -> Result<()> {
+pub async fn save_cap(db: &StorePool, repository_id: Uuid, cap_bytes: Option<i64>) -> Result<()> {
     match cap_bytes {
         Some(bytes) => {
             if bytes <= 0 {
@@ -107,7 +107,7 @@ pub async fn save_cap(db: &PgPool, repository_id: Uuid, cap_bytes: Option<i64>) 
                         .to_string(),
                 ));
             }
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value, \
                  updated_at = NOW()",
@@ -120,12 +120,14 @@ pub async fn save_cap(db: &PgPool, repository_id: Uuid, cap_bytes: Option<i64>) 
             .map_err(|e| AppError::Database(e.to_string()))?;
         }
         None => {
-            sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
-                .bind(repository_id)
-                .bind(CAP_CONFIG_KEY)
-                .execute(db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            arsenal_store::query(
+                "DELETE FROM repository_config WHERE repository_id = $1 AND key = $2",
+            )
+            .bind(repository_id)
+            .bind(CAP_CONFIG_KEY)
+            .execute(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         }
     }
     Ok(())
@@ -134,8 +136,8 @@ pub async fn save_cap(db: &PgPool, repository_id: Uuid, cap_bytes: Option<i64>) 
 /// Bytes and entries a Remote repository's proxy cache holds now. Bytes come
 /// from the usage ledger (exact through the catalogue triggers, migration
 /// 182), falling back to the live sum for a repository with no ledger row.
-pub async fn usage(db: &PgPool, repository_id: Uuid) -> Result<CacheUsage> {
-    let (bytes, entries): (i64, i64) = sqlx::query_as(
+pub async fn usage(db: &StorePool, repository_id: Uuid) -> Result<CacheUsage> {
+    let (bytes, entries): (i64, i64) = arsenal_store::query_as(
         "SELECT COALESCE( \
              (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
              (SELECT SUM(size_bytes) FROM proxy_cache_artifacts WHERE repository_id = $1), \
@@ -153,8 +155,8 @@ pub async fn usage(db: &PgPool, repository_id: Uuid) -> Result<CacheUsage> {
 /// The bytes half of [`usage`], without the entry count: what an eviction
 /// run compares with the cap after every commit and every page, where a
 /// `COUNT(*)` over a large cache would be wasted work.
-async fn usage_bytes(db: &PgPool, repository_id: Uuid) -> Result<i64> {
-    sqlx::query_scalar(
+async fn usage_bytes(db: &StorePool, repository_id: Uuid) -> Result<i64> {
+    arsenal_store::query_scalar(
         "SELECT COALESCE( \
              (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
              (SELECT SUM(size_bytes) FROM proxy_cache_artifacts WHERE repository_id = $1), \
@@ -186,7 +188,7 @@ pub struct CapEnforcement {
     pub failures: usize,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct LruCandidate {
     id: Uuid,
     path: String,
@@ -216,7 +218,7 @@ struct RunState {
 /// Shared by the cache writers (a commit schedules a run) and the API (setting
 /// a cap runs one at once).
 pub struct ProxyCacheCap {
-    db: PgPool,
+    db: StorePool,
     storage: Arc<StorageService>,
     scope: ProxyCacheScope,
     caps: Cache<Uuid, Option<i64>>,
@@ -225,7 +227,7 @@ pub struct ProxyCacheCap {
 }
 
 impl ProxyCacheCap {
-    pub fn new(db: PgPool, storage: Arc<StorageService>, scope: ProxyCacheScope) -> Arc<Self> {
+    pub fn new(db: StorePool, storage: Arc<StorageService>, scope: ProxyCacheScope) -> Arc<Self> {
         Arc::new(Self {
             db,
             storage,
@@ -346,7 +348,7 @@ impl ProxyCacheCap {
             return Ok(report);
         }
         let repository_key: Option<String> =
-            sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
                 .bind(repository_id)
                 .fetch_optional(&self.db)
                 .await
@@ -357,7 +359,7 @@ impl ProxyCacheCap {
         let mut kept: Vec<Uuid> = Vec::new();
         let mut consecutive_failures = 0usize;
         'pages: while current > cap_bytes {
-            let page: Vec<LruCandidate> = sqlx::query_as(LRU_CANDIDATES_SQL)
+            let page: Vec<LruCandidate> = arsenal_store::query_as(LRU_CANDIDATES_SQL)
                 .bind(repository_id)
                 .bind(EVICTION_PAGE_SIZE)
                 .bind(&kept)
@@ -395,7 +397,7 @@ impl ProxyCacheCap {
                     continue;
                 }
                 consecutive_failures = 0;
-                let deleted = sqlx::query(
+                let deleted = arsenal_store::query(
                     "DELETE FROM proxy_cache_artifacts WHERE id = $1 AND cached_at = $2",
                 )
                 .bind(entry.id)
@@ -470,7 +472,7 @@ mod tests {
 
     const MIB: i64 = 1024 * 1024;
 
-    fn cap_for(pool: &PgPool, dir: &std::path::Path) -> Arc<ProxyCacheCap> {
+    fn cap_for(pool: &StorePool, dir: &std::path::Path) -> Arc<ProxyCacheCap> {
         ProxyCacheCap::new(
             pool.clone(),
             Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
@@ -482,9 +484,9 @@ mod tests {
 
     /// Seed one catalogue row of `size` bytes last served `idle_mins` ago,
     /// recorded under `key_root` (this repository's cache, or somewhere else).
-    async fn seed_entry(pool: &PgPool, repo: Uuid, key_root: &str, n: usize, idle_mins: i32) {
+    async fn seed_entry(pool: &StorePool, repo: Uuid, key_root: &str, n: usize, idle_mins: i32) {
         let path = format!("pkgs/obj-{n}.bin");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
              size_bytes, checksum_sha256, cached_at, last_accessed_at) \
              VALUES ($1, $2, $3, $4, $5, $6, NOW() - INTERVAL '1 day', \
@@ -502,8 +504,8 @@ mod tests {
         .expect("seed cache entry");
     }
 
-    async fn paths(pool: &PgPool, repo: Uuid) -> Vec<String> {
-        sqlx::query_scalar(
+    async fn paths(pool: &StorePool, repo: Uuid) -> Vec<String> {
+        arsenal_store::query_scalar(
             "SELECT path FROM proxy_cache_artifacts WHERE repository_id = $1 ORDER BY path",
         )
         .bind(repo)
@@ -536,7 +538,7 @@ mod tests {
         let report = cap.enforce(repo, 5 * MIB).await.expect("enforce");
         let left = paths(&pool, repo).await;
         let admits = cap.admits_fills(repo).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
@@ -575,7 +577,7 @@ mod tests {
         cap.enforce(repo, 10 * MIB).await.expect("enforce");
         let admits_again = cap.admits_fills(repo).await;
         let left = paths(&pool, repo).await.len();
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
@@ -615,7 +617,7 @@ mod tests {
                     .mount(&mock)
                     .await;
                 let (repo_id, key, dir) = tdh::create_repo(&pool, "remote", "generic").await;
-                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                     .bind(mock.uri())
                     .bind(repo_id)
                     .execute(&pool)
@@ -669,7 +671,7 @@ mod tests {
                 ]
                 .iter()
                 .any(|p| p.exists());
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(repo_id)
                     .execute(&pool)
                     .await;
@@ -734,7 +736,7 @@ mod tests {
             .mount(&mock)
             .await;
         let (repo_id, key, dir) = tdh::create_repo(&pool, "remote", "generic").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(repo_id)
             .execute(&pool)
@@ -789,7 +791,7 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let left = paths(&pool, repo_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;

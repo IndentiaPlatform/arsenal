@@ -11,7 +11,7 @@
 #   - DEPENDENCY_TRACK_ENABLED=true only together with COMPOSE_PROFILES=dtrack
 #     (the integration flag without the profile pointed the backend at a
 #     service that never starts);
-#   - AK_ADMIN_PASSWORD given to `bash` lands in ADMIN_PASSWORD;
+#   - injected credentials stay out of .env and installer output;
 #   - a docker CLI whose daemon is unreachable falls back to Podman.
 #
 # Usage: check-installer-quickstart.sh
@@ -32,7 +32,7 @@ url=""; out=""
 while [ \$# -gt 0 ]; do
   case "\$1" in -o) out="\$2"; shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
 done
-src="$ROOT/\${url#*/artifact-keeper/main/}"
+src="$ROOT/\${url#*/arsenal/main/}"
 [ -n "\$out" ] && cp "\$src" "\$out" || cat "\$src"
 STUB
 # docker: compose plugin present, daemon unreachable (`docker info` fails).
@@ -74,8 +74,10 @@ for name in default dtrack; do
 done
 [ "$(envval dtrack DEPENDENCY_TRACK_ENABLED)" = "true" ] || fail "AK_DTRACK=1 did not enable Dependency-Track"
 
-run preset AK_ADMIN_PASSWORD='Preset-4313-Passw0rd'
-[ "$(envval preset ADMIN_PASSWORD)" = "Preset-4313-Passw0rd" ] || fail "AK_ADMIN_PASSWORD was not written to ADMIN_PASSWORD"
+run preset ADMIN_PASSWORD=fixture-admin-canary JWT_SECRET=fixture-jwt-canary INDENTIADB_TOKEN=fixture-token-canary
+if grep -q "fixture-.*-canary" "$WORK/preset/.env" "$WORK/preset.log"; then
+  fail "a runtime credential was written to disk"
+fi
 
 [ "$FAILED" = 0 ] && echo "OK: the quickstart installer matches the compose defaults and docs"
 exit "$FAILED"

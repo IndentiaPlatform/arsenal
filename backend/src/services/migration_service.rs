@@ -4,7 +4,7 @@
 //! handling repository creation, artifact transfer, user/group migration, and
 //! permission mapping.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
@@ -24,7 +24,7 @@ pub(crate) const REPORT_FAILED_ITEMS_CAP: i64 = 100;
 #[derive(Error, Debug)]
 pub enum MigrationError {
     #[error("Database error: {0}")]
-    DatabaseError(#[from] sqlx::Error),
+    DatabaseError(#[from] arsenal_store::Error),
 
     #[error("Artifactory error: {0}")]
     ArtifactoryError(#[from] crate::services::artifactory_client::ArtifactoryError),
@@ -213,7 +213,7 @@ pub const JOB_CLAIM_TTL_SECS: f64 = 300.0;
 
 /// Pause the jobs the workers of replica `owner` were running as it shuts
 /// down, so `/resume` continues them (#6253).
-pub async fn pause_jobs_on_shutdown(db: PgPool, owner: &str) {
+pub async fn pause_jobs_on_shutdown(db: StorePool, owner: &str) {
     match MigrationService::new(db).pause_jobs_claimed_by(owner).await {
         Ok(0) => {}
         Ok(paused) => info!(paused, "Paused the migration jobs this replica was running"),
@@ -223,7 +223,7 @@ pub async fn pause_jobs_on_shutdown(db: PgPool, owner: &str) {
 
 /// Migration service for orchestrating the migration process
 pub struct MigrationService {
-    db: PgPool,
+    db: StorePool,
     /// The worker claim this service writes under (#6305). When set, the
     /// worker's progress, totals, warning and final status writes apply only
     /// while the job row still carries this `claim_token`, so a worker whose
@@ -235,7 +235,7 @@ pub struct MigrationService {
 
 impl MigrationService {
     /// Create a new migration service
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             db,
             claim_token: None,
@@ -254,7 +254,7 @@ impl MigrationService {
         let Some(token) = self.claim_token else {
             return Ok(true);
         };
-        let held: Option<bool> = sqlx::query_scalar(
+        let held: Option<bool> = arsenal_store::query_scalar(
             "SELECT claim_token IS NOT DISTINCT FROM $2 FROM migration_jobs WHERE id = $1",
         )
         .bind(job_id)
@@ -270,7 +270,7 @@ impl MigrationService {
         connection_id: Uuid,
     ) -> Result<ArtifactoryClient, MigrationError> {
         // Fetch connection details
-        let connection: (String, String, Vec<u8>) = sqlx::query_as(
+        let connection: (String, String, Vec<u8>) = arsenal_store::query_as(
             r#"
             SELECT url, auth_type, credentials_enc
             FROM source_connections
@@ -562,7 +562,7 @@ impl MigrationService {
         package_type: &str,
     ) -> Result<ConflictCheck, MigrationError> {
         // Check if repository with same key exists
-        let existing: Option<(String, String)> = sqlx::query_as(
+        let existing: Option<(String, String)> = arsenal_store::query_as(
             r#"
             SELECT repo_type::text, format::text
             FROM repositories
@@ -703,7 +703,7 @@ impl MigrationService {
         // otherwise it falls back to the column default `filesystem` (#2336).
         let storage_path =
             Self::build_storage_path(storage_backend, storage_base, &config.target_key);
-        let repo_id: (Uuid,) = sqlx::query_as(
+        let repo_id: (Uuid,) = arsenal_store::query_as(
             r#"
             INSERT INTO repositories (key, name, description, format, repo_type, storage_path, storage_backend, upstream_url)
             VALUES ($1, $2, $3, $4::repository_format, $5::repository_type, $6, $7, $8)
@@ -734,7 +734,7 @@ impl MigrationService {
 
         for member_key in members {
             let member_id: Option<(Uuid,)> =
-                sqlx::query_as("SELECT id FROM repositories WHERE key = $1")
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
                     .bind(member_key)
                     .fetch_optional(&self.db)
                     .await?;
@@ -784,7 +784,7 @@ impl MigrationService {
         member_names: &[String],
     ) -> Result<VirtualMemberCorrelation, MigrationError> {
         // Resolve the virtual repository itself.
-        let virtual_id: Uuid = sqlx::query_as::<_, (Uuid,)>(
+        let virtual_id: Uuid = arsenal_store::query_as::<_, (Uuid,)>(
             "SELECT id FROM repositories WHERE key = $1 AND repo_type = 'virtual'",
         )
         .bind(virtual_key)
@@ -806,7 +806,7 @@ impl MigrationService {
 
         for member_key in member_names {
             let member_id: Option<(Uuid,)> =
-                sqlx::query_as("SELECT id FROM repositories WHERE key = $1")
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
                     .bind(member_key)
                     .fetch_optional(&self.db)
                     .await?;
@@ -851,12 +851,12 @@ impl MigrationService {
         // correlated members. Done in one transaction so a concurrent reader
         // never observes a half-written membership.
         let mut tx = self.db.begin().await?;
-        sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&mut *tx)
             .await?;
         for (member_id, priority) in &resolved {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority)
                 VALUES ($1, $2, $3)
@@ -911,7 +911,7 @@ impl MigrationService {
         status: MigrationJobStatus,
     ) -> Result<(), MigrationError> {
         info!(job_id = %job_id, status = ?status, "Updating job status");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET status = $1
@@ -942,7 +942,7 @@ impl MigrationService {
     /// was stopped first, the worker never starts.
     #[instrument(skip(self), fields(job_id = %job_id))]
     pub async fn claim_job_running(&self, job_id: Uuid) -> Result<bool, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET status = 'running'
@@ -960,7 +960,7 @@ impl MigrationService {
     /// process (#6253). `migration_items` keeps what was done, so `/resume`
     /// skips it. Returns whether the row was paused.
     pub async fn pause_running_job(&self, job_id: Uuid) -> Result<bool, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE migration_jobs SET status = 'paused' WHERE id = $1 AND status = 'running' \
              AND ($2::uuid IS NULL OR claim_token = $2)",
         )
@@ -974,7 +974,7 @@ impl MigrationService {
     /// Pause every `running` job whose worker claim is held by `owner`, for a
     /// replica that shuts down with workers still running (#6253).
     pub async fn pause_jobs_claimed_by(&self, owner: &str) -> Result<u64, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE migration_jobs SET status = 'paused' \
              WHERE status = 'running' AND claimed_by = $1",
         )
@@ -988,7 +988,7 @@ impl MigrationService {
     /// ran it died without a clean shutdown (#6253). The job is left for an
     /// operator to resume, with [`WORKER_LOST`] as its error summary.
     pub async fn pause_stale_running_jobs(&self) -> Result<u64, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE migration_jobs SET status = 'paused', error_summary = $1 \
              WHERE status = 'running' AND claim_expires_at < NOW()",
         )
@@ -1015,7 +1015,7 @@ impl MigrationService {
         status: MigrationJobStatus,
     ) -> Result<bool, MigrationError> {
         info!(job_id = %job_id, status = ?status, "Finalizing job status");
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET status = $1, finished_at = NOW()
@@ -1052,7 +1052,7 @@ impl MigrationService {
         job_id: Uuid,
         warning: &str,
     ) -> Result<bool, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET error_summary = $1
@@ -1101,7 +1101,7 @@ impl MigrationService {
         transferred_bytes: i64,
         view: SourceView,
     ) -> Result<bool, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET completed_items = $1,
@@ -1163,7 +1163,7 @@ impl MigrationService {
         total_bytes: i64,
         view: SourceView,
     ) -> Result<bool, MigrationError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET total_items = CASE
@@ -1196,7 +1196,7 @@ impl MigrationService {
         items: Vec<MigrationItemData>,
     ) -> Result<(), MigrationError> {
         for item in items {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO migration_items (job_id, item_type, source_path, size_bytes, checksum_source, metadata)
                 VALUES ($1, $2, $3, $4, $5, $6)
@@ -1214,12 +1214,12 @@ impl MigrationService {
 
         // Update total items count
         let count: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
+            arsenal_store::query_as("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
                 .bind(job_id)
                 .fetch_one(&self.db)
                 .await?;
 
-        sqlx::query("UPDATE migration_jobs SET total_items = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE migration_jobs SET total_items = $1 WHERE id = $2")
             .bind(count.0 as i32)
             .bind(job_id)
             .execute(&self.db)
@@ -1237,7 +1237,7 @@ impl MigrationService {
         checksum_target: &str,
     ) -> Result<(), MigrationError> {
         debug!(item_id = %item_id, target_path = %target_path, "Item completed");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE migration_items
             SET status = 'completed',
@@ -1264,7 +1264,7 @@ impl MigrationService {
         error_message: &str,
     ) -> Result<(), MigrationError> {
         warn!(item_id = %item_id, error = %error_message, "Item failed");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE migration_items
             SET status = 'failed',
@@ -1286,7 +1286,7 @@ impl MigrationService {
     #[instrument(skip(self), fields(item_id = %item_id))]
     pub async fn skip_item(&self, item_id: Uuid, reason: &str) -> Result<(), MigrationError> {
         debug!(item_id = %item_id, reason = %reason, "Item skipped");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE migration_items
             SET status = 'skipped',
@@ -1320,7 +1320,7 @@ impl MigrationService {
         &self,
         job_id: Uuid,
     ) -> Result<Vec<(String, String)>, MigrationError> {
-        let source_keys: Vec<String> = sqlx::query_scalar(
+        let source_keys: Vec<String> = arsenal_store::query_scalar(
             r#"
             SELECT DISTINCT SPLIT_PART(source_path, '/', 1)
             FROM migration_items
@@ -1336,7 +1336,7 @@ impl MigrationService {
         }
 
         let config: serde_json::Value =
-            sqlx::query_scalar("SELECT config FROM migration_jobs WHERE id = $1")
+            arsenal_store::query_scalar("SELECT config FROM migration_jobs WHERE id = $1")
                 .bind(job_id)
                 .fetch_one(&self.db)
                 .await?;
@@ -1353,7 +1353,7 @@ impl MigrationService {
             })
             .collect();
 
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = arsenal_store::query_as(
             "SELECT key, format::text FROM repositories WHERE key = ANY($1) ORDER BY key",
         )
         .bind(&target_keys)
@@ -1370,7 +1370,7 @@ impl MigrationService {
     #[allow(clippy::type_complexity)]
     pub async fn generate_report(&self, job_id: Uuid) -> Result<Uuid, MigrationError> {
         // Get job summary
-        let job: (i32, i32, i32, i32, i64, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        let job: (i32, i32, i32, i32, i64, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) = arsenal_store::query_as(
             r#"
             SELECT total_items, completed_items, failed_items, skipped_items, transferred_bytes, started_at, finished_at
             FROM migration_jobs
@@ -1407,7 +1407,7 @@ impl MigrationService {
         // run writes no `migration_items` at all, so its report now reads 0
         // bytes alongside the 0 item counts it already reported, rather than
         // being the one field in the report describing hypothetical work.
-        let transferred: i64 = sqlx::query_scalar(
+        let transferred: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COALESCE(SUM(size_bytes), 0)::BIGINT
             FROM migration_items
@@ -1419,7 +1419,7 @@ impl MigrationService {
         .await?;
 
         // Count items by type
-        let type_counts: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        let type_counts: Vec<(String, i64, i64, i64, i64)> = arsenal_store::query_as(
             r#"
             SELECT item_type,
                    COUNT(*) as total,
@@ -1459,7 +1459,7 @@ impl MigrationService {
         }
 
         // Get errors
-        let errors: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        let errors: Vec<(String, String, Option<String>)> = arsenal_store::query_as(
             r#"
             SELECT item_type, source_path, error_message
             FROM migration_items
@@ -1547,7 +1547,7 @@ impl MigrationService {
         // that reaches a terminal state more than once (e.g. a cancel after a
         // prior failed-assessment that already wrote a report) regenerates the
         // audit envelope instead of erroring on the unique constraint.
-        let report_id: (Uuid,) = sqlx::query_as(
+        let report_id: (Uuid,) = arsenal_store::query_as(
             r#"
             INSERT INTO migration_reports (job_id, summary, warnings, errors, recommendations)
             VALUES ($1, $2, $3, $4, $5)
@@ -1712,7 +1712,7 @@ impl MigrationService {
         source_connection_id: Uuid,
         repo_key: &str,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, MigrationError> {
-        let result: Option<(chrono::DateTime<chrono::Utc>,)> = sqlx::query_as(
+        let result: Option<(chrono::DateTime<chrono::Utc>,)> = arsenal_store::query_as(
             r#"
             SELECT MAX(mj.finished_at)
             FROM migration_jobs mj
@@ -1743,7 +1743,7 @@ impl MigrationService {
         repo_key: &str,
         sync_time: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), MigrationError> {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO migration_sync_history (source_connection_id, repository_key, synced_at)
             VALUES ($1, $2, $3)
@@ -1768,7 +1768,7 @@ impl MigrationService {
         checksum: Option<&str>,
     ) -> Result<bool, MigrationError> {
         // Check if we have a completed migration item with this path and checksum
-        let result: Option<(i64,)> = sqlx::query_as(
+        let result: Option<(i64,)> = arsenal_store::query_as(
             r#"
             SELECT COUNT(*)
             FROM migration_items mi
@@ -1793,7 +1793,7 @@ impl MigrationService {
         &self,
         source_connection_id: Uuid,
     ) -> Result<Vec<String>, MigrationError> {
-        let result: Vec<(String,)> = sqlx::query_as(
+        let result: Vec<(String,)> = arsenal_store::query_as(
             r#"
             SELECT DISTINCT SPLIT_PART(mi.source_path, '/', 1) as repo_key
             FROM migration_items mi
@@ -2033,7 +2033,7 @@ impl MigrationService {
             serde_json::to_value(result).map_err(|e| MigrationError::Other(e.to_string()))?;
 
         // Update the job with assessment data
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE migration_jobs
             SET total_items = CASE WHEN $5 THEN $1 ELSE total_items END,
@@ -2108,7 +2108,7 @@ mod tests {
     /// empty set for every migrated virtual repo. Passes-after: the members are
     /// correlated and persisted with order preserved.
     ///
-    /// No-ops when `DATABASE_URL` is unset so it skips cleanly off-CI.
+    /// No-ops when `INDENTIADB_URL` is unset so it skips cleanly off-CI.
     #[tokio::test]
     async fn test_group_members_correlate_to_migrated_repos_2783() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -2117,8 +2117,8 @@ mod tests {
             return;
         };
 
-        async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
-            let row: (Uuid,) = sqlx::query_as(
+        async fn insert_repo(pool: &StorePool, key: &str, repo_type: &str) -> Uuid {
+            let row: (Uuid,) = arsenal_store::query_as(
                 r#"
                 INSERT INTO repositories
                     (key, name, format, repo_type, storage_path, storage_backend)
@@ -2162,7 +2162,7 @@ mod tests {
 
         // Persisted membership: exactly the two resolvable members, in source
         // order (m2 before m1), with no dangling references.
-        let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+        let rows: Vec<(Uuid, i32)> = arsenal_store::query_as(
             "SELECT member_repo_id, priority FROM virtual_repo_members \
              WHERE virtual_repo_id = $1 ORDER BY priority",
         )
@@ -2177,7 +2177,7 @@ mod tests {
         );
 
         // Every persisted member points at a real repository (no dangling).
-        let dangling: (i64,) = sqlx::query_as(
+        let dangling: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM virtual_repo_members vrm \
              LEFT JOIN repositories r ON r.id = vrm.member_repo_id \
              WHERE vrm.virtual_repo_id = $1 AND r.id IS NULL",
@@ -2194,7 +2194,7 @@ mod tests {
             .await
             .expect("re-correlate");
         assert_eq!(outcome2.correlated, 1);
-        let rows2: Vec<(Uuid,)> = sqlx::query_as(
+        let rows2: Vec<(Uuid,)> = arsenal_store::query_as(
             "SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1",
         )
         .bind(vid)
@@ -2208,7 +2208,7 @@ mod tests {
         );
 
         for id in [vid, id1, id2] {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -2228,7 +2228,7 @@ mod tests {
     /// Fails-before: prior to the fix the INSERT omitted `upstream_url`, so every
     /// remote repo hit the constraint and was skipped.
     ///
-    /// No-ops when `DATABASE_URL` is unset so it skips cleanly off-CI.
+    /// No-ops when `INDENTIADB_URL` is unset so it skips cleanly off-CI.
     #[tokio::test]
     async fn test_create_repository_persists_remote_upstream_url_2822() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -2257,7 +2257,7 @@ mod tests {
             .await
             .expect("remote repo with upstream_url should be created");
         let row: (Option<String>,) =
-            sqlx::query_as("SELECT upstream_url FROM repositories WHERE id = $1")
+            arsenal_store::query_as("SELECT upstream_url FROM repositories WHERE id = $1")
                 .bind(id)
                 .fetch_one(&pool)
                 .await
@@ -2290,11 +2290,12 @@ mod tests {
             }
             other => panic!("expected ConfigError, got {other:?}"),
         }
-        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM repositories WHERE key = $1")
-            .bind(&rkey_bad)
-            .fetch_one(&pool)
-            .await
-            .expect("count bad repo");
+        let count: (i64,) =
+            arsenal_store::query_as("SELECT COUNT(*) FROM repositories WHERE key = $1")
+                .bind(&rkey_bad)
+                .fetch_one(&pool)
+                .await
+                .expect("count bad repo");
         assert_eq!(count.0, 0, "rejected remote repo is not persisted");
 
         // A Local repo with a NULL upstream_url remains constraint-legal.
@@ -2315,7 +2316,7 @@ mod tests {
             .expect("local repo with NULL upstream_url should be created");
 
         for id in [id, lid] {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -2333,7 +2334,7 @@ mod tests {
     /// worker's final write), while a running job still finalizes with its
     /// terminal status and a `finished_at`.
     ///
-    /// No-ops when `DATABASE_URL` is unset so it skips cleanly off-CI.
+    /// No-ops when `INDENTIADB_URL` is unset so it skips cleanly off-CI.
     #[tokio::test]
     async fn test_finalize_job_status_skips_paused_and_cancelled_3380() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -2342,8 +2343,8 @@ mod tests {
             return;
         };
 
-        async fn seed_job(pool: &PgPool, conn_id: Uuid, status: &str) -> Uuid {
-            sqlx::query_scalar(
+        async fn seed_job(pool: &StorePool, conn_id: Uuid, status: &str) -> Uuid {
+            arsenal_store::query_scalar(
                 "INSERT INTO migration_jobs (source_connection_id, job_type, config, status) \
                  VALUES ($1, 'full', $2, $3) RETURNING id",
             )
@@ -2355,7 +2356,7 @@ mod tests {
             .expect("seed migration job")
         }
 
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -2376,7 +2377,7 @@ mod tests {
                 .await
                 .expect("finalize");
             assert!(!finalized, "{expected} job must not be finalized");
-            let (status, finished): (String, bool) = sqlx::query_as(
+            let (status, finished): (String, bool) = arsenal_store::query_as(
                 "SELECT status, finished_at IS NOT NULL FROM migration_jobs WHERE id = $1",
             )
             .bind(job_id)
@@ -2392,7 +2393,7 @@ mod tests {
             .await
             .expect("finalize running job");
         assert!(finalized, "a running job still finalizes");
-        let (status, finished): (String, bool) = sqlx::query_as(
+        let (status, finished): (String, bool) = arsenal_store::query_as(
             "SELECT status, finished_at IS NOT NULL FROM migration_jobs WHERE id = $1",
         )
         .bind(running)
@@ -2403,13 +2404,13 @@ mod tests {
         assert!(finished, "finalize must stamp finished_at");
 
         for job_id in [paused, cancelled, running] {
-            sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+            arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
                 .bind(job_id)
                 .execute(&pool)
                 .await
                 .ok();
         }
-        sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await
@@ -2444,7 +2445,7 @@ mod tests {
     /// the constraint still REJECTS an unknown value, so this cannot be
     /// satisfied by simply dropping the constraint.
     ///
-    /// No-ops when `DATABASE_URL` is unset so it skips cleanly off-CI.
+    /// No-ops when `INDENTIADB_URL` is unset so it skips cleanly off-CI.
     #[tokio::test]
     async fn test_finalize_job_status_stores_completed_with_errors_3497() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -2454,7 +2455,7 @@ mod tests {
             return;
         };
 
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -2464,7 +2465,7 @@ mod tests {
         .await
         .expect("seed source connection");
 
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs (source_connection_id, job_type, config, status, \
              completed_items, failed_items) \
              VALUES ($1, 'full', '{}'::jsonb, 'running', 47, 3) RETURNING id",
@@ -2490,7 +2491,7 @@ mod tests {
         assert!(finalized, "a running job finalizes");
 
         let (status, finished, completed_items, failed_items): (String, bool, i32, i32) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT status, finished_at IS NOT NULL, completed_items, failed_items \
                  FROM migration_jobs WHERE id = $1",
             )
@@ -2523,7 +2524,7 @@ mod tests {
             MigrationJobStatus::Failed,
             MigrationJobStatus::Cancelled,
         ] {
-            sqlx::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
                 .bind(accepted.to_string())
                 .bind(job_id)
                 .execute(&pool)
@@ -2531,7 +2532,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("status '{accepted}' must be storable: {e}"));
         }
 
-        let rejected = sqlx::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
+        let rejected = arsenal_store::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
             .bind("definitely_not_a_status")
             .bind(job_id)
             .execute(&pool)
@@ -2541,12 +2542,12 @@ mod tests {
             "the status CHECK must still reject a value outside the model's set"
         );
 
-        sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+        arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await
@@ -3888,7 +3889,7 @@ mod tests {
     /// Fails-before: the ungated `UPDATE ... WHERE id = $1` writes the totals
     /// to both stopped rows and reports success.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_update_job_totals_does_not_write_to_a_stopped_job_3378() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -3899,7 +3900,7 @@ mod tests {
 
         let svc = MigrationService::new(pool.clone());
 
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -3911,7 +3912,7 @@ mod tests {
 
         let mut job_ids = Vec::new();
         for status in ["paused", "cancelled", "running"] {
-            let job_id: Uuid = sqlx::query_scalar(
+            let job_id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO migration_jobs (source_connection_id, job_type, config, status) \
                  VALUES ($1, 'full', '{}'::jsonb, $2) RETURNING id",
             )
@@ -3927,13 +3928,14 @@ mod tests {
                 .await
                 .expect("update_job_totals must not error");
 
-            let (total_items, total_bytes, row_status): (i32, i64, String) = sqlx::query_as(
-                "SELECT total_items, total_bytes, status FROM migration_jobs WHERE id = $1",
-            )
-            .bind(job_id)
-            .fetch_one(&pool)
-            .await
-            .expect("read job row");
+            let (total_items, total_bytes, row_status): (i32, i64, String) =
+                arsenal_store::query_as(
+                    "SELECT total_items, total_bytes, status FROM migration_jobs WHERE id = $1",
+                )
+                .bind(job_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read job row");
 
             if status == "running" {
                 // Positive control: the guard must not block the normal path.
@@ -3955,12 +3957,12 @@ mod tests {
         }
 
         for (_, job_id) in job_ids {
-            let _ = sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
                 .bind(job_id)
                 .execute(&pool)
                 .await;
         }
-        let _ = sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await;
@@ -3979,12 +3981,12 @@ mod tests {
     /// Seed a source connection and a `running` migration job carrying the
     /// figures an earlier pass left behind, and return `(conn_id, job_id)`.
     async fn seed_job_with_figures(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         prefix: &str,
         figures: Figures,
     ) -> (Uuid, Uuid) {
         let (total_items, total_bytes, completed, failed, skipped, transferred) = figures;
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -3994,7 +3996,7 @@ mod tests {
         .await
         .expect("seed source connection");
 
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs \
                (source_connection_id, job_type, config, status, total_items, total_bytes, \
                 completed_items, failed_items, skipped_items, transferred_bytes) \
@@ -4014,8 +4016,8 @@ mod tests {
         (conn_id, job_id)
     }
 
-    async fn read_figures(pool: &sqlx::PgPool, job_id: Uuid) -> Figures {
-        sqlx::query_as(
+    async fn read_figures(pool: &arsenal_store::StorePool, job_id: Uuid) -> Figures {
+        arsenal_store::query_as(
             "SELECT total_items, total_bytes, completed_items, failed_items, skipped_items, \
                     transferred_bytes FROM migration_jobs WHERE id = $1",
         )
@@ -4025,12 +4027,12 @@ mod tests {
         .expect("read job figures")
     }
 
-    async fn drop_job(pool: &sqlx::PgPool, job_id: Uuid, conn_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+    async fn drop_job(pool: &arsenal_store::StorePool, job_id: Uuid, conn_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(pool)
             .await;
@@ -4045,7 +4047,7 @@ mod tests {
     /// Fails-before: the ungated `UPDATE ... WHERE id = $5` writes the smaller
     /// figures and the row loses 5 completed items and 5000 transferred bytes.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_update_job_progress_partial_view_never_walks_a_job_backwards_3510() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -4124,7 +4126,7 @@ mod tests {
     ///
     /// Fails-before: the partial write shrinks the denominator to `(2, 12)`.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_update_job_totals_partial_view_never_shrinks_the_denominator_3510() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -4180,7 +4182,7 @@ mod tests {
     /// Fails-before: `update_job_status(Running)` reports nothing and rewrites
     /// every row, including the stopped ones.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_claim_job_running_refuses_a_stopped_job_3510() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -4198,7 +4200,7 @@ mod tests {
         ] {
             let (conn_id, job_id) =
                 seed_job_with_figures(&pool, "claim-3510", (0, 0, 0, 0, 0, 0)).await;
-            sqlx::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
                 .bind(status)
                 .bind(job_id)
                 .execute(&pool)
@@ -4215,7 +4217,7 @@ mod tests {
             );
 
             let observed: String =
-                sqlx::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
+                arsenal_store::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
                     .bind(job_id)
                     .fetch_one(&pool)
                     .await
@@ -4329,8 +4331,8 @@ mod tests {
 
     /// Create a destination repository of `format`, as either provisioning
     /// route leaves it once the migration has run.
-    async fn seed_migrated_repo(pool: &PgPool, key: &str, format: &str) {
-        sqlx::query(
+    async fn seed_migrated_repo(pool: &StorePool, key: &str, format: &str) {
+        arsenal_store::query(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path, \
              storage_backend) \
              VALUES ($1, $1, $2::repository_format, 'local', $1, 'filesystem')",
@@ -4344,8 +4346,8 @@ mod tests {
 
     /// Record one transferred artifact. `source_path` is SOURCE-side, which is
     /// what the worker writes and what the report has to map back.
-    async fn seed_completed_item(pool: &PgPool, job_id: Uuid, source_path: &str) {
-        sqlx::query(
+    async fn seed_completed_item(pool: &StorePool, job_id: Uuid, source_path: &str) {
+        arsenal_store::query(
             "INSERT INTO migration_items (job_id, item_type, source_path, status, size_bytes) \
              VALUES ($1, 'artifact', $2, 'completed', 10)",
         )
@@ -4357,12 +4359,12 @@ mod tests {
     }
 
     /// Generate the job's report and hand back its `warnings` array.
-    async fn generated_report_warnings(pool: &PgPool, job_id: Uuid) -> serde_json::Value {
+    async fn generated_report_warnings(pool: &StorePool, job_id: Uuid) -> serde_json::Value {
         MigrationService::new(pool.clone())
             .generate_report(job_id)
             .await
             .expect("generate report");
-        sqlx::query_scalar("SELECT warnings FROM migration_reports WHERE job_id = $1")
+        arsenal_store::query_scalar("SELECT warnings FROM migration_reports WHERE job_id = $1")
             .bind(job_id)
             .fetch_one(pool)
             .await
@@ -4370,8 +4372,8 @@ mod tests {
     }
 
     /// The job row's operator-facing summary, empty when none was recorded.
-    async fn job_error_summary(pool: &PgPool, job_id: Uuid) -> String {
-        sqlx::query_scalar::<_, Option<String>>(
+    async fn job_error_summary(pool: &StorePool, job_id: Uuid) -> String {
+        arsenal_store::query_scalar::<_, Option<String>>(
             "SELECT error_summary FROM migration_jobs WHERE id = $1",
         )
         .bind(job_id)
@@ -4634,7 +4636,7 @@ mod tests {
             created.push(id);
 
             let format: String =
-                sqlx::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
                     .bind(id)
                     .fetch_one(&pool)
                     .await
@@ -4646,7 +4648,7 @@ mod tests {
         }
 
         for id in created {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -4686,12 +4688,13 @@ mod tests {
         }
 
         let warnings_text = generated_report_warnings(&pool, job_id).await.to_string();
-        let recommendations: serde_json::Value =
-            sqlx::query_scalar("SELECT recommendations FROM migration_reports WHERE job_id = $1")
-                .bind(job_id)
-                .fetch_one(&pool)
-                .await
-                .expect("read report recommendations");
+        let recommendations: serde_json::Value = arsenal_store::query_scalar(
+            "SELECT recommendations FROM migration_reports WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read report recommendations");
         for key in [&conan_key, &conda_key] {
             assert!(
                 warnings_text.contains(key),
@@ -4713,7 +4716,7 @@ mod tests {
             "the job row itself must not read as a clean success: {error_summary:?}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = ANY($1)")
             .bind(vec![conan_key, conda_key, maven_key])
             .execute(&pool)
             .await;
@@ -4750,7 +4753,7 @@ mod tests {
             "a fully-supported migration still reads as a clean success"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&key)
             .execute(&pool)
             .await;
@@ -4774,7 +4777,7 @@ mod tests {
         let source_key = format!("rpm-src-{sfx}");
         let target_key = format!("rpm-tgt-{sfx}");
 
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -4784,7 +4787,7 @@ mod tests {
         .await
         .expect("seed source connection");
 
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs (source_connection_id, job_type, config, status) \
              VALUES ($1, 'full', $2, 'completed') RETURNING id",
         )
@@ -4813,7 +4816,7 @@ mod tests {
              {warnings_text}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&target_key)
             .execute(&pool)
             .await;

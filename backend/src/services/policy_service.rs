@@ -1,6 +1,6 @@
 //! Service for evaluating and managing security policies.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -835,11 +835,11 @@ pub struct PredicateOutcome {
 }
 
 pub struct PolicyService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PolicyService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -848,7 +848,7 @@ impl PolicyService {
     /// [`PolicyService::evaluate_predicates`], so the two cannot drift about
     /// which policies are in scope.
     async fn load_applicable_policies(&self, repository_id: Uuid) -> Result<Vec<ScanPolicy>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
                    block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
@@ -1042,13 +1042,13 @@ impl PolicyService {
         // Post-scan gate inputs. `has_completed_scan` is an existence check
         // (drives `max_severity`). See [`post_scan_gates`] for why these gates
         // must not share a single "newest row" lookup.
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct ScanGateRow {
             has_completed_scan: bool,
             has_unacknowledged_findings: bool,
         }
 
-        let gate_row: ScanGateRow = sqlx::query_as(
+        let gate_row: ScanGateRow = arsenal_store::query_as(
             r#"
             SELECT
                 EXISTS (
@@ -1076,7 +1076,7 @@ impl PolicyService {
         // global newest row, so a clean scan by engine B cannot mask engine A's
         // crash. "Not applicable" rows are excluded by `any_scanner_failed`.
         let latest_per_scan_type: Vec<crate::services::scan_state::ScanStateRow> =
-            sqlx::query_as(crate::services::scan_state::LATEST_PER_SCAN_TYPE_SQL)
+            arsenal_store::query_as(crate::services::scan_state::LATEST_PER_SCAN_TYPE_SQL)
                 .bind(artifact_id)
                 .fetch_all(&self.db)
                 .await
@@ -1097,7 +1097,7 @@ impl PolicyService {
         // row existed, letting a crashed-scanner artifact bypass the gate when
         // `block_on_fail` was off.
         let scan_state_rows: Vec<crate::services::scan_state::ScanStateRow> =
-            sqlx::query_as(crate::services::scan_state::SCAN_STATE_SQL)
+            arsenal_store::query_as(crate::services::scan_state::SCAN_STATE_SQL)
                 .bind(artifact_id)
                 .fetch_all(&self.db)
                 .await
@@ -1152,7 +1152,7 @@ impl PolicyService {
                 // the artifact's current scans rather than every scan it ever had
                 // (#5153, `artifact_current_scan_ids` in migration 312). A decision
                 // covers a finding whichever scan wrote it.
-                let violating_count: i64 = sqlx::query_scalar(
+                let violating_count: i64 = arsenal_store::query_scalar(
                     r#"
                     SELECT COUNT(*)
                     FROM scan_findings_effective
@@ -1161,7 +1161,7 @@ impl PolicyService {
                           (SELECT scan_result_id FROM artifact_current_scan_ids($1))
                       AND NOT is_acknowledged
                       AND severity IN (
-                          SELECT unnest(CASE $2
+                          SELECT value FROM json_each(CASE $2
                               WHEN 'critical' THEN ARRAY['critical']
                               WHEN 'high' THEN ARRAY['critical', 'high']
                               WHEN 'medium' THEN ARRAY['critical', 'high', 'medium']
@@ -1226,14 +1226,14 @@ impl PolicyService {
     /// policy that requires verification must not be satisfied by one verified
     /// build while a sibling build of the same name/version failed.
     async fn load_conda_facts(&self, artifact_id: Uuid) -> Result<CondaFacts> {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct ArtifactFactRow {
             repo_format: String,
             meta_format: Option<String>,
             metadata: Option<serde_json::Value>,
         }
 
-        let row: Option<ArtifactFactRow> = sqlx::query_as(
+        let row: Option<ArtifactFactRow> = arsenal_store::query_as(
             r#"
             SELECT r.format::text AS repo_format,
                    m.format AS meta_format,
@@ -1279,12 +1279,12 @@ impl PolicyService {
         // — the main defence against priority misconfiguration and
         // typosquatted channels — into a fail-open check.
 
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct ScriptFactRow {
             script_count: i64,
             max_finding_rank: Option<i32>,
         }
-        let scripts: ScriptFactRow = sqlx::query_as(
+        let scripts: ScriptFactRow = arsenal_store::query_as(
             r#"
             SELECT COUNT(*) AS script_count,
                    (SELECT MAX(CASE f.value ->> 'severity'
@@ -1304,7 +1304,7 @@ impl PolicyService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let attestation_state: Option<String> = sqlx::query_scalar(
+        let attestation_state: Option<String> = arsenal_store::query_scalar(
             r#"
             SELECT cp.attestation_state
             FROM curation_packages cp
@@ -1362,7 +1362,7 @@ impl PolicyService {
     /// path.
     async fn load_origin_facts(&self, artifact_id: Uuid) -> Result<OriginFacts> {
         let origin: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_optional(&self.db)
                 .await
@@ -1391,7 +1391,7 @@ impl PolicyService {
     /// return a proper 404.
     async fn ensure_repository_exists(&self, repository_id: Uuid) -> Result<()> {
         let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repositories WHERE id = $1)")
+            arsenal_store::query_scalar("SELECT EXISTS(SELECT 1 FROM repositories WHERE id = $1)")
                 .bind(repository_id)
                 .fetch_one(&self.db)
                 .await
@@ -1459,7 +1459,7 @@ impl PolicyService {
             self.ensure_policy_name_free(name, repo_id, None).await?;
         }
 
-        let policy: ScanPolicy = sqlx::query_as(
+        let policy: ScanPolicy = arsenal_store::query_as(
             r#"
             INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, block_on_fail,
                                        min_staging_hours, max_artifact_age_days, require_signature, predicates,
@@ -1488,7 +1488,7 @@ impl PolicyService {
     }
 
     pub async fn list_policies(&self) -> Result<Vec<ScanPolicy>> {
-        let policies: Vec<ScanPolicy> = sqlx::query_as(
+        let policies: Vec<ScanPolicy> = arsenal_store::query_as(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
                    block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
@@ -1505,7 +1505,7 @@ impl PolicyService {
     }
 
     pub async fn get_policy(&self, id: Uuid) -> Result<ScanPolicy> {
-        sqlx::query_as::<_, ScanPolicy>(
+        arsenal_store::query_as::<_, ScanPolicy>(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
                    block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
@@ -1590,19 +1590,20 @@ impl PolicyService {
             .map(|p| serde_json::to_value(&p).unwrap_or_else(|_| serde_json::json!({})));
 
         if let Some(name) = name {
-            let scope: Option<Option<Uuid>> =
-                sqlx::query_scalar("SELECT repository_id FROM scan_policies WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&self.db)
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?;
+            let scope: Option<Option<Uuid>> = arsenal_store::query_scalar(
+                "SELECT repository_id FROM scan_policies WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
             if let Some(Some(repo_id)) = scope {
                 self.ensure_policy_name_free(name, repo_id, Some(id))
                     .await?;
             }
         }
 
-        let policy: ScanPolicy = sqlx::query_as(
+        let policy: ScanPolicy = arsenal_store::query_as(
             r#"
             UPDATE scan_policies
             SET name = COALESCE($2, name),
@@ -1652,7 +1653,7 @@ impl PolicyService {
         repository_id: Uuid,
         except: Option<Uuid>,
     ) -> Result<()> {
-        let taken: bool = sqlx::query_scalar(
+        let taken: bool = arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM scan_policies \
              WHERE repository_id = $1 AND LOWER(name) = LOWER($2) \
                AND ($3::uuid IS NULL OR id <> $3))",
@@ -1672,7 +1673,7 @@ impl PolicyService {
     }
 
     pub async fn delete_policy(&self, id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM scan_policies WHERE id = $1")
+        let result = arsenal_store::query("DELETE FROM scan_policies WHERE id = $1")
             .bind(id)
             .execute(&self.db)
             .await
@@ -1944,9 +1945,9 @@ mod tests {
     /// DB round-trip, and anything that returns `Database` got past
     /// validation and genuinely tried to reach the pool.
     fn disconnected_service() -> PolicyService {
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(50))
-            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         PolicyService::new(pool)
     }
@@ -2047,7 +2048,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // #3142: block_on_fail across multiple scan engines (end-to-end vs Postgres)
+    // #3142: block_on_fail across multiple scan engines (end-to-end vs Graph)
     // -----------------------------------------------------------------------
 
     /// Seed a `scan_results` row. Mirrors the production writers: both
@@ -2055,14 +2056,14 @@ mod tests {
     /// `pending`/`running` rows leave it NULL.
     #[cfg(test)]
     async fn seed_scan_3142(
-        pool: &PgPool,
+        pool: &StorePool,
         artifact_id: Uuid,
         repo_id: Uuid,
         scan_type: &str,
         status: &str,
         age_seconds: i64,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
@@ -2089,7 +2090,7 @@ mod tests {
 
     /// End-to-end regression test for the `block_on_fail` fail-open (#3142).
     ///
-    /// Drives the real `evaluate_artifact` against Postgres, because the bug
+    /// Drives the real `evaluate_artifact` against Graph, because the bug
     /// lived in the SQL that feeds the gate, not in the pure helper — the
     /// pre-existing pure tests passed with the defect in place.
     ///
@@ -2107,7 +2108,7 @@ mod tests {
 
         // block_unscanned OFF and max_severity at 'critical' with zero findings
         // anywhere, so block_on_fail is provably the ONLY gate that can block.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', false, true, true)",
@@ -2238,7 +2239,7 @@ mod tests {
         seed_scan_3142(&fx.pool, na, fx.repo_id, "openscap", "not_applicable", 60).await;
         let na_result = svc.evaluate_artifact(na, fx.repo_id).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -2284,7 +2285,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // #3306: ungraded scanner severities must fail closed at the max_severity
-    // gate (end-to-end vs Postgres)
+    // gate (end-to-end vs Graph)
     // -----------------------------------------------------------------------
 
     /// Persist findings for `artifact_id` through the REAL classification
@@ -2296,7 +2297,7 @@ mod tests {
     /// `evaluate_artifact`.
     #[cfg(test)]
     async fn seed_scanned_finding_3306(
-        pool: &PgPool,
+        pool: &StorePool,
         artifact_id: Uuid,
         repo_id: Uuid,
         severity_token: &str,
@@ -2323,7 +2324,7 @@ mod tests {
             crate::services::scanner_service::convert_trivy_findings(&report, "trivy-image");
         assert_eq!(findings.len(), 1, "fixture must yield exactly one finding");
 
-        let scan_result_id: Uuid = sqlx::query_scalar(
+        let scan_result_id: Uuid = arsenal_store::query_scalar(
             r#"
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
@@ -2342,7 +2343,7 @@ mod tests {
         .expect("insert completed scan_results row");
 
         for finding in &findings {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
                  VALUES ($1, $2, $3, $4)",
             )
@@ -2374,7 +2375,7 @@ mod tests {
 
         // block_unscanned/block_on_fail OFF so max_severity is provably the
         // only gate that can block.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'high', false, false, true)",
@@ -2422,7 +2423,7 @@ mod tests {
         seed_scanned_finding_3306(&fx.pool, low, fx.repo_id, "LOW").await;
         let low_result = svc.evaluate_artifact(low, fx.repo_id).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -2628,7 +2629,7 @@ mod tests {
     //  - omitted fields (`name`, `block_unscanned`, ...) are NOT clobbered
     //    by the COALESCE branch.
     //
-    // Skips silently when `DATABASE_URL` is unset so `cargo test --lib`
+    // Skips silently when `INDENTIADB_URL` is unset so `cargo test --lib`
     // without a running Postgres still passes; the CI integration job
     // covers this branch.
     // -----------------------------------------------------------------------
@@ -2693,12 +2694,12 @@ mod tests {
             )
             .await;
         for repo in [fx.repo_id, other_repo] {
-            let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
                 .bind(repo)
                 .execute(&fx.pool)
                 .await;
         }
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(other_repo)
             .execute(&fx.pool)
             .await;
@@ -3367,7 +3368,7 @@ mod tests {
             fx.user_id,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'conda', $2)",
         )
@@ -3398,8 +3399,8 @@ mod tests {
         })
     }
 
-    async fn delete_repo_policies_4058(pool: &PgPool, repo_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+    async fn delete_repo_policies_4058(pool: &StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -3634,7 +3635,7 @@ mod tests {
         // The artifact is hosted: #4050's insert trigger derives its origin
         // from the owning local repository.
         let origin_kind: Option<String> =
-            sqlx::query_scalar("SELECT origin ->> 'kind' FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT origin ->> 'kind' FROM artifacts WHERE id = $1")
                 .bind(hosted)
                 .fetch_one(&fx.pool)
                 .await
@@ -3824,7 +3825,7 @@ mod tests {
                 serde_json::json!({"conda": {"max_install_script_severity": "medium"}}),
             ),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                             block_on_fail, is_enabled, predicates) \
                  VALUES ($1, $2, 'critical', false, false, true, $3)",
@@ -3845,7 +3846,7 @@ mod tests {
             conda_metadata_4058("my-channel", "MIT", "MIT"),
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO package_install_scripts \
                  (artifact_id, path, kind, size_bytes, sha256, body, findings) \
              VALUES ($1, 'bin/.pkg-post-link.sh', 'post-link', 42, 'deadbeef', 'curl http://x', \
@@ -3869,7 +3870,7 @@ mod tests {
             conda_metadata_4058("my-channel", "MIT", "MIT"),
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO package_install_scripts \
                  (artifact_id, path, kind, size_bytes, sha256, body, findings) \
              VALUES ($1, 'bin/.pkg-post-link.sh', 'post-link', 42, 'deadbeef', 'echo hi', \
@@ -4071,7 +4072,7 @@ mod tests {
             conda_metadata_4058("my-channel", "MIT", "MIT"),
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO curation_packages \
                  (staging_repo_id, remote_repo_id, format, package_name, version, upstream_path, \
                   status, attestation_state) \
@@ -4091,7 +4092,7 @@ mod tests {
             conda_metadata_4058("my-channel", "MIT", "MIT"),
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO curation_packages \
                  (staging_repo_id, remote_repo_id, format, package_name, version, upstream_path, \
                   status, attestation_state) \
@@ -4176,7 +4177,7 @@ mod tests {
         .await;
         // A completed scan with one low finding satisfies the severity gate's
         // inputs (mirrors the #3306 seeder, minus the Trivy round trip).
-        let scan_result_id: Uuid = sqlx::query_scalar(
+        let scan_result_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                                        findings_count, critical_count, high_count, medium_count, \
                                        low_count, info_count, completed_at, created_at) \
@@ -4189,7 +4190,7 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("seed completed scan");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
              VALUES ($1, $2, 'low', 'CVE-2026-4058')",
         )
@@ -4208,7 +4209,7 @@ mod tests {
             conda_metadata_4058("my-channel", "BSD-3-Clause", "BSD"),
         )
         .await;
-        let scan_result_id: Uuid = sqlx::query_scalar(
+        let scan_result_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                                        findings_count, critical_count, high_count, medium_count, \
                                        low_count, info_count, completed_at, created_at) \
@@ -4221,7 +4222,7 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("seed completed scan");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
              VALUES ($1, $2, 'low', 'CVE-2026-4058')",
         )
@@ -4473,13 +4474,13 @@ mod tests {
             return;
         };
         let upstream = format!("https://{}@Upstream.Example.TEST/base/", "alice:s3cret");
-        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
             .bind(fx.repo_id)
             .bind(&upstream)
             .execute(&fx.pool)
             .await
             .expect("set credentialed upstream");
-        let artifact: Uuid = sqlx::query_scalar(
+        let artifact: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, 'o/1/o.bin', 'o', 1, $2, \
              'application/octet-stream', 'o/1/o.bin') RETURNING id",

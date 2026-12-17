@@ -92,7 +92,7 @@ fn prefetch(state: &SharedState, repo: &FmtRepo, path: String) {
     tokio::spawn(async move {
         if !proxy.is_cache_fresh(&key, &path).await {
             let upstream: Option<Option<String>> =
-                sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
                     .bind(id)
                     .fetch_optional(&db)
                     .await

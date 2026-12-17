@@ -41,10 +41,10 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::middleware::client_ip::current_client_ip;
@@ -656,12 +656,15 @@ struct KnownUser {
     ldap_provider_id: Option<Uuid>,
 }
 
-async fn find_user_by_username(db: &PgPool, username: &str) -> Result<Option<KnownUser>, AppError> {
+async fn find_user_by_username(
+    db: &StorePool,
+    username: &str,
+) -> Result<Option<KnownUser>, AppError> {
     // Directory usernames are case-insensitive (AD in particular). Look up
     // case-insensitively so a case variant cannot dodge the local-account
     // refusal below and spend a same-named directory account's lockout
     // budget. Prefer an exact match, then an LDAP row over a local/SSO one.
-    let row = sqlx::query_as::<_, (Uuid, bool, String, Option<Uuid>)>(
+    let row = arsenal_store::query_as::<_, (Uuid, bool, String, Option<Uuid>)>(
         r#"
         SELECT id, is_active, auth_provider::text, ldap_provider_id
         FROM users
@@ -685,13 +688,13 @@ async fn find_user_by_username(db: &PgPool, username: &str) -> Result<Option<Kno
 }
 
 async fn load_enabled_provider(
-    db: &PgPool,
+    db: &StorePool,
     provider_id: Option<Uuid>,
 ) -> Result<Option<(LdapConfigRow, Option<String>)>, AppError> {
     let id = match provider_id {
         Some(id) => id,
         None => {
-            let Some(id) = sqlx::query_scalar::<_, Uuid>(
+            let Some(id) = arsenal_store::query_scalar::<_, Uuid>(
                 r#"
                 SELECT id FROM ldap_configs
                 WHERE is_enabled = true
@@ -1028,7 +1031,7 @@ async fn sync_directory_user(
     // own `is_active` preservation runs.
     // Scoped to this provider (#5483): the same DN in another directory is
     // another account.
-    let existing_by_dn = sqlx::query_as::<_, (Uuid, bool)>(
+    let existing_by_dn = arsenal_store::query_as::<_, (Uuid, bool)>(
         "SELECT id, is_active FROM users \
          WHERE external_id = $1 AND auth_provider = 'ldap' AND auth_provider_id = $2",
     )
@@ -1066,7 +1069,7 @@ async fn sync_directory_user(
 
     // Match the SSO LDAP login's last-login bookkeeping. Display-only and
     // throttled to once per five minutes; a failure must not fail the login.
-    if let Err(error) = sqlx::query(
+    if let Err(error) = arsenal_store::query(
         "UPDATE users SET last_login_at = NOW() \
          WHERE id = $1 \
            AND (last_login_at IS NULL OR last_login_at < NOW() - INTERVAL '5 minutes')",
@@ -1153,7 +1156,7 @@ pub fn invalidate_user(user_id: Uuid) {
         .invalidate_user(user_id);
 }
 
-async fn audit_success(db: &PgPool, user: &User, path: &str, method: &str) {
+async fn audit_success(db: &StorePool, user: &User, path: &str, method: &str) {
     let entry = AuditEntry::new(AuditAction::Login, ResourceType::User)
         .user(user.id)
         .resource(user.id)
@@ -1172,7 +1175,7 @@ async fn audit_success(db: &PgPool, user: &User, path: &str, method: &str) {
     audit_fire_and_forget(db.clone(), entry).await;
 }
 
-async fn audit_failure(db: &PgPool, username: &str, path: &str, method: &str, reason: &str) {
+async fn audit_failure(db: &StorePool, username: &str, path: &str, method: &str, reason: &str) {
     let entry = AuditEntry::new(AuditAction::LoginFailed, ResourceType::User)
         .actor_name(username.to_string())
         .with_request_client_ip()
@@ -1428,7 +1431,7 @@ mod tests {
         std::env::var("SSO_ENCRYPTION_KEY").is_ok() || std::env::var("JWT_SECRET").is_ok()
     }
 
-    async fn create_provider(pool: &PgPool, name: &str, port: u16) -> Uuid {
+    async fn create_provider(pool: &StorePool, name: &str, port: u16) -> Uuid {
         AuthConfigService::create_ldap(
             pool,
             CreateLdapConfigRequest {
@@ -1457,12 +1460,12 @@ mod tests {
         .id
     }
 
-    async fn cleanup(pool: &PgPool, provider_id: Uuid, username: &str) {
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+    async fn cleanup(pool: &StorePool, provider_id: Uuid, username: &str) {
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(username)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM ldap_configs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM ldap_configs WHERE id = $1")
             .bind(provider_id)
             .execute(pool)
             .await;
@@ -1473,9 +1476,14 @@ mod tests {
     /// database. This also matches the production steady state: a directory
     /// user is recorded with the provider that created them (and, since
     /// #5483, bound to it).
-    async fn insert_known_user(pool: &PgPool, username: &str, dn: &str, provider_id: Uuid) -> Uuid {
+    async fn insert_known_user(
+        pool: &StorePool,
+        username: &str,
+        dn: &str,
+        provider_id: Uuid,
+    ) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, auth_provider, external_id, is_active, \
              is_admin, ldap_provider_id, auth_provider_id) \
              VALUES ($1, $2, $3, 'ldap'::auth_provider, $4, true, false, $5, $5)",
@@ -1515,13 +1523,15 @@ mod tests {
             let (port, _ops) = scripted_directory(&username, &dn, 0).await;
             let provider_id = create_provider(&pool, &format!("totp-{suffix}"), port).await;
             let user_id = insert_known_user(&pool, &username, &dn, provider_id).await;
-            sqlx::query("UPDATE users SET totp_enabled = $2, totp_secret = $3 WHERE id = $1")
-                .bind(user_id)
-                .bind(totp)
-                .bind(totp.then_some("JBSWY3DPEHPK3PXP"))
-                .execute(&pool)
-                .await
-                .expect("set totp");
+            arsenal_store::query(
+                "UPDATE users SET totp_enabled = $2, totp_secret = $3 WHERE id = $1",
+            )
+            .bind(user_id)
+            .bind(totp)
+            .bind(totp.then_some("JBSWY3DPEHPK3PXP"))
+            .execute(&pool)
+            .await
+            .expect("set totp");
 
             let (status, bytes, headers) = test_db_helpers::send_with_headers(
                 crate::api::handlers::sso::ldap_login_router().with_state(state.clone()),
@@ -1614,7 +1624,7 @@ mod tests {
             other => panic!("expected Resolved, got {other:?}"),
         }
 
-        let row: (String, Option<String>, Option<Uuid>) = sqlx::query_as(
+        let row: (String, Option<String>, Option<Uuid>) = arsenal_store::query_as(
             "SELECT auth_provider::text, external_id, ldap_provider_id FROM users WHERE username = $1",
         )
         .bind(&username)
@@ -1652,7 +1662,7 @@ mod tests {
 
         // An admin deactivation clears the positive entry and must win on the
         // very next request, without another bind being needed to discover it.
-        sqlx::query("UPDATE users SET is_active = false WHERE username = $1")
+        arsenal_store::query("UPDATE users SET is_active = false WHERE username = $1")
             .bind(&username)
             .execute(&pool)
             .await
@@ -2006,7 +2016,7 @@ mod tests {
         (port, ops)
     }
 
-    fn test_auth_service(pool: &PgPool) -> AuthService {
+    fn test_auth_service(pool: &StorePool) -> AuthService {
         AuthService::new(
             pool.clone(),
             std::sync::Arc::new(crate::config::Config::test_config()),
@@ -2040,7 +2050,7 @@ mod tests {
         let provider_id = create_provider(&pool, &format!("fmt-{suffix}"), port).await;
         insert_known_user(&pool, &dir_user, &dn, provider_id).await;
         let local_hash = AuthService::hash_password("Local!Secret9").await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, is_admin) \
              VALUES ($1, $2, $3, $4, 'local', true, false)",
         )
@@ -2150,7 +2160,7 @@ mod tests {
             "an AK-issued token must never be sent to the directory"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(&local_user)
             .execute(&pool)
             .await;
@@ -2185,13 +2195,15 @@ mod tests {
 
         let mut outcomes = Vec::new();
         for (totp, password) in [(false, "directory-password"), (true, "other-password")] {
-            sqlx::query("UPDATE users SET totp_enabled = $2, totp_secret = $3 WHERE id = $1")
-                .bind(user_id)
-                .bind(totp)
-                .bind(totp.then_some("JBSWY3DPEHPK3PXP"))
-                .execute(&pool)
-                .await
-                .expect("set totp");
+            arsenal_store::query(
+                "UPDATE users SET totp_enabled = $2, totp_secret = $3 WHERE id = $1",
+            )
+            .bind(user_id)
+            .bind(totp)
+            .bind(totp.then_some("JBSWY3DPEHPK3PXP"))
+            .execute(&pool)
+            .await
+            .expect("set totp");
             // A distinct password per round so the credential cache cannot
             // answer the second round from the first.
             let encoded =
@@ -2322,10 +2334,10 @@ mod tests {
         }
     }
 
-    async fn poll_login_failed(pool: &PgPool, username: &str) -> i64 {
+    async fn poll_login_failed(pool: &StorePool, username: &str) -> i64 {
         let mut last = 0;
         for _ in 0..100 {
-            last = sqlx::query_scalar(
+            last = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM audit_log \
                  WHERE action = 'LOGIN_FAILED' AND details->>'username' = $1",
             )
@@ -2380,7 +2392,7 @@ mod tests {
         insert_known_user(&pool, &denied_user, &denied_dn, denied_provider).await;
         insert_known_user(&pool, &allowed_user, &allowed_dn, allowed_provider).await;
         let local_hash = AuthService::hash_password("Local!Secret9").await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, is_admin) \
              VALUES ($1, $2, $3, $4, 'local', true, false)",
         )
@@ -2450,7 +2462,7 @@ mod tests {
             1,
             "the guard must write one (sampled) LOGIN_FAILED row for what it refuses"
         );
-        let guard_row: serde_json::Value = sqlx::query_scalar(
+        let guard_row: serde_json::Value = arsenal_store::query_scalar(
             "SELECT details FROM audit_log \
              WHERE action = 'LOGIN_FAILED' AND details->>'username' = $1",
         )
@@ -2545,7 +2557,7 @@ mod tests {
             "the generic download route must still run the passthrough under guest-off"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(&local_user)
             .execute(&pool)
             .await;
@@ -2772,10 +2784,12 @@ mod tests {
         // No local row yet, so the provider is chosen by priority; sort
         // ahead of any provider another test left enabled, and retire what an
         // earlier aborted run of this test may have left behind.
-        sqlx::query("UPDATE ldap_configs SET is_enabled = false WHERE name LIKE '0000-new-%'")
-            .execute(&pool)
-            .await
-            .expect("retire stale providers");
+        arsenal_store::query(
+            "UPDATE ldap_configs SET is_enabled = false WHERE name LIKE '0000-new-%'",
+        )
+        .execute(&pool)
+        .await
+        .expect("retire stale providers");
         let provider_id = AuthConfigService::create_ldap(
             &pool,
             CreateLdapConfigRequest {
@@ -2821,7 +2835,7 @@ mod tests {
             other => panic!("expected the first bind to provision, got {other:?}"),
         }
         let recorded: Option<Uuid> =
-            sqlx::query_scalar("SELECT ldap_provider_id FROM users WHERE username = $1")
+            arsenal_store::query_scalar("SELECT ldap_provider_id FROM users WHERE username = $1")
                 .bind(&username)
                 .fetch_one(&pool)
                 .await
@@ -2831,9 +2845,9 @@ mod tests {
     }
 
     /// The `LOGIN_FAILED` details rows recorded for `username` (#5653).
-    async fn login_failed_rows(pool: &PgPool, username: &str) -> Vec<serde_json::Value> {
+    async fn login_failed_rows(pool: &StorePool, username: &str) -> Vec<serde_json::Value> {
         for _ in 0..50 {
-            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+            let rows: Vec<serde_json::Value> = arsenal_store::query_scalar(
                 "SELECT details FROM audit_log \
                  WHERE action = 'LOGIN_FAILED' AND details->>'username' = $1",
             )
@@ -2844,7 +2858,7 @@ mod tests {
             if !rows.is_empty() {
                 // Long enough for a stray second row to land.
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                return sqlx::query_scalar(
+                return arsenal_store::query_scalar(
                     "SELECT details FROM audit_log \
                      WHERE action = 'LOGIN_FAILED' AND details->>'username' = $1",
                 )
@@ -2876,7 +2890,7 @@ mod tests {
         };
         let username = format!("localnopass{}", Uuid::new_v4().simple());
         let hash = AuthService::hash_password("Right!Secret9").await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, is_admin) \
              VALUES ($1, $2, $3, $4, 'local', true, false)",
         )
@@ -2901,11 +2915,11 @@ mod tests {
             "{outcome:?}"
         );
         let rows = login_failed_rows(&pool, &username).await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE details->>'username' = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE details->>'username' = $1")
             .bind(&username)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(&username)
             .execute(&pool)
             .await;
@@ -2958,7 +2972,7 @@ mod tests {
         )
         .await;
         let rows = login_failed_rows(&pool, &username).await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE details->>'username' = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE details->>'username' = $1")
             .bind(&username)
             .execute(&pool)
             .await;

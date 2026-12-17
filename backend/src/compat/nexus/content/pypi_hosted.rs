@@ -134,7 +134,7 @@ fn not_found(head: bool) -> Response {
     resp
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -184,7 +184,7 @@ fn page(
 }
 
 /// One live file row of a hosted PyPI repository.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct FileRow {
     path: String,
     version: Option<String>,
@@ -218,7 +218,7 @@ async fn hosted_projects(
     state: &SharedState,
     repo: &Resolved,
 ) -> Result<(BTreeSet<String>, Option<DateTime<Utc>>), Response> {
-    let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT path, created_at FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
     )
     .bind(repo.repo.id)
@@ -242,7 +242,7 @@ async fn hosted_files(
     repo: &Resolved,
     project: &str,
 ) -> Result<Vec<FileEntry>, Response> {
-    let rows: Vec<FileRow> = sqlx::query_as(
+    let rows: Vec<FileRow> = arsenal_store::query_as(
         "SELECT a.path, a.version, a.size_bytes, a.checksum_sha256, a.storage_key, a.created_at, \
                 am.metadata -> 'pkg_info' ->> 'requires_python' AS requires_python \
          FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -476,7 +476,7 @@ async fn upload(ctx: &Ctx<'_>, request: Request) -> Response {
     if !resp.status().is_success() {
         return resp;
     }
-    let recorded = sqlx::query(
+    let recorded = arsenal_store::query(
         "INSERT INTO nexus_pypi_uploads (artifact_id, name, form) \
          SELECT id, $3, $4 FROM artifacts \
           WHERE repository_id = $1 AND path IN ($2, '/' || $2) AND is_deleted = false \
@@ -498,11 +498,14 @@ async fn upload(ctx: &Ctx<'_>, request: Request) -> Response {
 }
 
 /// The upload form of each artifact of `ids` (`name as sent`, form).
-pub(crate) async fn forms(db: &sqlx::PgPool, ids: &[Uuid]) -> HashMap<Uuid, (String, Value)> {
+pub(crate) async fn forms(
+    db: &arsenal_store::StorePool,
+    ids: &[Uuid],
+) -> HashMap<Uuid, (String, Value)> {
     if ids.is_empty() {
         return HashMap::new();
     }
-    let rows: Vec<(Uuid, String, Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, Value)> = arsenal_store::query_as(
         "SELECT artifact_id, name, form FROM nexus_pypi_uploads WHERE artifact_id = ANY($1)",
     )
     .bind(ids)
@@ -698,7 +701,7 @@ fn xml_response(body: String) -> Response {
 
 /// The releases of the hosted `repo`, one per project and version.
 async fn releases(state: &SharedState, repo: &Resolved) -> Vec<Release> {
-    let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, Option<String>)> = arsenal_store::query_as(
         "SELECT id, path, version FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false ORDER BY path",
     )

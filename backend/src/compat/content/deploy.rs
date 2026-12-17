@@ -259,7 +259,7 @@ pub async fn find_item(state: &SharedState, key: &str, path: &str) -> Option<Ite
         chrono::DateTime<chrono::Utc>,
         Option<String>,
     );
-    let row: Option<Row> = sqlx::query_as(
+    let row: Option<Row> = arsenal_store::query_as(
         "SELECT a.id, a.path, a.size_bytes, a.checksum_sha1::text, a.checksum_md5::text, \
                 a.checksum_sha256::text, a.content_type, a.updated_at, u.username \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -304,15 +304,15 @@ pub async fn find_item(state: &SharedState, key: &str, path: &str) -> Option<Ite
 
 /// Set (replace) properties on `path` of repository `key`.
 pub async fn set_properties(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     key: &str,
     path: &str,
     props: &Properties,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let path = path.trim_start_matches('/');
     let mut tx = db.begin().await?;
     for (k, values) in props {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM compat_properties WHERE path = $2 AND key = $3 \
              AND repository_id = (SELECT id FROM repositories WHERE key = $1)",
         )
@@ -322,7 +322,7 @@ pub async fn set_properties(
         .execute(&mut *tx)
         .await?;
         for v in values {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_properties (repository_id, path, key, value) \
                  SELECT id, $2, $3, $4 FROM repositories WHERE key = $1 \
                  ON CONFLICT DO NOTHING",
@@ -595,7 +595,7 @@ async fn checksum_source(
         )
         .into_response());
     }
-    let candidates: Vec<(String, String, String)> = sqlx::query_as(
+    let candidates: Vec<(String, String, String)> = arsenal_store::query_as(
         "SELECT r.key, r.format::text, a.path FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE ($1::text IS NULL OR a.checksum_sha1 = $1) \

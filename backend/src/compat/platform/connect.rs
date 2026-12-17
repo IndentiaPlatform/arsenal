@@ -9,9 +9,9 @@
 //!
 //! Basic and API-key callers get `401 AUTHENTICATION_REQUIRED` everywhere.
 
+use arsenal_store::StorePool;
 use axum::{extract::State, response::Response, routing::get, Router};
 use serde_json::Value;
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::AccessError;
@@ -57,9 +57,9 @@ fn internal(e: impl std::fmt::Display) -> AccessError {
 
 /// The platform deployment id, created on first use; a racing first
 /// caller's id wins.
-pub async fn platform_id(db: &PgPool) -> Result<String, AccessError> {
+pub async fn platform_id(db: &StorePool) -> Result<String, AccessError> {
     let read = || async {
-        sqlx::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
+        arsenal_store::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
             .bind(JPD_ID_KEY)
             .fetch_optional(db)
             .await
@@ -68,7 +68,7 @@ pub async fn platform_id(db: &PgPool) -> Result<String, AccessError> {
     if let Some(id) = read().await?.as_ref().and_then(stored_uuid) {
         return Ok(id);
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO system_settings (key, value) VALUES ($1, $2) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW() \
          WHERE jsonb_typeof(system_settings.value) <> 'string'",

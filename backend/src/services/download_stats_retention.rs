@@ -26,7 +26,7 @@
 //! the longest analytics window and `no_downloads_days` policy you rely on.
 //! The daily `storage_metrics` snapshots already taken are not affected.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, Result};
@@ -129,7 +129,7 @@ pub struct DownloadStatsRetentionReport {
 /// or `lost` is cancelled. Oldest rows go first, so an interrupted pass leaves
 /// the newest of what it had to delete.
 pub async fn apply_retention(
-    db: &PgPool,
+    db: &StorePool,
     retention_days: Option<i32>,
     batch_size: i64,
     lost: Option<&CancellationToken>,
@@ -148,7 +148,7 @@ pub async fn apply_retention(
                 report.interrupted = true;
                 return Ok(report);
             }
-            let deleted = sqlx::query(sql)
+            let deleted = arsenal_store::query(sql)
                 .bind(days)
                 .bind(batch_size)
                 .execute(db)
@@ -190,7 +190,7 @@ pub fn startup_message(retention_days: Option<i32>, interval_secs: u64) -> Strin
 mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
-    use sqlx::AssertSqlSafe;
+    use arsenal_store::AssertSqlSafe;
     use uuid::Uuid;
 
     /// Ages this far back are never seeded by other tests, and the period
@@ -232,9 +232,9 @@ mod tests {
         artifact_id: Uuid,
     }
 
-    async fn seed(pool: &PgPool) -> Seeded {
+    async fn seed(pool: &StorePool) -> Seeded {
         let (repo_id, key, _dir) = tdh::create_repo(pool, "local", "generic").await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, 'retention.bin', 1, $3, \
              'application/octet-stream', $4) RETURNING id",
@@ -252,8 +252,8 @@ mod tests {
         }
     }
 
-    async fn hosted_row(pool: &PgPool, s: &Seeded, age_days: i32) {
-        sqlx::query(
+    async fn hosted_row(pool: &StorePool, s: &Seeded, age_days: i32) {
+        arsenal_store::query(
             "INSERT INTO download_statistics (artifact_id, downloaded_at) \
              VALUES ($1, NOW() - make_interval(days => $2))",
         )
@@ -264,8 +264,8 @@ mod tests {
         .expect("seed hosted download");
     }
 
-    async fn proxy_row(pool: &PgPool, s: &Seeded, age_days: i32) {
-        sqlx::query(
+    async fn proxy_row(pool: &StorePool, s: &Seeded, age_days: i32) {
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (repository_id, path, downloaded_at) \
              VALUES ($1, 'retention/pulled.bin', NOW() - make_interval(days => $2))",
         )
@@ -276,8 +276,8 @@ mod tests {
         .expect("seed proxy download");
     }
 
-    async fn ages(pool: &PgPool, s: &Seeded) -> (Vec<i32>, Vec<i32>) {
-        let hosted: Vec<i32> = sqlx::query_scalar(
+    async fn ages(pool: &StorePool, s: &Seeded) -> (Vec<i32>, Vec<i32>) {
+        let hosted: Vec<i32> = arsenal_store::query_scalar(
             "SELECT EXTRACT(DAY FROM NOW() - downloaded_at)::INT FROM download_statistics \
              WHERE artifact_id = $1 ORDER BY 1",
         )
@@ -285,7 +285,7 @@ mod tests {
         .fetch_all(pool)
         .await
         .unwrap();
-        let proxy: Vec<i32> = sqlx::query_scalar(
+        let proxy: Vec<i32> = arsenal_store::query_scalar(
             "SELECT EXTRACT(DAY FROM NOW() - downloaded_at)::INT FROM proxy_download_statistics \
              WHERE repository_id = $1 ORDER BY 1",
         )
@@ -296,8 +296,8 @@ mod tests {
         (hosted, proxy)
     }
 
-    async fn drop_seed(pool: &PgPool, s: &Seeded) {
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    async fn drop_seed(pool: &StorePool, s: &Seeded) {
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(s.repo_id)
             .execute(pool)
             .await;
@@ -338,7 +338,7 @@ mod tests {
     /// PostgreSQL may switch it to a generic plan that cannot see the period.
     /// Returns the plan and the shared buffers it touched.
     async fn explain_empty_batch(
-        pool: &PgPool,
+        pool: &StorePool,
         sql: &str,
         plan_cache_mode: &str,
     ) -> (serde_json::Value, i64) {
@@ -350,12 +350,12 @@ mod tests {
             format!("PREPARE retention_batch (int, bigint) AS {sql}"),
         ];
         for statement in setup {
-            sqlx::query(AssertSqlSafe(statement))
+            arsenal_store::query(AssertSqlSafe(statement))
                 .execute(&mut *conn)
                 .await
                 .expect("prepare batch statement");
         }
-        let plan: serde_json::Value = sqlx::query_scalar(AssertSqlSafe(format!(
+        let plan: serde_json::Value = arsenal_store::query_scalar(AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE retention_batch \
              ({NOTHING_THIS_OLD_DAYS}, {DOWNLOAD_STATS_RETENTION_BATCH_SIZE})"
         )))
@@ -363,7 +363,7 @@ mod tests {
         .await
         .expect("explain batch statement");
         for statement in ["DEALLOCATE retention_batch", "RESET plan_cache_mode"] {
-            sqlx::query(statement)
+            arsenal_store::query(statement)
                 .execute(&mut *conn)
                 .await
                 .expect("restore connection");
@@ -383,7 +383,7 @@ mod tests {
             return;
         };
         let s = seed(&pool).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO download_statistics (artifact_id, downloaded_at) \
              SELECT $1, NOW() - (g % 30) * INTERVAL '1 day' FROM generate_series(1, 20000) g",
         )
@@ -391,7 +391,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed hosted downloads");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (repository_id, path, downloaded_at) \
              SELECT $1, 'retention/pulled.bin', NOW() - (g % 30) * INTERVAL '1 day' \
              FROM generate_series(1, 20000) g",
@@ -406,7 +406,7 @@ mod tests {
             "idx_download_stats_downloaded_at",
             "idx_proxy_dl_stats_downloaded_at",
         ]) {
-            sqlx::query(AssertSqlSafe(format!("ANALYZE {table}")))
+            arsenal_store::query(AssertSqlSafe(format!("ANALYZE {table}")))
                 .execute(&pool)
                 .await
                 .expect("analyze");
@@ -424,17 +424,18 @@ mod tests {
         }
     }
 
-    /// #4963: the online index builds behind the bound are registered for the
-    /// startup repair, so an interrupted build is retried rather than left
-    /// INVALID, which the planner would ignore without any error.
+    /// Both time indexes must be present in every materialized revision.
     #[test]
-    fn time_index_builds_are_repaired_after_an_interrupted_migration() {
-        use crate::migration_repair::CONCURRENT_INDEX_MIGRATIONS as BUILDS;
+    fn time_indexes_are_in_projection_schema() {
+        let schema = include_str!("../../store/src/schema.sql");
         for index in [
             "idx_download_stats_downloaded_at",
             "idx_proxy_dl_stats_downloaded_at",
         ] {
-            assert!(BUILDS.iter().any(|(_, name)| *name == index), "{index}");
+            assert!(
+                schema.contains(&format!("CREATE INDEX {index} ON ")),
+                "{index}"
+            );
         }
     }
 

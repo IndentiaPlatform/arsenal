@@ -11,7 +11,7 @@
 //! no-op (matched by the `is_enabled = true` predicate) and the warn
 //! is still emitted so operators see every dead-letter on the wire.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 /// Build the freeform `disabled_reason` string written when the retry
@@ -30,13 +30,13 @@ pub fn format_disabled_reason(last_delivery_id: Uuid) -> String {
 /// disabled. Errors propagate to the caller, which logs and continues;
 /// auto-disable failure must not retry the dead-lettered delivery.
 pub async fn auto_disable_webhook_for_dead_letter(
-    db: &PgPool,
+    db: &StorePool,
     webhook_id: Uuid,
     last_delivery_id: Uuid,
 ) -> std::result::Result<bool, String> {
     let reason = format_disabled_reason(last_delivery_id);
 
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         r#"
         UPDATE webhooks
         SET is_enabled = false,

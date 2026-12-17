@@ -3,7 +3,7 @@
 Artifact Keeper can emit every recorded audit action as a self-contained,
 machine-readable log record so operators can ship the audit trail to a SIEM by
 collecting stdout — without polling the admin API (`GET /api/v1/admin/audit`) or
-reading Postgres directly. This is issue #2413.
+querying IndentiaDB directly. This is issue #2413.
 
 The emitted record is an instance of the committed JSON Schema at
 [`backend/schemas/audit-event.v1.schema.json`](../backend/schemas/audit-event.v1.schema.json).

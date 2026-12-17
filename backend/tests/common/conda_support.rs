@@ -16,9 +16,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::middleware;
 use axum::Router;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::api::middleware::auth::{
@@ -31,7 +31,7 @@ use arsenal_backend::services::auth_service::AuthService;
 /// Build a `Config` rooted at `storage_path` with a test-grade JWT secret.
 pub fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "conda-integration-test-secret-32-bytes-minimum".into(),
         setup_password_hint: None,
@@ -41,16 +41,16 @@ pub fn test_config(storage_path: &str) -> Config {
 
 /// Connect to the test database, loudly. A DB-gated conda test that cannot
 /// connect must FAIL (the `AK_TESTS_REQUIRE_DB=1` contract), never skip.
-pub async fn require_pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set for the DB-gated conda integration tests");
-    PgPool::connect(&url)
+pub async fn require_pool() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set for the DB-gated conda integration tests");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to the test database")
 }
 
 /// Build a `SharedState` over filesystem storage rooted at `storage_path`.
-pub fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+pub fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(
@@ -70,10 +70,10 @@ pub fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
 
 /// Insert a local user with a bcrypt-hashed password. `is_admin` mirrors the
 /// global-admin flag (the withdrawal and scan-config paths are admin-gated).
-pub async fn create_user(pool: &PgPool, username: &str, password: &str, is_admin: bool) -> Uuid {
+pub async fn create_user(pool: &StorePool, username: &str, password: &str, is_admin: bool) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash(password, 4).expect("bcrypt hash failed");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
          VALUES ($1, $2, $3, $4, 'local', $5, true)",
     )
@@ -90,8 +90,8 @@ pub async fn create_user(pool: &PgPool, username: &str, password: &str, is_admin
 
 /// Grant the user the `developer` role on the repository (read + write),
 /// the same row `test_db_helpers::grant_repo_access` writes for lib tests.
-pub async fn grant_developer_role(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-    sqlx::query(
+pub async fn grant_developer_role(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+    arsenal_store::query(
         "INSERT INTO role_assignments (user_id, role_id, repository_id) \
          SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
          ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -105,7 +105,7 @@ pub async fn grant_developer_role(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
 
 /// Insert a repository with a temp storage dir. Returns `(id, key, storage_path)`.
 pub async fn create_repo(
-    pool: &PgPool,
+    pool: &StorePool,
     prefix: &str,
     repo_type: &str,
     format: &str,
@@ -115,7 +115,7 @@ pub async fn create_repo(
     let key = format!("{}-{}", prefix, &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("{}-{}", prefix, id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $3, $4, $5::repository_type, $6::repository_format, $7)",
     )
@@ -243,58 +243,58 @@ pub fn conda_v1_package(name: &str, version: &str, build: &str) -> Vec<u8> {
 
 /// Drop every row a test created, in dependency order. Best-effort by design:
 /// each statement tolerates its table already being clean.
-pub async fn cleanup_repo(pool: &PgPool, repo_id: Uuid) {
-    let _ = sqlx::query(
+pub async fn cleanup_repo(pool: &StorePool, repo_id: Uuid) {
+    let _ = arsenal_store::query(
         "DELETE FROM scan_findings WHERE scan_result_id IN \
          (SELECT id FROM scan_results WHERE repository_id = $1)",
     )
     .bind(repo_id)
     .execute(pool)
     .await;
-    let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "DELETE FROM artifact_metadata WHERE artifact_id IN \
          (SELECT id FROM artifacts WHERE repository_id = $1)",
     )
     .bind(repo_id)
     .execute(pool)
     .await;
-    let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
 }
 
 /// Remove a test user and its role assignments.
-pub async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+pub async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;

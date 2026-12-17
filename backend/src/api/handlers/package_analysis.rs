@@ -500,7 +500,7 @@ async fn get_package_analysis(
     // `check_artifact_visibility` returns Ok when the artifact does not exist
     // (it documents that the upstream query will 404), so absence of an
     // analysis row and absence of the artifact both land here as 404.
-    let analysis: Option<AnalysisRow> = sqlx::query_as(
+    let analysis: Option<AnalysisRow> = arsenal_store::query_as(
         "SELECT format, status, reason, files_total, files_read, analyzed_at \
          FROM package_analysis WHERE artifact_id = $1",
     )
@@ -515,7 +515,7 @@ async fn get_package_analysis(
         ));
     };
 
-    let components: Vec<ComponentRow> = sqlx::query_as(
+    let components: Vec<ComponentRow> = arsenal_store::query_as(
         "SELECT name, version, purl, source_url, git_url, git_rev, sha256, \
                 confidence, detection_method, applied_patches, soname, \
                 abi_version \
@@ -527,7 +527,7 @@ async fn get_package_analysis(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let scripts: Vec<ScriptRow> = sqlx::query_as(
+    let scripts: Vec<ScriptRow> = arsenal_store::query_as(
         "SELECT path, kind, size_bytes, sha256, body, findings, \
                 analysis_skipped_reason \
          FROM package_install_scripts WHERE artifact_id = $1 ORDER BY path",
@@ -1342,8 +1342,7 @@ mod tests {
     /// that makes this test mean something.
     #[tokio::test]
     async fn anonymous_is_refused_before_any_database_access() {
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid:invalid@127.0.0.1:1/none")
-            .expect("lazy pool");
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let state = tdh::build_state(pool, "/tmp/ph-package-analysis");
         let err = get_package_analysis(State(state), Extension(None), Path(Uuid::new_v4()))
             .await
@@ -1359,12 +1358,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     async fn insert_analysis(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         status: &str,
         reason: Option<&str>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO package_analysis \
              (artifact_id, format, status, reason, files_total, files_read) \
              VALUES ($1, 'conda', $2, $3, 7, 7)",
@@ -1378,14 +1377,14 @@ mod tests {
     }
 
     async fn insert_script(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         path: &str,
         body: Option<&str>,
         findings: Option<serde_json::Value>,
         skipped: Option<&str>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO package_install_scripts \
              (artifact_id, path, kind, size_bytes, sha256, body, findings, \
               analysis_skipped_reason) \
@@ -1402,13 +1401,13 @@ mod tests {
     }
 
     async fn insert_component(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         name: &str,
         version: Option<&str>,
         confidence: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO package_vendored_components \
              (artifact_id, name, version, confidence, detection_method) \
              VALUES ($1, $2, $3, $4, 'recipe')",

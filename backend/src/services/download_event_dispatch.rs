@@ -36,7 +36,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -237,7 +237,7 @@ fn env_usize(name: &str, default: usize) -> usize {
 /// If a dispatcher was already installed (multi-`AppState` test setups), the
 /// freshly spawned workers observe their channel close as this call's unused
 /// sender drops, and exit on their own.
-pub fn start_download_event_dispatch(db: PgPool, shutdown_token: CancellationToken) {
+pub fn start_download_event_dispatch(db: StorePool, shutdown_token: CancellationToken) {
     let depth = env_usize("DOWNLOAD_EVENT_QUEUE_DEPTH", DEFAULT_QUEUE_DEPTH);
     let workers = env_usize("DOWNLOAD_EVENT_FLUSH_WORKERS", DEFAULT_FLUSH_WORKERS);
     let tx = spawn_dispatch(db, depth, workers, shutdown_token);
@@ -257,7 +257,7 @@ pub fn start_download_event_dispatch(db: PgPool, shutdown_token: CancellationTok
 /// can run a private dispatcher against their own pool without touching the
 /// process-global handle.
 fn spawn_dispatch(
-    db: PgPool,
+    db: StorePool,
     depth: usize,
     workers: usize,
     shutdown_token: CancellationToken,
@@ -284,7 +284,7 @@ fn spawn_dispatch(
 /// or channel close.
 async fn flush_worker(
     worker_id: usize,
-    db: PgPool,
+    db: StorePool,
     rx: Arc<tokio::sync::Mutex<mpsc::Receiver<DownloadEvent>>>,
     shutdown: CancellationToken,
 ) {
@@ -320,7 +320,7 @@ async fn flush_worker(
 /// co-batched neighbors. Rows lost even individually are counted
 /// (`flush_failed` reason + [`flush_lost_total`]), so a poison attack or
 /// event-store error always leaves a metric trace.
-async fn flush_batch(db: &PgPool, batch: &mut Vec<DownloadEvent>) {
+async fn flush_batch(db: &StorePool, batch: &mut Vec<DownloadEvent>) {
     let mut stats: Vec<DownloadStatsEvent> = Vec::new();
     let mut audits: Vec<AuditEntry> = Vec::new();
     for event in batch.drain(..) {
@@ -363,7 +363,7 @@ fn record_flush_lost(kind: &'static str, lost: usize) {
 /// counter. Counting here rather than on the byte plane keeps the hot path
 /// free of any lookup, and keeps the counter equal to the
 /// `download_statistics` rows (a `HEAD`, which writes no row, never counts).
-async fn flush_stats_with_fallback(db: &PgPool, stats: Vec<DownloadStatsEvent>) -> usize {
+async fn flush_stats_with_fallback(db: &StorePool, stats: Vec<DownloadStatsEvent>) -> usize {
     match insert_stats_batch(db, &stats).await {
         Ok(counts) => {
             record_download_counts(&counts);
@@ -419,9 +419,9 @@ fn record_download_counts(counts: &DownloadCounts) {
 ///
 /// [`DownloadContext`]: crate::api::middleware::download_telemetry::DownloadContext
 async fn insert_stats_batch(
-    db: &PgPool,
+    db: &StorePool,
     stats: &[DownloadStatsEvent],
-) -> sqlx::Result<DownloadCounts> {
+) -> arsenal_store::Result<DownloadCounts> {
     let mut artifact_ids: Vec<Uuid> = Vec::with_capacity(stats.len());
     let mut user_ids: Vec<Option<Uuid>> = Vec::with_capacity(stats.len());
     let mut ip_addresses: Vec<Option<&str>> = Vec::with_capacity(stats.len());
@@ -432,7 +432,7 @@ async fn insert_stats_batch(
         ip_addresses.push(s.ip_address.as_deref());
         user_agents.push(s.user_agent.clone().map(clamp_user_agent));
     }
-    sqlx::query_as(
+    arsenal_store::query_as(
         r#"
         WITH inserted AS (
             INSERT INTO download_statistics (artifact_id, user_id, ip_address, user_agent)
@@ -538,7 +538,7 @@ mod tests {
             return;
         };
         let (repo, _, _) = tdh::create_repo(&pool, "local", "maven").await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'com/acme/disp-1.0.jar', 'disp-1.0.jar', 10, repeat('a', 64), \
@@ -569,14 +569,14 @@ mod tests {
         let mut stat_count = 0i64;
         let mut audit_count = 0i64;
         for _ in 0..50 {
-            stat_count = sqlx::query_scalar::<_, i64>(
+            stat_count = arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
             )
             .bind(artifact_id)
             .fetch_one(&pool)
             .await
             .expect("count download_statistics");
-            audit_count = sqlx::query_scalar::<_, i64>(
+            audit_count = arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM audit_log WHERE resource_id = $1",
             )
             .bind(audit_resource)
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(audit_count, 1, "batched audit flush must persist the entry");
 
         // Attribution captured at enqueue time survives the async hop.
-        let (ip, ua): (Option<String>, Option<String>) = sqlx::query_as(
+        let (ip, ua): (Option<String>, Option<String>) = arsenal_store::query_as(
             "SELECT ip_address, user_agent FROM download_statistics \
              WHERE artifact_id = $1 LIMIT 1",
         )
@@ -607,7 +607,7 @@ mod tests {
         assert_eq!(ua.as_deref(), Some("dispatch-test/1.0"));
 
         shutdown.cancel();
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(audit_resource)
             .execute(&pool)
             .await;
@@ -650,10 +650,10 @@ mod tests {
     /// Seed a repo + artifact and return the artifact id (shared by the
     /// flush-fallback DB tests).
     #[cfg(test)]
-    async fn seed_flush_artifact(pool: &sqlx::PgPool, path: &str) -> Uuid {
+    async fn seed_flush_artifact(pool: &arsenal_store::StorePool, path: &str) -> Uuid {
         use crate::api::handlers::test_db_helpers as tdh;
         let (repo, _, _) = tdh::create_repo(pool, "local", "maven").await;
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $2, 10, repeat('b', 64), 'application/java-archive', $2) \
@@ -696,7 +696,7 @@ mod tests {
         let lost = flush_stats_with_fallback(&pool, events).await;
         assert_eq!(lost, 0, "a long UA must be clamped, not fail any row");
 
-        let (rows, max_ua_len): (i64, Option<i32>) = sqlx::query_as(
+        let (rows, max_ua_len): (i64, Option<i32>) = arsenal_store::query_as(
             "SELECT COUNT(*), MAX(LENGTH(user_agent))::int4 \
              FROM download_statistics WHERE artifact_id = $1",
         )
@@ -742,12 +742,13 @@ mod tests {
         let lost = flush_stats_with_fallback(&pool, events).await;
         assert_eq!(lost, 1, "exactly the poison row is lost");
 
-        let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&pool)
-                .await
-                .expect("count rows");
+        let rows: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count rows");
         assert_eq!(rows, 3, "every innocent co-batched row must persist");
     }
 
@@ -787,7 +788,7 @@ mod tests {
             assert_eq!(lost, 1);
             let mut keys = Vec::new();
             for id in [batched, fallback] {
-                let key: String = sqlx::query_scalar(
+                let key: String = arsenal_store::query_scalar(
                     "SELECT r.key FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
                      WHERE a.id = $1",
                 )
@@ -855,22 +856,23 @@ mod tests {
             "a flush-time loss must be counted, not silently swallowed"
         );
 
-        let stat_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&pool)
-                .await
-                .expect("count stats");
+        let stat_rows: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count stats");
         assert_eq!(stat_rows, 1, "the innocent stats row persists");
         let audit_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE resource_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM audit_log WHERE resource_id = $1")
                 .bind(audit_resource)
                 .fetch_one(&pool)
                 .await
                 .expect("count audit");
         assert_eq!(audit_rows, 1, "the co-batched audit entry persists");
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(audit_resource)
             .execute(&pool)
             .await;

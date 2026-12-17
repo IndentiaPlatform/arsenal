@@ -625,7 +625,7 @@ async fn scan_hosted_image(state: &SharedState, job: &ScanJob) -> Result<(), Job
         .ok_or_else(|| JobFailure::Retryable("no scanner service configured".to_string()))?;
 
     let rows: Vec<uuid::Uuid> =
-        sqlx::query_scalar(crate::services::scan_queue::HOSTED_IMAGE_ROWS_SQL)
+        arsenal_store::query_scalar(crate::services::scan_queue::HOSTED_IMAGE_ROWS_SQL)
             .bind(repo_id)
             .bind(digest)
             .fetch_all(&state.db)
@@ -944,7 +944,7 @@ mod tests {
     async fn engine_fixture(down: usize) -> Option<EngineFixture> {
         use crate::api::handlers::test_db_helpers as tdh;
         let fx = tdh::Fixture::setup("local", "generic").await?;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold) \
              VALUES ($1, true, true, false, false, 'high')",
@@ -991,8 +991,11 @@ mod tests {
         })
     }
 
-    async fn scan_statuses(pool: &sqlx::PgPool, artifact_id: uuid::Uuid) -> Vec<String> {
-        sqlx::query_scalar(
+    async fn scan_statuses(
+        pool: &arsenal_store::StorePool,
+        artifact_id: uuid::Uuid,
+    ) -> Vec<String> {
+        arsenal_store::query_scalar(
             "SELECT status FROM scan_results WHERE artifact_id = $1 AND scan_type = 'malware' \
              ORDER BY created_at",
         )
@@ -1002,8 +1005,11 @@ mod tests {
         .expect("scan rows")
     }
 
-    async fn job_row(pool: &sqlx::PgPool, artifact_id: uuid::Uuid) -> Option<(String, i32)> {
-        sqlx::query_as("SELECT state, attempts FROM scan_queue WHERE artifact_id = $1")
+    async fn job_row(
+        pool: &arsenal_store::StorePool,
+        artifact_id: uuid::Uuid,
+    ) -> Option<(String, i32)> {
+        arsenal_store::query_as("SELECT state, attempts FROM scan_queue WHERE artifact_id = $1")
             .bind(artifact_id)
             .fetch_optional(pool)
             .await
@@ -1013,7 +1019,7 @@ mod tests {
     /// Wait until `cond` holds for the artifact's job row, then make a pending
     /// job due now instead of after its backoff.
     async fn wait_job(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: uuid::Uuid,
         cond: impl Fn(&Option<(String, i32)>) -> bool,
     ) -> Option<(String, i32)> {
@@ -1021,7 +1027,7 @@ mod tests {
         loop {
             let row = job_row(pool, artifact_id).await;
             if cond(&row) {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE scan_queue SET next_attempt_at = NOW() \
                      WHERE artifact_id = $1 AND state = 'pending'",
                 )

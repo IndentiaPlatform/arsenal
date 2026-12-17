@@ -120,27 +120,12 @@ jobs:
           done
           [ "$failed" = "false" ]
 
-      # Capture container logs and migration state when the suite fails so the
-      # auto-filed `Nightly E2E Tests Failed` issue (see Notify step below) can
-      # be triaged from the issue alone, without re-running the workflow.
-      # The 2026-05-09 failure (#1128) surfaced only the final exit code; the
-      # root-cause `_sqlx_migrations_pkey` violation took a deep log dive to
-      # find. Dumping the backend log and the migrations table on failure
-      # makes the same class of failure self-diagnosing next time.
+      # Capture backend logs for the failure report.
       - name: Dump failure diagnostics
         if: failure()
         run: |
           echo "::group::backend container logs"
           docker compose -f docker-compose.test.yml logs backend || true
-          echo "::endgroup::"
-          echo "::group::postgres container logs (last 200 lines)"
-          docker compose -f docker-compose.test.yml logs --tail=200 postgres || true
-          echo "::endgroup::"
-          echo "::group::_sqlx_migrations table"
-          docker compose -f docker-compose.test.yml exec -T postgres \
-            psql -U registry -d artifact_registry \
-            -c "SELECT version, description, success, execution_time FROM _sqlx_migrations ORDER BY version" \
-            || true
           echo "::endgroup::"
 
       - name: Cleanup
@@ -270,7 +255,6 @@ jobs:
 
       - name: Build Windows binary (cross-compile)
         env:
-          SQLX_OFFLINE: true
           CARGO_TERM_COLOR: always
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: cargo build --release --target x86_64-pc-windows-gnu --features vendored-openssl
@@ -404,7 +388,7 @@ jobs:
   # The release-path mesh suite needs a multi-DC Kubernetes deployment
   # (mesh-e2e.yml, ArgoCD apps ak-mesh-*) that is not stood up anywhere, so
   # mesh had no running signal at all. docker-compose.mesh-e2e.yml is a
-  # self-contained two-peer stack (two backends, two Postgres) that runs peer
+  # self-contained two-peer stack (two backends, two IndentiaDB tenants) that runs peer
   # registration, sync policies, push replication, retroactive sync and
   # heartbeats end to end: an artifact uploaded to peer-a must be downloadable
   # from peer-b. Nightly, not a release gate; promoting it is a separate call.

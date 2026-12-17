@@ -172,7 +172,7 @@ pub fn v1_uri(base: &str, name: &str) -> String {
 }
 
 async fn stored(state: &SharedState, name: &str) -> ApiResult<Option<Value>> {
-    sqlx::query_scalar("SELECT document FROM compat_permission_targets WHERE name = $1")
+    arsenal_store::query_scalar("SELECT document FROM compat_permission_targets WHERE name = $1")
         .bind(name)
         .fetch_optional(&state.db)
         .await
@@ -186,7 +186,7 @@ async fn list_handler(
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult<Json<Value>> {
     let names: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM compat_permission_targets ORDER BY name")
+        arsenal_store::query_scalar("SELECT name FROM compat_permission_targets ORDER BY name")
             .fetch_all(&state.db)
             .await
             .map_err(db_err)?;

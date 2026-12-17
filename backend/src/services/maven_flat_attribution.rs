@@ -27,8 +27,8 @@
 //! entry point short-circuits to the pre-existing behavior there and never
 //! consults the catalog.
 
+use arsenal_store::StorePool;
 use once_cell::sync::Lazy;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -355,12 +355,12 @@ enum LayerResult {
 /// Run one owner lookup (parameterized by storage_key + storage_backend) and
 /// classify the result.
 async fn query_layer(
-    db: &PgPool,
+    db: &StorePool,
     sql: &str,
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<LayerResult> {
-    let owners: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let owners: Vec<Uuid> = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(sql))
         .bind(storage_key)
         .bind(storage_backend)
         .fetch_all(db)
@@ -394,7 +394,7 @@ async fn query_layer(
 ///   derivation scans `artifact_metadata`; on deployments with a populated
 ///   ledger the derivation now runs only for keys the table has never seen.
 async fn resolve_direct(
-    db: &PgPool,
+    db: &StorePool,
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<Option<Uuid>> {
@@ -422,7 +422,7 @@ async fn resolve_direct(
 /// checksum/signature sidecar, (d) strip the suffix and resolve the base key the
 /// same way.
 pub async fn attributed_owner(
-    db: &PgPool,
+    db: &StorePool,
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<Option<Uuid>> {
@@ -447,7 +447,7 @@ pub async fn attributed_owner(
 /// are both refused. A database error fails closed (`false`): never serve a flat
 /// key we cannot prove belongs to the caller.
 pub async fn flat_key_readable(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
@@ -464,12 +464,12 @@ pub async fn flat_key_readable(
 /// Insert a single first-writer-wins claim row (racing claims resolved by the
 /// `(storage_backend, storage_key)` primary-key `ON CONFLICT DO NOTHING`).
 async fn insert_claim(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO maven_flat_object_owner (storage_backend, storage_key, repository_id, source) \
          VALUES ($1, $2, $3, 'write_claim') \
          ON CONFLICT (storage_backend, storage_key) DO NOTHING",
@@ -498,7 +498,7 @@ async fn insert_claim(
 /// unowned key, are both allowed to proceed. The unowned key is only *claimed*
 /// after its bytes are successfully written, via [`claim_flat_key_on_write`].
 pub async fn guard_flat_key_writable(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
@@ -530,7 +530,7 @@ pub async fn guard_flat_key_writable(
 /// is claimed -- derived checksum/signature sidecars are claimed by their own
 /// successful puts, never speculatively here.
 pub async fn claim_flat_key_on_write(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
@@ -604,7 +604,7 @@ impl FlatKeyWriteClaim {
 /// Filesystem backends short-circuit to
 /// [`NotApplicable`](FlatKeyWriteClaim::NotApplicable).
 pub async fn claim_flat_key_for_write(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
@@ -623,7 +623,7 @@ pub async fn claim_flat_key_for_write(
 /// request relied on, and re-inserting it in the publishing transaction
 /// makes the claim commit or roll back together with the row it attributes.
 pub async fn claim_flat_key_for_write_on(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
@@ -634,7 +634,7 @@ pub async fn claim_flat_key_for_write_on(
     // Atomic first-writer-wins: of N concurrent writers to the same unclaimed
     // (backend, key), exactly one INSERT returns a row; the rest hit the
     // primary-key ON CONFLICT and return nothing.
-    let inserted: Option<Uuid> = sqlx::query_scalar(
+    let inserted: Option<Uuid> = arsenal_store::query_scalar(
         "INSERT INTO maven_flat_object_owner \
          (storage_backend, storage_key, repository_id, source) \
          VALUES ($1, $2, $3, 'write_claim') \
@@ -653,7 +653,7 @@ pub async fn claim_flat_key_for_write_on(
     // A claim row already existed. The conflict is on this exact
     // (storage_backend, storage_key) primary key, so the attribution table is
     // authoritative for who holds the key: read it directly.
-    let owner: Option<Uuid> = sqlx::query_scalar(
+    let owner: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT repository_id FROM maven_flat_object_owner \
          WHERE storage_backend = $1 AND storage_key = $2",
     )
@@ -683,7 +683,7 @@ pub async fn claim_flat_key_for_write_on(
 /// filesystem backends are no-ops. Best-effort at the call site: a release
 /// failure must not mask the original write error.
 pub async fn release_flat_key_claim(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     claim: FlatKeyWriteClaim,
     repository_id: Uuid,
     storage_backend: &str,
@@ -692,7 +692,7 @@ pub async fn release_flat_key_claim(
     if !claim.needs_release_on_failure() {
         return Ok(());
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM maven_flat_object_owner \
          WHERE storage_backend = $1 AND storage_key = $2 \
            AND repository_id = $3 AND source = 'write_claim'",
@@ -814,7 +814,7 @@ mod tests {
     ///
     /// This is the only check on the sidecar guards that runs WITHOUT a
     /// database — `collect_repo_maven_flat_keys_spares_sidecar_of_spared_base_3160`
-    /// skips silently when `DATABASE_URL` is unset.
+    /// skips silently when `INDENTIADB_URL` is unset.
     #[test]
     fn sidecar_helpers_render_every_guarded_suffix_anchored() {
         let base = sidecar_base_key_sql("o.storage_key");
@@ -851,8 +851,8 @@ mod tests {
         );
     }
 
-    async fn seed_artifact(pool: &PgPool, repo_id: Uuid, path: &str, storage_key: &str) {
-        sqlx::query(
+    async fn seed_artifact(pool: &StorePool, repo_id: Uuid, path: &str, storage_key: &str) {
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, 1, $4, 'application/octet-stream', $5)",
@@ -1022,7 +1022,7 @@ mod tests {
         // No speculative claim ROW is inserted for the derived checksum key --
         // it is claimed only by its own successful write. (It still *resolves*
         // to the base owner via checksum-suffix inheritance, which is intended.)
-        let sidecar_rows: i64 = sqlx::query_scalar(
+        let sidecar_rows: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM maven_flat_object_owner WHERE storage_key = $1",
         )
         .bind(format!("{key}.sha1"))
@@ -1237,8 +1237,8 @@ mod tests {
         tdh::cleanup(&pool, repo_a, Uuid::nil()).await;
     }
 
-    async fn set_repo_backend(pool: &PgPool, repo_id: Uuid, backend: &str) {
-        sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+    async fn set_repo_backend(pool: &StorePool, repo_id: Uuid, backend: &str) {
+        arsenal_store::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
             .bind(backend)
             .bind(repo_id)
             .execute(pool)
@@ -1331,9 +1331,9 @@ mod tests {
         tdh::cleanup(&pool, repo_s3, Uuid::nil()).await;
     }
 
-    async fn clear_claims(pool: &PgPool, repos: &[Uuid]) {
+    async fn clear_claims(pool: &StorePool, repos: &[Uuid]) {
         for repo in repos {
-            sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
                 .bind(repo)
                 .execute(pool)
                 .await
@@ -1344,14 +1344,14 @@ mod tests {
     /// Seed a parent artifact plus an `artifact_metadata` row whose `files[]`
     /// lists a row-less companion under the given JSON key spelling.
     async fn seed_parent_with_files_entry(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         parent_path: &str,
         parent_key: &str,
         json_key_name: &str,
         companion_key: &str,
     ) {
-        let parent_id: Uuid = sqlx::query_scalar(
+        let parent_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, 1, $4, 'application/octet-stream', $5) \
@@ -1366,7 +1366,7 @@ mod tests {
         .await
         .expect("seed parent artifact");
         let files = serde_json::json!([{ json_key_name: companion_key }]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'maven', jsonb_build_object('files', $2::jsonb))",
         )
@@ -1499,7 +1499,7 @@ mod tests {
         )
         .await;
         // ...but `claimant` holds the recorded claim.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO maven_flat_object_owner \
              (storage_backend, storage_key, repository_id, source) \
              VALUES ('s3', $1, $2, 'write_claim')",

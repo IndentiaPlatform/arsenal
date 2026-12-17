@@ -1,0 +1,591 @@
+use crate::{
+    graph::{Lease, Remote},
+    view::View,
+    Cell, Error, Executor, Graph, Record, Response, Result,
+};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    ops::{Deref, DerefMut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+#[derive(Clone, Debug)]
+pub struct PoolOptions {
+    max: u32,
+    timeout: Duration,
+    scope: Option<String>,
+    #[cfg(feature = "test-support")]
+    probe: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
+}
+impl Default for PoolOptions {
+    fn default() -> Self {
+        Self {
+            max: 16,
+            timeout: Duration::from_secs(10),
+            scope: None,
+            #[cfg(feature = "test-support")]
+            probe: None,
+        }
+    }
+}
+impl PoolOptions {
+    #[cfg(feature = "test-support")]
+    pub fn count_acquisitions(
+        mut self,
+        counter: Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> Self {
+        self.probe = Some((counter, limit));
+        self
+    }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn max_connections(mut self, n: u32) -> Self {
+        self.max = n.max(1);
+        self
+    }
+    pub fn get_max_connections(&self) -> u32 {
+        self.max
+    }
+    pub fn acquire_timeout(mut self, t: Duration) -> Self {
+        self.timeout = t;
+        self
+    }
+    pub fn get_acquire_timeout(&self) -> Duration {
+        self.timeout
+    }
+    pub fn isolated(mut self, name: &str) -> Self {
+        self.scope = Some(name.to_owned());
+        self
+    }
+    pub fn connect_lazy(self, url: &str) -> Result<StorePool> {
+        let tenant = std::env::var("ARSENAL_TENANT").unwrap_or_default();
+        let remote = Remote::new(url, &tenant, self.scope.as_deref());
+        let inner = Pool {
+            permits: Arc::new(Semaphore::new(self.max as usize)),
+            remote,
+            options: self,
+            view: Arc::new(Mutex::new(View::new()?)),
+            closed: AtomicBool::new(false),
+            events: broadcast::channel(2048).0,
+        };
+        Ok(StorePool(
+            Arc::new(inner),
+            #[cfg(feature = "test-support")]
+            None,
+        ))
+    }
+    pub async fn connect(self, url: &str) -> Result<StorePool> {
+        let pool = self.connect_lazy(url)?;
+        drop(pool.snapshot().await?);
+        Ok(pool)
+    }
+}
+struct Pool {
+    options: PoolOptions,
+    remote: Result<Remote>,
+    permits: Arc<Semaphore>,
+    view: Arc<Mutex<View>>,
+    closed: AtomicBool,
+    events: broadcast::Sender<Option<(String, String)>>,
+}
+#[derive(Clone)]
+pub struct StorePool(
+    Arc<Pool>,
+    #[cfg(feature = "test-support")] Option<(Arc<Vec<String>>, bool)>,
+);
+impl std::fmt::Debug for StorePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorePool")
+            .field("max", &self.0.options.max)
+            .finish_non_exhaustive()
+    }
+}
+impl StorePool {
+    #[cfg(feature = "test-support")]
+    pub fn with_unavailable_tables(&self, tables: &[&str], reads: bool) -> Self {
+        Self(
+            self.0.clone(),
+            Some((
+                Arc::new(tables.iter().map(|n| n.to_ascii_lowercase()).collect()),
+                reads,
+            )),
+        )
+    }
+
+    pub async fn connect(url: &str) -> Result<Self> {
+        PoolOptions::new().connect(url).await
+    }
+    pub fn connect_lazy(url: &str) -> Result<Self> {
+        PoolOptions::new().connect_lazy(url)
+    }
+    pub fn options(&self) -> &PoolOptions {
+        &self.0.options
+    }
+    pub fn size(&self) -> u32 {
+        self.0.options.max
+    }
+    pub fn num_idle(&self) -> usize {
+        self.0.permits.available_permits()
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::Acquire)
+    }
+    pub async fn close(&self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.permits.close();
+    }
+    fn remote(&self) -> Result<&Remote> {
+        if self.is_closed() {
+            return Err(Error::PoolClosed);
+        }
+        self.0
+            .remote
+            .as_ref()
+            .map_err(|e| Error::Configuration(e.to_string().into()))
+    }
+    async fn snapshot(&self) -> Result<OwnedMutexGuard<View>> {
+        let remote = self.remote()?;
+        let mut view =
+            tokio::time::timeout(self.0.options.timeout, self.0.view.clone().lock_owned())
+                .await
+                .map_err(|_| Error::PoolTimedOut)?;
+        for event in view.refresh(remote).await? {
+            let _ = self.0.events.send(Some(event));
+        }
+        Ok(view)
+    }
+    pub async fn acquire(&self) -> Result<PoolConnection<Graph>> {
+        #[cfg(feature = "test-support")]
+        if let Some((counter, limit)) = &self.0.options.probe {
+            if counter.fetch_add(1, Ordering::SeqCst) >= *limit {
+                return Err(Error::PoolTimedOut);
+            }
+        }
+        let permit = tokio::time::timeout(
+            self.0.options.timeout,
+            self.0.permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| Error::PoolTimedOut)?
+        .map_err(|_| Error::PoolClosed)?;
+        Ok(PoolConnection {
+            conn: StoreConnection::new(self.clone()),
+            permit: Some(permit),
+            marker: PhantomData,
+        })
+    }
+    pub async fn begin(&self) -> Result<Transaction<'static, Graph>> {
+        let mut c = self.acquire().await?;
+        c.start().await?;
+        Ok(Transaction {
+            holder: Holder::Owned(Box::new(c)),
+            done: false,
+        })
+    }
+    pub async fn lease_held(&self, class: i32, obj: i32) -> Result<bool> {
+        self.remote()?.held(&format!("hydrate/{class}/{obj}")).await
+    }
+    pub async fn try_lease(&self, key: &str) -> Result<Option<Lease>> {
+        self.remote()?.acquire(key).await
+    }
+}
+pub struct PoolConnection<D> {
+    conn: StoreConnection,
+    permit: Option<OwnedSemaphorePermit>,
+    marker: PhantomData<D>,
+}
+impl<D> Deref for PoolConnection<D> {
+    type Target = StoreConnection;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+impl<D> DerefMut for PoolConnection<D> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+impl<D> PoolConnection<D> {
+    pub fn detach(mut self) -> StoreConnection {
+        self.permit.take();
+        self.conn
+    }
+    pub fn close_on_drop(&mut self) {
+        self.permit.take();
+    }
+    pub async fn close(self) -> Result<()> {
+        drop(self);
+        Ok(())
+    }
+}
+pub struct StoreConnection {
+    pool: StorePool,
+    view: Option<OwnedMutexGuard<View>>,
+    depth: usize,
+    #[cfg(feature = "test-support")]
+    savepoints_opened: usize,
+    locks: HashMap<String, Lease>,
+    txlocks: HashMap<String, Lease>,
+    saves: Vec<usize>,
+    read_only: bool,
+    lock_timeout: Option<Duration>,
+}
+impl StoreConnection {
+    fn new(pool: StorePool) -> Self {
+        Self {
+            pool,
+            view: None,
+            depth: 0,
+            #[cfg(feature = "test-support")]
+            savepoints_opened: 0,
+            locks: HashMap::new(),
+            txlocks: HashMap::new(),
+            saves: vec![],
+            read_only: false,
+            lock_timeout: None,
+        }
+    }
+    pub async fn connect(url: &str) -> Result<Self> {
+        Ok(Self::new(StorePool::connect(url).await?))
+    }
+    pub async fn close(self) -> Result<()> {
+        drop(self);
+        Ok(())
+    }
+    pub fn set_lock_timeout(&mut self, t: Duration) {
+        self.lock_timeout = Some(t);
+    }
+    pub fn read_only(&mut self) {
+        self.read_only = true;
+    }
+    #[cfg(feature = "test-support")]
+    pub fn savepoints_opened(&self) -> usize {
+        self.savepoints_opened
+    }
+    async fn start(&mut self) -> Result<()> {
+        if let Some(view) = &mut self.view {
+            view.db.execute_batch("SAVEPOINT nested")?;
+            #[cfg(feature = "test-support")]
+            {
+                self.savepoints_opened += 1;
+            }
+            self.saves.push(view.invalidations.lock().unwrap().len());
+        } else {
+            self.read_only = false;
+            self.lock_timeout = None;
+            let view = self.pool.snapshot().await?;
+            view.db.execute_batch("BEGIN")?;
+            self.view = Some(view);
+        }
+        self.depth += 1;
+        Ok(())
+    }
+    fn abort(&mut self) {
+        if self.depth > 1 {
+            if let Some(view) = &mut self.view {
+                let _ = view.db.execute_batch("ROLLBACK TO nested; RELEASE nested");
+                view.invalidations
+                    .lock()
+                    .unwrap()
+                    .truncate(self.saves.pop().unwrap_or(0));
+            }
+            self.depth -= 1;
+        } else {
+            if let Some(mut view) = self.view.take() {
+                view.abort()
+            }
+            self.depth = 0;
+            self.txlocks.clear();
+        }
+    }
+    async fn finish(&mut self) -> Result<()> {
+        if self.depth > 1 {
+            self.view
+                .as_mut()
+                .unwrap()
+                .db
+                .execute_batch("RELEASE nested")?;
+            self.depth -= 1;
+            self.saves.pop();
+            return Ok(());
+        }
+        let events = self
+            .view
+            .as_mut()
+            .ok_or(Error::BeginFailed)?
+            .commit(self.pool.remote()?)
+            .await?;
+        for event in events {
+            let _ = self.pool.0.events.send(Some(event));
+        }
+        self.view = None;
+        self.depth = 0;
+        self.txlocks.clear();
+        Ok(())
+    }
+    async fn lock(&mut self, query: &str, args: Vec<Cell>) -> Result<Response> {
+        let tx = query.contains("_tx_lease");
+        let unlock = query.contains("_release(");
+        let key = crate::plan::lock_key(query, args)?;
+        let locks = if tx {
+            &mut self.txlocks
+        } else {
+            &mut self.locks
+        };
+        let ok = if unlock {
+            if let Some(lock) = locks.remove(&key) {
+                lock.release().await;
+                true
+            } else {
+                false
+            }
+        } else if locks.contains_key(&key) {
+            true
+        } else {
+            let deadline = tokio::time::Instant::now()
+                + self.lock_timeout.unwrap_or(self.pool.options().timeout);
+            loop {
+                if let Some(lock) = self.pool.try_lease(&key).await? {
+                    locks.insert(key.clone(), lock);
+                    break true;
+                }
+                if query.contains("_try_") {
+                    break false;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(Error::fault("55P03", "lease acquisition timed out"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        Ok(Response {
+            rows: vec![Record {
+                names: Arc::new(vec!["locked".to_owned()]),
+                data: vec![Cell::Integer(ok.into())],
+            }],
+            changes: 0,
+        })
+    }
+    async fn statement(&mut self, query: String, args: Vec<Cell>) -> Result<Response> {
+        // Emit only the operation. Dynamic statements can embed user data.
+        let operation = match query
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "SELECT" => "SELECT",
+            "INSERT" => "INSERT",
+            "UPDATE" => "UPDATE",
+            "DELETE" => "DELETE",
+            "WITH" => "WITH",
+            _ => "QUERY",
+        };
+        let start = std::time::Instant::now();
+        let result = self.execute_statement(query, args).await;
+        let elapsed_secs = start.elapsed().as_secs_f64();
+        let rows_returned = result.as_ref().map_or(0, |r| r.rows.len() as u64);
+        if elapsed_secs >= 1.0 {
+            tracing::warn!(target:"arsenal_store::query",summary=operation,rows_returned,elapsed_secs,slow_threshold=?Duration::from_secs(1),"slow registry operation");
+        } else {
+            tracing::trace!(target:"arsenal_store::query",summary=operation,rows_returned,elapsed_secs,"registry operation");
+        }
+        result
+    }
+    async fn execute_statement(&mut self, query: String, args: Vec<Cell>) -> Result<Response> {
+        let trimmed = query.trim_start();
+        #[cfg(feature = "test-support")]
+        if let Some((tables, reads)) = &self.pool.1 {
+            let words = trimmed.to_ascii_lowercase();
+            let tokens = words
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .collect::<Vec<_>>();
+            if (*reads
+                || tokens
+                    .iter()
+                    .any(|w| matches!(*w, "insert" | "update" | "delete")))
+                && tokens.iter().any(|w| tables.iter().any(|s| s == w))
+            {
+                return Err(Error::fault("57014", "fixture table unavailable"));
+            }
+        }
+
+        if crate::plan::is_lease(trimmed) {
+            return self.lock(trimmed, args).await;
+        }
+        if let Some(v) = &mut self.view {
+            if self.read_only && !v.db.prepare(&crate::plan::lower(&query))?.readonly() {
+                return Err(Error::fault("25006", "read-only transaction"));
+            }
+            return v.run(&query, args);
+        }
+        for attempt in 0..4 {
+            self.start().await?;
+            let result = self.view.as_mut().unwrap().run(&query, args.clone());
+            if result.is_err() {
+                self.abort();
+                return result;
+            }
+            match self.finish().await {
+                Ok(()) => return result,
+                Err(e) => {
+                    self.abort();
+                    if attempt == 3
+                        || e.as_database_error().and_then(|d| d.code()).as_deref() != Some("40P01")
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
+}
+pub trait Connection {
+    fn begin(&mut self)
+        -> impl std::future::Future<Output = Result<Transaction<'_, Graph>>> + Send;
+}
+pub use Connection as Acquire;
+impl Connection for StoreConnection {
+    async fn begin(&mut self) -> Result<Transaction<'_, Graph>> {
+        self.start().await?;
+        Ok(Transaction {
+            holder: Holder::Borrowed(self),
+            done: false,
+        })
+    }
+}
+enum Holder<'a, D> {
+    Owned(Box<PoolConnection<D>>),
+    Borrowed(&'a mut StoreConnection),
+}
+pub struct Transaction<'a, D> {
+    holder: Holder<'a, D>,
+    done: bool,
+}
+impl<D> std::fmt::Debug for Transaction<'_, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transaction")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+impl<D> Deref for Transaction<'_, D> {
+    type Target = StoreConnection;
+    fn deref(&self) -> &Self::Target {
+        match &self.holder {
+            Holder::Owned(c) => c,
+            Holder::Borrowed(c) => c,
+        }
+    }
+}
+impl<D> DerefMut for Transaction<'_, D> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.holder {
+            Holder::Owned(c) => c,
+            Holder::Borrowed(c) => c,
+        }
+    }
+}
+impl<D> Transaction<'_, D> {
+    pub async fn commit(mut self) -> Result<()> {
+        self.finish().await?;
+        self.done = true;
+        Ok(())
+    }
+    pub async fn rollback(mut self) -> Result<()> {
+        self.abort();
+        self.done = true;
+        Ok(())
+    }
+}
+impl<D> Drop for Transaction<'_, D> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.abort()
+        }
+    }
+}
+impl<'a> Executor<'a> for &'a StorePool {
+    type Database = Graph;
+    fn run<'q>(
+        self,
+        query: String,
+        args: Vec<Cell>,
+    ) -> futures::future::BoxFuture<'q, Result<Response>>
+    where
+        'a: 'q,
+    {
+        Box::pin(async move { self.acquire().await?.statement(query, args).await })
+    }
+}
+impl<'a> Executor<'a> for &'a mut StoreConnection {
+    type Database = Graph;
+    fn run<'q>(
+        self,
+        query: String,
+        args: Vec<Cell>,
+    ) -> futures::future::BoxFuture<'q, Result<Response>>
+    where
+        'a: 'q,
+    {
+        Box::pin(async move { self.statement(query, args).await })
+    }
+}
+pub struct Listener {
+    pool: StorePool,
+    rx: broadcast::Receiver<Option<(String, String)>>,
+    topics: Vec<String>,
+}
+pub struct Event(String);
+impl Event {
+    pub fn payload(&self) -> &str {
+        &self.0
+    }
+}
+impl Listener {
+    pub async fn connect_with(pool: &StorePool) -> Result<Self> {
+        pool.remote()?;
+        Ok(Self {
+            pool: pool.clone(),
+            rx: pool.0.events.subscribe(),
+            topics: vec![],
+        })
+    }
+    pub async fn listen(&mut self, topic: &str) -> Result<()> {
+        self.topics.push(topic.to_string());
+        Ok(())
+    }
+    pub async fn recv(&mut self) -> Result<Event> {
+        self.try_recv()
+            .await?
+            .ok_or_else(|| Error::Protocol("invalidation history gap".into()))
+    }
+    pub async fn listen_all<'a>(
+        &mut self,
+        channels: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        self.topics = channels.into_iter().map(str::to_string).collect();
+        Ok(())
+    }
+    pub async fn try_recv(&mut self) -> Result<Option<Event>> {
+        loop {
+            tokio::select! {
+            event=self.rx.recv()=>match event{
+            Ok(Some((topic,arg)))=>if self.topics.contains(&topic){return Ok(Some(Event(arg)))},
+            Ok(None)|Err(broadcast::error::RecvError::Lagged(_))=>return Ok(None),
+            Err(_)=>return Err(Error::PoolClosed)
+            },
+            _=tokio::time::sleep(Duration::from_millis(500))=>{drop(self.pool.snapshot().await?);}
+            }
+        }
+    }
+}

@@ -126,7 +126,7 @@ fn no_build(name: &str, number: &str) -> Response {
     )
 }
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     tracing::warn!(error = %e, "project build query failed");
     refuse(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -164,7 +164,7 @@ async fn read_body(body: Body) -> ApiResult<Vec<u8>> {
 }
 
 async fn project_exists(state: &SharedState, project: &str) -> ApiResult<bool> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
+    arsenal_store::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
         .bind(project)
         .fetch_one(&state.db)
         .await
@@ -234,7 +234,7 @@ async fn load(
     name: &str,
     number: &str,
 ) -> ApiResult<Option<Row>> {
-    let row: Option<(Value, Option<Uuid>, String)> = sqlx::query_as(
+    let row: Option<(Value, Option<Uuid>, String)> = arsenal_store::query_as(
         "SELECT body, created_by, path FROM compat_lt_project_builds \
          WHERE project = $1 AND name = $2 AND number = $3",
     )
@@ -251,11 +251,11 @@ async fn load(
 /// or through a group, holding a role (global or the project's own) that is
 /// the project admin role or carries `DEPLOY_BUILD`.
 async fn member_may_deploy(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     project: &str,
     user_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS ( \
            SELECT 1 FROM compat_ax_project_members m \
            JOIN projects p ON p.id = m.project_id \
@@ -338,7 +338,7 @@ async fn publish(
             tracing::warn!(repo = %spec.key, error = %e, "replaced build-info file kept");
         }
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_lt_project_builds \
            (project, name, number, started, body, path, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -366,7 +366,7 @@ async fn list_names(
     base: &str,
     project: &str,
 ) -> ApiResult<Response> {
-    let rows: Vec<ListRow> = sqlx::query_as(
+    let rows: Vec<ListRow> = arsenal_store::query_as(
         "SELECT name, number, body, started, created_by FROM compat_lt_project_builds \
          WHERE project = $1 ORDER BY name, started DESC, created_at DESC",
     )
@@ -391,7 +391,7 @@ async fn list_numbers(
     project: &str,
     name: &str,
 ) -> ApiResult<Response> {
-    let rows: Vec<ListRow> = sqlx::query_as(
+    let rows: Vec<ListRow> = arsenal_store::query_as(
         "SELECT name, number, body, started, created_by FROM compat_lt_project_builds \
          WHERE project = $1 AND name = $2 ORDER BY started DESC, created_at DESC",
     )
@@ -423,7 +423,7 @@ async fn delete(
 ) -> ApiResult<Response> {
     let q = crate::compat::storage::parse_query(request.uri().query());
     let req = delete_request(&q);
-    let rows: Vec<(String, Option<Uuid>, String)> = sqlx::query_as(
+    let rows: Vec<(String, Option<Uuid>, String)> = arsenal_store::query_as(
         "SELECT number, created_by, path FROM compat_lt_project_builds \
          WHERE project = $1 AND name = $2 AND ($3 OR number = ANY($4)) ORDER BY started",
     )
@@ -455,7 +455,7 @@ async fn delete(
         }
     }
     let numbers: Vec<String> = rows.into_iter().map(|(n, ..)| n).collect();
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_lt_project_builds \
          WHERE project = $1 AND name = $2 AND number = ANY($3)",
     )
@@ -484,16 +484,17 @@ mod tests {
         };
         let tag = &Uuid::new_v4().simple().to_string()[..12];
         let key = format!("pb{tag}");
-        let project: Uuid =
-            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
-                .bind(&key)
-                .fetch_one(&db)
-                .await
-                .unwrap();
+        let project: Uuid = arsenal_store::query_scalar(
+            "INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id",
+        )
+        .bind(&key)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         let mut users = Vec::new();
         for who in ["member", "outsider", "viewer"] {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, is_admin) \
                  VALUES ($1, $2, $3, 'x', false)",
             )
@@ -509,7 +510,7 @@ mod tests {
             ("deployer", vec!["DEPLOY_BUILD"]),
             ("reader", vec!["READ_BUILD"]),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_ax_roles (project_id, name, type, actions) \
                  VALUES ($1, $2, 'CUSTOM', $3)",
             )
@@ -521,7 +522,7 @@ mod tests {
             .unwrap();
         }
         for (user, role) in [(users[0], "deployer"), (users[2], "reader")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_ax_project_members (project_id, user_id, roles) \
                  VALUES ($1, $2, ARRAY[$3])",
             )
@@ -535,12 +536,12 @@ mod tests {
         assert!(member_may_deploy(&db, &key, users[0]).await.unwrap());
         assert!(!member_may_deploy(&db, &key, users[1]).await.unwrap());
         assert!(!member_may_deploy(&db, &key, users[2]).await.unwrap());
-        sqlx::query("DELETE FROM projects WHERE id = $1")
+        arsenal_store::query("DELETE FROM projects WHERE id = $1")
             .bind(project)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)
             .execute(&db)
             .await
@@ -632,7 +633,7 @@ mod tests {
         };
         let k = format!("t{}", &Uuid::new_v4().simple().to_string()[..8]);
         for project in [k.as_str(), "other"] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_lt_project_builds \
                    (project, name, number, started, body, path) \
                  VALUES ($1, 'b', '7', now(), '{}', 'b/7-0.json') \
@@ -643,14 +644,15 @@ mod tests {
             .await
             .unwrap();
         }
-        let n: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM compat_lt_project_builds WHERE project = $1")
-                .bind(&k)
-                .fetch_one(&db)
-                .await
-                .unwrap();
+        let n: i64 = arsenal_store::query_scalar(
+            "SELECT count(*) FROM compat_lt_project_builds WHERE project = $1",
+        )
+        .bind(&k)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(n, 1);
-        sqlx::query("DELETE FROM compat_lt_project_builds WHERE project IN ($1, 'other')")
+        arsenal_store::query("DELETE FROM compat_lt_project_builds WHERE project IN ($1, 'other')")
             .bind(&k)
             .execute(&db)
             .await

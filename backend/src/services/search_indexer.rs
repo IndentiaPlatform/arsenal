@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ use crate::services::indentia_search_service::{ArtifactDocument, IndentiaSearchS
 /// Subscribe to the event bus and upsert the search document of every uploaded artifact
 pub fn start_search_indexer(
     event_bus: Arc<EventBus>,
-    db: PgPool,
+    db: StorePool,
     search: Arc<IndentiaSearchService>,
 ) {
     let mut rx = event_bus.subscribe();
@@ -37,7 +37,11 @@ pub fn start_search_indexer(
     });
 }
 
-async fn index_uploaded_artifact(db: &PgPool, search: &IndentiaSearchService, event: &DomainEvent) {
+async fn index_uploaded_artifact(
+    db: &StorePool,
+    search: &IndentiaSearchService,
+    event: &DomainEvent,
+) {
     if event.event_type != "artifact.uploaded" {
         return;
     }
@@ -58,7 +62,7 @@ async fn index_uploaded_artifact(db: &PgPool, search: &IndentiaSearchService, ev
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ArtifactIndexRow {
     id: Uuid,
     name: String,
@@ -76,10 +80,10 @@ struct ArtifactIndexRow {
 
 /// The search document of a live artifact, the same fields the REST upload path indexes
 pub async fn artifact_document_for(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
-) -> Result<Option<ArtifactDocument>, sqlx::Error> {
-    let row: Option<ArtifactIndexRow> = sqlx::query_as(
+) -> Result<Option<ArtifactDocument>, arsenal_store::Error> {
+    let row: Option<ArtifactIndexRow> = arsenal_store::query_as(
         r#"
         SELECT
             a.id,
@@ -142,12 +146,14 @@ mod tests {
     }
 
     async fn artifact_id_of(fx: &tdh::Fixture, name: &str) -> Uuid {
-        sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2")
-            .bind(fx.repo_id)
-            .bind(name)
-            .fetch_one(&fx.pool)
-            .await
-            .expect("published artifact row")
+        arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(name)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("published artifact row")
     }
 
     #[tokio::test]
@@ -223,7 +229,7 @@ mod tests {
         assert!(status.is_success(), "npm publish: {status}");
         let artifact_id = artifact_id_of(&fx, "docpkg").await;
         let (path, created_at, is_public): (String, chrono::DateTime<chrono::Utc>, bool) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT a.path, a.created_at, r.is_public FROM artifacts a \
                  JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
             )
@@ -250,7 +256,7 @@ mod tests {
             .await
             .expect("query")
             .is_none());
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await

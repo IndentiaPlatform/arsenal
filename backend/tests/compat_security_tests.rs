@@ -17,11 +17,11 @@
 //! * finding 3: a repository-restricted admin token is refused the
 //!   instance-wide compat APIs, and a read-only token cannot delete builds.
 //!
-//! Requires a PostgreSQL database with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
 //! AK_TESTS_REQUIRE_DB=1 \
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test compat_security_tests
 //! ```
 
@@ -33,10 +33,10 @@ mod common;
 
 use std::io::Write;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -54,7 +54,7 @@ use common::sso_support::{build_state, build_state_with_config, test_config, try
 /// One test's world: a database, the router state, an admin, and everything
 /// the test created (removed again on [`Fixture::teardown`]).
 struct Fixture {
-    pool: PgPool,
+    pool: StorePool,
     state: SharedState,
     tag: String,
     admin: User,
@@ -94,7 +94,7 @@ impl Fixture {
     /// A JWT for `user`, optionally narrowed by action scopes and a
     /// repository allow-list.
     fn mint(
-        pool: &PgPool,
+        pool: &StorePool,
         state: &SharedState,
         user: &User,
         scopes: Option<Vec<String>>,
@@ -189,7 +189,7 @@ impl Fixture {
             r.body
         );
         self.repos.push(key.clone());
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+        let id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
             .bind(&key)
             .fetch_one(&self.pool)
             .await
@@ -291,7 +291,7 @@ impl Fixture {
                 .await;
         }
         for id in self.users.iter().chain(std::iter::once(&self.admin.id)) {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(id)
                 .execute(&self.pool)
                 .await;
@@ -300,8 +300,8 @@ impl Fixture {
 }
 
 /// An active local user whose credentials predate any token minted for it.
-async fn seed_user(pool: &PgPool, username: &str, is_admin: bool) -> User {
-    sqlx::query_as(
+async fn seed_user(pool: &StorePool, username: &str, is_admin: bool) -> User {
+    arsenal_store::query_as(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
                             is_active, must_change_password, password_changed_at) \
          VALUES ($1, $2, $3, 'unused', 'local', $4, true, false, NOW() - INTERVAL '2 seconds') \
@@ -341,7 +341,7 @@ macro_rules! fixture {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn path_grant_authorises_native_writes_only_inside_its_patterns() {
     let mut fx = fixture!();
     let (repo, _) = fx.repo("pg").await;
@@ -386,7 +386,7 @@ async fn path_grant_authorises_native_writes_only_inside_its_patterns() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn folder_delete_is_refused_whole_when_one_file_is_excluded() {
     let mut fx = fixture!();
     let (repo, _) = fx.repo("fd").await;
@@ -453,7 +453,7 @@ async fn folder_delete_is_refused_whole_when_one_file_is_excluded() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn explode_checks_every_entry_against_the_path_grant() {
     let mut fx = fixture!();
     let (repo, _) = fx.repo("ex").await;
@@ -548,7 +548,7 @@ fn sha1_hex(data: &[u8]) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn checksum_deploy_cannot_copy_an_excluded_file() {
     let mut fx = fixture!();
     let (repo, _) = fx.repo("cd").await;
@@ -629,7 +629,7 @@ async fn checksum_deploy_cannot_copy_an_excluded_file() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn overwrite_needs_delete_and_binds_the_token_restriction() {
     let mut fx = fixture!();
     let (repo, repo_id) = fx.repo("ow").await;
@@ -688,7 +688,7 @@ async fn overwrite_needs_delete_and_binds_the_token_restriction() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn build_info_is_hidden_from_users_without_read_on_the_build() {
     let mut fx = fixture!();
     let (_, owner_bearer) = fx.user("bi-owner").await;
@@ -740,7 +740,7 @@ async fn build_info_is_hidden_from_users_without_read_on_the_build() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn restricted_and_read_only_tokens_are_refused_instance_wide_and_write_apis() {
     let mut fx = fixture!();
     let (_, repo_id) = fx.repo("tk").await;
@@ -833,7 +833,7 @@ async fn aql_hits(fx: &Fixture, key: &str, bearer: &str) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn restricted_token_never_widens_aql_or_repository_reads() {
     let mut fx = fixture!();
     let (key, repo_id) = fx.repo("vis").await;
@@ -894,7 +894,7 @@ async fn restricted_token_never_widens_aql_or_repository_reads() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_revoked_long_lived_token_survives_the_revocation_janitor() {
     let fx = fixture!();
     let r = fx
@@ -910,7 +910,7 @@ async fn a_revoked_long_lived_token_survives_the_revocation_janitor() {
     let id: Uuid = r.body["token_id"].as_str().unwrap().parse().unwrap();
     let bearer = r.body["access_token"].as_str().unwrap().to_string();
     // A one-year token, as minted from a password login.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_access_tokens SET expires_at = now() + interval '365 days' \
          WHERE token_id = $1",
     )
@@ -930,7 +930,7 @@ async fn a_revoked_long_lived_token_survives_the_revocation_janitor() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "revoke: {}", r.body);
 
-    let kept: bool = sqlx::query_scalar(
+    let kept: bool = arsenal_store::query_scalar(
         "SELECT expires_at > now() + interval '364 days' \
          FROM session_family_revocations WHERE family_id = $1",
     )
@@ -944,7 +944,7 @@ async fn a_revoked_long_lived_token_survives_the_revocation_janitor() {
     AuthService::cleanup_expired_refresh_token_jti(&fx.pool, chrono::Duration::zero())
         .await
         .unwrap();
-    let still: bool = sqlx::query_scalar(
+    let still: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM session_family_revocations WHERE family_id = $1)",
     )
     .bind(id)
@@ -960,7 +960,7 @@ async fn a_revoked_long_lived_token_survives_the_revocation_janitor() {
         r.body
     );
 
-    let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+    let _ = arsenal_store::query("DELETE FROM session_family_revocations WHERE family_id = $1")
         .bind(id)
         .execute(&fx.pool)
         .await;
@@ -988,7 +988,7 @@ async fn year_long_compat_token(fx: &Fixture, username: &str) -> (Uuid, String, 
         .await;
     assert_eq!(r.status, StatusCode::OK, "mint: {}", r.body);
     let id: Uuid = r.body["token_id"].as_str().unwrap().parse().unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_access_tokens SET expires_at = now() + interval '365 days' \
          WHERE token_id = $1",
     )
@@ -1009,7 +1009,7 @@ async fn assert_revoked_until_exp(fx: &Fixture, id: Uuid, path: &str) {
     AuthService::cleanup_expired_refresh_token_jti(&fx.pool, chrono::Duration::zero())
         .await
         .unwrap();
-    let kept: Option<bool> = sqlx::query_scalar(
+    let kept: Option<bool> = arsenal_store::query_scalar(
         "SELECT expires_at > now() + interval '364 days' \
          FROM session_family_revocations WHERE family_id = $1",
     )
@@ -1022,7 +1022,7 @@ async fn assert_revoked_until_exp(fx: &Fixture, id: Uuid, path: &str) {
         Some(true),
         "{path}: revocation ends before the token's exp"
     );
-    let revoked: bool = sqlx::query_scalar(
+    let revoked: bool = arsenal_store::query_scalar(
         "SELECT revoked_at IS NOT NULL FROM compat_access_tokens WHERE token_id = $1",
     )
     .bind(id)
@@ -1033,7 +1033,7 @@ async fn assert_revoked_until_exp(fx: &Fixture, id: Uuid, path: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn logout_and_refresh_replay_revoke_a_compat_token_until_its_exp() {
     let mut fx = fixture!();
     let (user, _) = fx.user("r32-u").await;
@@ -1075,12 +1075,12 @@ async fn logout_and_refresh_replay_revoke_a_compat_token_until_its_exp() {
     );
 
     for family in [id, id2] {
-        let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+        let _ = arsenal_store::query("DELETE FROM session_family_revocations WHERE family_id = $1")
             .bind(family)
             .execute(&fx.pool)
             .await;
     }
-    let _ = sqlx::query("DELETE FROM compat_access_tokens WHERE user_id = $1")
+    let _ = arsenal_store::query("DELETE FROM compat_access_tokens WHERE user_id = $1")
         .bind(user.id)
         .execute(&fx.pool)
         .await;
@@ -1104,7 +1104,7 @@ async fn revoke_status(fx: &Fixture, id: Uuid) -> StatusCode {
 }
 
 async fn reference_of(fx: &Fixture, id: Uuid) -> Uuid {
-    sqlx::query_scalar::<_, Option<Uuid>>(
+    arsenal_store::query_scalar::<_, Option<Uuid>>(
         "SELECT reference_token_id FROM compat_access_tokens WHERE token_id = $1",
     )
     .bind(id)
@@ -1115,7 +1115,7 @@ async fn reference_of(fx: &Fixture, id: Uuid) -> Uuid {
 }
 
 async fn reference_revoked(fx: &Fixture, reference: Uuid) -> bool {
-    sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM api_tokens WHERE id = $1")
+    arsenal_store::query_scalar("SELECT revoked_at IS NOT NULL FROM api_tokens WHERE id = $1")
         .bind(reference)
         .fetch_one(&fx.pool)
         .await
@@ -1135,7 +1135,7 @@ async fn year_long_reference_token(fx: &Fixture) -> (Uuid, Uuid) {
         .await;
     assert_eq!(r.status, StatusCode::OK, "mint: {}", r.body);
     let id: Uuid = r.body["token_id"].as_str().unwrap().parse().unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_access_tokens SET expires_at = now() + interval '365 days' \
          WHERE token_id = $1",
     )
@@ -1147,13 +1147,13 @@ async fn year_long_reference_token(fx: &Fixture) -> (Uuid, Uuid) {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_short_native_revocation_row_is_stretched_to_the_compat_exp() {
     let fx = fixture!();
     let (id, _) = year_long_reference_token(&fx).await;
     // B2: a row with the native (session) horizon, as an earlier revocation
     // whose separate compat step failed would have left behind.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO session_family_revocations (family_id, reason, expires_at) \
          VALUES ($1, 'logout', now() + interval '8 days')",
     )
@@ -1163,7 +1163,7 @@ async fn a_short_native_revocation_row_is_stretched_to_the_compat_exp() {
     .unwrap();
     assert_eq!(revoke_status(&fx, id).await, StatusCode::OK);
     assert_revoked_until_exp(&fx, id, "stretched").await;
-    let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+    let _ = arsenal_store::query("DELETE FROM session_family_revocations WHERE family_id = $1")
         .bind(id)
         .execute(&fx.pool)
         .await;
@@ -1171,14 +1171,14 @@ async fn a_short_native_revocation_row_is_stretched_to_the_compat_exp() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_half_failed_compat_revocation_is_finished_by_a_repeated_delete() {
     let fx = fixture!();
 
     // Ordering 1: the reference API token was revoked, then the family step
     // failed. The token is still listed, and the DELETE finishes the job.
     let (id, reference) = year_long_reference_token(&fx).await;
-    sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
         .bind(reference)
         .execute(&fx.pool)
         .await
@@ -1189,7 +1189,7 @@ async fn a_half_failed_compat_revocation_is_finished_by_a_repeated_delete() {
     // Ordering 2: the family revocation was recorded, `revoked_at` not set
     // and the reference not revoked (the old order failing half way).
     let (id2, reference2) = year_long_reference_token(&fx).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO session_family_revocations (family_id, reason, expires_at) \
          VALUES ($1, 'logout', now() + interval '8 days')",
     )
@@ -1210,7 +1210,7 @@ async fn a_half_failed_compat_revocation_is_finished_by_a_repeated_delete() {
     assert_eq!(revoke_status(&fx, id2).await, StatusCode::NOT_FOUND);
 
     for family in [id, id2] {
-        let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+        let _ = arsenal_store::query("DELETE FROM session_family_revocations WHERE family_id = $1")
             .bind(family)
             .execute(&fx.pool)
             .await;
@@ -1281,7 +1281,7 @@ impl Fixture {
             r.body
         );
         self.repos.push(key.clone());
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+        let id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
             .bind(&key)
             .fetch_one(&self.pool)
             .await
@@ -1302,7 +1302,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn npm_virtual_latest_is_highest_only_for_compat_virtuals() {
     let mut fx = fixture!();
     let package = format!("cst-pkg-{}", fx.tag);
@@ -1328,7 +1328,7 @@ async fn npm_virtual_latest_is_highest_only_for_compat_virtuals() {
     let (compat_virtual, _) = fx.npm_repo("npm-cv", "virtual", &members).await;
     let (native_virtual, native_id) = fx.npm_repo("npm-nv", "virtual", &members).await;
     // A virtual made through the native API has no compat row.
-    sqlx::query("DELETE FROM compat_repo_config WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM compat_repo_config WHERE repository_id = $1")
         .bind(native_id)
         .execute(&fx.pool)
         .await
@@ -1361,7 +1361,7 @@ async fn npm_virtual_latest_is_highest_only_for_compat_virtuals() {
         }
     };
     update(json!({ "repoLayoutRef": "simple-default" })).await;
-    let has_row: bool = sqlx::query_scalar(
+    let has_row: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE repository_id = $1)",
     )
     .bind(native_id)
@@ -1400,13 +1400,15 @@ async fn npm_virtual_latest_is_highest_only_for_compat_virtuals() {
     fx.teardown().await;
 }
 
-async fn config_row(pool: &PgPool, repo_id: Uuid, key: &str) -> Option<String> {
-    sqlx::query_scalar("SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2")
-        .bind(repo_id)
-        .bind(key)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+async fn config_row(pool: &StorePool, repo_id: Uuid, key: &str) -> Option<String> {
+    arsenal_store::query_scalar(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+    )
+    .bind(repo_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 /// R19: a partial compat update of a remote made through the native API
@@ -1415,7 +1417,7 @@ async fn config_row(pool: &PgPool, repo_id: Uuid, key: &str) -> Option<String> {
 /// mode, and creates no compat row; a compat-only field creates the row;
 /// `offline: false` is the only way back online.
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn compat_update_of_a_native_remote_writes_only_what_it_names() {
     let mut fx = fixture!();
     let key = fx.name("native-remote");
@@ -1435,41 +1437,41 @@ async fn compat_update_of_a_native_remote_writes_only_what_it_names() {
         r.body
     );
     fx.repos.push(key.clone());
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+    let id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(&key)
         .fetch_one(&fx.pool)
         .await
         .unwrap();
     // Make it look native: no compat row, an operator TTL, no negative TTL
     // row (native default), air-gapped.
-    sqlx::query("DELETE FROM compat_repo_config WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM compat_repo_config WHERE repository_id = $1")
         .bind(id)
         .execute(&fx.pool)
         .await
         .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM repository_config WHERE repository_id = $1 AND key = 'negative_cache_ttl_secs'",
     )
     .bind(id)
     .execute(&fx.pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repository_config SET value = '600' WHERE repository_id = $1 AND key = 'cache_ttl_secs'",
     )
     .bind(id)
     .execute(&fx.pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repository_config SET value = 'cache_only' WHERE repository_id = $1 AND key = 'upstream_mode'",
     )
     .bind(id)
     .execute(&fx.pool)
     .await
     .unwrap();
-    let has_row = |pool: PgPool| async move {
-        sqlx::query_scalar::<_, bool>(
+    let has_row = |pool: StorePool| async move {
+        arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE repository_id = $1)",
         )
         .bind(id)
@@ -1544,11 +1546,11 @@ async fn compat_update_of_a_native_remote_writes_only_what_it_names() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn folder_delete_on_a_private_repo_needs_read_and_delete() {
     let mut fx = fixture!();
     let (repo, repo_id) = fx.repo("fdp").await;
-    sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
         .bind(repo_id)
         .execute(&fx.pool)
         .await
@@ -1623,11 +1625,11 @@ async fn folder_delete_on_a_private_repo_needs_read_and_delete() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn copy_and_move_hide_what_the_caller_cannot_read_or_write() {
     let mut fx = fixture!();
     let (private, private_id) = fx.repo("cpp").await;
-    sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
         .bind(private_id)
         .execute(&fx.pool)
         .await
@@ -1804,7 +1806,7 @@ async fn copy_and_move_hide_what_the_caller_cannot_read_or_write() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_move_without_delete_on_the_source_changes_nothing() {
     let mut fx = fixture!();
     let (src, _) = fx.repo("mvs").await;
@@ -1876,7 +1878,7 @@ async fn a_move_without_delete_on_the_source_changes_nothing() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn virtual_curation_and_patterns_hold_on_a_member_walk() {
     let mut fx = fixture!();
     let blocked = format!("cst-blk-{}", fx.tag);
@@ -1908,7 +1910,7 @@ async fn virtual_curation_and_patterns_hold_on_a_member_walk() {
     let (virt, virt_id) = fx
         .npm_repo("vc-virt", "virtual", &[first.as_str(), second.as_str()])
         .await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repositories SET curation_enabled = true, curation_default_action = 'allow', \
          visibility = 'private' WHERE id = $1",
     )
@@ -1916,7 +1918,7 @@ async fn virtual_curation_and_patterns_hold_on_a_member_walk() {
     .execute(&fx.pool)
     .await
     .expect("enable curation");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
          architecture, action, priority, reason, created_by) \
          VALUES ($1, $2, '*', '*', 'block', 100, 'R22 test block', $3)",
@@ -1968,7 +1970,7 @@ async fn virtual_curation_and_patterns_hold_on_a_member_walk() {
         r.body
     );
 
-    sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+    arsenal_store::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
         .bind(virt_id)
         .execute(&fx.pool)
         .await
@@ -1983,7 +1985,7 @@ async fn virtual_curation_and_patterns_hold_on_a_member_walk() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn property_writes_need_write_scope_and_restricted_admins_see_own_tokens() {
     let mut fx = fixture!();
     let (repo, repo_id) = fx.repo("r23").await;
@@ -2086,17 +2088,19 @@ async fn property_writes_need_write_scope_and_restricted_admins_see_own_tokens()
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_token_caller_cannot_mint_a_refreshable_token_for_itself() {
     let mut fx = fixture!();
     let (user, bearer) = fx.user("r24-u").await;
     let form = [("content-type", "application/x-www-form-urlencoded")];
-    let stored = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM compat_access_tokens WHERE user_id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
+    let stored = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query_scalar::<_, i64>(
+            "SELECT count(*) FROM compat_access_tokens WHERE user_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
     };
 
     // The user's own access JWT asks for a refreshable token: refused, and
@@ -2151,7 +2155,7 @@ async fn a_token_caller_cannot_mint_a_refreshable_token_for_itself() {
         .as_str()
         .is_some_and(|t| !t.is_empty()));
 
-    let _ = sqlx::query("DELETE FROM compat_access_tokens WHERE user_id = $1")
+    let _ = arsenal_store::query("DELETE FROM compat_access_tokens WHERE user_id = $1")
         .bind(user.id)
         .execute(&fx.pool)
         .await;
@@ -2163,7 +2167,7 @@ async fn a_token_caller_cannot_mint_a_refreshable_token_for_itself() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn build_changes_need_the_owner_and_deletes_stay_in_the_publishers_repos() {
     let mut fx = fixture!();
     let (mine, mine_id) = fx.repo("bp-mine").await;
@@ -2333,7 +2337,7 @@ const JAR_SHA256: &str = "0163f1eea7894350060624d315234d40c508ab251ba121714e2345
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn build_artifact_deletes_need_delete_and_a_matching_checksum() {
     let mut fx = fixture!();
     let (mine, _) = fx.repo("bd-mine").await;
@@ -2412,7 +2416,7 @@ async fn build_artifact_deletes_need_delete_and_a_matching_checksum() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn build_reads_confine_artifacts_for_every_non_admin() {
     let mut fx = fixture!();
     let (mine, _) = fx.repo("br-mine").await;
@@ -2523,7 +2527,7 @@ async fn aql_names(fx: &Fixture, query: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn aql_sql_filters_keep_the_in_memory_answer() {
     let mut fx = fixture!();
     let (key, _) = fx.repo("aqlp").await;
@@ -2600,7 +2604,7 @@ async fn aql_sql_filters_keep_the_in_memory_answer() {
 /// `manifest.json` properties are derived: the size in `oci_blobs` is checked
 /// before the blob is touched (review 2026-11-24b item 14).
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
     use arsenal_backend::storage::StorageLocation;
 
@@ -2621,12 +2625,13 @@ async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
         r.body
     );
     fx.repos.push(key.clone());
-    let (repo_id, backend, path): (Uuid, String, String) =
-        sqlx::query_as("SELECT id, storage_backend, storage_path FROM repositories WHERE key = $1")
-            .bind(&key)
-            .fetch_one(&fx.pool)
-            .await
-            .expect("repo");
+    let (repo_id, backend, path): (Uuid, String, String) = arsenal_store::query_as(
+        "SELECT id, storage_backend, storage_path FROM repositories WHERE key = $1",
+    )
+    .bind(&key)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("repo");
     let storage = fx
         .state
         .storage_for_repo(&StorageLocation { backend, path })
@@ -2656,7 +2661,7 @@ async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
         .put(&manifest_key, manifest.clone().into_bytes().into())
         .await
         .expect("put manifest");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
          VALUES ($1, 'img', '1', $2, 'application/vnd.oci.image.manifest.v1+json')",
     )
@@ -2666,7 +2671,7 @@ async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
     .await
     .expect("tag");
     // Recorded as 5 GiB: the config must not be loaded.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
          VALUES ($1, $2, $3, $4)",
     )
@@ -2690,13 +2695,15 @@ async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
     );
 
     // The true size is within the cap: the config is read.
-    sqlx::query("UPDATE oci_blobs SET size_bytes = $3 WHERE repository_id = $1 AND digest = $2")
-        .bind(repo_id)
-        .bind(&config_digest)
-        .bind(config.len() as i64)
-        .execute(&fx.pool)
-        .await
-        .expect("resize");
+    arsenal_store::query(
+        "UPDATE oci_blobs SET size_bytes = $3 WHERE repository_id = $1 AND digest = $2",
+    )
+    .bind(repo_id)
+    .bind(&config_digest)
+    .bind(config.len() as i64)
+    .execute(&fx.pool)
+    .await
+    .expect("resize");
     let r = fx.get(&uri, &fx.admin_bearer).await;
     assert_eq!(r.status, StatusCode::OK, "properties: {}", r.body);
     assert_eq!(
@@ -2718,13 +2725,13 @@ async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn config_reads_hide_upstream_user_and_unreadable_members_and_failed_deletes_keep_memberships(
 ) {
     let mut fx = fixture!();
     let (open, _) = fx.repo("r28-open").await;
     let (hidden, hidden_id) = fx.repo("r28-hidden").await;
-    sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
         .bind(hidden_id)
         .execute(&fx.pool)
         .await
@@ -2836,7 +2843,7 @@ async fn config_reads_hide_upstream_user_and_unreadable_members_and_failed_delet
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
     let mut fx = fixture!();
     let mut cfg = test_config();
@@ -2849,15 +2856,15 @@ async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
     let hash = AuthService::hash_password("Compat-R29-initial-5z")
         .await
         .unwrap();
-    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+    arsenal_store::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(hash)
         .bind(user.id)
         .execute(&fx.pool)
         .await
         .unwrap();
     let uri = format!("/artifactory/api/security/users/{}", user.username);
-    let audits = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, i64>(
+    let audits = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query_scalar::<_, i64>(
             "SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = 'PASSWORD_CHANGED'",
         )
         .bind(id)
@@ -2865,8 +2872,8 @@ async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
         .await
         .unwrap()
     };
-    let email = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1")
+    let email = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1")
             .bind(id)
             .fetch_one(&pool)
             .await
@@ -2907,11 +2914,13 @@ async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
 
     // An SSO user has no local password and never gets one.
     let (sso, _) = fx.user("r29-sso").await;
-    sqlx::query("UPDATE users SET password_hash = NULL, auth_provider = 'oidc' WHERE id = $1")
-        .bind(sso.id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE users SET password_hash = NULL, auth_provider = 'oidc' WHERE id = $1",
+    )
+    .bind(sso.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
     let r = fx
         .json(
             "POST",
@@ -2921,11 +2930,12 @@ async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "sso: {}", r.body);
-    let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
-        .bind(sso.id)
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
+    let hash: Option<String> =
+        arsenal_store::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            .bind(sso.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
     assert!(hash.is_none());
 
     fx.teardown().await;
@@ -2936,7 +2946,7 @@ async fn compat_password_set_keeps_history_audit_and_sso_safeguards() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn calculate_metadata_needs_write_on_the_repository() {
     let mut fx = fixture!();
     let key = fx.name("calc");
@@ -3019,11 +3029,11 @@ async fn target_users(fx: &Fixture, name: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_principal_recreated_under_the_same_name_inherits_no_grant() {
     let mut fx = fixture!();
     let (repo, repo_id) = fx.repo("p1").await;
-    sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
         .bind(repo_id)
         .execute(&fx.pool)
         .await
@@ -3056,7 +3066,7 @@ async fn a_principal_recreated_under_the_same_name_inherits_no_grant() {
     );
 
     // Delete the user and create another one under the same name.
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(old.id)
         .execute(&fx.pool)
         .await
@@ -3099,7 +3109,7 @@ async fn a_principal_recreated_under_the_same_name_inherits_no_grant() {
 
     // A renamed principal keeps its grant under its new name.
     let new_name = format!("{}-new", renamed.username);
-    sqlx::query("UPDATE users SET username = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE users SET username = $2 WHERE id = $1")
         .bind(renamed.id)
         .bind(&new_name)
         .execute(&fx.pool)
@@ -3138,21 +3148,21 @@ async fn a_principal_recreated_under_the_same_name_inherits_no_grant() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn encrypted_password_needs_the_password_and_dies_with_it() {
     let mut fx = fixture!();
     let admin = fx.admin_bearer.clone();
     let (user, jwt) = fx.user("r31-u").await;
     let password = "Compat-R31-initial-4q";
     let hash = AuthService::hash_password(password).await.unwrap();
-    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+    arsenal_store::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(hash)
         .bind(user.id)
         .execute(&fx.pool)
         .await
         .unwrap();
-    let live = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, i64>(
+    let live = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query_scalar::<_, i64>(
             "SELECT count(*) FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(id)
@@ -3253,14 +3263,14 @@ async fn encrypted_password_needs_the_password_and_dies_with_it() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn encrypted_password_needs_a_local_password_hash() {
     use arsenal_backend::api::middleware::auth::AuthExtension;
     use arsenal_backend::compat::system::issue_encrypted_password;
 
     let mut fx = fixture!();
-    let tokens = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM api_tokens WHERE user_id = $1")
+    let tokens = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query_scalar::<_, i64>("SELECT count(*) FROM api_tokens WHERE user_id = $1")
             .bind(id)
             .fetch_one(&pool)
             .await
@@ -3275,7 +3285,7 @@ async fn encrypted_password_needs_a_local_password_hash() {
         ("r41-empty", "local", Some("")),
     ] {
         let (user, _) = fx.user(what).await;
-        let user: User = sqlx::query_as(
+        let user: User = arsenal_store::query_as(
             "UPDATE users SET auth_provider = $1::auth_provider, password_hash = $2 \
              WHERE id = $3 RETURNING *",
         )
@@ -3317,7 +3327,7 @@ async fn encrypted_password_needs_a_local_password_hash() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn encrypted_password_of_a_non_local_user_is_revoked() {
     use arsenal_backend::api::middleware::auth::AuthExtension;
     use arsenal_backend::compat::system::issue_encrypted_password;
@@ -3329,8 +3339,8 @@ async fn encrypted_password_of_a_non_local_user_is_revoked() {
     let value = issue_encrypted_password(&fx.state, &AuthExtension::from(user.clone()))
         .await
         .unwrap();
-    let revoked = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, bool>(
+    let revoked = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query_scalar::<_, bool>(
             "SELECT bool_and(revoked_at IS NOT NULL) FROM api_tokens \
              WHERE user_id = $1 AND name = 'artifactory-encrypted-password'",
         )
@@ -3341,8 +3351,8 @@ async fn encrypted_password_of_a_non_local_user_is_revoked() {
     };
     // The row as an upgrade from before R41/R45 finds it: live, on a user
     // the directory now owns.
-    let relive = |pool: PgPool, id: Uuid| async move {
-        sqlx::query("UPDATE api_tokens SET revoked_at = NULL WHERE user_id = $1")
+    let relive = |pool: StorePool, id: Uuid| async move {
+        arsenal_store::query("UPDATE api_tokens SET revoked_at = NULL WHERE user_id = $1")
             .bind(id)
             .execute(&pool)
             .await
@@ -3351,7 +3361,7 @@ async fn encrypted_password_of_a_non_local_user_is_revoked() {
 
     // Switching the user to LDAP revokes it (the trigger), with no caller
     // having to remember.
-    let ldap: User = sqlx::query_as(
+    let ldap: User = arsenal_store::query_as(
         "UPDATE users SET auth_provider = 'ldap'::auth_provider WHERE id = $1 RETURNING *",
     )
     .bind(user.id)
@@ -3361,18 +3371,6 @@ async fn encrypted_password_of_a_non_local_user_is_revoked() {
     assert!(revoked(fx.pool.clone(), user.id).await, "trigger");
     let r = fx.get("/artifactory/api/system/version", &value).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "trigger: {}", r.body);
-
-    // The one-off migration revokes a live pre-upgrade row.
-    relive(fx.pool.clone(), user.id).await;
-    sqlx::raw_sql(include_str!(
-        "../migrations/408_compat_revoke_nonlocal_encrypted_passwords.sql"
-    ))
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-    assert!(revoked(fx.pool.clone(), user.id).await, "migration");
-    let r = fx.get("/artifactory/api/system/version", &value).await;
-    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "migration: {}", r.body);
 
     // And the refused request revokes it too.
     relive(fx.pool.clone(), user.id).await;
@@ -3411,7 +3409,7 @@ async fn aql_build_hits(fx: &Fixture, key: &str, build: &str, bearer: &str) -> u
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn aql_build_criteria_skip_builds_the_caller_cannot_read() {
     let mut fx = fixture!();
     let (key, _) = fx.repo("aqlb").await;
@@ -3494,7 +3492,7 @@ async fn aql_build_criteria_skip_builds_the_caller_cannot_read() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_target_naming_an_unknown_principal_is_refused_and_not_written() {
     let mut fx = fixture!();
     let (repo, _) = fx.repo("r39").await;
@@ -3554,11 +3552,11 @@ async fn a_target_naming_an_unknown_principal_is_refused_and_not_written() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn internal_repo_reads_ignore_path_excludes_but_changes_do_not() {
     let mut fx = fixture!();
     let (repo, repo_id) = fx.repo("ir").await;
-    sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
         .bind(repo_id)
         .execute(&fx.pool)
         .await
@@ -3642,7 +3640,7 @@ async fn internal_repo_reads_ignore_path_excludes_but_changes_do_not() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_revoked_encrypted_password_is_not_served_from_the_token_cache() {
     use arsenal_backend::api::middleware::auth::AuthExtension;
     use arsenal_backend::compat::system::{issue_encrypted_password, revoke_encrypted_passwords};
@@ -3652,7 +3650,7 @@ async fn a_revoked_encrypted_password_is_not_served_from_the_token_cache() {
     let value = issue_encrypted_password(&fx.state, &AuthExtension::from(user.clone()))
         .await
         .unwrap();
-    let row: Uuid = sqlx::query_scalar(
+    let row: Uuid = arsenal_store::query_scalar(
         "SELECT id FROM api_tokens WHERE user_id = $1 AND name = 'artifactory-encrypted-password'",
     )
     .bind(user.id)
@@ -3676,14 +3674,14 @@ async fn a_revoked_encrypted_password_is_not_served_from_the_token_cache() {
 
     // A pre-upgrade state: the user is LDAP (the trigger revokes), the row
     // is live again, and a request caches its validation.
-    let ldap: User = sqlx::query_as(
+    let ldap: User = arsenal_store::query_as(
         "UPDATE users SET auth_provider = 'ldap'::auth_provider WHERE id = $1 RETURNING *",
     )
     .bind(user.id)
     .fetch_one(&fx.pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE api_tokens SET revoked_at = NULL WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET revoked_at = NULL WHERE id = $1")
         .bind(row)
         .execute(&fx.pool)
         .await
@@ -3703,14 +3701,14 @@ async fn a_revoked_encrypted_password_is_not_served_from_the_token_cache() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn a_revoked_compat_token_is_neither_stretched_nor_refreshed() {
     let mut fx = fixture!();
     let (user, _) = fx.user("r46-refresh").await;
     let (id, _, refresh) = year_long_compat_token(&fx, &user.username).await;
     // Only the compat row says revoked (the native family is still live), so
     // the compat check is the one that must refuse.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_access_tokens SET revoked_at = now(), expires_at = now() \
          WHERE token_id = $1",
     )
@@ -3728,7 +3726,7 @@ async fn a_revoked_compat_token_is_neither_stretched_nor_refreshed() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "refresh: {}", r.body);
-    let stretched: bool = sqlx::query_scalar(
+    let stretched: bool = arsenal_store::query_scalar(
         "SELECT expires_at > now() FROM compat_access_tokens WHERE token_id = $1",
     )
     .bind(id)
@@ -3760,11 +3758,11 @@ async fn anon_get(fx: &Fixture, uri: &str) -> Reply {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn archive_entries_need_read_on_the_archive_path() {
     let mut fx = fixture!();
     let (repo, repo_id) = fx.repo("ae").await;
-    sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
         .bind(repo_id)
         .execute(&fx.pool)
         .await
@@ -3821,7 +3819,7 @@ async fn archive_entries_need_read_on_the_archive_path() {
 const RB: &str = "/lifecycle/api/v2/release_bundle";
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn bundle_writes_need_permission_on_bundle_and_target_repositories() {
     let mut fx = fixture!();
     let admin = fx.admin_bearer.clone();
@@ -3939,7 +3937,7 @@ async fn bundle_writes_need_permission_on_bundle_and_target_repositories() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn formats_jvm_apis_bind_the_token_repository_restriction() {
     let mut fx = fixture!();
     let (here, there) = (fx.name("fj-here"), fx.name("fj-there"));
@@ -3961,7 +3959,7 @@ async fn formats_jvm_apis_bind_the_token_repository_restriction() {
         );
         fx.repos.push(key.clone());
     }
-    let here_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+    let here_id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(&here)
         .fetch_one(&fx.pool)
         .await
@@ -4039,7 +4037,7 @@ async fn send_raw(
 /// `X-API-Key`, `Authorization: ApiKey` or `X-JFrog-Art-Api` it must be
 /// refused `401` before the handler runs: nothing is created.
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn bearer_only_services_refuse_an_admin_api_key() {
     let fx = fixture!();
     let auth = AuthService::new(
@@ -4098,7 +4096,7 @@ async fn bearer_only_services_refuse_an_admin_api_key() {
         }
     }
     let stored: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM compat_event_subscriptions WHERE key = $1")
+        arsenal_store::query_scalar("SELECT 1 FROM compat_event_subscriptions WHERE key = $1")
             .bind(&sub_key)
             .fetch_optional(&fx.pool)
             .await
@@ -4131,7 +4129,7 @@ async fn bearer_only_services_refuse_an_admin_api_key() {
 /// Instance operations can span repositories. Even an administrator cannot
 /// use a repository-restricted token for these reads or for preheat jobs.
 #[tokio::test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn instance_operations_require_an_unrestricted_admin() {
     let mut fx = fixture!();
     let (_, user) = fx.user("instance").await;

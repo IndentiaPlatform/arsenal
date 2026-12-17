@@ -12,6 +12,7 @@
 //!   POST /lfs/:repo_key/locks/verify         - Verify locks
 //!   POST /lfs/:repo_key/locks/:id/unlock     - Delete lock
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -22,7 +23,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
@@ -191,9 +191,9 @@ struct UnlockResponse {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_lfs_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
-    use sqlx::Row;
-    let repo = sqlx::query(
+async fn resolve_lfs_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
+    use arsenal_store::Row;
+    let repo = arsenal_store::query(
         "SELECT id, key, storage_backend, storage_path, format::text as format, \
          repo_type::text as repo_type, upstream_url, promotion_only FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
@@ -386,7 +386,7 @@ async fn batch(
             continue;
         }
 
-        let existing = sqlx::query!(
+        let existing = arsenal_store::query!(
             r#"
             SELECT id, size_bytes
             FROM artifacts
@@ -575,7 +575,7 @@ async fn upload_object(
     }
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND checksum_sha256 = $2 AND is_deleted = false",
         repo.id,
         oid
@@ -640,7 +640,7 @@ async fn upload_object(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -690,7 +690,7 @@ async fn upload_object(
         .emit_artifact_uploaded(artifact_id, repo.id, Some(user_id));
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -732,7 +732,7 @@ async fn download_object(
     let repo = resolve_lfs_repo(&state.db, &repo_key).await?;
     validate_oid(&oid)?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes
         FROM artifacts
@@ -874,7 +874,7 @@ async fn verify_object(
 
     validate_oid(&request.oid)?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT size_bytes
         FROM artifacts
@@ -938,15 +938,16 @@ async fn create_lock(
     }
 
     // Look up username for the lock owner record.
-    let username = sqlx::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| {
-            lfs_error_response(
-                crate::api::handlers::db_status(&e),
-                crate::api::handlers::db_err_message(&e),
-            )
-        })?;
+    let username =
+        arsenal_store::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| {
+                lfs_error_response(
+                    crate::api::handlers::db_status(&e),
+                    crate::api::handlers::db_err_message(&e),
+                )
+            })?;
 
     let ref_name = request.lock_ref.as_ref().map(|r| r.name.clone());
 
@@ -954,7 +955,7 @@ async fn create_lock(
     // enforce single-ownership of a path. `ON CONFLICT DO NOTHING` returns no
     // row when the path is already locked, which we surface as the Git LFS 409
     // "already created" response (including the existing lock, per the spec).
-    let inserted = sqlx::query!(
+    let inserted = arsenal_store::query!(
         r#"
         INSERT INTO lfs_locks (repository_id, path, ref_name, owner_id, owner_name)
         VALUES ($1, $2, $3, $4, $5)
@@ -979,7 +980,7 @@ async fn create_lock(
     let Some(row) = inserted else {
         // Path already locked — return 409 with the existing lock so the client
         // can report who holds it (Git LFS locking spec, "lock already exists").
-        let existing = sqlx::query!(
+        let existing = arsenal_store::query!(
             r#"
             SELECT id, path, locked_at, owner_name
             FROM lfs_locks
@@ -1046,7 +1047,7 @@ async fn list_locks(
     let _user_id = require_auth_basic(auth, "git-lfs")?.user_id;
     let repo = resolve_lfs_repo(&state.db, &repo_key).await?;
 
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT id, path, locked_at, owner_name
         FROM lfs_locks
@@ -1107,17 +1108,18 @@ async fn verify_locks(
         })?)
     };
 
-    let username = sqlx::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| {
-            lfs_error_response(
-                crate::api::handlers::db_status(&e),
-                crate::api::handlers::db_err_message(&e),
-            )
-        })?;
+    let username =
+        arsenal_store::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| {
+                lfs_error_response(
+                    crate::api::handlers::db_status(&e),
+                    crate::api::handlers::db_err_message(&e),
+                )
+            })?;
 
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT id, path, locked_at, owner_name
         FROM lfs_locks
@@ -1187,15 +1189,16 @@ async fn delete_lock(
     };
 
     // Look up the user
-    let username = sqlx::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| {
-            lfs_error_response(
-                crate::api::handlers::db_status(&e),
-                crate::api::handlers::db_err_message(&e),
-            )
-        })?;
+    let username =
+        arsenal_store::query_scalar!("SELECT username FROM users WHERE id = $1", user_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| {
+                lfs_error_response(
+                    crate::api::handlers::db_status(&e),
+                    crate::api::handlers::db_err_message(&e),
+                )
+            })?;
 
     // The lock id is the `lfs_locks.id` UUID handed out by create_lock. An
     // unparseable id simply cannot match any row -> 404 (never a 500).
@@ -1203,7 +1206,7 @@ async fn delete_lock(
         .map_err(|_| lfs_error_response(StatusCode::NOT_FOUND, "Lock not found"))?;
 
     // Find the lock (scoped to this repository).
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         r#"
         SELECT id, path, locked_at, owner_name
         FROM lfs_locks
@@ -1241,7 +1244,7 @@ async fn delete_lock(
     };
 
     // Delete the lock
-    sqlx::query!("DELETE FROM lfs_locks WHERE id = $1", lock_uuid)
+    arsenal_store::query!("DELETE FROM lfs_locks WHERE id = $1", lock_uuid)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -1908,7 +1911,7 @@ mod tests {
     // coverage. These tests cover the handler bodies; that suite covers the
     // wiring.
     //
-    // Runtime-skips when `DATABASE_URL` is unset (NOT `#[ignore]`, so the
+    // Runtime-skips when `INDENTIADB_URL` is unset (NOT `#[ignore]`, so the
     // coverage instrument sees these paths in CI, which stands up Postgres and
     // applies migrations before the coverage run). Mirrors the in-`src`
     // DB-test pattern used by the approval/migration handler suites.
@@ -1919,13 +1922,13 @@ mod tests {
     mod locks_db {
         use super::*;
         use crate::api::handlers::test_db_helpers as tdh;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use uuid::Uuid;
 
         /// A live `gitlfs` repository, its owner, and a second principal used by
         /// the ownership / force-unlock paths.
         struct Fx {
-            pool: PgPool,
+            pool: StorePool,
             state: SharedState,
             repo_id: Uuid,
             repo_key: String,
@@ -1953,7 +1956,7 @@ mod tests {
 
             /// Insert a lock row directly, bypassing `create_lock`.
             async fn seed_lock(&self, path: &str, owner_id: Uuid, owner_name: &str) -> Uuid {
-                sqlx::query_scalar::<_, Uuid>(
+                arsenal_store::query_scalar::<_, Uuid>(
                     "INSERT INTO lfs_locks (repository_id, path, owner_id, owner_name) \
                      VALUES ($1, $2, $3, $4) RETURNING id",
                 )
@@ -1967,7 +1970,7 @@ mod tests {
             }
 
             async fn lock_count(&self, path: &str) -> i64 {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM lfs_locks WHERE repository_id = $1 AND path = $2",
                 )
                 .bind(self.repo_id)
@@ -1980,7 +1983,7 @@ mod tests {
             async fn cleanup(&self) {
                 // `lfs_locks` cascades from both `repositories` and `users`.
                 tdh::cleanup(&self.pool, self.repo_id, self.user_id).await;
-                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                     .bind(self.other_id)
                     .execute(&self.pool)
                     .await;
@@ -2238,7 +2241,7 @@ mod tests {
 
             // The row lands in the dedicated table with the ref and owner
             // recorded — the storage this fix introduced.
-            let (ref_name, owner_id): (Option<String>, Uuid) = sqlx::query_as(
+            let (ref_name, owner_id): (Option<String>, Uuid) = arsenal_store::query_as(
                 "SELECT ref_name, owner_id FROM lfs_locks WHERE repository_id = $1 AND path = $2",
             )
             .bind(fx.repo_id)
@@ -2723,11 +2726,13 @@ mod tests {
         }
 
         async fn lfs_artifact_count(fx: &Fx) -> i64 {
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
-                .bind(fx.repo_id)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("count artifacts")
+            arsenal_store::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count artifacts")
         }
 
         async fn put(
@@ -2878,9 +2883,9 @@ mod repo_scoped_keys_5659 {
 
     const OBJECT: &[u8] = b"one LFS object shared by a fork and its upstream (#5659)";
 
-    async fn cloud_lfs_repo(pool: &sqlx::PgPool) -> (Uuid, String, std::path::PathBuf) {
+    async fn cloud_lfs_repo(pool: &arsenal_store::StorePool) -> (Uuid, String, std::path::PathBuf) {
         let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "gitlfs").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -2936,8 +2941,8 @@ mod repo_scoped_keys_5659 {
         .await
     }
 
-    async fn row_key(pool: &sqlx::PgPool, repo_id: Uuid) -> Option<String> {
-        sqlx::query_scalar(
+    async fn row_key(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Option<String> {
+        arsenal_store::query_scalar(
             "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -3010,7 +3015,7 @@ mod repo_scoped_keys_5659 {
         let oid = hex::encode(Sha256::digest(OBJECT));
         let (repo_id, repo_key, dir) = cloud_lfs_repo(&pool).await;
         let legacy_key = format!("gitlfs/{}/{oid}", &oid[..2]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, 'sha256', $4, $3, 'application/octet-stream', $5)",

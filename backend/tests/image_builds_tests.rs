@@ -2,7 +2,7 @@
 //! (issue #4034).
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test image_builds_tests -- --ignored
 //! ```
 //!
@@ -17,7 +17,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::image_build_service::{
@@ -26,10 +26,10 @@ use arsenal_backend::services::image_build_service::{
 };
 use common::{insert_active_user, require_db_pool, test_config_with_default_jwt};
 
-async fn insert_docker_repo(pool: &PgPool) -> (Uuid, String) {
+async fn insert_docker_repo(pool: &StorePool) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("ib-{}", &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $2, $3, 'local', 'docker')",
     )
@@ -42,12 +42,12 @@ async fn insert_docker_repo(pool: &PgPool) -> (Uuid, String) {
     (id, key)
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
@@ -108,7 +108,7 @@ fn settings(buildctl: &str) -> ImageBuildSettings {
 }
 
 struct Scenario {
-    pool: PgPool,
+    pool: StorePool,
     repo_id: Uuid,
     repo_key: String,
     user_id: Uuid,
@@ -183,7 +183,7 @@ impl Scenario {
 
     /// `(name, revoked)` for every API token minted for the user.
     async fn tokens(&self) -> Vec<(String, bool)> {
-        sqlx::query_as::<_, (String, bool)>(
+        arsenal_store::query_as::<_, (String, bool)>(
             "SELECT name, revoked_at IS NOT NULL FROM api_tokens WHERE user_id = $1 ORDER BY created_at",
         )
         .bind(self.user_id)
@@ -244,7 +244,7 @@ async fn a_successful_build_records_the_log_the_pushed_digest_and_revokes_its_to
     let s = Scenario::new("team/app", "1.0").await;
     let digest = format!("sha256:{}", "ab".repeat(32));
     // The push the fake buildctl "did": the tag row the registry writes.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest) VALUES ($1, $2, $3, $4)",
     )
     .bind(s.repo_id)
@@ -386,7 +386,7 @@ async fn an_unconfigured_or_missing_buildctl_fails_without_minting_a_token_that_
 
     // Re-run the same row with a registry but an unspawnable client: the token
     // is minted for the attempt and revoked when the spawn fails.
-    sqlx::query("UPDATE image_builds SET status = 'queued', error = NULL WHERE id = $1")
+    arsenal_store::query("UPDATE image_builds SET status = 'queued', error = NULL WHERE id = $1")
         .bind(s.record_id)
         .execute(&s.pool)
         .await

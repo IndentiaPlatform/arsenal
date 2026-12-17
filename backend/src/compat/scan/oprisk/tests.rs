@@ -300,7 +300,7 @@ async fn metadata_is_fetched_once_and_cached() {
     // second read: from the cache (the mock expects one call)
     let second = assessments_with(&db, &regs, &comps).await.unwrap();
     assert_eq!(first, second);
-    let unknown: Option<Option<Value>> = sqlx::query_scalar(
+    let unknown: Option<Option<Value>> = arsenal_store::query_scalar(
         "SELECT doc FROM compat_xr_pkg_meta WHERE pkg_type = 'npm' AND name = $1",
     )
     .bind(&missing)
@@ -310,7 +310,7 @@ async fn metadata_is_fetched_once_and_cached() {
     assert_eq!(unknown, Some(None));
 
     // stale cache + unreachable registry: the stale facts are used
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_xr_pkg_meta SET fetched_at = now() - interval '2 days' WHERE name = $1",
     )
     .bind(&name)
@@ -326,7 +326,7 @@ async fn metadata_is_fetched_once_and_cached() {
         .unwrap()
         .is_none());
 
-    sqlx::query("DELETE FROM compat_xr_pkg_meta WHERE name = ANY($1)")
+    arsenal_store::query("DELETE FROM compat_xr_pkg_meta WHERE name = ANY($1)")
         .bind(vec![name, missing])
         .execute(&db)
         .await

@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Query, State},
@@ -46,7 +47,6 @@ use axum::{
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::{
@@ -233,7 +233,7 @@ pub async fn resolve(auth: &AuthService, headers: &HeaderMap) -> Resolution {
             Resolution::Invalid
         };
     }
-    let user: Option<User> = match sqlx::query_as::<_, User>(
+    let user: Option<User> = match arsenal_store::query_as::<_, User>(
         "SELECT u.* FROM nexus_realm_tokens t JOIN users u ON u.id = t.user_id \
           WHERE t.realm = $1 AND t.key = $2 AND u.is_active",
     )
@@ -306,12 +306,13 @@ async fn resolve_password(auth: &AuthService, headers: &HeaderMap) -> Resolution
     let Some(ext) = verify_password(auth, &user, &password).await else {
         return Resolution::Invalid;
     };
-    let found: Option<User> = sqlx::query_as("SELECT * FROM users WHERE id = $1 AND is_active")
-        .bind(ext.user_id)
-        .fetch_optional(auth.db())
-        .await
-        .ok()
-        .flatten();
+    let found: Option<User> =
+        arsenal_store::query_as("SELECT * FROM users WHERE id = $1 AND is_active")
+            .bind(ext.user_id)
+            .fetch_optional(auth.db())
+            .await
+            .ok()
+            .flatten();
     let Some((ext, native)) = found.and_then(|u| native_identity(auth, u)) else {
         return Resolution::Invalid;
     };
@@ -358,9 +359,9 @@ pub fn forward_as(headers: &mut HeaderMap, native: &str) {
 // again must hand out the same key.
 
 /// The key of `user` in `realm`, created on first use.
-pub async fn issue(db: &PgPool, user: Uuid, realm: &str) -> sqlx::Result<Uuid> {
+pub async fn issue(db: &StorePool, user: Uuid, realm: &str) -> arsenal_store::Result<Uuid> {
     let key = Uuid::new_v4();
-    let sealed: Option<String> = sqlx::query_scalar(
+    let sealed: Option<String> = arsenal_store::query_scalar(
         "INSERT INTO nexus_realm_tokens (user_id, realm, key, key_sealed) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (user_id, realm) DO UPDATE SET user_id = EXCLUDED.user_id \
          RETURNING key_sealed",
@@ -379,9 +380,9 @@ pub async fn issue(db: &PgPool, user: Uuid, realm: &str) -> sqlx::Result<Uuid> {
 }
 
 /// A new key of `user` in `realm`; the old one stops working.
-pub async fn reset(db: &PgPool, user: Uuid, realm: &str) -> sqlx::Result<Uuid> {
+pub async fn reset(db: &StorePool, user: Uuid, realm: &str) -> arsenal_store::Result<Uuid> {
     let key = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_realm_tokens (user_id, realm, key, key_sealed) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (user_id, realm) DO UPDATE SET key = EXCLUDED.key, \
          key_sealed = EXCLUDED.key_sealed, created_at = NOW()",
@@ -397,14 +398,14 @@ pub async fn reset(db: &PgPool, user: Uuid, realm: &str) -> sqlx::Result<Uuid> {
 
 /// Rows written before migration 673 hold the clear key: seal it and keep
 /// only its digest.
-pub(crate) async fn reseal(db: &PgPool) -> sqlx::Result<()> {
-    let legacy: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+pub(crate) async fn reseal(db: &StorePool) -> arsenal_store::Result<()> {
+    let legacy: Vec<(Uuid, String, Uuid)> = arsenal_store::query_as(
         "SELECT user_id, realm, key FROM nexus_realm_tokens WHERE key_sealed IS NULL",
     )
     .fetch_all(db)
     .await?;
     for (user, realm, key) in legacy {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE nexus_realm_tokens SET key = $3, key_sealed = $4 \
              WHERE user_id = $1 AND realm = $2 AND key_sealed IS NULL",
         )
@@ -419,8 +420,8 @@ pub(crate) async fn reseal(db: &PgPool) -> sqlx::Result<()> {
 }
 
 /// Revoke the key `key` of `realm`; whether it existed.
-pub async fn revoke(db: &PgPool, realm: &str, key: Uuid) -> sqlx::Result<bool> {
-    let done = sqlx::query("DELETE FROM nexus_realm_tokens WHERE realm = $1 AND key = $2")
+pub async fn revoke(db: &StorePool, realm: &str, key: Uuid) -> arsenal_store::Result<bool> {
+    let done = arsenal_store::query("DELETE FROM nexus_realm_tokens WHERE realm = $1 AND key = $2")
         .bind(realm)
         .bind(lookup_id(key))
         .execute(db)
@@ -446,7 +447,7 @@ async fn verify_password(
     }
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     tracing::warn!(error = %e, "nexus: realm token store failed");
     NexusError::html(StatusCode::INTERNAL_SERVER_ERROR).into_response()
 }
@@ -545,7 +546,7 @@ fn docker_error(status: StatusCode) -> Response {
 
 /// `401` with the docker challenge.
 pub async fn docker_challenge(
-    db: &PgPool,
+    db: &StorePool,
     root: &str,
     force_basic: bool,
     method: &Method,

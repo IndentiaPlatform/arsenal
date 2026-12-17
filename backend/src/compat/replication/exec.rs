@@ -206,7 +206,7 @@ pub fn scheduled_message(key: &str, pull: bool, targets: usize) -> Value {
 
 // ------------------------------------------------------------- database ----
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct SourceFile {
     path: String,
     storage_key: String,
@@ -217,7 +217,7 @@ struct SourceFile {
     md5: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct RepoStorage {
     id: Uuid,
     backend: String,
@@ -225,7 +225,7 @@ struct RepoStorage {
 }
 
 async fn repo_storage(state: &SharedState, key: &str) -> Option<RepoStorage> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, storage_backend AS backend, storage_path FROM repositories \
          WHERE key = $1 AND repo_type = 'local'",
     )
@@ -244,7 +244,7 @@ async fn files(state: &SharedState, repo: Uuid, prefix: &str) -> Vec<SourceFile>
     } else {
         format!("{prefix}/")
     };
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT path, storage_key, size_bytes, content_type, \
                 checksum_sha256::text AS sha256, checksum_sha1::text AS sha1, \
                 checksum_md5::text AS md5 \
@@ -508,13 +508,14 @@ async fn push(state: &SharedState, repo: &Repository, t: &Target, bases: &[Strin
 // ------------------------------------------------------------------ pull ----
 
 async fn remote_source(state: &SharedState, remote_id: Uuid) -> Option<SelfSource> {
-    let cfg: Option<Value> =
-        sqlx::query_scalar("SELECT config FROM compat_repo_config WHERE repository_id = $1")
-            .bind(remote_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+    let cfg: Option<Value> = arsenal_store::query_scalar(
+        "SELECT config FROM compat_repo_config WHERE repository_id = $1",
+    )
+    .bind(remote_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
     self_upstream::stored_source(&cfg?)
 }
 

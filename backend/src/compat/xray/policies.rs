@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,7 +17,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{SubsecRound, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -68,8 +68,8 @@ macro_rules! columns {
     };
 }
 
-pub async fn find(db: &PgPool, name: &str) -> sqlx::Result<Option<Policy>> {
-    sqlx::query_as(concat!(
+pub async fn find(db: &StorePool, name: &str) -> arsenal_store::Result<Option<Policy>> {
+    arsenal_store::query_as(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_xr_policies WHERE name = $1"
@@ -80,8 +80,8 @@ pub async fn find(db: &PgPool, name: &str) -> sqlx::Result<Option<Policy>> {
 }
 
 /// The names of the watches that assign `policy`, sorted.
-pub async fn assigning_watches(db: &PgPool, policy: Uuid) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
+pub async fn assigning_watches(db: &StorePool, policy: Uuid) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT w.name FROM compat_xr_watch_policies wp
            JOIN compat_xr_watches w ON w.id = wp.watch_id
           WHERE wp.policy_id = $1 ORDER BY w.name",
@@ -100,7 +100,7 @@ async fn visible(state: &SharedState, caller: &Caller, key: Option<&str>) -> XRe
     if let Some(k) = key {
         Caller::require(caller.may_read(Some(k)))?;
     }
-    let all: Vec<Policy> = sqlx::query_as(concat!(
+    let all: Vec<Policy> = arsenal_store::query_as(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_xr_policies WHERE ($1::text IS NULL OR project_key = $1) ORDER BY name"
@@ -247,7 +247,7 @@ async fn create(
             }
         }
         let now = Utc::now().trunc_subsecs(0);
-        let inserted = sqlx::query(
+        let inserted = arsenal_store::query(
             "INSERT INTO compat_xr_policies
                  (name, project_key, type, description, rules, author, created_at, modified_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
@@ -309,7 +309,7 @@ async fn update(
     let now = Utc::now()
         .trunc_subsecs(0)
         .max(existing.modified_at + chrono::Duration::seconds(1));
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_xr_policies
             SET type = $2, description = $3, rules = $4, modified_at = $5
           WHERE id = $1",
@@ -399,7 +399,7 @@ async fn delete(
         if !watches.is_empty() {
             return Err(assigned(&name, watches.len()));
         }
-        let done = sqlx::query(
+        let done = arsenal_store::query(
             "DELETE FROM compat_xr_policies p WHERE p.id = $1
                AND NOT EXISTS (SELECT 1 FROM compat_xr_watch_policies wp WHERE wp.policy_id = p.id)",
         )
@@ -463,7 +463,7 @@ async fn assign(
         Caller::require(c.may_manage(p.project_key.as_deref()))?;
         let mut result = Map::new();
         for w in targets {
-            let linked = sqlx::query(
+            let linked = arsenal_store::query(
                 "INSERT INTO compat_xr_watch_policies (watch_id, policy_id, position)
                  SELECT w.id, $2,
                         COALESCE((SELECT max(position) + 1 FROM compat_xr_watch_policies
@@ -477,7 +477,7 @@ async fn assign(
             .await
             .map_err(db_error)?;
             let found = linked.rows_affected() > 0
-                || sqlx::query_scalar::<_, bool>(
+                || arsenal_store::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT 1 FROM compat_xr_watches WHERE name = $1)",
                 )
                 .bind(&w)

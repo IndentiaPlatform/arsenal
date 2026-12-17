@@ -6,10 +6,13 @@ Automated security testing suite for artifact-keeper. Run on-demand during major
 
 ## Quick Start
 
+Use a disposable IndentiaDB tenant. Set `INDENTIADB_URL` and `ARSENAL_TENANT`
+and inject `INDENTIADB_TOKEN` and the test credentials through BWS.
+
 ### Automated (full suite)
 
 ```bash
-docker compose -f docker-compose.test.yml --profile redteam up --build --abort-on-container-exit
+bws run -- docker compose -f docker-compose.test.yml --profile redteam up --build --abort-on-container-exit
 ```
 
 Results are written to the `redteam-results` Docker volume as `redteam-report.json`.
@@ -17,18 +20,18 @@ Results are written to the `redteam-results` Docker volume as `redteam-report.js
 ### Run a single test
 
 ```bash
-docker compose -f docker-compose.test.yml --profile redteam up -d postgres backend setup pki
-docker compose -f docker-compose.test.yml --profile redteam run --rm redteam bash /scripts/run-all.sh --test cors
+bws run -- docker compose -f docker-compose.test.yml --profile redteam up -d backend setup pki
+bws run -- docker compose -f docker-compose.test.yml --profile redteam run --rm redteam bash /scripts/run-all.sh --test cors
 ```
 
 ### Interactive exploration
 
 ```bash
 # Start infrastructure
-docker compose -f docker-compose.test.yml --profile redteam up -d postgres backend setup pki
+bws run -- docker compose -f docker-compose.test.yml --profile redteam up -d backend setup pki
 
 # Drop into the redteam container
-docker compose -f docker-compose.test.yml --profile redteam run --rm --entrypoint bash redteam
+bws run -- docker compose -f docker-compose.test.yml --profile redteam run --rm --entrypoint bash redteam
 ```
 
 Inside the container you have access to:
@@ -57,7 +60,7 @@ curl -sI -H "Origin: https://evil.com" http://backend:8080/api/v1/repositories
 ### Cleanup
 
 ```bash
-docker compose -f docker-compose.test.yml --profile redteam down -v --remove-orphans
+bws run -- docker compose -f docker-compose.test.yml --profile redteam down -v --remove-orphans
 ```
 
 ## Test Suite

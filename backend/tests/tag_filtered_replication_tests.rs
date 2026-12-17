@@ -4,7 +4,7 @@
 //! that sync policies with `match_tags` filters correctly queue push/delete
 //! sync tasks when tags change.
 //!
-//! Requires a running backend HTTP server with PostgreSQL.
+//! Requires a running backend HTTP server with IndentiaDB.
 //!
 //! ```sh
 //! export TEST_BASE_URL="http://127.0.0.1:9080"

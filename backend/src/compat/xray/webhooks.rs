@@ -7,6 +7,7 @@
 //! policy-side check: a rule's `actions.webhooks` must name stored webhooks,
 //! exactly, as soon as their create has answered.
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -14,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::XrayError;
@@ -47,23 +47,23 @@ macro_rules! select {
     };
 }
 
-async fn find(db: &PgPool, name: &str) -> sqlx::Result<Option<Webhook>> {
-    sqlx::query_as(concat!(select!(), " WHERE name = $1"))
+async fn find(db: &StorePool, name: &str) -> arsenal_store::Result<Option<Webhook>> {
+    arsenal_store::query_as(concat!(select!(), " WHERE name = $1"))
         .bind(name)
         .fetch_optional(db)
         .await
 }
 
 /// The names of the stored webhooks among `names` (exact match).
-async fn existing_names(db: &PgPool, names: &[String]) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT name FROM compat_xr_webhooks WHERE name = ANY($1)")
+async fn existing_names(db: &StorePool, names: &[String]) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar("SELECT name FROM compat_xr_webhooks WHERE name = ANY($1)")
         .bind(names)
         .fetch_all(db)
         .await
 }
 
 /// Refuses a policy whose rules name a webhook that does not exist.
-pub async fn check_policy_webhooks(db: &PgPool, rules: &[Value]) -> XResult<()> {
+pub async fn check_policy_webhooks(db: &StorePool, rules: &[Value]) -> XResult<()> {
     let wanted = rule_webhooks(rules);
     if wanted.is_empty() {
         return Ok(());
@@ -92,8 +92,8 @@ fn encrypted(password: Option<&str>) -> XResult<Option<Vec<u8>>> {
 }
 
 /// `409` when another webhook (not `except`) already uses the URL.
-async fn check_url_free(db: &PgPool, url: &str, except: Option<&str>) -> XResult<()> {
-    let taken: bool = sqlx::query_scalar(
+async fn check_url_free(db: &StorePool, url: &str, except: Option<&str>) -> XResult<()> {
+    let taken: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_xr_webhooks
                          WHERE url = $1 AND ($2::text IS NULL OR name <> $2))",
     )
@@ -111,7 +111,7 @@ async fn check_url_free(db: &PgPool, url: &str, except: Option<&str>) -> XResult
 
 async fn list(State(state): State<SharedState>, _admin: XrayAdmin) -> Response {
     let run = async {
-        let all: Vec<Webhook> = sqlx::query_as(concat!(select!(), " ORDER BY name"))
+        let all: Vec<Webhook> = arsenal_store::query_as(concat!(select!(), " ORDER BY name"))
             .fetch_all(&state.db)
             .await
             .map_err(db_error)?;
@@ -141,7 +141,7 @@ async fn create(State(state): State<SharedState>, admin: XrayAdmin, body: Bytes)
         }
         check_url_free(&state.db, &w.url, None).await?;
         let password = encrypted(w.password.as_deref())?;
-        let inserted = sqlx::query(
+        let inserted = arsenal_store::query(
             "INSERT INTO compat_xr_webhooks
                  (name, url, description, headers, user_name, password_encrypted, use_proxy)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -190,7 +190,7 @@ async fn update(
         let w = input(&body, Some(&name))?;
         check_url_free(&state.db, &w.url, Some(&name)).await?;
         let password = encrypted(w.password.as_deref())?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE compat_xr_webhooks
                 SET url = $2, description = $3, headers = $4, user_name = $5,
                     password_encrypted = $6, use_proxy = $7, modified_at = now()
@@ -206,7 +206,7 @@ async fn update(
         .execute(&state.db)
         .await
         .map_err(|e| match &e {
-            sqlx::Error::Database(d) if d.is_unique_violation() => url_taken(&w.url),
+            arsenal_store::Error::Database(d) if d.is_unique_violation() => url_taken(&w.url),
             _ => db_error(e),
         })?;
         audit::record(
@@ -231,7 +231,7 @@ async fn delete(
     Path(name): Path<String>,
 ) -> Response {
     let run = async {
-        let gone = sqlx::query("DELETE FROM compat_xr_webhooks WHERE name = $1")
+        let gone = arsenal_store::query("DELETE FROM compat_xr_webhooks WHERE name = $1")
             .bind(&name)
             .execute(&state.db)
             .await
@@ -260,7 +260,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    async fn db() -> Option<PgPool> {
+    async fn db() -> Option<StorePool> {
         crate::testing::try_pool_with(2).await
     }
 
@@ -268,7 +268,7 @@ mod tests {
     async fn policy_check_accepts_known_and_refuses_unknown_names() {
         let Some(db) = db().await else { return };
         let name = format!("wh-test-{}", uuid::Uuid::new_v4().simple());
-        sqlx::query("INSERT INTO compat_xr_webhooks (name, url) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO compat_xr_webhooks (name, url) VALUES ($1, $2)")
             .bind(&name)
             .bind(format!("http://127.0.0.1/{name}"))
             .execute(&db)
@@ -298,7 +298,7 @@ mod tests {
                 .message,
             format!("Webhook with url {} already exists", found.url)
         );
-        sqlx::query("DELETE FROM compat_xr_webhooks WHERE name = $1")
+        arsenal_store::query("DELETE FROM compat_xr_webhooks WHERE name = $1")
             .bind(&name)
             .execute(&db)
             .await

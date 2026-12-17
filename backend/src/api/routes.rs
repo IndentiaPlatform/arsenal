@@ -1910,10 +1910,10 @@ mod tests {
     use crate::api::{AppState, SharedState};
     use crate::storage::filesystem::FilesystemStorage;
     use crate::storage::{StorageBackend, StorageRegistry};
+    use arsenal_store::StorePool;
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use axum::Router;
-    use sqlx::PgPool;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -1989,8 +1989,8 @@ mod tests {
     const ROUTES_RS_SRC: &str = include_str!("routes.rs");
 
     fn plugin_test_state(plugins_enabled: bool) -> SharedState {
-        let pool = PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
-            .expect("connect_lazy should not fail");
+        let pool =
+            StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy should not fail");
         let storage: Arc<dyn StorageBackend> =
             Arc::new(FilesystemStorage::new("/tmp/test-plugin-routes"));
         let registry = Arc::new(StorageRegistry::new(
@@ -2108,7 +2108,7 @@ mod tests {
         };
         let state = tdh::build_state(pool.clone(), "/tmp/peers-network-profile-4884");
         let (admin_id, _) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE users SET is_admin = TRUE WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_admin = TRUE WHERE id = $1")
             .bind(admin_id)
             .execute(&pool)
             .await
@@ -2140,12 +2140,13 @@ mod tests {
             "PUT /peers/:id/network-profile must reach the handler: {}",
             String::from_utf8_lossy(&body)
         );
-        let stored: Option<i64> =
-            sqlx::query_scalar("SELECT max_bandwidth_bps FROM peer_instances WHERE id = $1")
-                .bind(peer_id)
-                .fetch_one(&pool)
-                .await
-                .expect("read stored network profile");
+        let stored: Option<i64> = arsenal_store::query_scalar(
+            "SELECT max_bandwidth_bps FROM peer_instances WHERE id = $1",
+        )
+        .bind(peer_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read stored network profile");
         assert_eq!(stored, Some(123456));
 
         // The old, miswired path must never reach the handler again. It is a
@@ -2195,7 +2196,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await;
@@ -2759,7 +2760,7 @@ mod tests {
             .await
             .unwrap();
         let real_status = real.status();
-        let stored: Option<(i64, String)> = sqlx::query_as(
+        let stored: Option<(i64, String)> = arsenal_store::query_as(
             "SELECT size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -2840,7 +2841,7 @@ mod tests {
     /// Drive the production router and report how the two Swagger surfaces
     /// answer an anonymous caller for a given `swagger_enabled` config.
     async fn swagger_route_responses(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         swagger_enabled: bool,
     ) -> (
         (axum::http::StatusCode, bytes::Bytes),
@@ -2910,7 +2911,7 @@ mod tests {
         let (_, cfg_after) = tdh::send(app.clone(), get("/api/v1/system/config")).await;
         let cfg_after: serde_json::Value = serde_json::from_slice(&cfg_after).unwrap();
 
-        sqlx::query("DELETE FROM system_settings WHERE key = $1")
+        arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
             .bind(&key)
             .execute(&pool)
             .await
@@ -3102,7 +3103,7 @@ mod tests {
             assert!(body.contains("Not found"), "{who}: {body}");
         }
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await

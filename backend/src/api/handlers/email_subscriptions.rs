@@ -97,8 +97,8 @@ pub struct EmailSubscriptionResponse {
 /// the DB read use the typed `query_as!` style and lets the pure
 /// row->response conversion be unit-tested without spinning up a
 /// database (the response derives `Serialize` for the JSON output but
-/// nothing in serde's macro pipeline understands `sqlx::FromRow`).
-#[derive(Debug, sqlx::FromRow)]
+/// nothing in serde's macro pipeline understands `arsenal_store::FromRow`).
+#[derive(Debug, arsenal_store::FromRow)]
 pub(crate) struct EmailSubscriptionRow {
     pub id: Uuid,
     pub repository_id: Option<Uuid>,
@@ -331,7 +331,7 @@ pub async fn list_subscriptions(
 ) -> Result<Json<EmailSubscriptionListResponse>> {
     let (_auth, repo_id) = authorize_subscription_repo(&state, auth, &key).await?;
 
-    let rows: Vec<EmailSubscriptionRow> = sqlx::query_as(
+    let rows: Vec<EmailSubscriptionRow> = arsenal_store::query_as(
         r#"
         SELECT id, repository_id, recipients, event_types, enabled,
                created_at, updated_at
@@ -377,7 +377,7 @@ pub async fn create_subscription(
     validate_event_types(&body.event_types)?;
     validate_recipients(&body.recipients)?;
 
-    let row: EmailSubscriptionRow = sqlx::query_as(
+    let row: EmailSubscriptionRow = arsenal_store::query_as(
         r#"
         INSERT INTO email_subscriptions
             (repository_id, recipients, event_types, enabled)
@@ -442,13 +442,14 @@ pub async fn delete_subscription(
 ) -> Result<axum::http::StatusCode> {
     let (auth, repo_id) = authorize_subscription_repo(&state, auth, &key).await?;
 
-    let result =
-        sqlx::query("DELETE FROM email_subscriptions WHERE id = $1 AND repository_id = $2")
-            .bind(subscription_id)
-            .bind(repo_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let result = arsenal_store::query(
+        "DELETE FROM email_subscriptions WHERE id = $1 AND repository_id = $2",
+    )
+    .bind(subscription_id)
+    .bind(repo_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound(format!(
@@ -1058,7 +1059,7 @@ mod tests {
             )
         };
         let count = || async {
-            sqlx::query_scalar::<_, i64>(
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM email_subscriptions WHERE repository_id = $1",
             )
             .bind(repo_id)

@@ -156,7 +156,7 @@ mod tests {
         ));
         ensure(&state).await.unwrap();
         ensure(&state).await.unwrap();
-        let (count, pkg): (i64, String) = sqlx::query_as(
+        let (count, pkg): (i64, String) = arsenal_store::query_as(
             "SELECT count(*), max(c.package_type) FROM repositories r \
              JOIN compat_repo_config c ON c.repository_id = r.id WHERE r.key = $1",
         )

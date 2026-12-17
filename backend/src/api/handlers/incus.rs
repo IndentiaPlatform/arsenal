@@ -20,6 +20,7 @@
 //!   DELETE /uploads/{uuid}                     - Cancel chunked upload
 //!   GET    /uploads/{uuid}                     - Check upload progress
 
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, State};
 use axum::http::header::CONTENT_TYPE;
@@ -31,7 +32,6 @@ use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -707,11 +707,11 @@ pub(crate) fn image_coordinates_from_path(artifact_path: &str) -> Option<(String
 /// `streams_images` reads arch/os/release from. Shared by the native upload
 /// finalize and the generic chunked completion (#1846).
 pub(crate) async fn store_image_metadata(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     metadata: &serde_json::Value,
 ) -> Result<(), String> {
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'incus', $2)
@@ -728,7 +728,7 @@ pub(crate) async fn store_image_metadata(
 
 /// Parameters for creating or updating an artifact record.
 struct UpsertArtifactParams<'a> {
-    db: &'a PgPool,
+    db: &'a StorePool,
     /// Bus the `artifact.uploaded` publish event goes out on (#3411).
     event_bus: &'a std::sync::Arc<crate::services::event_bus::EventBus>,
     repo_id: Uuid,
@@ -779,7 +779,7 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
     {
         return Err(denial.exceeded_message());
     }
-    let artifact = sqlx::query(
+    let artifact = arsenal_store::query(
         r#"
         INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
                                checksum_sha256, content_type, storage_key, uploaded_by)
@@ -833,9 +833,9 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_incus_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
-    use sqlx::Row;
-    let repo = sqlx::query(
+async fn resolve_incus_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
+    use arsenal_store::Row;
+    let repo = arsenal_store::query(
         r#"SELECT id, key, storage_backend, storage_path, format::text as format, repo_type::text as repo_type, upstream_url, promotion_only
         FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'"#,
     )
@@ -885,7 +885,7 @@ async fn streams_index(
 ) -> Result<Response, Response> {
     let _repo = resolve_incus_repo(&state.db, &repo_key).await?;
 
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT DISTINCT a.name
         FROM artifacts a
@@ -923,7 +923,7 @@ async fn streams_images(
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
     let prefix = mount_prefix_from_uri(&original_uri);
 
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256,
                am.metadata
@@ -1028,7 +1028,7 @@ async fn download_image(
 
     let artifact_path = build_artifact_path(&product, &version, &filename);
 
-    let artifact = sqlx::query(
+    let artifact = arsenal_store::query(
         r#"
         SELECT id, path, size_bytes, checksum_sha256, storage_key
         FROM artifacts
@@ -1198,7 +1198,7 @@ async fn upload_image(
     // Fresh session, but it still carries a finalize lease so the background
     // finalizer's terminal updates are token-guarded like the chunked path.
     let finalize_token = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO incus_upload_sessions
             (id, repository_id, user_id, artifact_path, product, version,
@@ -1296,7 +1296,7 @@ async fn delete_image(
 
     let artifact_path = build_artifact_path(&product, &version, &filename);
 
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         r#"
         UPDATE artifacts SET is_deleted = true, updated_at = NOW()
         WHERE repository_id = $1 AND path = $2 AND is_deleted = false
@@ -1330,11 +1330,11 @@ async fn delete_image(
 /// same 404 shape for "session does not exist" and "session does not belong
 /// to this repo" avoids leaking session existence across repos.
 async fn get_session(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
     repo_id: Uuid,
 ) -> Result<UploadSession, Response> {
-    sqlx::query_as::<_, UploadSession>(
+    arsenal_store::query_as::<_, UploadSession>(
         r#"
         SELECT id, repository_id, user_id, artifact_path, product, version,
                filename, bytes_received, storage_temp_path, status,
@@ -1351,7 +1351,7 @@ async fn get_session(
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Upload session not found").into_response())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct UploadSession {
     id: Uuid,
     repository_id: Uuid,
@@ -1574,7 +1574,7 @@ async fn start_chunked_upload(
     };
 
     // Record session
-    let inserted = sqlx::query(
+    let inserted = arsenal_store::query(
         r#"
         INSERT INTO incus_upload_sessions
             (id, repository_id, user_id, artifact_path, product, version,
@@ -1693,7 +1693,7 @@ async fn upload_chunk(
     // two concurrent chunk updates, and this counter is the authoritative
     // committed offset the finalize bounds its read to, so a lost update would
     // silently drop committed bytes from the artifact.
-    let updated = sqlx::query(
+    let updated = arsenal_store::query(
         "UPDATE incus_upload_sessions SET bytes_received = bytes_received + $2, \
          updated_at = NOW() \
          WHERE id = $1 AND status = 'receiving' RETURNING bytes_received",
@@ -1762,7 +1762,7 @@ async fn stage_shared_chunk(
 ) -> Result<i64, Response> {
     let staged = stage_chunk_on_backend(state, repo, body).await?;
     let size = staged.size_bytes();
-    let committed = sqlx::query_scalar::<_, i64>(
+    let committed = arsenal_store::query_scalar::<_, i64>(
         "UPDATE incus_upload_sessions SET \
              staged_parts = CASE WHEN $2 > 0 THEN staged_parts || jsonb_build_array( \
                  jsonb_build_object('key', $3::text, 'offset', bytes_received, 'size', $2)) \
@@ -1801,7 +1801,7 @@ async fn stage_shared_chunk(
     };
     // Keep every chunk of a session that is still receiving out of the
     // generic staging sweep's age window; abandoned sessions age out.
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "UPDATE generic_upload_staging SET created_at = NOW() \
          WHERE storage_key IN ( \
              SELECT jsonb_array_elements(staged_parts)->>'key' \
@@ -1872,10 +1872,10 @@ pub(crate) fn is_legacy_ambiguous_finalize(
 /// Returns `(status, finalize_phase, lease_lapsed)`, or `None` if the row is
 /// gone or unreadable.
 async fn describe_unclaimable_finalize(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
 ) -> Option<(String, Option<String>, bool)> {
-    sqlx::query_as::<_, (String, Option<String>, bool)>(
+    arsenal_store::query_as::<_, (String, Option<String>, bool)>(
         "SELECT status, finalize_phase, \
          COALESCE(finalize_claimed_until, updated_at + make_interval(secs => $2)) <= NOW() \
          FROM incus_upload_sessions WHERE id = $1",
@@ -1891,7 +1891,7 @@ async fn describe_unclaimable_finalize(
 /// Build the 409 for a finalize whose lease could not be claimed, separating
 /// "someone else is finalizing / already finished" from the #3083 refusal.
 async fn unclaimable_finalize_response(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
     fallback_status: &str,
 ) -> Response {
@@ -1935,11 +1935,11 @@ async fn unclaimable_finalize_response(
 /// session whose lease deadline passed (crashed finalizer; the COALESCE
 /// covers pre-migration rows with no deadline) is reclaimable in place.
 async fn claim_incus_finalize_lease(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
-) -> Result<Option<Uuid>, sqlx::Error> {
+) -> Result<Option<Uuid>, arsenal_store::Error> {
     let finalize_token = Uuid::new_v4();
-    let claimed = sqlx::query(
+    let claimed = arsenal_store::query(
         r#"
         UPDATE incus_upload_sessions
         SET status = 'finalizing',
@@ -1974,12 +1974,12 @@ async fn claim_incus_finalize_lease(
 
 /// Token-guarded heartbeat for a finalizing Incus upload.
 async fn renew_incus_finalize_lease(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
     finalize_token: Uuid,
     ttl_secs: f64,
-) -> Result<bool, sqlx::Error> {
-    let renewed = sqlx::query(
+) -> Result<bool, arsenal_store::Error> {
+    let renewed = arsenal_store::query(
         "UPDATE incus_upload_sessions \
          SET finalize_claimed_until = NOW() + make_interval(secs => $3), updated_at = NOW() \
          WHERE id = $1 AND status = 'finalizing' AND finalize_token = $2",
@@ -1994,7 +1994,7 @@ async fn renew_incus_finalize_lease(
 }
 
 fn spawn_incus_finalize_lease_renewal(
-    db: PgPool,
+    db: StorePool,
     session_id: Uuid,
     finalize_token: Uuid,
 ) -> crate::services::cluster_work::RenewalGuard {
@@ -2020,8 +2020,8 @@ fn spawn_incus_finalize_lease_renewal(
 /// Token-guarded release of a finalize lease back to 'receiving', for
 /// retryable failures between the claim and the spawned finalizer (body
 /// append or checksum-pass errors). The client can re-issue the complete.
-async fn release_incus_finalize_lease(db: &PgPool, session_id: Uuid, finalize_token: Uuid) {
-    let _ = sqlx::query(
+async fn release_incus_finalize_lease(db: &StorePool, session_id: Uuid, finalize_token: Uuid) {
+    let _ = arsenal_store::query(
         "UPDATE incus_upload_sessions \
          SET status = 'receiving', finalize_token = NULL, finalize_claimed_until = NULL, \
              updated_at = NOW() \
@@ -2044,11 +2044,11 @@ async fn release_incus_finalize_lease(db: &PgPool, session_id: Uuid, finalize_to
 /// the final body into the column would make the reclaim's bounded read
 /// include bytes that are also in the final file, i.e. count them twice.
 async fn assert_incus_finalize_lease_live(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
     finalize_token: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let updated = sqlx::query(
+) -> Result<bool, arsenal_store::Error> {
+    let updated = arsenal_store::query(
         "UPDATE incus_upload_sessions \
          SET updated_at = NOW() \
          WHERE id = $1 AND status = 'finalizing' AND finalize_token = $2",
@@ -2068,7 +2068,7 @@ async fn assert_incus_finalize_lease_live(
 /// Order matters — the file is un-sealed first, so a PATCH that observes
 /// `receiving` always finds the staging file already in place.
 async fn abort_incus_finalize(
-    db: &PgPool,
+    db: &StorePool,
     session_id: Uuid,
     finalize_token: Uuid,
     temp: &Path,
@@ -2156,27 +2156,28 @@ async fn complete_chunked_upload(
     // committed length: the pre-claim `session` read can be stale, and the
     // PATCH path only advances this column while the session is 'receiving'.
     // Every read this finalize performs is bounded to it.
-    let (persisted_bytes, staged_parts): (i64, Option<serde_json::Value>) = match sqlx::query_as(
-        "SELECT bytes_received, staged_parts FROM incus_upload_sessions WHERE id = $1",
-    )
-    .bind(session_id)
-    .fetch_one(&state.db)
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            abort_incus_finalize(
-                &state.db,
-                session_id,
-                finalize_token,
-                &temp_path,
-                &sealed_path,
-                &final_path,
-            )
-            .await;
-            return Err(db_err(e));
-        }
-    };
+    let (persisted_bytes, staged_parts): (i64, Option<serde_json::Value>) =
+        match arsenal_store::query_as(
+            "SELECT bytes_received, staged_parts FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok(row) => row,
+            Err(e) => {
+                abort_incus_finalize(
+                    &state.db,
+                    session_id,
+                    finalize_token,
+                    &temp_path,
+                    &sealed_path,
+                    &final_path,
+                )
+                .await;
+                return Err(db_err(e));
+            }
+        };
 
     // #4302: rebuild the committed chunks in this replica's staging file. The
     // chunk list was read under the lease, so it is exactly the committed
@@ -2247,7 +2248,7 @@ async fn complete_chunked_upload(
             // Checksum mismatch — clean up (token-guarded: only the lease
             // owner may delete the session out from under other requests)
             remove_staging_files(&temp_path, &sealed_path, &final_path).await;
-            let deleted = sqlx::query(
+            let deleted = arsenal_store::query(
                 "DELETE FROM incus_upload_sessions WHERE id = $1 AND finalize_token = $2",
             )
             .bind(session_id)
@@ -2426,7 +2427,7 @@ async fn cancel_chunked_upload(
     // above and the delete, so a `complete` that claims the lease in that gap
     // wins and this cancel reports 409 rather than deleting a row a live
     // finalizer owns. The staged files are only touched once the claim is won.
-    let claimed = sqlx::query(
+    let claimed = arsenal_store::query(
         "DELETE FROM incus_upload_sessions \
          WHERE id = $1 AND user_id = $2 AND status = 'receiving' \
          RETURNING storage_temp_path, staged_parts",
@@ -2507,8 +2508,8 @@ async fn get_upload_progress(
 /// sweep disjoint sessions. Sessions in 'finalizing' with a live lease are
 /// skipped — the reaper must not remove a temp file a live finalizer is
 /// still streaming to the storage backend.
-pub async fn cleanup_stale_sessions(db: &PgPool, max_age_hours: i64) -> Result<i64, String> {
-    let stale = sqlx::query_as::<_, (Uuid, String)>(
+pub async fn cleanup_stale_sessions(db: &StorePool, max_age_hours: i64) -> Result<i64, String> {
+    let stale = arsenal_store::query_as::<_, (Uuid, String)>(
         r#"
         WITH candidate AS (
             SELECT id
@@ -2842,7 +2843,7 @@ async fn finalize_upload(state: SharedState, repo: RepoInfo, params: FinalizePar
             // only at this point: the row becomes terminal in the same
             // statement, and a terminal row is never reclaimed, so no later
             // finalize can mistake the total for a committed chunk offset.
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 "UPDATE incus_upload_sessions \
                  SET status = 'completed', artifact_id = $2, finalize_error = NULL, \
                      bytes_received = $4, finalize_claimed_until = NULL, updated_at = NOW() \
@@ -2871,7 +2872,7 @@ async fn finalize_upload(state: SharedState, repo: RepoInfo, params: FinalizePar
                 "Incus upload finalize failed for {}",
                 params.artifact_path
             );
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE incus_upload_sessions \
                  SET status = 'failed', finalize_error = $2, \
                      finalize_claimed_until = NULL, updated_at = NOW() \
@@ -3010,7 +3011,7 @@ mod tests {
         let mut unstamped = Vec::new();
         for (idx, _) in production.match_indices("'finalizing'") {
             // Look at the surrounding statement, not the whole file.
-            let start = production[..idx].rfind("sqlx::query").unwrap_or(0);
+            let start = production[..idx].rfind("arsenal_store::query").unwrap_or(0);
             let end = production[idx..]
                 .find("\n    )")
                 .map(|off| idx + off)
@@ -4454,7 +4455,7 @@ mod tests {
             panic!("upsert_artifact failed");
         };
 
-        let row: Option<(String, String)> = sqlx::query_as(
+        let row: Option<(String, String)> = arsenal_store::query_as(
             "SELECT name, version FROM packages \
              WHERE repository_id = $1 AND name = $2 AND version = $3",
         )
@@ -4470,7 +4471,7 @@ mod tests {
             ("ubuntu-noble", "20240215")
         );
 
-        let version_count: (i64,) = sqlx::query_as(
+        let version_count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 AND p.name = $2 AND pv.version = $3",
@@ -4499,7 +4500,7 @@ mod tests {
 // 404-on-cross-repo lines would appear uncovered to the coverage gate
 // (`--lib` excludes the `tests/` directory).
 //
-// Tests skip when `DATABASE_URL` is unset (matches the rest of the
+// Tests skip when `INDENTIADB_URL` is unset (matches the rest of the
 // `tdh::`-style suites).
 // ===========================================================================
 
@@ -4512,12 +4513,12 @@ mod cross_repo_session_regression_tests {
     /// Insert a second Incus repository under the same fixture pool and
     /// return its key. Used to drive cross-repo PATCH/PUT/DELETE/GET against
     /// a session owned by the fixture's primary repo.
-    async fn create_second_incus_repo(pool: &PgPool) -> (Uuid, String) {
+    async fn create_second_incus_repo(pool: &StorePool) -> (Uuid, String) {
         let id = Uuid::new_v4();
         let key = format!("ph-test-incus-b-{}", id);
         let storage_dir = std::env::temp_dir().join(format!("ph-test-{}", id));
         std::fs::create_dir_all(&storage_dir).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'local'::repository_type, 'incus'::repository_format)",
         )
@@ -4555,12 +4556,12 @@ mod cross_repo_session_regression_tests {
         session_id_str.parse().expect("session_id is a UUID")
     }
 
-    async fn cleanup_second_repo(pool: &PgPool, repo_b_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE repository_id = $1")
+    async fn cleanup_second_repo(pool: &StorePool, repo_b_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE repository_id = $1")
             .bind(repo_b_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_b_id)
             .execute(pool)
             .await;
@@ -4637,7 +4638,7 @@ mod cross_repo_session_regression_tests {
         // Session row must still be there (cross-repo PUT must NOT have
         // deleted or finalized it).
         let still_there: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .fetch_one(&f.pool)
                 .await
@@ -4672,7 +4673,7 @@ mod cross_repo_session_regression_tests {
         );
 
         let still_there: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .fetch_one(&f.pool)
                 .await
@@ -4755,7 +4756,7 @@ mod cross_repo_session_regression_tests {
 // StorageBackend so every new line in those handlers gets exercised under
 // `--lib`.
 //
-// Tests no-op when `DATABASE_URL` is unset, matching every other tdh-style
+// Tests no-op when `INDENTIADB_URL` is unset, matching every other tdh-style
 // suite in this crate.
 // ===========================================================================
 
@@ -4993,7 +4994,7 @@ mod streaming_pipeline_regression_tests {
 
         // Confirm the artifact row was inserted with the storage key shape
         // that the background finalize writes to.
-        let storage_key: String = sqlx::query_scalar(
+        let storage_key: String = arsenal_store::query_scalar(
             "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND path = $2 LIMIT 1",
         )
         .bind(f.repo_id)
@@ -5139,7 +5140,7 @@ mod streaming_pipeline_regression_tests {
         // Insert an artifact row but never write the object — get_stream
         // will fail with "not found", which the handler must translate to
         // HTTP 404.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (id, repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key, uploaded_by, is_deleted) \
@@ -5387,7 +5388,7 @@ mod streaming_pipeline_regression_tests {
         let staged_objects = std::fs::read_dir(f.storage_dir.join("generic-upload-staging"))
             .map(|rd| rd.count())
             .unwrap_or(0);
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5462,7 +5463,7 @@ mod streaming_pipeline_regression_tests {
         let Some(f) = tdh::Fixture::setup("local", "incus").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET quota_bytes = 10 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 10 WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
@@ -5488,7 +5489,7 @@ mod streaming_pipeline_regression_tests {
         let staged = std::env::temp_dir().join(format!("ak-incus-quota-{session_id}"));
         std::fs::write(&staged, &image).expect("stage image");
         let finalize_token = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO incus_upload_sessions \
              (id, repository_id, user_id, artifact_path, product, version, filename, \
               bytes_received, storage_temp_path, status, finalize_token, \
@@ -5530,7 +5531,7 @@ mod streaming_pipeline_regression_tests {
             },
         )
         .await;
-        let (status, err): (String, Option<String>) = sqlx::query_as(
+        let (status, err): (String, Option<String>) = arsenal_store::query_as(
             "SELECT status, finalize_error FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)
@@ -5567,7 +5568,7 @@ mod streaming_pipeline_regression_tests {
             "{refused}"
         );
         let rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -5593,7 +5594,7 @@ mod streaming_pipeline_regression_tests {
         let bogus_temp = std::env::temp_dir().join(format!("ak-incus-missing-{session_id}"));
 
         let finalize_token = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO incus_upload_sessions \
              (id, repository_id, user_id, artifact_path, product, version, filename, \
               bytes_received, storage_temp_path, status, finalize_token, \
@@ -5638,7 +5639,7 @@ mod streaming_pipeline_regression_tests {
         )
         .await;
 
-        let (status, err): (String, Option<String>) = sqlx::query_as(
+        let (status, err): (String, Option<String>) = arsenal_store::query_as(
             "SELECT status, finalize_error FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)
@@ -5658,12 +5659,12 @@ mod streaming_pipeline_regression_tests {
     }
 
     // -----------------------------------------------------------------------
-    // Finalize lease (Tier-2: no-op without DATABASE_URL)
+    // Finalize lease (Tier-2: no-op without INDENTIADB_URL)
     // -----------------------------------------------------------------------
 
     async fn insert_receiving_session(f: &tdh::Fixture) -> Uuid {
         let session_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO incus_upload_sessions \
              (id, repository_id, user_id, artifact_path, product, version, filename, \
               bytes_received, storage_temp_path, status) \
@@ -5708,7 +5709,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         // Crashed finalizer: the lease lapses and a new complete reclaims.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET finalize_claimed_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
         )
@@ -5765,7 +5766,7 @@ mod streaming_pipeline_regression_tests {
         )
         .await;
 
-        let (status, err): (String, Option<String>) = sqlx::query_as(
+        let (status, err): (String, Option<String>) = arsenal_store::query_as(
             "SELECT status, finalize_error FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)
@@ -5778,7 +5779,7 @@ mod streaming_pipeline_regression_tests {
         );
         assert!(err.is_none(), "stale finalizer must not record its error");
 
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5799,7 +5800,7 @@ mod streaming_pipeline_regression_tests {
         tokio::fs::write(&temp_path, b"base")
             .await
             .expect("stage file");
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 4 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 4 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -5825,13 +5826,14 @@ mod streaming_pipeline_regression_tests {
         // under its finalize token. Supersede that token while the body is
         // paused, then allow the stale handler to append and hash.
         started_rx.await.expect("handler must reach the body read");
-        let stale_token: Uuid =
-            sqlx::query_scalar("SELECT finalize_token FROM incus_upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read stale token");
-        sqlx::query(
+        let stale_token: Uuid = arsenal_store::query_scalar(
+            "SELECT finalize_token FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read stale token");
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET finalize_claimed_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
         )
@@ -5853,14 +5855,15 @@ mod streaming_pipeline_regression_tests {
             "a superseded finalize must return 409 instead of spawning"
         );
 
-        let (session_status, owner, persisted): (String, Option<Uuid>, i64) = sqlx::query_as(
-            "SELECT status, finalize_token, bytes_received \
+        let (session_status, owner, persisted): (String, Option<Uuid>, i64) =
+            arsenal_store::query_as(
+                "SELECT status, finalize_token, bytes_received \
              FROM incus_upload_sessions WHERE id = $1",
-        )
-        .bind(session_id)
-        .fetch_one(&f.pool)
-        .await
-        .expect("read session state");
+            )
+            .bind(session_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("read session state");
         assert_eq!(session_status, "finalizing");
         assert_eq!(
             owner,
@@ -5874,7 +5877,7 @@ mod streaming_pipeline_regression_tests {
 
         release_incus_finalize_lease(&f.pool, session_id, fresh_token).await;
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5899,7 +5902,7 @@ mod streaming_pipeline_regression_tests {
         tokio::fs::write(&temp_path, b"123456")
             .await
             .expect("stage file");
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -5921,7 +5924,7 @@ mod streaming_pipeline_regression_tests {
             file.write_all(b"TAIL").await.expect("append tail");
             file.sync_all().await.expect("sync");
         }
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET finalize_claimed_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
         )
@@ -5937,12 +5940,13 @@ mod streaming_pipeline_regression_tests {
             .await
             .expect("claim query ok")
             .expect("expired lease must be reclaimable");
-        let persisted: i64 =
-            sqlx::query_scalar("SELECT bytes_received FROM incus_upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read persisted offset");
+        let persisted: i64 = arsenal_store::query_scalar(
+            "SELECT bytes_received FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read persisted offset");
         assert_eq!(
             persisted, 6,
             "crashed append must not have moved the offset"
@@ -5966,7 +5970,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5988,7 +5992,7 @@ mod streaming_pipeline_regression_tests {
         tokio::fs::write(&temp_path, b"123456")
             .await
             .expect("stage file");
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -6014,18 +6018,19 @@ mod streaming_pipeline_regression_tests {
             "a PATCH during finalize must be refused with 409"
         );
 
-        let after: i64 =
-            sqlx::query_scalar("SELECT bytes_received FROM incus_upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read offset after refused PATCH");
+        let after: i64 = arsenal_store::query_scalar(
+            "SELECT bytes_received FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read offset after refused PATCH");
         assert_eq!(
             after, before,
             "a refused PATCH must not move the persisted offset"
         );
         let status_after: String =
-            sqlx::query_scalar("SELECT status FROM incus_upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status FROM incus_upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .fetch_one(&f.pool)
                 .await
@@ -6041,7 +6046,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6064,7 +6069,7 @@ mod streaming_pipeline_regression_tests {
         tokio::fs::write(&temp_path, b"123456")
             .await
             .expect("stage file");
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -6102,12 +6107,13 @@ mod streaming_pipeline_regression_tests {
             "a PATCH that lost the race to a finalize claim must 409"
         );
 
-        let persisted: i64 =
-            sqlx::query_scalar("SELECT bytes_received FROM incus_upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read persisted offset");
+        let persisted: i64 = arsenal_store::query_scalar(
+            "SELECT bytes_received FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read persisted offset");
         assert_eq!(
             persisted, 6,
             "the losing PATCH must not move the offset the finalizer reads"
@@ -6134,7 +6140,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6155,7 +6161,7 @@ mod streaming_pipeline_regression_tests {
             .await
             .expect("claim query ok")
             .expect("receiving session must be claimable");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET finalize_claimed_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
         )
@@ -6183,7 +6189,7 @@ mod streaming_pipeline_regression_tests {
             "a renewed finalize lease must block duplicate completion"
         );
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET finalize_claimed_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
         )
@@ -6219,7 +6225,7 @@ mod streaming_pipeline_regression_tests {
             "fresh token must be able to renew"
         );
 
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6241,7 +6247,7 @@ mod streaming_pipeline_regression_tests {
             .expect("claim");
 
         // Age the session past the reap threshold while its lease is live.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET updated_at = NOW() - INTERVAL '48 hours' WHERE id = $1",
         )
@@ -6251,16 +6257,17 @@ mod streaming_pipeline_regression_tests {
         .expect("age session");
 
         cleanup_stale_sessions(&f.pool, 24).await.expect("sweep ok");
-        let survives: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("existence check");
+        let survives: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("existence check");
         assert!(survives, "reaper must not delete a live finalize lease");
 
         // Lapse the lease; now the reaper may claim-and-delete it.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE incus_upload_sessions \
              SET finalize_claimed_until = NOW() - INTERVAL '1 minute', \
                  updated_at = NOW() - INTERVAL '48 hours' \
@@ -6271,12 +6278,13 @@ mod streaming_pipeline_regression_tests {
         .await
         .expect("expire lease");
         cleanup_stale_sessions(&f.pool, 24).await.expect("sweep ok");
-        let survives: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("existence check");
+        let survives: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("existence check");
         assert!(!survives, "reaper must reap once the finalize lease lapsed");
 
         f.teardown().await;
@@ -6321,7 +6329,7 @@ mod streaming_pipeline_regression_tests {
                 .await
                 .expect("write stale final body");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO incus_upload_sessions \
              (id, repository_id, user_id, artifact_path, product, version, filename, \
               bytes_received, storage_temp_path, status, finalize_token, \
@@ -6397,7 +6405,7 @@ mod streaming_pipeline_regression_tests {
         } else {
             "NOW() + INTERVAL '1 hour'"
         };
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
             "INSERT INTO incus_upload_sessions \
              (id, repository_id, user_id, artifact_path, product, version, filename, \
               bytes_received, storage_temp_path, status, finalize_token, \
@@ -6443,7 +6451,7 @@ mod streaming_pipeline_regression_tests {
 
         // The refusal must not have quietly taken the lease: the row stays put
         // for the operator to cancel, still unstamped.
-        let (row_status, phase): (String, Option<String>) = sqlx::query_as(
+        let (row_status, phase): (String, Option<String>) = arsenal_store::query_as(
             "SELECT status, finalize_phase FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)
@@ -6533,7 +6541,7 @@ mod streaming_pipeline_regression_tests {
             progress
         );
 
-        let (size_bytes, checksum): (i64, String) = sqlx::query_as(
+        let (size_bytes, checksum): (i64, String) = arsenal_store::query_as(
             "SELECT size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -6729,7 +6737,7 @@ mod streaming_pipeline_regression_tests {
         let progress = await_finalize(&f, session_id).await;
         assert_eq!(progress["status"].as_str(), Some("completed"));
 
-        let (size_bytes, checksum): (i64, String) = sqlx::query_as(
+        let (size_bytes, checksum): (i64, String) = arsenal_store::query_as(
             "SELECT size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -6785,7 +6793,7 @@ mod streaming_pipeline_regression_tests {
         tokio::fs::write(&temp_path, b"123456")
             .await
             .expect("stage file");
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 6 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -6811,12 +6819,13 @@ mod streaming_pipeline_regression_tests {
             "a chunk on a sealed session must be refused with 409"
         );
 
-        let persisted: i64 =
-            sqlx::query_scalar("SELECT bytes_received FROM incus_upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read offset");
+        let persisted: i64 = arsenal_store::query_scalar(
+            "SELECT bytes_received FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read offset");
         assert_eq!(persisted, 6, "a refused chunk must not move the offset");
         assert_eq!(
             tokio::fs::metadata(&sealed)
@@ -6833,7 +6842,7 @@ mod streaming_pipeline_regression_tests {
         assert!(!sealed.exists(), "unseal must consume the sealed file");
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6872,7 +6881,7 @@ mod streaming_pipeline_regression_tests {
             "cancelling a finalizing session must be refused"
         );
 
-        let (still_there, owner): (String, Option<Uuid>) = sqlx::query_as(
+        let (still_there, owner): (String, Option<Uuid>) = arsenal_store::query_as(
             "SELECT status, finalize_token FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)
@@ -6887,7 +6896,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         // A terminal session is equally not cancellable.
-        sqlx::query("UPDATE incus_upload_sessions SET status = 'completed' WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET status = 'completed' WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -6906,7 +6915,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6943,7 +6952,7 @@ mod streaming_pipeline_regression_tests {
         let (status, _) = tdh::send(app, req).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "cancel must be 204");
 
-        let gone: bool = sqlx::query_scalar(
+        let gone: bool = arsenal_store::query_scalar(
             "SELECT NOT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)",
         )
         .bind(session_id)
@@ -6974,7 +6983,7 @@ mod streaming_pipeline_regression_tests {
         // Re-point the session at a different owner, then drive the cancel as
         // the fixture user.
         let other_owner = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash) \
              VALUES ($1, $2, $3, 'x')",
         )
@@ -6984,7 +6993,7 @@ mod streaming_pipeline_regression_tests {
         .execute(&f.pool)
         .await
         .expect("insert other owner");
-        sqlx::query("UPDATE incus_upload_sessions SET user_id = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET user_id = $2 WHERE id = $1")
             .bind(session_id)
             .bind(other_owner)
             .execute(&f.pool)
@@ -7004,21 +7013,22 @@ mod streaming_pipeline_regression_tests {
             "a non-owner must not cancel someone else's upload"
         );
 
-        let survives: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("existence check");
+        let survives: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM incus_upload_sessions WHERE id = $1)",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("existence check");
         assert!(survives, "a refused cancel must leave the session intact");
         assert!(temp_path.exists(), "a refused cancel must not remove data");
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(other_owner)
             .execute(&f.pool)
             .await;
@@ -7038,7 +7048,7 @@ mod streaming_pipeline_regression_tests {
         let session_id = insert_receiving_session(&f).await;
         let temp_path = std::env::temp_dir().join(format!("ak-incus-lease-{session_id}"));
         tokio::fs::write(&temp_path, b"base").await.expect("stage");
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 4 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 4 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -7074,12 +7084,13 @@ mod streaming_pipeline_regression_tests {
             assert_eq!(status, StatusCode::ACCEPTED, "both chunks must be accepted");
         }
 
-        let persisted: i64 =
-            sqlx::query_scalar("SELECT bytes_received FROM incus_upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read offset");
+        let persisted: i64 = arsenal_store::query_scalar(
+            "SELECT bytes_received FROM incus_upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read offset");
         assert_eq!(
             persisted, 1004,
             "overlapping chunks must both count toward the committed offset"
@@ -7094,7 +7105,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -7120,7 +7131,7 @@ mod streaming_pipeline_regression_tests {
         // Recorded offset beyond what is staged: the staged data is not on
         // this replica, which must fail the finalize rather than publish a
         // short artifact.
-        sqlx::query("UPDATE incus_upload_sessions SET bytes_received = 99 WHERE id = $1")
+        arsenal_store::query("UPDATE incus_upload_sessions SET bytes_received = 99 WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -7133,7 +7144,7 @@ mod streaming_pipeline_regression_tests {
             "a finalize whose staged data is missing must fail"
         );
 
-        let (session_status, token): (String, Option<Uuid>) = sqlx::query_as(
+        let (session_status, token): (String, Option<Uuid>) = arsenal_store::query_as(
             "SELECT status, finalize_token FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)
@@ -7178,7 +7189,7 @@ mod streaming_pipeline_regression_tests {
         );
 
         let _ = tokio::fs::remove_file(&temp_path).await;
-        let _ = sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM incus_upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -7228,7 +7239,7 @@ mod streaming_pipeline_regression_tests {
             tdh::artifact_id_at(&f.pool, f.repo_id, &path).await,
         );
 
-        let (artifact_id, name, version): (Uuid, String, Option<String>) = sqlx::query_as(
+        let (artifact_id, name, version): (Uuid, String, Option<String>) = arsenal_store::query_as(
             "SELECT id, name, version FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -7238,7 +7249,7 @@ mod streaming_pipeline_regression_tests {
         .expect("chunked artifact row");
         assert_eq!(name, "debian-trixie", "named by product, not file");
         assert_eq!(version.as_deref(), Some("20261004"));
-        let metadata: serde_json::Value = sqlx::query_scalar(
+        let metadata: serde_json::Value = arsenal_store::query_scalar(
             "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1 AND format = 'incus'",
         )
         .bind(artifact_id)
@@ -7246,7 +7257,7 @@ mod streaming_pipeline_regression_tests {
         .await
         .expect("chunked upload must write the incus artifact_metadata row");
         assert_eq!(metadata["image_metadata"]["os"], "Debian");
-        let catalog: i64 = sqlx::query_scalar(
+        let catalog: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM packages WHERE repository_id = $1 AND name = 'debian-trixie'",
         )
         .bind(f.repo_id)

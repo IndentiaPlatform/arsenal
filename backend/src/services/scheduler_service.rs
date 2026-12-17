@@ -3,9 +3,9 @@
 //! Runs periodic tasks: daily metric snapshots, lifecycle policy execution,
 //! health monitoring, backup schedule execution, and metric gauge updates.
 
+use arsenal_store::StorePool;
 use chrono::Utc;
 use cron::Schedule;
-use sqlx::PgPool;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::time::{interval, Duration, MissedTickBehavior};
@@ -34,7 +34,7 @@ const LIFECYCLE_LEASE_TTL_SECS: f64 = 3600.0;
 const CURATION_SYNC_LEASE_TTL_SECS: f64 = 360.0;
 
 /// Database gauge stats for Prometheus metrics.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct GaugeStats {
     pub repos: i64,
     pub artifacts: i64,
@@ -143,7 +143,7 @@ fn report_lifecycle_cycle(results: &[PolicyExecutionResult]) {
 /// so there is no lease to lose.
 pub(crate) async fn run_storage_gc_tick_follow_on(
     service: &crate::services::storage_gc_service::StorageGcService,
-    gate_db: &PgPool,
+    gate_db: &StorePool,
     stats_service: &crate::services::storage_stats_service::StorageStatsService,
     blob_gc_enabled: bool,
     blob_gc_sweep_grace_secs: i64,
@@ -335,7 +335,7 @@ pub(crate) async fn run_storage_gc_tick_follow_on(
 /// proxy-cached objects (#3734); `None` when this instance has no proxy cache.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_all(
-    db: PgPool,
+    db: StorePool,
     config: Config,
     _primary_storage: Arc<dyn crate::storage::StorageBackend>,
     storage_registry: Arc<crate::storage::StorageRegistry>,
@@ -621,7 +621,7 @@ pub fn spawn_all(
     // `stuck_scan_threshold_secs` (issue #1015).
     //
     // Multi-replica safety (PR #1212 audit, H3): `cleanup_stuck_scans_with_limit`
-    // takes `pg_try_advisory_xact_lock(STUCK_SCAN_LOCK_ID)` inside the
+    // takes `registry_try_tx_lease(STUCK_SCAN_LOCK_ID)` inside the
     // reap transaction so only one replica writes audit rows per tick. The
     // startup delay is jittered (M2) so replicas do not contend on the
     // very first tick. `MissedTickBehavior::Delay` keeps the cadence
@@ -1475,14 +1475,14 @@ pub fn spawn_all(
 }
 
 /// A due occurrence discovered by the scheduler's bounded candidate query.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct DueBackupSchedule {
     pub id: uuid::Uuid,
     pub due_at: chrono::DateTime<Utc>,
 }
 
 /// The current backup schedule payload returned by the claim statement.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct BackupScheduleRow {
     pub id: uuid::Uuid,
     pub name: String,
@@ -1492,7 +1492,7 @@ struct BackupScheduleRow {
 }
 
 /// Raw row decoded from the atomic schedule claim statement.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ClaimedBackupScheduleRow {
     pub run_id: uuid::Uuid,
     pub claim_token: uuid::Uuid,
@@ -1530,13 +1530,13 @@ struct ClaimedBackupSchedule {
 /// payload also comes from this claim-time snapshot rather than the candidate
 /// row.
 async fn claim_backup_schedule_run(
-    db: &PgPool,
+    db: &StorePool,
     schedule_id: uuid::Uuid,
     scheduled_for: chrono::DateTime<Utc>,
     claimed_by: &str,
     claim_ttl_secs: f64,
 ) -> crate::error::Result<Option<ClaimedBackupSchedule>> {
-    let row = sqlx::query_as::<_, ClaimedBackupScheduleRow>(
+    let row = arsenal_store::query_as::<_, ClaimedBackupScheduleRow>(
         r#"
         WITH eligible AS MATERIALIZED (
             SELECT id, name, backup_type, include_repositories, last_run_at,
@@ -1612,7 +1612,7 @@ const RENEW_BACKUP_RUN_CLAIM_SQL: &str = r#"
 "#;
 
 async fn renew_backup_schedule_run_claim(
-    db: &PgPool,
+    db: &StorePool,
     claim: &BackupRunClaim,
     claim_ttl_secs: f64,
 ) -> crate::error::Result<bool> {
@@ -1631,7 +1631,7 @@ async fn renew_backup_schedule_run_claim(
 /// already have reclaimed this occurrence, so the in-flight archive must be
 /// aborted, not finished (#3084).
 fn spawn_backup_run_renewal(
-    db: PgPool,
+    db: StorePool,
     claim: BackupRunClaim,
     claim_ttl_secs: f64,
 ) -> (
@@ -1675,7 +1675,7 @@ fn scheduled_backup_since(
 /// advanced only if it still points at the occurrence this claim satisfied;
 /// an explicit reschedule wins and is not overwritten.
 async fn finalize_backup_schedule_run(
-    db: &PgPool,
+    db: &StorePool,
     schedule_id: uuid::Uuid,
     claim: &BackupRunClaim,
     succeeded: bool,
@@ -1687,7 +1687,7 @@ async fn finalize_backup_schedule_run(
         .await
         .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
 
-    let schedule: Option<(String, chrono::DateTime<Utc>)> = sqlx::query_as(
+    let schedule: Option<(String, chrono::DateTime<Utc>)> = arsenal_store::query_as(
         r#"
         SELECT cron_expression, COALESCE(next_run_at, 'epoch'::timestamptz)
         FROM backup_schedules
@@ -1707,7 +1707,7 @@ async fn finalize_backup_schedule_run(
         return Ok(false);
     };
 
-    let run_update = sqlx::query(
+    let run_update = arsenal_store::query(
         r#"
         UPDATE backup_schedule_runs
         SET status = $3,
@@ -1753,7 +1753,7 @@ async fn finalize_backup_schedule_run(
         // instead of silently starving live schedules. `is_enabled` is
         // otherwise left untouched so an administrator who disabled the
         // schedule mid-run is not overridden.
-        let schedule_update = sqlx::query(
+        let schedule_update = arsenal_store::query(
             r#"
             UPDATE backup_schedules
             SET last_run_at = NOW(),
@@ -1793,12 +1793,12 @@ async fn finalize_backup_schedule_run(
 
 /// Check for due backup schedules and execute them.
 async fn execute_due_backup_schedules(
-    db: &PgPool,
+    db: &StorePool,
     config: &Config,
     storage_registry: &Arc<crate::storage::StorageRegistry>,
 ) -> crate::error::Result<()> {
     // Find schedules where next_run_at <= now
-    let due_schedules = sqlx::query_as::<_, DueBackupSchedule>(
+    let due_schedules = arsenal_store::query_as::<_, DueBackupSchedule>(
         r#"
         SELECT id, COALESCE(next_run_at, 'epoch'::timestamptz) AS due_at
         FROM backup_schedules
@@ -2109,8 +2109,8 @@ fn compute_next_run(cron_expr: &str) -> Option<chrono::DateTime<Utc>> {
 }
 
 /// Update Prometheus gauge metrics from database state.
-async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
-    let stats = sqlx::query_as::<_, GaugeStats>(
+async fn update_gauge_metrics(db: &StorePool) -> crate::error::Result<()> {
+    let stats = arsenal_store::query_as::<_, GaugeStats>(
         r#"
         SELECT
             (SELECT COUNT(*) FROM repositories) as repos,
@@ -2191,7 +2191,7 @@ fn keyless_sync_decision(allow_unverified: bool) -> KeylessSync {
 /// repos when it fires. The manual single-repo trigger passes `None`: it is
 /// operator-invoked and not lease-guarded, so there is no lease to lose.
 pub(crate) async fn run_curation_sync_cycle(
-    db: &PgPool,
+    db: &StorePool,
     only_repo: Option<uuid::Uuid>,
     abort: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -2205,7 +2205,7 @@ pub(crate) async fn run_curation_sync_cycle(
 /// never stamped) cannot starve the others. The id-set form lets a test drive
 /// a multi-repo sweep without touching repos other tests have seeded.
 async fn run_curation_sync_cycle_for(
-    db: &PgPool,
+    db: &StorePool,
     only_repos: Option<&[uuid::Uuid]>,
     abort: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -2223,7 +2223,7 @@ async fn run_curation_sync_cycle_for(
     // 60s floor keeps a misconfigured interval from turning the tick into a
     // hot loop against the upstream. The manual single-repo trigger bypasses
     // the interval — an operator asking for a sync gets one.
-    let repos: Vec<CurationSyncRow> = sqlx::query_as(
+    let repos: Vec<CurationSyncRow> = arsenal_store::query_as(
         r#"SELECT r.id, r.format::text, r.curation_source_repo_id, remote.upstream_url,
                       remote.key, r.curation_default_action, r.curation_sync_interval_secs,
                       remote.trusted_gpg_key, r.curation_allow_unverified
@@ -2337,7 +2337,7 @@ async fn run_curation_sync_cycle_for(
                 &upstream_auth,
             )
             .await;
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE repositories SET curation_last_synced_at = NOW() WHERE id = $1",
             )
             .bind(staging_id)
@@ -2818,11 +2818,12 @@ async fn run_curation_sync_cycle_for(
         // Successful fetch+evaluate: stamp the bookkeeping so this repo is
         // not due again until its configured interval elapses. Failed
         // fetches `continue` above without stamping and retry next tick.
-        let _ =
-            sqlx::query("UPDATE repositories SET curation_last_synced_at = NOW() WHERE id = $1")
-                .bind(staging_id)
-                .execute(db)
-                .await;
+        let _ = arsenal_store::query(
+            "UPDATE repositories SET curation_last_synced_at = NOW() WHERE id = $1",
+        )
+        .bind(staging_id)
+        .execute(db)
+        .await;
     }
 
     if failures.is_empty() {
@@ -2836,7 +2837,7 @@ async fn run_curation_sync_cycle_for(
 /// `url` (#840). A filter read failure refuses the fetch (fail closed), exactly
 /// as on the proxy path, and is logged instead of aborting the whole sweep.
 async fn curation_upstream_allowed(
-    db: &PgPool,
+    db: &StorePool,
     remote_id: uuid::Uuid,
     remote_key: &str,
     upstream_url: &str,
@@ -2922,7 +2923,7 @@ enum CurationClient {
 /// else the process default). `Err` is a configuration or client-build
 /// failure, reported like a failed fetch.
 async fn curation_client_for(
-    db: &PgPool,
+    db: &StorePool,
     remote_id: uuid::Uuid,
     upstream_url: &str,
 ) -> Result<CurationClient, String> {
@@ -3004,7 +3005,7 @@ pub(crate) fn curation_sync_supported(format: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_ondemand_curation(
-    db: &PgPool,
+    db: &StorePool,
     curation: &crate::services::curation_service::CurationService,
     staging_id: uuid::Uuid,
     remote_id: uuid::Uuid,
@@ -3163,7 +3164,7 @@ async fn evaluate_ondemand_curation(
 /// `unverified`/`failed` (fail-safe), never a false `verified`.
 #[allow(clippy::too_many_arguments)]
 async fn verify_pypi_curation_row(
-    db: &PgPool,
+    db: &StorePool,
     remote_id: uuid::Uuid,
     remote_key: &str,
     client: &reqwest::Client,
@@ -3509,7 +3510,7 @@ mod tests {
             "filesystem",
         );
 
-        let marked_before: i64 = sqlx::query_scalar(
+        let marked_before: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM oci_blobs WHERE pending_delete_at IS NOT NULL",
         )
         .fetch_one(&pool)
@@ -3523,7 +3524,7 @@ mod tests {
         // test exists to catch.
         stats.recompute_all().await.expect("baseline recompute");
         let computed_at = || async {
-            sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+            arsenal_store::query_scalar::<_, chrono::DateTime<Utc>>(
                 "SELECT computed_at FROM instance_storage_stats WHERE id = true",
             )
             .fetch_one(&pool)
@@ -3540,7 +3541,7 @@ mod tests {
              advance past the baseline stamp {before}"
         );
 
-        let marked_after: i64 = sqlx::query_scalar(
+        let marked_after: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM oci_blobs WHERE pending_delete_at IS NOT NULL",
         )
         .fetch_one(&pool)
@@ -3597,7 +3598,7 @@ mod tests {
         // that the follow-on does NOT move the stamp.
         stats.recompute_all().await.expect("baseline recompute");
         let computed_at = || async {
-            sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+            arsenal_store::query_scalar::<_, chrono::DateTime<Utc>>(
                 "SELECT computed_at FROM instance_storage_stats WHERE id = true",
             )
             .fetch_one(&pool)
@@ -4144,15 +4145,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Backup schedule run claims (Tier-2: no-op without DATABASE_URL)
+    // Backup schedule run claims (Tier-2: no-op without INDENTIADB_URL)
     // -----------------------------------------------------------------------
 
     async fn insert_test_backup_schedule_with_cron(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         cron_expression: &str,
     ) -> (uuid::Uuid, chrono::DateTime<Utc>) {
         let id = uuid::Uuid::new_v4();
-        let due_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        let due_at: chrono::DateTime<Utc> = arsenal_store::query_scalar(
             "INSERT INTO backup_schedules \
                  (id, name, backup_type, cron_expression, storage_destination, \
                   is_enabled, next_run_at) \
@@ -4170,20 +4171,23 @@ mod tests {
     }
 
     async fn insert_test_backup_schedule(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
     ) -> (uuid::Uuid, chrono::DateTime<Utc>) {
         insert_test_backup_schedule_with_cron(pool, "0 2 * * *").await
     }
 
-    async fn cleanup_test_backup_schedule(pool: &sqlx::PgPool, schedule_id: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM backup_schedules WHERE id = $1")
+    async fn cleanup_test_backup_schedule(
+        pool: &arsenal_store::StorePool,
+        schedule_id: uuid::Uuid,
+    ) {
+        let _ = arsenal_store::query("DELETE FROM backup_schedules WHERE id = $1")
             .bind(schedule_id)
             .execute(pool)
             .await;
     }
 
-    async fn insert_test_backup(pool: &sqlx::PgPool) -> uuid::Uuid {
-        sqlx::query_scalar(
+    async fn insert_test_backup(pool: &arsenal_store::StorePool) -> uuid::Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO backups (backup_type, storage_path) \
              VALUES ('full', $1) RETURNING id",
         )
@@ -4193,8 +4197,8 @@ mod tests {
         .expect("insert backup")
     }
 
-    async fn cleanup_test_backup(pool: &sqlx::PgPool, backup_id: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+    async fn cleanup_test_backup(pool: &arsenal_store::StorePool, backup_id: uuid::Uuid) {
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(pool)
             .await;
@@ -4240,7 +4244,7 @@ mod tests {
             String,
             Option<chrono::DateTime<Utc>>,
             Option<uuid::Uuid>,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             "SELECT r.status, s.next_run_at, r.backup_id \
              FROM backup_schedule_runs r \
              JOIN backup_schedules s ON s.id = r.schedule_id \
@@ -4324,7 +4328,7 @@ mod tests {
         };
         let (schedule_id, due_at) = insert_test_backup_schedule(&pool).await;
 
-        sqlx::query("UPDATE backup_schedules SET is_enabled = false WHERE id = $1")
+        arsenal_store::query("UPDATE backup_schedules SET is_enabled = false WHERE id = $1")
             .bind(schedule_id)
             .execute(&pool)
             .await
@@ -4337,7 +4341,7 @@ mod tests {
             "a schedule disabled after discovery must not be claimed"
         );
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE backup_schedules \
              SET is_enabled = true, next_run_at = NOW() + INTERVAL '2 days' \
              WHERE id = $1",
@@ -4356,7 +4360,7 @@ mod tests {
 
         let repository_id = uuid::Uuid::new_v4();
         let current_name = format!("updated-claim-test-{}", &schedule_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE backup_schedules \
              SET name = $2, backup_type = 'incremental', \
                  include_repositories = ARRAY[$3], next_run_at = $4 \
@@ -4411,11 +4415,13 @@ mod tests {
         );
 
         let (is_enabled, next_run_at): (bool, Option<chrono::DateTime<Utc>>) =
-            sqlx::query_as("SELECT is_enabled, next_run_at FROM backup_schedules WHERE id = $1")
-                .bind(schedule_id)
-                .fetch_one(&pool)
-                .await
-                .expect("fetch schedule");
+            arsenal_store::query_as(
+                "SELECT is_enabled, next_run_at FROM backup_schedules WHERE id = $1",
+            )
+            .bind(schedule_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch schedule");
         assert!(
             next_run_at.is_none(),
             "an exhausted cron has no next occurrence to record"
@@ -4427,7 +4433,7 @@ mod tests {
 
         // The candidate query must no longer offer it, so it cannot occupy a
         // due-schedule slot forever.
-        let candidates = sqlx::query_scalar::<_, i64>(
+        let candidates = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM backup_schedules \
              WHERE id = $1 AND is_enabled = true \
                AND (next_run_at IS NULL OR next_run_at <= NOW())",
@@ -4456,7 +4462,7 @@ mod tests {
             .await
             .expect("claim query ok")
             .expect("a due schedule is claimable");
-        sqlx::query("UPDATE backup_schedules SET is_enabled = false WHERE id = $1")
+        arsenal_store::query("UPDATE backup_schedules SET is_enabled = false WHERE id = $1")
             .bind(schedule_id)
             .execute(&pool)
             .await
@@ -4469,11 +4475,13 @@ mod tests {
         );
 
         let (is_enabled, next_run_at): (bool, Option<chrono::DateTime<Utc>>) =
-            sqlx::query_as("SELECT is_enabled, next_run_at FROM backup_schedules WHERE id = $1")
-                .bind(schedule_id)
-                .fetch_one(&pool)
-                .await
-                .expect("fetch schedule");
+            arsenal_store::query_as(
+                "SELECT is_enabled, next_run_at FROM backup_schedules WHERE id = $1",
+            )
+            .bind(schedule_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch schedule");
         assert!(
             !is_enabled,
             "finalize must not re-enable a schedule the administrator disabled"
@@ -4498,7 +4506,7 @@ mod tests {
             .expect("claim query ok")
             .expect("claim");
 
-        let rescheduled_for: chrono::DateTime<Utc> = sqlx::query_scalar(
+        let rescheduled_for: chrono::DateTime<Utc> = arsenal_store::query_scalar(
             "UPDATE backup_schedules \
              SET cron_expression = '0 4 * * *', next_run_at = NOW() + INTERVAL '2 days' \
              WHERE id = $1 RETURNING next_run_at",
@@ -4514,7 +4522,7 @@ mod tests {
                 .expect("finalize transaction")
         );
         let after: chrono::DateTime<Utc> =
-            sqlx::query_scalar("SELECT next_run_at FROM backup_schedules WHERE id = $1")
+            arsenal_store::query_scalar("SELECT next_run_at FROM backup_schedules WHERE id = $1")
                 .bind(schedule_id)
                 .fetch_one(&pool)
                 .await
@@ -4531,12 +4539,15 @@ mod tests {
     /// Seed a remote + curation-enabled staging repo pair (npm: the on-demand
     /// arm, which touches no upstream when there are no pending packages) and
     /// return `(staging_id, remote_id)`.
-    async fn seed_curation_pair(pool: &sqlx::PgPool, prefix: &str) -> (uuid::Uuid, uuid::Uuid) {
+    async fn seed_curation_pair(
+        pool: &arsenal_store::StorePool,
+        prefix: &str,
+    ) -> (uuid::Uuid, uuid::Uuid) {
         let remote_id = uuid::Uuid::new_v4();
         let staging_id = uuid::Uuid::new_v4();
         let remote_key = format!("{prefix}-remote-{}", remote_id.simple());
         let staging_key = format!("{prefix}-staging-{}", staging_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
              VALUES ($1, $2, $2, $3, 'remote', 'npm'::repository_format, 'https://registry.npmjs.org')",
         )
@@ -4546,7 +4557,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert remote repo");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, \
                                        curation_enabled, curation_source_repo_id) \
              VALUES ($1, $2, $2, $3, 'staging', 'npm'::repository_format, true, $4)",
@@ -4562,14 +4573,16 @@ mod tests {
     }
 
     async fn curation_last_synced_at(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         id: uuid::Uuid,
     ) -> Option<chrono::DateTime<Utc>> {
-        sqlx::query_scalar("SELECT curation_last_synced_at FROM repositories WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .expect("read curation_last_synced_at")
+        arsenal_store::query_scalar(
+            "SELECT curation_last_synced_at FROM repositories WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read curation_last_synced_at")
     }
 
     /// #3502 boundary: when the scheduler-lease loss token has fired, the
@@ -4596,7 +4609,7 @@ mod tests {
             "a sweep whose lease is lost must not process (stamp) the staging repo"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id IN ($1, $2)")
             .bind(staging_id)
             .bind(remote_id)
             .execute(&pool)
@@ -4625,7 +4638,7 @@ mod tests {
             "a swept staging repo must be stamped curation_last_synced_at while the lease is held"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id IN ($1, $2)")
             .bind(staging_id)
             .bind(remote_id)
             .execute(&pool)
@@ -4640,7 +4653,7 @@ mod tests {
     /// pair for `repo_format`, with the staging id given so the test controls
     /// the sweep. `allow_unverified` is the staging repo's fail-closed opt-out.
     async fn seed_curation_pair_for(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         staging_id: uuid::Uuid,
         upstream_url: &str,
         repo_format: &str,
@@ -4649,7 +4662,7 @@ mod tests {
         let remote_id = uuid::Uuid::new_v4();
         let remote_key = format!("{repo_format}-remote-{}", remote_id.simple());
         let staging_key = format!("{repo_format}-staging-{}", staging_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
              VALUES ($1, $2, $2, $3, 'remote', $4::repository_format, $5)",
         )
@@ -4661,7 +4674,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert remote repo");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, \
                                        curation_enabled, curation_source_repo_id, \
                                        curation_allow_unverified) \
@@ -4681,7 +4694,7 @@ mod tests {
 
     /// RPM pair that opts into unverified ingest (no GPG key).
     async fn seed_rpm_curation_pair(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         staging_id: uuid::Uuid,
         upstream_url: &str,
     ) -> uuid::Uuid {
@@ -4690,7 +4703,7 @@ mod tests {
 
     /// Debian pair; the Debian index walk has no keyless gate.
     async fn seed_debian_curation_pair(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         staging_id: uuid::Uuid,
         upstream_url: &str,
     ) -> uuid::Uuid {
@@ -4782,7 +4795,7 @@ mod tests {
             curation_last_synced_at(&pool, good_id).await.is_some(),
             "the repo after the failed one is still synced"
         );
-        let mut names: Vec<String> = sqlx::query_scalar(
+        let mut names: Vec<String> = arsenal_store::query_scalar(
             "SELECT package_name FROM curation_packages WHERE staging_repo_id = $1",
         )
         .bind(good_id)
@@ -4792,11 +4805,12 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["curl".to_string(), "nginx".to_string()]);
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
-            .bind(&ids[..])
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ =
+            arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
+                .bind(&ids[..])
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![bad_id, good_id, bad_remote, good_remote])
             .execute(&pool)
             .await;
@@ -4837,11 +4851,11 @@ mod tests {
             run_curation_sync_cycle_for(&pool, Some(&[staging_id]), None).await
         };
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![staging_id, remote_id])
             .execute(&pool)
             .await;
@@ -4900,7 +4914,7 @@ mod tests {
         let result = run_curation_sync_cycle_for(&pool, Some(&ids), None).await;
         let rpm_stamped = curation_last_synced_at(&pool, rpm_id).await;
         let deb_stamped = curation_last_synced_at(&pool, deb_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![rpm_id, deb_id, rpm_remote, deb_remote])
             .execute(&pool)
             .await;
@@ -4966,7 +4980,7 @@ mod tests {
         .expect("save explicit egress proxy");
 
         let result = run_curation_sync_cycle_for(&pool, Some(&[staging_id]), None).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![staging_id, remote_id])
             .execute(&pool)
             .await;
@@ -5007,7 +5021,7 @@ mod tests {
         let staging_id = uuid::Uuid::new_v4();
         let remote = seed_rpm_curation_pair(&pool, staging_id, &refused).await;
         let result = run_curation_sync_cycle_for(&pool, Some(&[staging_id]), None).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![staging_id, remote])
             .execute(&pool)
             .await;
@@ -5067,7 +5081,7 @@ mod tests {
         };
         let down_stamped = curation_last_synced_at(&pool, down_id).await;
         let refused_stamped = curation_last_synced_at(&pool, refused_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![down_id, refused_id, down_remote, refused_remote])
             .execute(&pool)
             .await;
@@ -5182,14 +5196,14 @@ mod tests {
         let result = run_curation_sync_cycle_for(&pool, Some(&ids), None).await;
         let filtered_stamped = curation_last_synced_at(&pool, filtered_id).await;
         let open_stamped = curation_last_synced_at(&pool, open_id).await;
-        let filtered_packages: Vec<String> = sqlx::query_scalar(
+        let filtered_packages: Vec<String> = arsenal_store::query_scalar(
             "SELECT package_name FROM curation_packages WHERE staging_repo_id = $1",
         )
         .bind(filtered_id)
         .fetch_all(&pool)
         .await
         .expect("read filtered curation packages");
-        let open_packages: Vec<String> = sqlx::query_scalar(
+        let open_packages: Vec<String> = arsenal_store::query_scalar(
             "SELECT package_name FROM curation_packages WHERE staging_repo_id = $1",
         )
         .bind(open_id)
@@ -5198,11 +5212,12 @@ mod tests {
         .expect("read open curation packages");
         let requests = server.received_requests().await.unwrap_or_default();
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
-            .bind(&ids[..])
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ =
+            arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
+                .bind(&ids[..])
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![filtered_id, open_id, filtered_remote, open_remote])
             .execute(&pool)
             .await;
@@ -5284,7 +5299,7 @@ mod tests {
             seed_rpm_curation_pair(&pool, signed_id, &format!("{}/signed", server.uri())).await;
         let primary_remote =
             seed_rpm_curation_pair(&pool, primary_id, &format!("{}/primary", server.uri())).await;
-        sqlx::query("UPDATE repositories SET trusted_gpg_key = 'test-key' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET trusted_gpg_key = 'test-key' WHERE id = $1")
             .bind(signed_remote)
             .execute(&pool)
             .await
@@ -5317,11 +5332,12 @@ mod tests {
         let primary_stamped = curation_last_synced_at(&pool, primary_id).await;
         let requests = server.received_requests().await.unwrap_or_default();
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
-            .bind(&ids[..])
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ =
+            arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
+                .bind(&ids[..])
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![signed_id, primary_id, signed_remote, primary_remote])
             .execute(&pool)
             .await;
@@ -5437,7 +5453,7 @@ mod tests {
         let open_stamped = curation_last_synced_at(&pool, open_id).await;
         let gz_stamped = curation_last_synced_at(&pool, gz_id).await;
         let plain_stamped = curation_last_synced_at(&pool, plain_id).await;
-        let open_packages: Vec<String> = sqlx::query_scalar(
+        let open_packages: Vec<String> = arsenal_store::query_scalar(
             "SELECT package_name FROM curation_packages WHERE staging_repo_id = $1",
         )
         .bind(open_id)
@@ -5446,11 +5462,12 @@ mod tests {
         .expect("read open debian curation packages");
         let requests = server.received_requests().await.unwrap_or_default();
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
-            .bind(&ids[..])
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ =
+            arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
+                .bind(&ids[..])
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![
                 open_id,
                 gz_id,
@@ -5571,7 +5588,7 @@ mod tests {
         let result = run_curation_sync_cycle_for(&pool, Some(&ids), None).await;
         let mut catalog = Vec::new();
         for id in ids {
-            let mut names: Vec<String> = sqlx::query_scalar(
+            let mut names: Vec<String> = arsenal_store::query_scalar(
                 "SELECT package_name FROM curation_packages WHERE staging_repo_id = $1",
             )
             .bind(id)
@@ -5583,11 +5600,12 @@ mod tests {
         }
         let filtered_stamped = curation_last_synced_at(&pool, rpm_filtered).await;
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
-            .bind(&ids[..])
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ =
+            arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = ANY($1)")
+                .bind(&ids[..])
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![
                 rpm_open,
                 rpm_filtered,
@@ -5640,7 +5658,7 @@ mod tests {
         let remote_key = format!("pypi840-remote-{}", remote_id.simple());
         let staging_key = format!("pypi840-staging-{}", staging_id.simple());
         let upstream = format!("{}/simple", server.uri());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
              VALUES ($1, $2, $2, $3, 'remote', 'pypi'::repository_format, $4)",
         )
@@ -5651,7 +5669,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert pypi remote");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, \
                                        curation_enabled, curation_source_repo_id) \
              VALUES ($1, $2, $2, $3, 'staging', 'pypi'::repository_format, true, $4)",
@@ -5812,11 +5830,11 @@ mod tests {
         let dist_disallowed = verify().await;
         let loopback_requests = loopback.received_requests().await.unwrap_or_default();
 
-        let _ = sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![staging_id, remote_id])
             .execute(&pool)
             .await;

@@ -339,13 +339,13 @@ pub fn patch_gate(
     Ok(user.clone())
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AccessError::internal(e)
 }
 
 /// The realms with an enabled native provider.
 async fn enabled_realms(state: &SharedState) -> Result<Vec<&'static str>, AccessError> {
-    let (ldap, saml, oidc): (bool, bool, bool) = sqlx::query_as(
+    let (ldap, saml, oidc): (bool, bool, bool) = arsenal_store::query_as(
         "SELECT EXISTS (SELECT 1 FROM ldap_configs WHERE is_enabled), \
                 EXISTS (SELECT 1 FROM saml_configs WHERE is_enabled), \
                 EXISTS (SELECT 1 FROM oidc_configs WHERE is_enabled)",

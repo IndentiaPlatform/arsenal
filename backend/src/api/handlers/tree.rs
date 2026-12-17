@@ -227,13 +227,14 @@ pub async fn get_tree(
     };
 
     // Verify repository exists and check visibility
-    let repo_row: Option<(Uuid, crate::models::repository::RepositoryVisibility)> = sqlx::query_as(
-        "SELECT id, visibility FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
-    )
-    .bind(&repo_key)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let repo_row: Option<(Uuid, crate::models::repository::RepositoryVisibility)> =
+        arsenal_store::query_as(
+            "SELECT id, visibility FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
+        )
+        .bind(&repo_key)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let (repo_id, visibility) = repo_row
         .ok_or_else(|| AppError::NotFound(format!("Repository '{}' not found", repo_key)))?;
@@ -252,7 +253,7 @@ pub async fn get_tree(
 
     // Query all artifact paths in this repository and derive tree structure.
     // We split each path, pick the segment at the current depth, and group.
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT
             a.id,
@@ -402,7 +403,7 @@ pub async fn get_content(
         String,
         String,
         String,
-    )> = sqlx::query_as(
+    )> = arsenal_store::query_as(
         "SELECT id, visibility, storage_backend, storage_path, format::text FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
     .bind(&params.repository_key)
@@ -421,7 +422,7 @@ pub async fn get_content(
     authorize_tree_read(&state, &auth, repo_id, visibility, &params.repository_key).await?;
 
     // Look up the artifact by repository_id + path
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct ArtifactRow {
         id: uuid::Uuid,
         size_bytes: i64,
@@ -429,7 +430,7 @@ pub async fn get_content(
         storage_key: String,
     }
 
-    let artifact = sqlx::query_as::<_, ArtifactRow>(
+    let artifact = arsenal_store::query_as::<_, ArtifactRow>(
         r#"
         SELECT id, size_bytes, content_type, storage_key
         FROM artifacts
@@ -1070,8 +1071,8 @@ mod tests {
 
     /// Insert an `artifacts` row at `path`. The tree handler reads only the
     /// `artifacts` table, so no storage object is needed.
-    async fn seed_tree_path(pool: &sqlx::PgPool, repo_id: Uuid, path: &str) {
-        sqlx::query(
+    async fn seed_tree_path(pool: &arsenal_store::StorePool, repo_id: Uuid, path: &str) {
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, $3, 1, \
              '0000000000000000000000000000000000000000000000000000000000000000', \
@@ -1149,7 +1150,7 @@ mod tests {
         let underscore = tree_segments(&state, &repo_key, "a_b").await;
         let plain = tree_segments(&state, &repo_key, "plain").await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -1292,7 +1293,7 @@ mod tests {
     /// role grant on the private repository C, so the scope ceiling is the only
     /// thing that can refuse it. Remove the ceiling and C answers 200.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
     /// turns an unreachable database into a hard failure rather than a silent skip.
     #[tokio::test]
     async fn test_3704_public_repo_tree_is_not_refused_to_an_out_of_scope_token() {

@@ -14,6 +14,7 @@
 //! Group repositories list their own native rows only (the fork stores no
 //! group content), which is an empty tree.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -22,7 +23,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::escape_like_literal;
@@ -61,7 +61,7 @@ fn prefix(folder: &str) -> String {
 
 /// One child segment of a folder: a subfolder, a file, or (if the native
 /// paths have both `x` and `x/...`) both.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Child {
     pub segment: String,
     pub folder: bool,
@@ -102,9 +102,13 @@ pub fn nodes(repo: &str, folder: &str, children: &[Child]) -> Vec<Value> {
     out
 }
 
-async fn children(db: &PgPool, repository_id: Uuid, folder: &str) -> sqlx::Result<Vec<Child>> {
+async fn children(
+    db: &StorePool,
+    repository_id: Uuid,
+    folder: &str,
+) -> arsenal_store::Result<Vec<Child>> {
     let base = prefix(folder);
-    sqlx::query_as::<_, Child>(
+    arsenal_store::query_as::<_, Child>(
         r#"
         WITH t AS (
             SELECT id, substr(ltrim(path, '/'), $2) AS rest
@@ -116,7 +120,7 @@ async fn children(db: &PgPool, repository_id: Uuid, folder: &str) -> sqlx::Resul
         )
         SELECT split_part(rest, '/', 1) AS segment,
                bool_or(strpos(rest, '/') > 0) AS folder,
-               (array_agg(id ORDER BY id) FILTER (WHERE strpos(rest, '/') = 0))[1] AS asset
+               min(id) FILTER (WHERE strpos(rest, '/') = 0) AS asset
         FROM t
         WHERE split_part(rest, '/', 1) <> ''
         GROUP BY 1
@@ -133,11 +137,11 @@ async fn children(db: &PgPool, repository_id: Uuid, folder: &str) -> sqlx::Resul
 
 /// The settled artifacts at `folder` or below it.
 async fn below(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     folder: &str,
-) -> sqlx::Result<Vec<(Uuid, String)>> {
-    sqlx::query_as::<_, (Uuid, String)>(
+) -> arsenal_store::Result<Vec<(Uuid, String)>> {
+    arsenal_store::query_as::<_, (Uuid, String)>(
         r#"
         SELECT id, path FROM artifacts
         WHERE repository_id = $1
@@ -197,7 +201,7 @@ pub(crate) async fn resolve_hiding(
     Ok(r)
 }
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 

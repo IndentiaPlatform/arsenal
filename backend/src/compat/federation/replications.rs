@@ -205,7 +205,7 @@ async fn migrate(
         let own = members::to_value(&members::with_self(vec![], &base, &key));
         let mut config = view.config.clone();
         config.insert(members::MEMBERS_FIELD.into(), own.clone());
-        sqlx::query(MIGRATE_UPSERT_SQL)
+        arsenal_store::query(MIGRATE_UPSERT_SQL)
             .bind(repo.id)
             .bind(RClass::Local.as_str())
             .bind(view.package_type.name)
@@ -218,11 +218,13 @@ async fn migrate(
     // Push replications live in the core wave's `compat_af_replications`
     // (migration 917 renamed 911's `compat_replications`; `url IS NULL` is a
     // remote's pull replication, not touched here).
-    sqlx::query("DELETE FROM compat_af_replications WHERE repository_id = $1 AND url IS NOT NULL")
-        .bind(repo.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
+    arsenal_store::query(
+        "DELETE FROM compat_af_replications WHERE repository_id = $1 AND url IS NOT NULL",
+    )
+    .bind(repo.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok((
         StatusCode::OK,

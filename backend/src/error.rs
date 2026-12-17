@@ -41,12 +41,12 @@ pub(crate) fn is_name_too_long(msg: &str) -> bool {
         || lower.contains("enametoolong")
 }
 
-/// Detect SQLx connection-pool saturation across both the typed
-/// `sqlx::Error::PoolTimedOut` and its stringified forms.
+/// Detect store connection-pool saturation across both the typed
+/// `arsenal_store::Error::PoolTimedOut` and its stringified forms.
 ///
 /// The hot proxy path wraps DB errors as `AppError::Database(e.to_string())`,
 /// which erases the typed variant. `e.to_string()` for `PoolTimedOut` renders
-/// "pool timed out while waiting for an open connection" (sqlx 0.8), which does
+/// "pool timed out while waiting for an open connection" (store 0.8), which does
 /// NOT contain the literal "PoolTimedOut". Matching only the variant name
 /// therefore missed every stringified pool timeout on the proxy hot path and
 /// surfaced 500 instead of 503 (#1437 follow-up). We match both fragments so
@@ -58,14 +58,14 @@ pub(crate) fn is_pool_timeout(msg: &str) -> bool {
 
 /// Stringified database failures that mean "the database could not answer
 /// right now", as opposed to "the query was wrong" or "the data was bad"
-/// (#4750). Matched on the rendered text because most call sites wrap sqlx
+/// (#4750). Matched on the rendered text because most call sites wrap store
 /// errors as `AppError::Database(e.to_string())`, which drops the variant
 /// and the SQLSTATE. Deliberately excludes data exceptions such as
 /// `invalid byte sequence for encoding "UTF8": 0x00`: those are caused by
 /// client-supplied bytes, and retrying them can never succeed.
 fn is_db_unavailable_message(msg: &str) -> bool {
     const MARKERS: &[&str] = &[
-        // sqlx::Error::PoolClosed / Io / Tls / WorkerCrashed renderings.
+        // arsenal_store::Error::PoolClosed / Io / Tls / WorkerCrashed renderings.
         "closed pool",
         "error communicating with database",
         "tls connection",
@@ -88,50 +88,30 @@ fn is_db_unavailable_message(msg: &str) -> bool {
     MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// PostgreSQL SQLSTATE for `foreign_key_violation`.
-const PG_FOREIGN_KEY_VIOLATION: &str = "23503";
+/// Stable error code for a missing reference in the registry projection.
+const FOREIGN_KEY_VIOLATION: &str = "23503";
 
-/// Whether a `sqlx` error is a foreign-key violation (#3957).
-///
-/// The storage-stats recompute writes rows keyed by a repository that a
-/// concurrent DELETE can remove at any moment. `SELECT ... FROM repositories
-/// WHERE id = $1` narrows the window but cannot close it: the SELECT reads the
-/// statement's own snapshot, while the FK is enforced by a referential-
-/// integrity trigger that re-reads the LATEST committed state, so a DELETE
-/// committing between the two still raises 23503. Both writers classify
-/// exactly that error as "repository gone, skip" and let everything else
-/// propagate.
-pub(crate) fn is_fk_violation(e: &sqlx::Error) -> bool {
-    e.as_database_error().and_then(|db| db.code()).as_deref() == Some(PG_FOREIGN_KEY_VIOLATION)
+pub(crate) fn is_fk_violation(e: &arsenal_store::Error) -> bool {
+    e.as_database_error().and_then(|db| db.code()).as_deref() == Some(FOREIGN_KEY_VIOLATION)
 }
 
-/// PostgreSQL SQLSTATE for `deadlock_detected`.
-pub(crate) const PG_DEADLOCK_DETECTED: &str = "40P01";
+/// The store uses the existing retryable conflict code when a competing
+/// writer advances the tenant head. Network errors do not match this code.
+const WRITE_CONFLICT: &str = "40P01";
 
-/// Whether a `sqlx` error is Postgres' `40P01 deadlock detected` (#4004).
-///
-/// Postgres breaks a lock cycle by aborting one of the transactions in it, so
-/// 40P01 is never a bug in the statement that receives it and never means the
-/// work is impossible — the loser simply has to run again. Every caller that
-/// can lose such a race classifies exactly this error as "retry me" through
-/// [`crate::db::retry_on_deadlock`] and lets everything else propagate.
-///
-/// Lives beside [`is_fk_violation`] and [`is_pool_timeout`]: one place for
-/// every "what kind of database failure is this" question, so a call site
-/// cannot classify one SQLSTATE here and another three modules away.
-pub(crate) fn is_deadlock(e: &sqlx::Error) -> bool {
-    e.as_database_error().and_then(|db| db.code()).as_deref() == Some(PG_DEADLOCK_DETECTED)
+pub(crate) fn is_deadlock(e: &arsenal_store::Error) -> bool {
+    e.as_database_error().and_then(|db| db.code()).as_deref() == Some(WRITE_CONFLICT)
 }
 
 /// Error types that can carry a Postgres deadlock, so
 /// [`crate::db::retry_on_deadlock`] can wrap a closure whatever error it
-/// returns — the raw `sqlx::Error` at the DB boundary, or the [`AppError`] a
+/// returns — the raw `arsenal_store::Error` at the DB boundary, or the [`AppError`] a
 /// service method has already mapped it into.
 pub(crate) trait DeadlockError {
     fn is_deadlock(&self) -> bool;
 }
 
-impl DeadlockError for sqlx::Error {
+impl DeadlockError for arsenal_store::Error {
     fn is_deadlock(&self) -> bool {
         is_deadlock(self)
     }
@@ -140,15 +120,15 @@ impl DeadlockError for sqlx::Error {
 impl DeadlockError for AppError {
     fn is_deadlock(&self) -> bool {
         match self {
-            Self::Sqlx(e) => is_deadlock(e),
+            Self::Store(e) => is_deadlock(e),
             // Stringified form, like `is_pool_timeout` above: much of the
             // codebase flattens DB failures to `Database(e.to_string())`,
-            // which erases the SQLSTATE. `sqlx::Error::Database` renders as
+            // which erases the SQLSTATE. `arsenal_store::Error::Database` renders as
             // "error returned from database: deadlock detected", so the
             // message is all that is left to match on. Retrying is the only
             // thing this decides, so a miss (a non-English `lc_messages`, say)
             // degrades to today's behaviour rather than to a wrong answer;
-            // prefer `AppError::Sqlx` at new call sites and keep the typed arm
+            // prefer `AppError::Store` at new call sites and keep the typed arm
             // authoritative.
             Self::Database(msg) => msg.to_ascii_lowercase().contains("deadlock detected"),
             _ => false,
@@ -166,10 +146,10 @@ pub enum AppError {
     Database(String),
 
     #[error("Database error: {0}")]
-    Sqlx(#[from] sqlx::Error),
+    Store(#[from] arsenal_store::Error),
 
     #[error("Migration error: {0}")]
-    Migration(#[from] sqlx::migrate::MigrateError),
+    Migration(String),
 
     #[error("Authentication failed: {0}")]
     Authentication(String),
@@ -321,8 +301,8 @@ pub enum AppError {
 }
 
 impl AppError {
-    /// True when this error is a SQLx connection-pool acquire timeout, in
-    /// either its typed (`Sqlx(PoolTimedOut)`) or stringified
+    /// True when this error is a store connection-pool acquire timeout, in
+    /// either its typed (`Store(PoolTimedOut)`) or stringified
     /// (`Database("pool timed out …")`) form.
     ///
     /// This is the single source of truth for the POOL_EXHAUSTED -> 503
@@ -335,7 +315,7 @@ impl AppError {
     /// transient capacity problem, never a bad credential.
     pub(crate) fn is_pool_timeout(&self) -> bool {
         match self {
-            Self::Sqlx(sqlx::Error::PoolTimedOut) => true,
+            Self::Store(arsenal_store::Error::PoolTimedOut) => true,
             Self::Database(msg) => is_pool_timeout(msg),
             _ => false,
         }
@@ -349,14 +329,14 @@ impl AppError {
     /// by the request's own bytes is not included.
     pub(crate) fn is_db_unavailable(&self) -> bool {
         match self {
-            Self::Sqlx(
-                sqlx::Error::PoolTimedOut
-                | sqlx::Error::PoolClosed
-                | sqlx::Error::Io(_)
-                | sqlx::Error::Tls(_)
-                | sqlx::Error::WorkerCrashed,
+            Self::Store(
+                arsenal_store::Error::PoolTimedOut
+                | arsenal_store::Error::PoolClosed
+                | arsenal_store::Error::Io(_)
+                | arsenal_store::Error::Tls(_)
+                | arsenal_store::Error::WorkerCrashed,
             ) => true,
-            Self::Sqlx(e) => is_db_unavailable_message(&e.to_string()),
+            Self::Store(e) => is_db_unavailable_message(&e.to_string()),
             Self::Database(msg) => is_db_unavailable_message(msg),
             _ => false,
         }
@@ -384,14 +364,14 @@ impl AppError {
 
     /// The Postgres SQLSTATE this error carries, when it is still typed.
     ///
-    /// Only `Display` reaches most logs, and neither `sqlx::Error` nor
+    /// Only `Display` reaches most logs, and neither `arsenal_store::Error` nor
     /// `AppError` renders the code — so a failure logged from a swallowing
     /// call site ("the tick failed, carry on") loses the one field that says
     /// what kind of failure it was. Call sites that log-and-continue attach
     /// this explicitly (#4004).
     pub(crate) fn sqlstate(&self) -> Option<String> {
         match self {
-            Self::Sqlx(e) => e.as_database_error()?.code().map(|c| c.into_owned()),
+            Self::Store(e) => e.as_database_error()?.code().map(|c| c.into_owned()),
             _ => None,
         }
     }
@@ -400,7 +380,7 @@ impl AppError {
     pub(crate) fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             Self::Config(_) => (StatusCode::INTERNAL_SERVER_ERROR, "CONFIG_ERROR"),
-            // SQLx pool exhaustion is a transient capacity problem, not a
+            // store pool exhaustion is a transient capacity problem, not a
             // server bug: requests timed out waiting for a DB connection
             // because peers held them all. Surfacing this as 500 trips
             // alerts and makes saturation look like a fault; 503 +
@@ -420,7 +400,7 @@ impl AppError {
             // log line stays at error: a deadlock that reaches a client is
             // still a lock-order bug somebody should look at.
             e if e.is_deadlock() => (StatusCode::SERVICE_UNAVAILABLE, "DATABASE_DEADLOCK"),
-            Self::Database(_) | Self::Sqlx(_) => {
+            Self::Database(_) | Self::Store(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "DATABASE_ERROR")
             }
             Self::Migration(_) => (StatusCode::INTERNAL_SERVER_ERROR, "MIGRATION_ERROR"),
@@ -551,7 +531,7 @@ impl AppError {
             e if e.is_deadlock() => {
                 "Database transaction was rolled back by a lock conflict, retry shortly".to_string()
             }
-            Self::Database(_) | Self::Sqlx(_) => "Database operation failed".to_string(),
+            Self::Database(_) | Self::Store(_) => "Database operation failed".to_string(),
             Self::Migration(_) => "Database migration failed".to_string(),
             // #5649 / #5650: fixed wording. The backend's own text (a MinIO
             // XML error naming the bucket and request ids) stays in the log.
@@ -630,7 +610,7 @@ impl IntoResponse for AppError {
         }
         let layout_error = match &self {
             Self::Database(message) => crate::services::rpm_layout::database_error(message),
-            Self::Sqlx(error) => crate::services::rpm_layout::database_error(&error.to_string()),
+            Self::Store(error) => crate::services::rpm_layout::database_error(&error.to_string()),
             _ => None,
         };
         if let Some(error) = layout_error {
@@ -692,7 +672,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // #1437 / #1442: SQLx pool-timeout must map to 503 (transient capacity),
+    // #1437 / #1442: store pool-timeout must map to 503 (transient capacity),
     // not 500 (server fault). Operators alert on 500s; the previous mapping
     // hid pool exhaustion behind alert fatigue and made saturated stress
     // tests look like backend bugs instead of capacity-shed events.
@@ -701,13 +681,15 @@ mod tests {
     #[test]
     fn test_is_pool_timeout_predicate_matches_typed_and_stringified() {
         // Typed variant.
-        assert!(AppError::Sqlx(sqlx::Error::PoolTimedOut).is_pool_timeout());
+        assert!(AppError::Store(arsenal_store::Error::PoolTimedOut).is_pool_timeout());
         // Stringified form the hot path (and the auth layer's
         // `map_err(|e| AppError::Database(e.to_string()))`) produces.
-        assert!(AppError::Database(sqlx::Error::PoolTimedOut.to_string()).is_pool_timeout());
+        assert!(
+            AppError::Database(arsenal_store::Error::PoolTimedOut.to_string()).is_pool_timeout()
+        );
         // Genuine non-pool errors must NOT be classified as pool timeouts, so
         // real DB faults and bad credentials keep their existing status codes.
-        assert!(!AppError::Sqlx(sqlx::Error::RowNotFound).is_pool_timeout());
+        assert!(!AppError::Store(arsenal_store::Error::RowNotFound).is_pool_timeout());
         assert!(!AppError::Database("connection refused".to_string()).is_pool_timeout());
         assert!(
             !AppError::Authentication("Invalid username or password".to_string()).is_pool_timeout()
@@ -719,13 +701,13 @@ mod tests {
     #[test]
     fn test_is_db_unavailable_separates_outages_from_bad_input_4750() {
         for typed in [
-            sqlx::Error::PoolTimedOut,
-            sqlx::Error::PoolClosed,
-            sqlx::Error::WorkerCrashed,
-            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            arsenal_store::Error::PoolTimedOut,
+            arsenal_store::Error::PoolClosed,
+            arsenal_store::Error::WorkerCrashed,
+            arsenal_store::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
         ] {
             let rendered = typed.to_string();
-            assert!(AppError::Sqlx(typed).is_db_unavailable(), "{rendered}");
+            assert!(AppError::Store(typed).is_db_unavailable(), "{rendered}");
             assert!(
                 AppError::Database(rendered.clone()).is_db_unavailable(),
                 "stringified: {rendered}"
@@ -747,13 +729,13 @@ mod tests {
                 .into()
         )
         .is_db_unavailable());
-        assert!(!AppError::Sqlx(sqlx::Error::RowNotFound).is_db_unavailable());
+        assert!(!AppError::Store(arsenal_store::Error::RowNotFound).is_db_unavailable());
         assert!(!AppError::Authentication("Invalid API token".into()).is_db_unavailable());
     }
 
     #[test]
-    fn test_sqlx_pool_timed_out_maps_to_503() {
-        let err = AppError::Sqlx(sqlx::Error::PoolTimedOut);
+    fn test_store_pool_timed_out_maps_to_503() {
+        let err = AppError::Store(arsenal_store::Error::PoolTimedOut);
         let (status, code) = err.status_and_code();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(code, "POOL_EXHAUSTED");
@@ -790,11 +772,12 @@ mod tests {
                 .unwrap_or(0)
         }
 
-        let response = AppError::Sqlx(sqlx::Error::PoolTimedOut).into_response();
+        let response = AppError::Store(arsenal_store::Error::PoolTimedOut).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         // The stringified form the proxy hot path produces counts too: it is
-        // the same saturation, seen one layer further from sqlx.
-        let response = AppError::Database(sqlx::Error::PoolTimedOut.to_string()).into_response();
+        // the same saturation, seen one layer further from store.
+        let response =
+            AppError::Database(arsenal_store::Error::PoolTimedOut.to_string()).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         // Errors that are not pool exhaustion leave the counter alone, so the
         // total after all three responses is exactly the two pool timeouts.
@@ -807,32 +790,32 @@ mod tests {
     }
 
     #[test]
-    fn test_sqlx_pool_timed_out_user_message_is_actionable() {
-        let err = AppError::Sqlx(sqlx::Error::PoolTimedOut);
+    fn test_store_pool_timed_out_user_message_is_actionable() {
+        let err = AppError::Store(arsenal_store::Error::PoolTimedOut);
         let msg = err.user_message();
         // Operators see the actual cause in logs; clients see "retry shortly".
         assert!(
             msg.contains("retry"),
             "user message should advise retry, got: {msg}"
         );
-        // Generic non-pool-timeout SQLx errors still hide details.
-        let other = AppError::Sqlx(sqlx::Error::RowNotFound);
+        // Generic non-pool-timeout store errors still hide details.
+        let other = AppError::Store(arsenal_store::Error::RowNotFound);
         assert_eq!(other.user_message(), "Database operation failed");
     }
 
     #[test]
     fn test_pool_timeout_string_wrapped_as_database_also_503s() {
-        // The proxy hot path stringifies sqlx errors
+        // The proxy hot path stringifies store errors
         // (`map_err(|e| AppError::Database(e.to_string()))`) before wrapping
         // them, which erases the typed variant. Reproduce the EXACT string
-        // sqlx produces for a pool timeout rather than a synthetic string that
+        // store produces for a pool timeout rather than a synthetic string that
         // merely contains the variant name -- the real Display does NOT contain
         // "PoolTimedOut", so a guard keyed off the variant name silently let
         // saturated proxy requests fall back to 500 (#1437).
-        let real = sqlx::Error::PoolTimedOut.to_string();
+        let real = arsenal_store::Error::PoolTimedOut.to_string();
         assert!(
             !real.contains("PoolTimedOut"),
-            "guard must not rely on the Debug variant name; sqlx Display = {real:?}"
+            "guard must not rely on the Debug variant name; store Display = {real:?}"
         );
         let err = AppError::Database(real);
         let (status, code) = err.status_and_code();
@@ -842,10 +825,10 @@ mod tests {
     }
 
     #[test]
-    fn test_other_sqlx_errors_still_map_to_500() {
+    fn test_other_store_errors_still_map_to_500() {
         // Only pool-timeout is reclassified; everything else stays 500 so
         // genuine SQL faults still trip ops alerts.
-        let err = AppError::Sqlx(sqlx::Error::RowNotFound);
+        let err = AppError::Store(arsenal_store::Error::RowNotFound);
         let (status, code) = err.status_and_code();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(code, "DATABASE_ERROR");
@@ -859,16 +842,16 @@ mod tests {
     #[test]
     fn test_db_unavailable_maps_to_503_with_retry_after_4756() {
         let refused = || {
-            sqlx::Error::Io(std::io::Error::new(
+            arsenal_store::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "Connection refused (os error 111)",
             ))
         };
         let outages = [
-            AppError::Sqlx(refused()),
+            AppError::Store(refused()),
             AppError::Database(refused().to_string()),
-            AppError::Sqlx(sqlx::Error::PoolClosed),
-            AppError::Database(sqlx::Error::PoolClosed.to_string()),
+            AppError::Store(arsenal_store::Error::PoolClosed),
+            AppError::Database(arsenal_store::Error::PoolClosed.to_string()),
             AppError::Database(
                 "error returned from database: terminating connection due to administrator command"
                     .into(),
@@ -892,14 +875,14 @@ mod tests {
 
         // A pool-acquire timeout keeps its own, more specific code.
         assert_eq!(
-            AppError::Sqlx(sqlx::Error::PoolTimedOut)
+            AppError::Store(arsenal_store::Error::PoolTimedOut)
                 .status_and_code()
                 .1,
             "POOL_EXHAUSTED"
         );
         // Query and data errors are still server faults.
         for err in [
-            AppError::Sqlx(sqlx::Error::RowNotFound),
+            AppError::Store(arsenal_store::Error::RowNotFound),
             AppError::Database(
                 "error returned from database: duplicate key value violates unique constraint"
                     .into(),
@@ -1279,9 +1262,9 @@ mod tests {
     fn test_log_level_pool_timeout_is_warn() {
         // Capacity signal, not the client's fault, but not proof the server
         // is broken either -- worth a glance without paging on error rate.
-        let err = AppError::Sqlx(sqlx::Error::PoolTimedOut);
+        let err = AppError::Store(arsenal_store::Error::PoolTimedOut);
         assert_eq!(err.log_level(), tracing::Level::WARN);
-        let stringified = AppError::Database(sqlx::Error::PoolTimedOut.to_string());
+        let stringified = AppError::Database(arsenal_store::Error::PoolTimedOut.to_string());
         assert_eq!(stringified.log_level(), tracing::Level::WARN);
     }
 

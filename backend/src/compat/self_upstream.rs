@@ -207,7 +207,7 @@ pub fn source_check(principal: Option<bool>, visibility: RepositoryVisibility) -
 
 // ------------------------------------------------------------- runtime ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Source {
     repo_id: Uuid,
     visibility: RepositoryVisibility,
@@ -220,7 +220,7 @@ struct Source {
 }
 
 async fn load_source(state: &SharedState, key: &str, path: &str) -> Option<Source> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT r.id AS repo_id, r.visibility, a.storage_key, a.size_bytes, a.content_type, \
                 a.updated_at, r.storage_backend AS backend, r.storage_path \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -241,7 +241,7 @@ async fn may_read(state: &SharedState, remote_id: Uuid, src: &Source) -> bool {
     let principal = match load_upstream_auth(&state.db, remote_id).await {
         Ok(None) => None,
         Ok(Some(UpstreamAuthType::Basic { username, password })) => {
-            let row: Option<(Uuid, bool, Option<String>)> = sqlx::query_as(
+            let row: Option<(Uuid, bool, Option<String>)> = arsenal_store::query_as(
                 "SELECT id, is_admin, password_hash FROM users \
                  WHERE username = $1 AND is_active = true",
             )
@@ -303,7 +303,7 @@ pub async fn prepare(state: &SharedState, remote_key: &str, path: &str) -> Prepa
     let Some(proxy) = state.proxy_service.as_deref() else {
         return Prepared::Forward;
     };
-    let row: Option<(Uuid, Value)> = sqlx::query_as(
+    let row: Option<(Uuid, Value)> = arsenal_store::query_as(
         "SELECT r.id, c.config FROM repositories r \
          JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.key = $1 AND r.repo_type = 'remote'",
@@ -382,7 +382,7 @@ pub async fn before_read(
     // Only a remote on the never-contacted placeholder needs the copy; one
     // whose upstream is served in process reads through the proxy ([`route`]).
     let upstream: Option<Option<String>> =
-        sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE key = $1")
+        arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE key = $1")
             .bind(key)
             .fetch_optional(&state.db)
             .await

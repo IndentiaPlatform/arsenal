@@ -15,8 +15,8 @@
 //! cannot see the gRPC method path, so the required scope must be selected
 //! per-method at the handler, not in the interceptor.
 
+use arsenal_store::StorePool;
 use jsonwebtoken::{decode, DecodingKey};
-use sqlx::PgPool;
 use tonic::{Request, Status};
 
 use crate::services::auth_service::Claims;
@@ -80,7 +80,7 @@ pub struct AuthInterceptor {
     /// replica is honoured even on the gRPC plane. When `None` (e.g. in unit
     /// tests that don't have a DB) the interceptor falls back to the in-memory
     /// fast-path map only.
-    db: Option<PgPool>,
+    db: Option<StorePool>,
 }
 
 impl AuthInterceptor {
@@ -90,7 +90,7 @@ impl AuthInterceptor {
     /// `db` is the shared PostgreSQL pool used for the replica-safe credential
     /// invalidation check. Pass the same pool the rest of the application
     /// uses; pass `None` only in tests that don't want a DB roundtrip.
-    pub fn new(jwt_secret: &str, db: Option<PgPool>) -> Self {
+    pub fn new(jwt_secret: &str, db: Option<StorePool>) -> Self {
         Self {
             decoding_key: DecodingKey::from_secret(jwt_secret.as_bytes()),
             require_admin: true,
@@ -102,7 +102,7 @@ impl AuthInterceptor {
     /// Available for future gRPC services that should be accessible to all
     /// authenticated users.
     #[allow(dead_code)]
-    pub fn new_auth_only(jwt_secret: &str, db: Option<PgPool>) -> Self {
+    pub fn new_auth_only(jwt_secret: &str, db: Option<StorePool>) -> Self {
         Self {
             decoding_key: DecodingKey::from_secret(jwt_secret.as_bytes()),
             require_admin: false,
@@ -393,7 +393,7 @@ mod tests {
     // When a DB pool is wired the interceptor re-stamps is_admin from
     // `users.is_admin` before the require_admin gate, so a forged is_admin=true
     // token for a real low-priv subject is denied. DB-backed; skips silently
-    // without DATABASE_URL. The interceptor runs the async DB lookup via
+    // without INDENTIADB_URL. The interceptor runs the async DB lookup via
     // `block_in_place`, so this test needs a multi-thread runtime.
     // -----------------------------------------------------------------------
 
@@ -414,14 +414,14 @@ mod tests {
         .unwrap()
     }
 
-    async fn insert_user(pool: &PgPool, is_admin: bool) -> Uuid {
+    async fn insert_user(pool: &StorePool, is_admin: bool) -> Uuid {
         let id = Uuid::new_v4();
         let username = format!("grpc_{}", &id.to_string()[..8]);
         // `privileges_changed_at` (migration 131, DEFAULT NOW()) is part of
         // the credential-change watermark; backdate it with the other
         // credential columns or tokens minted right after this insert race
         // the watermark and intermittently fail validation under load.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
              is_admin, is_active, failed_login_attempts, password_changed_at, \
              privileges_changed_at, created_at, updated_at) \
@@ -441,11 +441,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_grpc_forged_admin_denied_when_db_role_is_non_admin() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match PgPool::connect(&url).await {
+        let pool = match StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -463,7 +463,7 @@ mod tests {
             "a forged is_admin=true token for a non-admin DB user must be denied"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(low_id)
             .execute(&pool)
             .await;
@@ -625,11 +625,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_grpc_real_admin_allowed_with_db() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match PgPool::connect(&url).await {
+        let pool = match StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -643,7 +643,7 @@ mod tests {
             "a real DB admin must be allowed (is_admin re-stamped from the DB)"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(admin_id)
             .execute(&pool)
             .await;

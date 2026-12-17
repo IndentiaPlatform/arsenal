@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use arsenal_store::StorePool;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use super::eval::{iso, Item};
 use super::parser::{Criteria, Field, Op, Subject};
@@ -223,7 +223,7 @@ pub fn rewrite_virtuals(c: Criteria, members: &impl Fn(&str) -> Option<Vec<Strin
 
 /// [`rewrite_virtuals`] with the members read through the virtual walk of
 /// [`policy::virtual_walk`] (nested virtuals expanded, cycles cut).
-pub async fn expand_virtuals(db: &PgPool, c: Criteria) -> Criteria {
+pub async fn expand_virtuals(db: &StorePool, c: Criteria) -> Criteria {
     let mut keys = BTreeSet::new();
     repo_eq_keys(&c, &mut keys);
     let mut resolved: std::collections::HashMap<String, Vec<String>> = Default::default();

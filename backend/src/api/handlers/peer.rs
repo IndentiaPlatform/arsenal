@@ -328,7 +328,7 @@ async fn get_chunk_availability(
     Path((peer_id, artifact_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ChunkAvailabilityResponse>> {
     auth.require_admin()?;
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         r#"
         SELECT peer_instance_id, artifact_id, chunk_bitmap, total_chunks, available_chunks
         FROM chunk_availability
@@ -508,7 +508,7 @@ async fn update_network_profile(
             crate::error::AppError::Validation(format!("Invalid sync_window_end: {}", e))
         })?;
 
-    let result = sqlx::query!(
+    let result = arsenal_store::query!(
         r#"
         UPDATE peer_instances SET
             max_bandwidth_bps = COALESCE($2, max_bandwidth_bps),
@@ -1010,16 +1010,16 @@ mod tests {
     //   * non-existent target    -> 404
     //   * valid probe            -> 200
     //
-    // Runtime-skips when no `DATABASE_URL` is set (NOT `#[ignore]`).
+    // Runtime-skips when no `INDENTIADB_URL` is set (NOT `#[ignore]`).
     // -----------------------------------------------------------------------
     mod probe_db {
         use crate::api::handlers::test_db_helpers as tdh;
+        use arsenal_store::StorePool;
         use axum::http::StatusCode;
         use axum::Router;
-        use sqlx::PgPool;
         use uuid::Uuid;
 
-        async fn make_peer(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_peer(pool: &StorePool, tag: &str) -> Uuid {
             tdh::register_test_peer(pool, "probe", tag).await
         }
 
@@ -1075,7 +1075,7 @@ mod tests {
                 "self-referential probe must be a 400, not a 500 DATABASE_ERROR"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -1098,7 +1098,7 @@ mod tests {
                 "probe at a non-existent target must be a 404, not a 500"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -1121,7 +1121,7 @@ mod tests {
                 "a probe between two distinct, existing peers must still succeed"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = ANY($1)")
                 .bind(vec![src, dst])
                 .execute(&pool)
                 .await;
@@ -1138,7 +1138,7 @@ mod tests {
     // change; an admin still succeeds. Before the guard these returned 2xx (or a
     // service-level error) for a non-admin — never a 403.
     //
-    // Runtime-skips when no `DATABASE_URL` is set (NOT `#[ignore]`).
+    // Runtime-skips when no `INDENTIADB_URL` is set (NOT `#[ignore]`).
     // -----------------------------------------------------------------------
     mod authz {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1199,7 +1199,7 @@ mod tests {
                 "a non-admin must be denied (403) on update_network_profile"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;
@@ -1228,7 +1228,7 @@ mod tests {
                 "an admin must still be able to update a peer network profile"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;
@@ -1258,7 +1258,7 @@ mod tests {
                  before any chunk-availability row is written"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;
@@ -1292,7 +1292,7 @@ mod tests {
                 }
             };
             let recorded = || async {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM peer_connections \
                      WHERE source_peer_id = $1 AND target_peer_id = $2",
                 )
@@ -1308,7 +1308,7 @@ mod tests {
             assert_eq!(probe(admin()).await, StatusCode::OK);
             assert_eq!(recorded().await, 1);
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = ANY($1)")
                 .bind(vec![source, target])
                 .execute(&pool)
                 .await;
@@ -1338,7 +1338,7 @@ mod tests {
                 "a non-admin must be denied (403) on mark_unreachable"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;

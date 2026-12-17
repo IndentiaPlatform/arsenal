@@ -271,7 +271,7 @@ pub async fn get_quarantine_status(
 /// endpoint (the hold reason) and the MCP registry surface (#5253: why a
 /// server version is held), so both disclose to exactly the same callers.
 pub(crate) async fn caller_passes_reason_gate(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth_ext: &AuthExtension,
     repo_id: Uuid,
 ) -> Result<bool> {
@@ -629,7 +629,7 @@ mod tests {
         reason: Option<&str>,
     ) -> Uuid {
         let artifact_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -660,7 +660,7 @@ mod tests {
         fx: &tdh::Fixture,
         artifact_id: Uuid,
     ) -> (Option<String>, Option<DateTime<Utc>>, Option<String>) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT quarantine_status, quarantine_until, quarantine_reason \
              FROM artifacts WHERE id = $1",
         )
@@ -1021,7 +1021,7 @@ mod tests {
 
     /// Flip the fixture repository's `is_public` flag.
     async fn set_repo_public(fx: &tdh::Fixture, public: bool) {
-        sqlx::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
             .bind(public)
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -1197,7 +1197,7 @@ mod tests {
         )
         .expect("write sidecar");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, \
              metadata_key, size_bytes, checksum_sha256, quarantine_until) \
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -1250,7 +1250,7 @@ mod tests {
 
         // The catalog row is stamped: hold cleared, release recorded.
         let (db_until, db_released): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT quarantine_until, quarantine_released_at FROM proxy_cache_artifacts \
                  WHERE repository_id = $1 AND path = $2",
             )

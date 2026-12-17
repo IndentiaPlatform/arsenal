@@ -11,6 +11,7 @@
 //!   auditor gets the original's `403 Forbidden` body. Every other route sees
 //!   the caller unchanged (so `/access/api/v1/roles` stays `403`).
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Request, State},
     http::StatusCode,
@@ -18,7 +19,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::access_rules::{auditor_conflict, auditor_may};
@@ -30,7 +30,7 @@ use crate::models::access_scope::AccessScope;
 
 const FIELD: &str = "platform_auditor";
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -48,8 +48,8 @@ pub fn check_body(body: &Map<String, Value>) -> Result<(), AccessError> {
     }
 }
 
-pub async fn is_auditor(db: &PgPool, user_id: Uuid) -> Result<bool, AccessError> {
-    sqlx::query_scalar(
+pub async fn is_auditor(db: &StorePool, user_id: Uuid) -> Result<bool, AccessError> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_lt_platform_auditors WHERE user_id = $1)",
     )
     .bind(user_id)
@@ -74,7 +74,7 @@ pub async fn apply(
         "DELETE FROM compat_lt_platform_auditors \
          WHERE user_id = (SELECT id FROM users WHERE username = $1)"
     };
-    sqlx::query(sql)
+    arsenal_store::query(sql)
         .bind(name)
         .execute(&state.db)
         .await

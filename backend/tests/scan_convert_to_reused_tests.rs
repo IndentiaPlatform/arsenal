@@ -1,10 +1,10 @@
 //! Integration tests for `ScanResultService::convert_to_reused`.
 //!
-//! These tests require a PostgreSQL database with migrations applied.
-//! Set DATABASE_URL and run:
+//! These tests require an isolated IndentiaDB tenant.
+//! Set INDENTIADB_URL and run:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test scan_convert_to_reused_tests -- --ignored
 //! ```
 //!
@@ -17,7 +17,7 @@
 //!   "INSERT findings fails -> UPDATE rolled back" case would require fault
 //!   injection on the pool and is left as a future addition.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::scan_result_service::ScanResultService;
@@ -26,11 +26,11 @@ use arsenal_backend::services::scan_result_service::ScanResultService;
 // Fixtures
 // ---------------------------------------------------------------------------
 
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-convert-reused-{}", id);
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
@@ -44,11 +44,11 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
     id
 }
 
-async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
+async fn insert_artifact(pool: &StorePool, repo_id: Uuid, name: &str) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
     let checksum = format!("{:0>64}", format!("{:x}", id.as_u128() & 0xffff_ffff));
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -71,7 +71,7 @@ async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
 /// Returns the source scan_result id. The source row records a known
 /// `scanner_version` so the #1019 propagation test can assert on it.
 async fn insert_source_scan_with_findings(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     findings_count: i32,
@@ -79,7 +79,7 @@ async fn insert_source_scan_with_findings(
     high: i32,
 ) -> Uuid {
     let scan_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (
             id, artifact_id, repository_id, scan_type, status,
@@ -103,7 +103,7 @@ async fn insert_source_scan_with_findings(
     // One finding per critical, one per high, so the COPY...SELECT in
     // convert_to_reused has rows to move.
     for i in 0..critical {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source)
             VALUES ($1, $2, 'critical', $3, 'test')
@@ -117,7 +117,7 @@ async fn insert_source_scan_with_findings(
         .expect("failed to insert critical finding");
     }
     for i in 0..high {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source)
             VALUES ($1, $2, 'high', $3, 'test')
@@ -136,9 +136,9 @@ async fn insert_source_scan_with_findings(
 
 /// Pre-allocate a `running` scan_result row that the trigger handler would
 /// have inserted before it knew dedup was possible. Returns its id.
-async fn insert_running_target(pool: &PgPool, artifact_id: Uuid, repo_id: Uuid) -> Uuid {
+async fn insert_running_target(pool: &StorePool, artifact_id: Uuid, repo_id: Uuid) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (
             id, artifact_id, repository_id, scan_type, status, started_at
@@ -155,9 +155,9 @@ async fn insert_running_target(pool: &PgPool, artifact_id: Uuid, repo_id: Uuid) 
     id
 }
 
-async fn count_findings_for(pool: &PgPool, scan_result_id: Uuid) -> i64 {
+async fn count_findings_for(pool: &StorePool, scan_result_id: Uuid) -> i64 {
     let row: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
+        arsenal_store::query_as("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
             .bind(scan_result_id)
             .fetch_one(pool)
             .await
@@ -165,11 +165,11 @@ async fn count_findings_for(pool: &PgPool, scan_result_id: Uuid) -> i64 {
     row.0
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
     // Findings -> results -> artifacts -> repo. Findings cascade off
     // scan_results, but be explicit so a failed prior run does not leave
     // orphans behind.
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM scan_findings WHERE scan_result_id IN \
          (SELECT id FROM scan_results WHERE repository_id = $1)",
     )
@@ -177,17 +177,17 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
     .execute(pool)
     .await
     .ok();
-    sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -201,7 +201,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_convert_to_reused_happy_path_updates_target_and_copies_findings() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -262,7 +262,7 @@ async fn test_convert_to_reused_happy_path_updates_target_and_copies_findings() 
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_convert_to_reused_second_call_is_no_op_no_duplicate_findings() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -326,7 +326,7 @@ async fn test_convert_to_reused_second_call_is_no_op_no_duplicate_findings() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_convert_to_reused_propagates_scanner_version_from_source() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -341,7 +341,7 @@ async fn test_convert_to_reused_propagates_scanner_version_from_source() {
     let target_scan_id = insert_running_target(&pool, target_artifact, repo_id).await;
 
     let pre: (Option<String>,) =
-        sqlx::query_as("SELECT scanner_version FROM scan_results WHERE id = $1")
+        arsenal_store::query_as("SELECT scanner_version FROM scan_results WHERE id = $1")
             .bind(target_scan_id)
             .fetch_one(&pool)
             .await
@@ -366,7 +366,7 @@ async fn test_convert_to_reused_propagates_scanner_version_from_source() {
     // Confirm the persisted row matches the returned row (no in-memory-only
     // fixup).
     let after: (Option<String>,) =
-        sqlx::query_as("SELECT scanner_version FROM scan_results WHERE id = $1")
+        arsenal_store::query_as("SELECT scanner_version FROM scan_results WHERE id = $1")
             .bind(target_scan_id)
             .fetch_one(&pool)
             .await

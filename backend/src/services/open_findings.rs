@@ -34,8 +34,8 @@
 //!    finding row behind it (#5153, `scan_findings_effective`). The severity counts are of OPEN
 //!    vulnerabilities; acknowledged ones are counted separately.
 
+use arsenal_store::FromRow;
 use serde::Serialize;
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -154,10 +154,10 @@ impl SeverityCounts {
 /// snapshot) counts inside it.
 pub async fn severity_counts<'e, E>(executor: E, scope: FindingScope) -> Result<SeverityCounts>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
     let sql = severity_counts_sql(scope);
-    let query = sqlx::query_as::<_, SeverityCounts>(sqlx::AssertSqlSafe(sql));
+    let query = arsenal_store::query_as::<_, SeverityCounts>(arsenal_store::AssertSqlSafe(sql));
     let query = match scope.bind() {
         Some(id) => query.bind(id),
         None => query,

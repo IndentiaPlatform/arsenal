@@ -436,7 +436,7 @@ async fn hosted_metadata(
     if wanted.is_empty() {
         return HashMap::new();
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT DISTINCT ON (lower(checksum_sha256)) lower(checksum_sha256), storage_key \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND lower(checksum_sha256) = ANY($2)",

@@ -12,10 +12,10 @@
 //! via `next_cursor` returns every row exactly once, in order. Both
 //! assertions fail on the pre-#2520 implementation by construction.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test grouped_listing_keyset_tests -- --ignored
 //! ```
 
@@ -24,9 +24,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::extract::{Path, Query, State};
 use axum::Extension;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::repositories::{
@@ -43,7 +43,7 @@ const PER_PAGE: u32 = 100;
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -51,7 +51,7 @@ fn test_config(storage_path: &str) -> Config {
     }
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -130,14 +130,14 @@ where
     collected
 }
 
-async fn cleanup_repo(pool: &PgPool, repo_id: Uuid) {
+async fn cleanup_repo(pool: &StorePool, repo_id: Uuid) {
     for table in ["packages", "oci_tags", "artifacts", "repositories"] {
         let sql = if table == "repositories" {
             format!("DELETE FROM {table} WHERE id = $1")
         } else {
             format!("DELETE FROM {table} WHERE repository_id = $1")
         };
-        sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(repo_id)
             .execute(pool)
             .await
@@ -150,7 +150,7 @@ async fn cleanup_repo(pool: &PgPool, repo_id: Uuid) {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
     let pool = common::require_db_pool().await;
     let repo_id = Uuid::new_v4();
@@ -158,7 +158,7 @@ async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
     let storage_path = std::env::temp_dir().join(format!("pf003-{repo_id}"));
     std::fs::create_dir_all(&storage_path).unwrap();
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
     )
@@ -171,7 +171,7 @@ async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
 
     // Seed 10 001 tags for one image, each with the matching artifacts row
     // the grouped listing joins on (path = v2/{image}/manifests/{tag}).
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
@@ -186,7 +186,7 @@ async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
     .execute(&pool)
     .await
     .expect("seed artifacts");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_tags \
              (repository_id, name, tag, manifest_digest, manifest_content_type) \
          SELECT $1, 'app', 't' || lpad(i::text, 6, '0'), \
@@ -235,7 +235,7 @@ async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn remote_maven_component_grouping_is_exact_above_ten_thousand_components() {
     let pool = common::require_db_pool().await;
     let repo_id = Uuid::new_v4();
@@ -243,7 +243,7 @@ async fn remote_maven_component_grouping_is_exact_above_ten_thousand_components(
     let storage_path = std::env::temp_dir().join(format!("pf003-{repo_id}"));
     std::fs::create_dir_all(&storage_path).unwrap();
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories \
              (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
          VALUES ($1, $2, $2, $3, 'remote', 'maven'::repository_format, \
@@ -259,7 +259,7 @@ async fn remote_maven_component_grouping_is_exact_above_ten_thousand_components(
     // Seed 10 001 well-formed `groupId:artifactId` catalog rows plus one
     // malformed row (no separator): the malformed row must be excluded from
     // both the exact count and the walked pages.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO packages (repository_id, name, version, size_bytes, download_count) \
          SELECT $1, 'com.example:lib' || lpad(i::text, 6, '0'), '1.0.0', 10 + i, 0 \
          FROM generate_series(1, $2) AS g(i)",
@@ -269,7 +269,7 @@ async fn remote_maven_component_grouping_is_exact_above_ten_thousand_components(
     .execute(&pool)
     .await
     .expect("seed packages");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO packages (repository_id, name, version, size_bytes, download_count) \
          VALUES ($1, 'malformed-no-separator', '9.9.9', 1, 0)",
     )

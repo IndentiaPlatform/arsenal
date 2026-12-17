@@ -18,8 +18,8 @@
 //!   against `data.release_bundle_name`;
 //! - any other domain (`user`): every event matches.
 
+use arsenal_store::StorePool;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::content::policy::ant_match;
@@ -229,7 +229,7 @@ pub async fn emit(state: &SharedState, ev: CompatEvent) {
 }
 
 /// [`emit`] against a pool; returns how many deliveries were queued.
-pub async fn emit_to(db: &PgPool, ev: &CompatEvent) -> Result<usize, sqlx::Error> {
+pub async fn emit_to(db: &StorePool, ev: &CompatEvent) -> Result<usize, arsenal_store::Error> {
     let candidates = candidates(db, ev).await?;
     if candidates.is_empty() {
         return Ok(0);
@@ -243,7 +243,7 @@ pub async fn emit_to(db: &PgPool, ev: &CompatEvent) -> Result<usize, sqlx::Error
     if keys.is_empty() {
         return Ok(0);
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_event_deliveries \
            (subscription_key, domain, event_type, data, jpd_origin) \
          SELECT k, $2, $3, $4, $5 FROM UNNEST($1::text[]) AS k",
@@ -260,8 +260,8 @@ pub async fn emit_to(db: &PgPool, ev: &CompatEvent) -> Result<usize, sqlx::Error
 
 /// Whether any enabled subscription listens for `domain`/`event_type`: the
 /// cheap check before a handler does extra work to describe an event.
-pub async fn wanted(db: &PgPool, domain: &str, event_type: &str) -> bool {
-    sqlx::query_scalar::<_, bool>(
+pub async fn wanted(db: &StorePool, domain: &str, event_type: &str) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM compat_event_subscriptions \
           WHERE enabled AND domain = $1 AND $2 = ANY(event_types))",
     )
@@ -272,8 +272,11 @@ pub async fn wanted(db: &PgPool, domain: &str, event_type: &str) -> bool {
     .unwrap_or(false)
 }
 
-async fn candidates(db: &PgPool, ev: &CompatEvent) -> Result<Vec<Candidate>, sqlx::Error> {
-    let rows: Vec<(String, Option<String>, Option<Value>)> = sqlx::query_as(
+async fn candidates(
+    db: &StorePool,
+    ev: &CompatEvent,
+) -> Result<Vec<Candidate>, arsenal_store::Error> {
+    let rows: Vec<(String, Option<String>, Option<Value>)> = arsenal_store::query_as(
         "SELECT key, project_key, document -> 'event_filter' -> 'criteria' \
            FROM compat_event_subscriptions \
           WHERE enabled AND domain = $1 AND $2 = ANY(event_types)",
@@ -294,7 +297,7 @@ async fn candidates(db: &PgPool, ev: &CompatEvent) -> Result<Vec<Candidate>, sql
 
 /// Class and project of the event's repository (a `-cache` key resolves to
 /// its remote when no repository has the literal key).
-async fn repo_facts(db: &PgPool, ev: &CompatEvent) -> Result<RepoFacts, sqlx::Error> {
+async fn repo_facts(db: &StorePool, ev: &CompatEvent) -> Result<RepoFacts, arsenal_store::Error> {
     let Some(key) = ev.repo_key.as_deref() else {
         return Ok(RepoFacts {
             class: None,
@@ -305,7 +308,7 @@ async fn repo_facts(db: &PgPool, ev: &CompatEvent) -> Result<RepoFacts, sqlx::Er
     if let Some(base) = key.strip_suffix("-cache") {
         keys.push(base.to_string());
     }
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
+    let row: Option<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT r.repo_type::text, p.key \
            FROM repositories r LEFT JOIN projects p ON p.id = r.project_id \
           WHERE r.key = ANY($1) ORDER BY (r.key = $2) DESC LIMIT 1",
@@ -508,9 +511,9 @@ mod tests {
         assert_eq!(class_of("remote"), "remote");
     }
 
-    async fn insert_sub(db: &PgPool, key: &str, enabled: bool, types: &[&str], criteria: Value) {
+    async fn insert_sub(db: &StorePool, key: &str, enabled: bool, types: &[&str], criteria: Value) {
         let doc = json!({"key": key, "event_filter": {"domain": "artifact", "event_types": types, "criteria": criteria}});
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_event_subscriptions (key, domain, event_types, enabled, document) \
              VALUES ($1, 'artifact', $2, $3, $4)",
         )
@@ -523,8 +526,8 @@ mod tests {
         .unwrap();
     }
 
-    async fn queued(db: &PgPool, key: &str) -> Vec<(String, Value)> {
-        sqlx::query_as(
+    async fn queued(db: &StorePool, key: &str) -> Vec<(String, Value)> {
+        arsenal_store::query_as(
             "SELECT event_type, data FROM compat_event_deliveries WHERE subscription_key = $1 ORDER BY id",
         )
         .bind(key)
@@ -581,7 +584,7 @@ mod tests {
         let none = CompatEvent::new(&format!("nodomain-{tag}"), "x", json!({}));
         assert_eq!(emit_to(&db, &none).await.unwrap(), 0);
 
-        sqlx::query("DELETE FROM compat_event_subscriptions WHERE key = ANY($1)")
+        arsenal_store::query("DELETE FROM compat_event_subscriptions WHERE key = ANY($1)")
             .bind(vec![on, off, other_type, other_repo])
             .execute(&db)
             .await

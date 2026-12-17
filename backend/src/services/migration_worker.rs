@@ -15,9 +15,9 @@ use crate::services::migration_service::{
 };
 use crate::services::source_registry::SourceRegistry;
 use crate::storage::{StorageBackend, StorageLocation, StorageRegistry};
+use arsenal_store::StorePool;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -197,7 +197,7 @@ pub struct ProgressUpdate {
 
 /// Migration worker for processing migration jobs
 pub struct MigrationWorker {
-    db: PgPool,
+    db: StorePool,
     migration_service: MigrationService,
     storage_registry: Arc<StorageRegistry>,
     config: WorkerConfig,
@@ -223,7 +223,7 @@ pub struct MigrationWorker {
 impl MigrationWorker {
     /// Create a new migration worker
     pub fn new(
-        db: PgPool,
+        db: StorePool,
         storage_registry: Arc<StorageRegistry>,
         config: WorkerConfig,
         cancel_token: CancellationToken,
@@ -293,7 +293,7 @@ impl MigrationWorker {
             return;
         };
 
-        let row: Result<Option<MigratedArtifactIndexRow>, _> = sqlx::query_as(
+        let row: Result<Option<MigratedArtifactIndexRow>, _> = arsenal_store::query_as(
             r#"
             SELECT
                 a.id,
@@ -360,11 +360,12 @@ impl MigrationWorker {
         &self,
         repo_key: &str,
     ) -> Result<Arc<dyn StorageBackend>, MigrationError> {
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE key = $1")
-                .bind(repo_key)
-                .fetch_optional(&self.db)
-                .await?;
+        let row: Option<(String, String)> = arsenal_store::query_as(
+            "SELECT storage_backend, storage_path FROM repositories WHERE key = $1",
+        )
+        .bind(repo_key)
+        .fetch_optional(&self.db)
+        .await?;
 
         let (backend, path) = row.ok_or_else(|| {
             MigrationError::StorageError(format!(
@@ -379,7 +380,7 @@ impl MigrationWorker {
     }
 
     /// Get a reference to the database pool
-    pub fn db_ref(&self) -> &PgPool {
+    pub fn db_ref(&self) -> &StorePool {
         &self.db
     }
 
@@ -395,7 +396,7 @@ impl MigrationWorker {
 
         // Get job details
         let job: (serde_json::Value,) =
-            sqlx::query_as("SELECT config FROM migration_jobs WHERE id = $1")
+            arsenal_store::query_as("SELECT config FROM migration_jobs WHERE id = $1")
                 .bind(job_id)
                 .fetch_one(&self.db)
                 .await?;
@@ -1388,7 +1389,7 @@ impl MigrationWorker {
         job_id: Uuid,
         source_path: &str,
     ) -> Result<bool, MigrationError> {
-        let already_done: Option<(String,)> = sqlx::query_as(
+        let already_done: Option<(String,)> = arsenal_store::query_as(
             "SELECT status FROM migration_items WHERE job_id = $1 AND source_path = $2 AND status = 'completed'"
         )
         .bind(job_id)
@@ -1648,7 +1649,7 @@ impl MigrationWorker {
         {
             return false;
         }
-        let registered = sqlx::query_scalar::<_, bool>(
+        let registered = arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS ( \
                  SELECT 1 FROM artifacts a \
                  JOIN repositories r ON r.id = a.repository_id \
@@ -1691,7 +1692,7 @@ impl MigrationWorker {
             return;
         };
         let stored_path = migration_destination_path(package_type, artifact_path);
-        let result = sqlx::query_scalar::<_, Uuid>(
+        let result = arsenal_store::query_scalar::<_, Uuid>(
             "WITH target AS ( \
                  SELECT a.id, a.repository_id \
                  FROM artifacts a \
@@ -1834,7 +1835,7 @@ impl MigrationWorker {
         size_bytes: i64,
         checksum: Option<&str>,
     ) -> Result<Uuid, MigrationError> {
-        let item_id: (Uuid,) = sqlx::query_as(
+        let item_id: (Uuid,) = arsenal_store::query_as(
             r#"
             INSERT INTO migration_items (job_id, item_type, source_path, size_bytes, checksum_source)
             VALUES ($1, $2, $3, $4, $5)
@@ -1886,7 +1887,7 @@ impl MigrationWorker {
         // skips under `Skip`, and `Overwrite`/`Rename` still re-process.
         if is_oci_package_type(package_type) {
             if let OciRole::Blob { digest } = classify_oci_source_artifact(artifact_path) {
-                let existing: Option<String> = sqlx::query_scalar(
+                let existing: Option<String> = arsenal_store::query_scalar(
                     "SELECT b.digest FROM oci_blobs b \
                      JOIN repositories r ON r.id = b.repository_id \
                      WHERE r.key = $1 AND b.digest = $2",
@@ -1926,7 +1927,7 @@ impl MigrationWorker {
         };
         let existing: Option<(String, Option<String>)> = match &oci_canonical_path {
             Some(canonical) => {
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                     SELECT a.checksum_sha256, a.checksum_sha1
                     FROM artifacts a
@@ -1960,7 +1961,7 @@ impl MigrationWorker {
                 } else {
                     Some(legacy_source_path)
                 };
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                     SELECT a.checksum_sha256, a.checksum_sha1
                     FROM artifacts a
@@ -2058,7 +2059,7 @@ impl MigrationWorker {
         canonical_path: &str,
         sha256_hex: &str,
     ) -> Result<(), MigrationError> {
-        let existing: Option<String> = sqlx::query_scalar(
+        let existing: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -2076,7 +2077,7 @@ impl MigrationWorker {
             return Ok(());
         };
 
-        let siblings: Vec<(String, Option<String>)> = sqlx::query_as(
+        let siblings: Vec<(String, Option<String>)> = arsenal_store::query_as(
             r#"
             SELECT source_path, checksum_target
             FROM migration_items
@@ -2153,7 +2154,7 @@ impl MigrationWorker {
         repo_key: &str,
         manifest_digest: &str,
     ) -> Result<bool, MigrationError> {
-        let (complete,): (bool,) = sqlx::query_as(
+        let (complete,): (bool,) = arsenal_store::query_as(
             r#"
             WITH RECURSIVE repo AS (
                 SELECT id FROM repositories WHERE key = $1
@@ -2541,7 +2542,7 @@ impl MigrationWorker {
 
             // Insert artifact record into the database
             let repo_id: Option<(Uuid,)> =
-                sqlx::query_as("SELECT id FROM repositories WHERE key = $1")
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
                     .bind(keys.target.as_str())
                     .fetch_optional(&self.db)
                     .await?;
@@ -2711,7 +2712,7 @@ impl MigrationWorker {
                         // conflict: a re-migration must not downgrade a row a
                         // native publish has since typed (e.g. a `.whl` stored
                         // as `application/zip`).
-                        let id: Uuid = sqlx::query_scalar(
+                        let id: Uuid = arsenal_store::query_scalar(
                             r#"
                             INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, checksum_sha1, storage_key, content_type, origin)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -2780,7 +2781,7 @@ impl MigrationWorker {
                 // write above produced or refreshed.
                 if let (Some(artifact_id), Some(metadata_json)) = (artifact_id, &extracted_metadata)
                 {
-                    sqlx::query(
+                    arsenal_store::query(
                         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                          VALUES ($1, $2, $3) \
                          ON CONFLICT (artifact_id) DO UPDATE \
@@ -2805,7 +2806,7 @@ impl MigrationWorker {
                     OciRole::Blob { digest } => {
                         // Mirrors the monolithic-upload insert in oci_v2:
                         // resurrect a GC-marked blob on conflict.
-                        sqlx::query(
+                        arsenal_store::query(
                             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                              VALUES ($1, $2, $3, $4) \
                              ON CONFLICT (repository_id, digest) DO UPDATE SET pending_delete_at = NULL",
@@ -3086,10 +3087,11 @@ impl MigrationWorker {
             }
 
             // Check if user already exists in Artifact Keeper
-            let existing: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE email = $1")
-                .bind(&user.email)
-                .fetch_optional(&self.db)
-                .await?;
+            let existing: Option<(Uuid,)> =
+                arsenal_store::query_as("SELECT id FROM users WHERE email = $1")
+                    .bind(&user.email)
+                    .fetch_optional(&self.db)
+                    .await?;
 
             if existing.is_some() {
                 self.migration_service
@@ -3155,16 +3157,16 @@ impl MigrationWorker {
     ) -> Result<Uuid, MigrationError> {
         let email = email.ok_or_else(|| MigrationError::ConfigError("Email required".into()))?;
 
-        let user_id: (Uuid,) = sqlx::query_as(
+        let user_id: (Uuid,) = arsenal_store::query_as(
             r#"
-            INSERT INTO users (username, email, role, status, metadata)
-            VALUES ($1, $2, $3, 'active', $4)
+            INSERT INTO users (username, email, is_admin, is_active, migration_metadata)
+            VALUES ($1, $2, $3, true, $4)
             RETURNING id
             "#,
         )
         .bind(username)
         .bind(email)
-        .bind(if is_admin { "admin" } else { "user" })
+        .bind(is_admin)
         .bind(serde_json::json!({
             "migrated_from": "artifactory",
             "original_username": username,
@@ -3199,10 +3201,11 @@ impl MigrationWorker {
                 .await?;
 
             // Check if group already exists
-            let existing: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM groups WHERE name = $1")
-                .bind(&group.name)
-                .fetch_optional(&self.db)
-                .await?;
+            let existing: Option<(Uuid,)> =
+                arsenal_store::query_as("SELECT id FROM groups WHERE name = $1")
+                    .bind(&group.name)
+                    .fetch_optional(&self.db)
+                    .await?;
 
             if existing.is_some() {
                 self.migration_service
@@ -3253,9 +3256,9 @@ impl MigrationWorker {
         name: &str,
         description: Option<&str>,
     ) -> Result<Uuid, MigrationError> {
-        let group_id: (Uuid,) = sqlx::query_as(
+        let group_id: (Uuid,) = arsenal_store::query_as(
             r#"
-            INSERT INTO groups (name, description, metadata)
+            INSERT INTO groups (name, description, migration_metadata)
             VALUES ($1, $2, $3)
             RETURNING id
             "#,
@@ -3352,10 +3355,11 @@ impl MigrationWorker {
 
     /// Look up a repository ID by its key
     async fn lookup_repository_id(&self, repo_key: &str) -> Result<Option<Uuid>, MigrationError> {
-        let ak_repo: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM repositories WHERE key = $1")
-            .bind(repo_key)
-            .fetch_optional(&self.db)
-            .await?;
+        let ak_repo: Option<(Uuid,)> =
+            arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
+                .bind(repo_key)
+                .fetch_optional(&self.db)
+                .await?;
         Ok(ak_repo.map(|(id,)| id))
     }
 
@@ -3416,45 +3420,52 @@ impl MigrationWorker {
     ) -> Result<(), MigrationError> {
         // Look up user or group ID
         let (user_id, group_id) = if let Some(uname) = username {
-            let user: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE username = $1")
-                .bind(uname)
-                .fetch_optional(&self.db)
-                .await?;
+            let user: Option<(Uuid,)> =
+                arsenal_store::query_as("SELECT id FROM users WHERE username = $1")
+                    .bind(uname)
+                    .fetch_optional(&self.db)
+                    .await?;
             (user.map(|u| u.0), None)
         } else if let Some(gname) = group_name {
-            let group: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM groups WHERE name = $1")
-                .bind(gname)
-                .fetch_optional(&self.db)
-                .await?;
+            let group: Option<(Uuid,)> =
+                arsenal_store::query_as("SELECT id FROM groups WHERE name = $1")
+                    .bind(gname)
+                    .fetch_optional(&self.db)
+                    .await?;
             (None, group.map(|g| g.0))
         } else {
             return Ok(());
         };
 
-        // Insert permission (ignore duplicates)
-        let _ = sqlx::query(
-            r#"
-            INSERT INTO repository_permissions (repository_id, user_id, group_id, permission)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT DO NOTHING
-            "#,
+        let (principal, id) = match (user_id, group_id) {
+            (Some(id), None) => ("user", id),
+            (None, Some(id)) => ("group", id),
+            _ => return Ok(()),
+        };
+        arsenal_store::query(
+            "INSERT INTO permissions(principal_type, principal_id, target_type, target_id, actions)
+             VALUES ($1, $2, 'repository', $3, json_array($4))
+             ON CONFLICT(principal_type, principal_id, target_type, target_id)
+             DO UPDATE SET actions=json_insert(permissions.actions, '$[#]', $4), updated_at=clock_time()
+             WHERE NOT EXISTS (SELECT 1 FROM json_each(permissions.actions) WHERE value=$4)",
         )
+        .bind(principal)
+        .bind(id)
         .bind(repository_id)
-        .bind(user_id)
-        .bind(group_id)
         .bind(permission)
         .execute(&self.db)
-        .await;
+        .await?;
 
         Ok(())
     }
 
     /// Check if the job has been paused via the database
     async fn is_paused(&self, job_id: Uuid) -> Result<bool, MigrationError> {
-        let status: (String,) = sqlx::query_as("SELECT status FROM migration_jobs WHERE id = $1")
-            .bind(job_id)
-            .fetch_one(&self.db)
-            .await?;
+        let status: (String,) =
+            arsenal_store::query_as("SELECT status FROM migration_jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_one(&self.db)
+                .await?;
         Ok(status.0 == "paused" || status.0 == "cancelled")
     }
 
@@ -3467,7 +3478,7 @@ impl MigrationWorker {
     /// other two in the logs.
     async fn job_status(&self, job_id: Uuid) -> Result<Option<String>, MigrationError> {
         let status: Option<(String,)> =
-            sqlx::query_as("SELECT status FROM migration_jobs WHERE id = $1")
+            arsenal_store::query_as("SELECT status FROM migration_jobs WHERE id = $1")
                 .bind(job_id)
                 .fetch_optional(&self.db)
                 .await?;
@@ -3483,7 +3494,7 @@ impl MigrationWorker {
         progress_tx: Option<mpsc::Sender<ProgressUpdate>>,
     ) -> Result<(), MigrationError> {
         // Get current progress
-        let progress: (i32, i32, i32, i64) = sqlx::query_as(
+        let progress: (i32, i32, i32, i64) = arsenal_store::query_as(
             "SELECT completed_items, failed_items, skipped_items, transferred_bytes FROM migration_jobs WHERE id = $1"
         )
         .bind(job_id)
@@ -4127,7 +4138,7 @@ pub(crate) fn migration_artifact_size_bytes(
 
 /// Row shape for loading a just-committed migrated artifact (joined with its
 /// repository) to build an IndentiaDB [`ArtifactDocument`] (#2784).
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct MigratedArtifactIndexRow {
     id: Uuid,
     name: String,
@@ -4360,13 +4371,13 @@ fn legacy_migration_paths(keys: &RepoKeys, artifact_path: &str) -> Vec<String> {
 /// orphan only when NO live `artifacts` row shares its `storage_key`. The
 /// canonical row is live and shares it, so GC cannot reclaim the object.
 async fn retire_legacy_migration_rows(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     repository_id: Uuid,
     keys: &RepoKeys,
     artifact_path: &str,
     keep_path: Option<&str>,
     require_checksum: Option<&str>,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, arsenal_store::Error> {
     let legacy = legacy_migration_paths(keys, artifact_path);
     retire_rows_at_paths(tx, repository_id, &legacy, keep_path, require_checksum).await
 }
@@ -4376,13 +4387,13 @@ async fn retire_legacy_migration_rows(
 /// [`retire_legacy_migration_rows`], also used for a `.deb` a pre-#4657
 /// import stored outside `pool/<component>/` (see [`debian_destination_path`]).
 async fn retire_rows_at_paths(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     repository_id: Uuid,
     paths: &[String],
     keep_path: Option<&str>,
     require_checksum: Option<&str>,
-) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+) -> Result<u64, arsenal_store::Error> {
+    let result = arsenal_store::query(
         "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
          WHERE repository_id = $1 AND is_deleted = false \
            AND path = ANY($2) AND ($3::text IS NULL OR path <> $3) \
@@ -6981,7 +6992,7 @@ mod tests {
     /// repository, no `artifacts` row, no `migration_items`. The mock panics on
     /// download, so entering the transfer path at all fails the test.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_dry_run_reports_counts_and_writes_nothing() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -7068,7 +7079,7 @@ mod tests {
             }
         }
 
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -7080,7 +7091,7 @@ mod tests {
 
         // Rename on import, so the dry run also exercises the mapped target.
         let target_key = format!("dry-dst-{}", Uuid::new_v4().simple());
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs (source_connection_id, job_type, config) \
              VALUES ($1, 'full', $2) RETURNING id",
         )
@@ -7131,18 +7142,19 @@ mod tests {
         assert_eq!(final_update.transferred_bytes, ARTIFACT_SIZE);
         assert_eq!(final_update.failed, 0);
 
-        let repo_created: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE key = $1)")
-                .bind(&target_key)
-                .fetch_one(&pool)
-                .await
-                .expect("repo existence check");
+        let repo_created: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM repositories WHERE key = $1)",
+        )
+        .bind(&target_key)
+        .fetch_one(&pool)
+        .await
+        .expect("repo existence check");
         assert!(
             !repo_created,
             "dry run created the destination repository '{target_key}'"
         );
 
-        let group_created: bool = sqlx::query_scalar(
+        let group_created: bool = arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM repositories WHERE key = 'dry-group')",
         )
         .fetch_one(&pool)
@@ -7151,18 +7163,18 @@ mod tests {
         assert!(!group_created, "dry run created the virtual repository");
 
         let items: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
                 .bind(job_id)
                 .fetch_one(&pool)
                 .await
                 .expect("item count");
         assert_eq!(items, 0, "dry run wrote migration_items");
 
-        let _ = sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await;
@@ -7208,7 +7220,7 @@ mod tests {
     /// worker is mid-repository. The per-artifact check must interrupt the
     /// job before the first transfer, so downloading panics.
     struct InterruptingSource {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         job_id: Uuid,
         repo_key: String,
         interrupt: MockInterrupt,
@@ -7266,7 +7278,7 @@ mod tests {
                     });
                 }
                 MockInterrupt::JobStatus(status) => {
-                    sqlx::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
+                    arsenal_store::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
                         .bind(status)
                         .bind(self.job_id)
                         .execute(&self.pool)
@@ -7280,7 +7292,7 @@ mod tests {
                     self.cancel_token.cancel();
                 }
                 MockInterrupt::JobStatusOnDrain(status) => {
-                    sqlx::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
+                    arsenal_store::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
                         .bind(status)
                         .bind(self.job_id)
                         .execute(&self.pool)
@@ -7345,9 +7357,12 @@ mod tests {
     /// Shared by the #3380 interruption fixtures and the #3378 progress
     /// fixtures below so both start from the same row: a job whose counters
     /// and totals are all at the zero the schema defaults them to.
-    async fn seed_single_repo_job(pool: &sqlx::PgPool, prefix: &str) -> (String, Uuid, Uuid) {
+    async fn seed_single_repo_job(
+        pool: &arsenal_store::StorePool,
+        prefix: &str,
+    ) -> (String, Uuid, Uuid) {
         let repo_key = format!("{prefix}-{}", Uuid::new_v4().simple());
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'nexus') RETURNING id",
         )
@@ -7356,7 +7371,7 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed source connection");
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs (source_connection_id, job_type, config) \
              VALUES ($1, 'full', $2) RETURNING id",
         )
@@ -7374,7 +7389,7 @@ mod tests {
     /// up the provisioned repository row; the job and connection are the
     /// caller's to delete once done asserting.
     async fn run_single_repo_job(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         prefix: &str,
         interrupt: MockInterrupt,
     ) -> (Uuid, Uuid, String, bool) {
@@ -7418,7 +7433,7 @@ mod tests {
             .await
             .expect("process_job must not error");
 
-        let (status, finished): (String, bool) = sqlx::query_as(
+        let (status, finished): (String, bool) = arsenal_store::query_as(
             "SELECT status, finished_at IS NOT NULL FROM migration_jobs WHERE id = $1",
         )
         .bind(job_id)
@@ -7426,7 +7441,7 @@ mod tests {
         .await
         .expect("read job row");
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(pool)
             .await;
@@ -7435,12 +7450,12 @@ mod tests {
     }
 
     /// Delete a test job and then its source connection (FK order).
-    async fn cleanup_single_repo_job(pool: &sqlx::PgPool, job_id: Uuid, conn_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+    async fn cleanup_single_repo_job(pool: &arsenal_store::StorePool, job_id: Uuid, conn_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(pool)
             .await;
@@ -7604,9 +7619,9 @@ mod tests {
 
     /// Hand `job_id` to another worker: `running` under a fresh claim token,
     /// as a resume elsewhere leaves it. Returns that token.
-    async fn take_over_job(pool: &sqlx::PgPool, job_id: Uuid) -> Uuid {
+    async fn take_over_job(pool: &arsenal_store::StorePool, job_id: Uuid) -> Uuid {
         let theirs = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE migration_jobs SET status = 'running', claimed_by = 'other-pod:1:x', \
              claim_token = $2, claim_expires_at = NOW() + interval '5 minutes' WHERE id = $1",
         )
@@ -7658,7 +7673,7 @@ mod tests {
             .await
             .expect("status");
 
-        let row: (String, bool, i32, i32, Option<String>, Option<Uuid>) = sqlx::query_as(
+        let row: (String, bool, i32, i32, Option<String>, Option<Uuid>) = arsenal_store::query_as(
             "SELECT status, finished_at IS NOT NULL, total_items, completed_items, \
              error_summary, claim_token FROM migration_jobs WHERE id = $1",
         )
@@ -7731,7 +7746,7 @@ mod tests {
             .await
             .expect("process_job must not error");
 
-        let row: (String, bool, Option<String>, Option<Uuid>) = sqlx::query_as(
+        let row: (String, bool, Option<String>, Option<Uuid>) = arsenal_store::query_as(
             "SELECT status, finished_at IS NOT NULL, error_summary, claim_token \
              FROM migration_jobs WHERE id = $1",
         )
@@ -7745,7 +7760,7 @@ mod tests {
             "the taken-over worker finalized the new owner's job"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -7784,8 +7799,8 @@ mod tests {
         }
     }
 
-    async fn read_job_counters(pool: &sqlx::PgPool, job_id: Uuid) -> JobCounters {
-        let row: (i32, i64, i32, i32, i32, i64) = sqlx::query_as(
+    async fn read_job_counters(pool: &arsenal_store::StorePool, job_id: Uuid) -> JobCounters {
+        let row: (i32, i64, i32, i32, i32, i64) = arsenal_store::query_as(
             "SELECT total_items, total_bytes, completed_items, failed_items, skipped_items, \
                     transferred_bytes \
              FROM migration_jobs WHERE id = $1",
@@ -7804,8 +7819,8 @@ mod tests {
         }
     }
 
-    async fn read_job_status(pool: &sqlx::PgPool, job_id: Uuid) -> String {
-        sqlx::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
+    async fn read_job_status(pool: &arsenal_store::StorePool, job_id: Uuid) -> String {
+        arsenal_store::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .fetch_one(pool)
             .await
@@ -7868,7 +7883,7 @@ mod tests {
     /// client polling mid-run would have been shown rather than only on the
     /// row the run leaves behind.
     struct EnumeratingSource {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         job_id: Uuid,
         repo_key: String,
         /// `(name, size)` for every artifact the source advertises.
@@ -7964,7 +7979,7 @@ mod tests {
     /// Shared by the fixtures below so every one of them enters production
     /// code the same way `spawn_migration_worker` does.
     async fn run_job_with_source(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         job_id: Uuid,
         source: Arc<dyn crate::services::source_registry::SourceRegistry>,
         config: WorkerConfig,
@@ -7990,7 +8005,7 @@ mod tests {
     /// Run `job_id` to completion over `artifacts` and return what the job row
     /// looked like at the two sampling points.
     async fn run_enumerating_job(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         job_id: Uuid,
         repo_key: &str,
         artifacts: &[(&str, i64)],
@@ -8021,11 +8036,11 @@ mod tests {
     /// Create the destination repository row a non-dry run needs, backed by
     /// `dir` so storage resolution succeeds, and return its id.
     async fn seed_destination_repo(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_key: &str,
         dir: &std::path::Path,
     ) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $1, $2, 'local', 'generic'::repository_format, true) RETURNING id",
         )
@@ -8048,7 +8063,7 @@ mod tests {
     /// so the mid-run read, the finished row, and the reported percentage were
     /// all 0 for the whole life of the job.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_publishes_discovered_totals_3378() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8119,7 +8134,7 @@ mod tests {
     /// system's base URL — not look like a hosted upload into the
     /// destination. Runs a real job end-to-end against the enumerating mock.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_migrated_artifacts_carry_migration_origin_4050() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8146,14 +8161,14 @@ mod tests {
         .await;
 
         let origin: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT origin FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT origin FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_optional(&pool)
                 .await
                 .expect("read migrated artifact origin")
                 .flatten();
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -8178,7 +8193,7 @@ mod tests {
     /// and the reported share is 0.0 on a job that reported three of three
     /// artifacts as transferable.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_dry_run_reports_real_progress_3378() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8222,14 +8237,14 @@ mod tests {
         );
 
         let items: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
                 .bind(job_id)
                 .fetch_one(&pool)
                 .await
                 .expect("item count");
         assert_eq!(items, 0, "a dry run must still write no migration_items");
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -8243,7 +8258,7 @@ mod tests {
     /// Fails-before: the dry-run branch ran ahead of the duplicate check, so
     /// all three artifacts came back as completed (27 bytes) and none skipped.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_dry_run_skips_existing_artifacts_6196() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8257,7 +8272,7 @@ mod tests {
         let repo_id = seed_destination_repo(&pool, &repo_key, tmp.path()).await;
 
         // `two.tar.gz` is already in the destination.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'pkg/1.0/two.tar.gz', 'two.tar.gz', 8, $2, 'application/octet-stream', $3)",
@@ -8296,25 +8311,25 @@ mod tests {
         assert_eq!(finished.total_items, 3);
 
         let items: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM migration_items WHERE job_id = $1")
                 .bind(job_id)
                 .fetch_one(&pool)
                 .await
                 .expect("item count");
         assert_eq!(items, 0, "a dry run must still write no migration_items");
         let artifacts: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
                 .expect("artifact count");
         assert_eq!(artifacts, 1, "a dry run must not write artifacts");
 
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -8329,7 +8344,7 @@ mod tests {
     /// Fails-before (with only the totals published): `skipped_items` is 0 and
     /// the reported share is 0.0 on a completed job.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_all_duplicates_reports_real_progress_3378() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8348,7 +8363,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts \
                    (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, $3, 1, $4, 'application/octet-stream', $5)",
@@ -8408,7 +8423,7 @@ mod tests {
              {finished:?} in status {status}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -8424,7 +8439,7 @@ mod tests {
     /// Fails-before (with only the totals published): `skipped_items` is 0 and
     /// the reported share is 0.0 on a completed job.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_all_items_already_completed_reports_real_progress_3378() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8440,7 +8455,7 @@ mod tests {
         // The rows an earlier pass of this job left behind. Nothing else about
         // the destination changes, so the duplicate check cannot be what skips.
         for name in ["one.tar.gz", "two.tar.gz", "three.tar.gz"] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO migration_items (job_id, item_type, source_path, status) \
                  VALUES ($1, 'artifact', $2, 'completed')",
             )
@@ -8480,7 +8495,7 @@ mod tests {
              {finished:?} in status {status}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -8498,7 +8513,7 @@ mod tests {
     /// Fails-before: the sample taken on the first listing call reads
     /// `(0, 0)` with a non-zero numerator.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_resume_does_not_republish_a_zero_denominator_3378() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8513,7 +8528,7 @@ mod tests {
 
         // The row an interrupted pass leaves behind: a denominator from the
         // work it enumerated and a numerator from the work it did.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE migration_jobs \
              SET total_items = 1500, total_bytes = 15000, completed_items = 73 WHERE id = $1",
         )
@@ -8560,7 +8575,7 @@ mod tests {
             "the run must overwrite the totals it inherited: {finished:?}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -8583,7 +8598,7 @@ mod tests {
     /// artifact, which is the state a resumed run is in when it publishes the
     /// counters that restarted at zero.
     struct PausingSource {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         job_id: Uuid,
         repo_key: String,
         artifacts: Vec<(String, i64)>,
@@ -8597,7 +8612,7 @@ mod tests {
 
     impl PausingSource {
         fn new(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             job_id: Uuid,
             repo_key: &str,
             artifacts: &[(&str, i64)],
@@ -8631,7 +8646,7 @@ mod tests {
 
         /// What `POST /migrations/{id}/pause` writes.
         async fn pause_the_job(&self) {
-            sqlx::query("UPDATE migration_jobs SET status = 'paused' WHERE id = $1")
+            arsenal_store::query("UPDATE migration_jobs SET status = 'paused' WHERE id = $1")
                 .bind(self.job_id)
                 .execute(&self.pool)
                 .await
@@ -8736,7 +8751,7 @@ mod tests {
     /// Fails-before: `completed_items` 2 -> 0 and `transferred_bytes` 12 -> 0
     /// across the resumed pass.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_interrupted_resume_does_not_erase_the_inherited_row_3510() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8787,7 +8802,7 @@ mod tests {
 
         // The operator resumes. This is the one write the fixture makes, and
         // it is the write `resume_migration` makes before spawning the worker.
-        sqlx::query("UPDATE migration_jobs SET status = 'running' WHERE id = $1")
+        arsenal_store::query("UPDATE migration_jobs SET status = 'running' WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await
@@ -8819,7 +8834,7 @@ mod tests {
         );
 
         // The durable per-item record and the job row still agree.
-        let completed_rows: i64 = sqlx::query_scalar(
+        let completed_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM migration_items WHERE job_id = $1 AND status = 'completed'",
         )
         .bind(job_id)
@@ -8831,7 +8846,7 @@ mod tests {
             "the job row must still agree with the migration_items it has"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -8855,7 +8870,7 @@ mod tests {
     /// Fails-before: `completed_items` is 0 at the mid-run sample against a
     /// denominator of 2.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_running_dry_run_publishes_its_numerator_per_page_3510() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8915,7 +8930,7 @@ mod tests {
     /// Fails-before: `calls` is 1 (provisioning lists the source repositories)
     /// and the job row reads `completed`.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_process_job_does_not_revive_a_job_the_operator_stopped_3510() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -8928,7 +8943,7 @@ mod tests {
 
         // Exactly what `cancel_migration` writes, landing while the spawned
         // worker task was still waiting to be scheduled.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE migration_jobs SET status = 'cancelled', finished_at = NOW() WHERE id = $1",
         )
         .bind(job_id)
@@ -8964,7 +8979,7 @@ mod tests {
              finalize it"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -9055,7 +9070,7 @@ mod tests {
     /// body was committed to storage and an `artifacts` row was inserted,
     /// and only THEN was the mismatch detected by `finalize_transfer`.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly when `DATABASE_URL`
+    /// DB-gated via `try_pool` so it skips cleanly when `INDENTIADB_URL`
     /// is not set.
     #[tokio::test]
     async fn test_transfer_artifact_rejects_mismatch_without_writing_storage() {
@@ -9710,7 +9725,7 @@ mod tests {
     /// repository row pointing at it. Returns everything a #2457 import test
     /// needs.
     async fn setup_repo_for_import(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         prefix: &str,
         format: &str,
     ) -> (
@@ -9723,7 +9738,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = Uuid::new_v4();
         let repo_key = format!("{prefix}-{}", &repo_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', $4::repository_format, true)",
         )
@@ -9842,7 +9857,7 @@ mod tests {
         assert_eq!(transferred, body.len() as i64);
         // The artifact row landed under the TARGET repo, not the source key.
         let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -9997,7 +10012,7 @@ mod tests {
             "two files migrate, the one with a wrong advertised sha256 fails"
         );
 
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>)> = arsenal_store::query_as(
             "SELECT path, checksum_sha256, checksum_sha1 FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false ORDER BY path",
         )
@@ -10022,12 +10037,12 @@ mod tests {
             "each file lands at its Nexus path with its digests"
         );
 
-        sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+        arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await
@@ -10071,7 +10086,7 @@ mod tests {
         }
 
         // Tag row resolves the migrated tag to the manifest digest.
-        let tag_row: Option<(String, String)> = sqlx::query_as(
+        let tag_row: Option<(String, String)> = arsenal_store::query_as(
             "SELECT manifest_digest, manifest_content_type FROM oci_tags \
              WHERE repository_id = $1 AND name = 'hello' AND tag = 'latest'",
         )
@@ -10097,7 +10112,7 @@ mod tests {
 
         // Both blobs registered and their bytes at oci-blobs/<digest>.
         for hex in [&config_hex, &layer_hex] {
-            let blob: Option<(String,)> = sqlx::query_as(
+            let blob: Option<(String,)> = arsenal_store::query_as(
                 "SELECT storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
             )
             .bind(repo_id)
@@ -10110,7 +10125,7 @@ mod tests {
         }
 
         // Image manifest edges recorded for GC protection.
-        let ref_count: (i64,) = sqlx::query_as(
+        let ref_count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
         )
         .bind(repo_id)
@@ -10123,7 +10138,7 @@ mod tests {
         // Only the manifest produces an `artifacts` row for the UI/download
         // API — the config and layer blobs live only in `oci_blobs`, matching
         // the live push path.
-        let artifact_count: (i64,) = sqlx::query_as(
+        let artifact_count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -10137,7 +10152,7 @@ mod tests {
         // repo-prefixed path and octet-stream content type. Its size is the
         // referenced config + layer sizes (14 + 16 = 30), not the manifest
         // body byte count.
-        let manifest_row: (String, String, Option<String>, String, i64) = sqlx::query_as(
+        let manifest_row: (String, String, Option<String>, String, i64) = arsenal_store::query_as(
             "SELECT path, name, version, content_type, size_bytes FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false",
         )
@@ -10166,7 +10181,7 @@ mod tests {
         .await
         .expect("re-import of the manifest must be idempotent");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10225,7 +10240,7 @@ mod tests {
 
         // Tag resolves to the index, stored with an index media type so the
         // GC gate treats it as an index.
-        let tag_row: Option<(String, String)> = sqlx::query_as(
+        let tag_row: Option<(String, String)> = arsenal_store::query_as(
             "SELECT manifest_digest, manifest_content_type FROM oci_tags \
              WHERE repository_id = $1 AND name = 'app' AND tag = 'latest'",
         )
@@ -10238,7 +10253,7 @@ mod tests {
         assert_eq!(content_type, "application/vnd.oci.image.index.v1+json");
 
         // Parent->child edge recorded; child registered under its digest.
-        let edge: Option<(String,)> = sqlx::query_as(
+        let edge: Option<(String,)> = arsenal_store::query_as(
             "SELECT child_digest FROM oci_manifest_refs \
              WHERE repository_id = $1 AND parent_digest = $2",
         )
@@ -10249,7 +10264,7 @@ mod tests {
         .expect("query oci_manifest_refs");
         assert_eq!(edge.expect("index edge").0, format!("sha256:{child_hex}"));
 
-        let child_row: Option<(String,)> = sqlx::query_as(
+        let child_row: Option<(String,)> = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags \
              WHERE repository_id = $1 AND manifest_digest = $2 LIMIT 1",
         )
@@ -10275,7 +10290,7 @@ mod tests {
         // child under its digest — and the child, which the referenced-content
         // walk ALSO registers, lands exactly once (same shared upsert, same
         // path). No legacy-shaped rows, no per-blob rows.
-        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>, String)> = arsenal_store::query_as(
             "SELECT path, name, version, content_type FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false ORDER BY path",
         )
@@ -10296,7 +10311,7 @@ mod tests {
         );
         assert_eq!(rows[1].3, "application/vnd.oci.image.manifest.v1+json");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10371,7 +10386,7 @@ mod tests {
             .expect("index import must succeed and walk referenced content");
 
         // Index tag registered.
-        let tag: Option<(String,)> = sqlx::query_as(
+        let tag: Option<(String,)> = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags WHERE repository_id = $1 AND name='app' AND tag='latest'",
         )
         .bind(repo_id)
@@ -10381,7 +10396,7 @@ mod tests {
         assert_eq!(tag.expect("index tag").0, index_digest);
 
         // Child manifest resolved by digest + bytes present.
-        let child_row: Option<(String,)> = sqlx::query_as(
+        let child_row: Option<(String,)> = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags WHERE repository_id=$1 AND manifest_digest=$2 LIMIT 1",
         )
         .bind(repo_id)
@@ -10401,14 +10416,14 @@ mod tests {
         // Both blobs registered with real bytes (the pre-fix hollow bug had
         // oci_blobs == 0 here).
         let blob_ct: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1")
+            arsenal_store::query_as("SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(blob_ct.0, 2, "config + layer registered by the walker");
         for hex in [&config_hex, &layer_hex] {
-            let blob: Option<(String,)> = sqlx::query_as(
+            let blob: Option<(String,)> = arsenal_store::query_as(
                 "SELECT storage_key FROM oci_blobs WHERE repository_id=$1 AND digest=$2",
             )
             .bind(repo_id)
@@ -10420,7 +10435,7 @@ mod tests {
             assert!(storage.exists(&key).await.unwrap(), "blob bytes at {key}");
         }
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10470,7 +10485,7 @@ mod tests {
         assert!(res.is_err(), "unfetchable layer must fail the item");
 
         // Nothing committed: no tag, no blobs, no manifest artifacts row.
-        let counts: (i64, i64, i64) = sqlx::query_as(
+        let counts: (i64, i64, i64) = arsenal_store::query_as(
             "SELECT (SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1), \
                     (SELECT COUNT(*) FROM oci_blobs WHERE repository_id=$1), \
                     (SELECT COUNT(*) FROM artifacts WHERE repository_id=$1 AND is_deleted=false)",
@@ -10485,7 +10500,7 @@ mod tests {
             "fail-closed: the item transaction must roll back entirely"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10537,7 +10552,7 @@ mod tests {
         // manifest row + tag + refs intact, referenced blobs gone (rows AND
         // bytes) — exactly what the startup reindex flags for re-migration.
         let blob_keys: Vec<(String,)> =
-            sqlx::query_as("SELECT storage_key FROM oci_blobs WHERE repository_id = $1")
+            arsenal_store::query_as("SELECT storage_key FROM oci_blobs WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_all(&pool)
                 .await
@@ -10546,7 +10561,7 @@ mod tests {
         for (key,) in &blob_keys {
             storage.delete(key).await.expect("delete blob bytes");
         }
-        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10583,12 +10598,13 @@ mod tests {
             .await
             .expect("re-migration of the hollow manifest must succeed");
 
-        let blobs: Vec<(String, String)> =
-            sqlx::query_as("SELECT digest, storage_key FROM oci_blobs WHERE repository_id = $1")
-                .bind(repo_id)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let blobs: Vec<(String, String)> = arsenal_store::query_as(
+            "SELECT digest, storage_key FROM oci_blobs WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(blobs.len(), 2, "re-migration must restore both blobs");
         for (digest, key) in &blobs {
             assert!(
@@ -10598,7 +10614,7 @@ mod tests {
         }
 
         // Repair must not duplicate rows for the manifest artifact.
-        let manifest_rows: (i64,) = sqlx::query_as(
+        let manifest_rows: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -10607,7 +10623,7 @@ mod tests {
         .unwrap();
         assert_eq!(manifest_rows.0, 1, "exactly one live manifest artifact row");
         let tag_rows: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
+            arsenal_store::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -10633,7 +10649,7 @@ mod tests {
             "a complete manifest must still be skipped as a duplicate"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10705,12 +10721,14 @@ mod tests {
         };
 
         // Missing child: drop the child manifest's registration only.
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
-            .bind(repo_id)
-            .bind(format!("sha256:{child_hex}"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(repo_id)
+        .bind(format!("sha256:{child_hex}"))
+        .execute(&pool)
+        .await
+        .unwrap();
         let skip = worker
             .check_artifact_duplicate(
                 &repo_key,
@@ -10729,7 +10747,7 @@ mod tests {
         );
 
         // Unregistered root: no oci_tags rows at all (pre-reindex state).
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10773,7 +10791,7 @@ mod tests {
             "blob items keep the plain checksum duplicate skip"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10816,7 +10834,7 @@ mod tests {
             (&manifest_path, &manifest_bytes),
         ] {
             let hex = sha256_hex_of(bytes);
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, storage_key, content_type) \
                  VALUES ($1, $2, $3, NULL, $4, $5, $6, 'application/octet-stream')",
@@ -10861,7 +10879,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("transfer of {path} failed: {e}"));
         }
-        let rows: Vec<(String, bool)> = sqlx::query_as(
+        let rows: Vec<(String, bool)> = arsenal_store::query_as(
             "SELECT path, is_deleted FROM artifacts WHERE repository_id = $1 ORDER BY path",
         )
         .bind(repo_id)
@@ -10908,7 +10926,7 @@ mod tests {
             "the repaired canonical row is a duplicate on the next run"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -10955,7 +10973,7 @@ mod tests {
         files.insert(list_path.clone(), list_bytes.clone());
 
         // A job with both manifests enumerated as items.
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type) \
              VALUES ($1, 'http://source.local', 'basic_auth', $2, 'artifactory') RETURNING id",
         )
@@ -10964,7 +10982,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("seed source connection");
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs (source_connection_id, job_type, config) \
              VALUES ($1, 'full', '{}') RETURNING id",
         )
@@ -11045,7 +11063,7 @@ mod tests {
 
         // The first manifest is untouched: one live row, still its digest,
         // tag still resolving to it.
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = arsenal_store::query_as(
             "SELECT path, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false",
         )
@@ -11060,7 +11078,7 @@ mod tests {
                 manifest_hex.clone()
             )]
         );
-        let tag_digest: (String,) = sqlx::query_as(
+        let tag_digest: (String,) = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags \
              WHERE repository_id = $1 AND name = 'hello' AND tag = 'latest'",
         )
@@ -11070,17 +11088,17 @@ mod tests {
         .expect("query oci_tags");
         assert_eq!(tag_digest.0, format!("sha256:{manifest_hex}"));
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
             .expect("cleanup repo");
-        sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+        arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await
             .expect("cleanup job");
-        sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await
@@ -11121,7 +11139,7 @@ mod tests {
             .expect("first import");
 
         // Soft-delete the migrated manifest artifacts row (tombstone).
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path LIKE '%manifests/latest'",
         )
         .bind(repo_id)
@@ -11135,7 +11153,7 @@ mod tests {
             .await
             .expect("re-import");
 
-        let live_manifest_rows: (i64,) = sqlx::query_as(
+        let live_manifest_rows: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id=$1 AND path LIKE '%manifests/latest' AND is_deleted=false",
         )
         .bind(repo_id)
@@ -11148,7 +11166,7 @@ mod tests {
         );
 
         // No orphan oci_tags: every tag has a backing live artifacts row.
-        let orphan: (i64,) = sqlx::query_as(
+        let orphan: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM oci_tags ot WHERE ot.repository_id=$1 \
              AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.repository_id=ot.repository_id \
                              AND 'sha256:'||a.checksum_sha256 = ot.manifest_digest AND a.is_deleted=false)",
@@ -11162,7 +11180,7 @@ mod tests {
             "no orphan oci_tags after resurrecting re-import"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -11201,14 +11219,15 @@ mod tests {
             "malformed manifest must fail the item, not import silently"
         );
 
-        let tags: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
-            .bind(repo_id)
-            .fetch_one(&pool)
-            .await
-            .expect("count oci_tags");
+        let tags: (i64,) =
+            arsenal_store::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count oci_tags");
         assert_eq!(tags.0, 0);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -11237,7 +11256,7 @@ mod tests {
             "digest mismatch must surface as ChecksumMismatch, got {result:?}"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -11270,7 +11289,7 @@ mod tests {
         let cas_key = ArtifactService::storage_key_from_checksum(&body_hex);
         assert!(storage.exists(&cas_key).await.unwrap(), "CAS key populated");
 
-        let oci_rows: (i64, i64) = sqlx::query_as(
+        let oci_rows: (i64, i64) = arsenal_store::query_as(
             "SELECT (SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1), \
                     (SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1)",
         )
@@ -11280,7 +11299,7 @@ mod tests {
         .expect("count oci rows");
         assert_eq!((oci_rows.0, oci_rows.1), (0, 0), "no OCI rows for generic");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -11327,7 +11346,7 @@ mod tests {
             .await
             .expect("generic transfer must succeed");
 
-        let paths: Vec<(String,)> = sqlx::query_as(
+        let paths: Vec<(String,)> = arsenal_store::query_as(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              ORDER BY path",
         )
@@ -11427,7 +11446,7 @@ mod tests {
             .await
             .expect("npm transfer must succeed");
 
-        let (name, version): (String, Option<String>) = sqlx::query_as(
+        let (name, version): (String, Option<String>) = arsenal_store::query_as(
             "SELECT name, version FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -11487,7 +11506,7 @@ mod tests {
 
         // Exactly what a pre-#3654 import left behind: the repo-prefixed path,
         // the artifact's own checksum, and the shared CAS storage key.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
              checksum_sha256, storage_key, content_type) \
              VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream')",
@@ -11532,7 +11551,7 @@ mod tests {
             .await
             .expect("re-import must succeed");
 
-        let live: Vec<(String,)> = sqlx::query_as(
+        let live: Vec<(String,)> = arsenal_store::query_as(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              ORDER BY path",
         )
@@ -11546,7 +11565,7 @@ mod tests {
             "the canonical row is the only live one; the legacy row is retired"
         );
 
-        let retired: (bool,) = sqlx::query_as(
+        let retired: (bool,) = arsenal_store::query_as(
             "SELECT is_deleted FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -11585,7 +11604,7 @@ mod tests {
             "once the canonical row exists the item is a genuine duplicate"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -11608,7 +11627,7 @@ mod tests {
         let other_hex = sha256_hex_of(&other);
         let path = "corp/1.0/app-1.0.tgz";
         let legacy_path = build_source_path(&repo_key, path);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
              checksum_sha256, storage_key, content_type) \
              VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream')",
@@ -11630,7 +11649,7 @@ mod tests {
             .await
             .expect("import must succeed");
 
-        let live: Vec<(String,)> = sqlx::query_as(
+        let live: Vec<(String,)> = arsenal_store::query_as(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -11647,7 +11666,7 @@ mod tests {
              pre-fix import and must be left alone"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -11789,8 +11808,8 @@ mod tests {
 
     /// Count the catalog rows for a repository:
     /// `(packages rows, package_versions rows)`.
-    async fn catalog_counts(pool: &sqlx::PgPool, repo_id: Uuid) -> (i64, i64) {
-        sqlx::query_as(
+    async fn catalog_counts(pool: &arsenal_store::StorePool, repo_id: Uuid) -> (i64, i64) {
+        arsenal_store::query_as(
             "SELECT (SELECT COUNT(*) FROM packages WHERE repository_id = $1), \
                     (SELECT COUNT(*) FROM package_versions pv \
                      JOIN packages p ON p.id = pv.package_id \
@@ -11803,8 +11822,11 @@ mod tests {
     }
 
     /// The single `(name, version)` catalog row for a repository, if any.
-    async fn single_catalog_row(pool: &sqlx::PgPool, repo_id: Uuid) -> Option<(String, String)> {
-        sqlx::query_as(
+    async fn single_catalog_row(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+    ) -> Option<(String, String)> {
+        arsenal_store::query_as(
             "SELECT p.name, pv.version FROM packages p \
              JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1",
@@ -11816,8 +11838,8 @@ mod tests {
     }
 
     /// Delete the test repository row (cascades to artifacts + catalog rows).
-    async fn cleanup_repo(pool: &sqlx::PgPool, repo_id: Uuid) {
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+    async fn cleanup_repo(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await
@@ -11958,12 +11980,12 @@ mod tests {
     /// The versions `maven-metadata.xml` generation reads for one GA: the
     /// same predicate as `handlers::maven::load_maven_metadata_entry`.
     async fn maven_metadata_versions(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         group_id: &str,
         artifact_id: &str,
     ) -> Vec<String> {
-        let mut versions: Vec<String> = sqlx::query_scalar(
+        let mut versions: Vec<String> = arsenal_store::query_scalar(
             "SELECT DISTINCT a.version FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.is_deleted = false \
@@ -12020,7 +12042,7 @@ mod tests {
         );
 
         // Sidecars and the source's own metadata document carry no GAV row.
-        let sidecar_rows: i64 = sqlx::query_scalar(
+        let sidecar_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 \
@@ -12066,8 +12088,8 @@ mod tests {
     }
 
     /// Every `(package name, version)` catalog row of a repository, sorted.
-    async fn catalog_rows(pool: &sqlx::PgPool, repo_id: Uuid) -> Vec<(String, String)> {
-        sqlx::query_as(
+    async fn catalog_rows(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Vec<(String, String)> {
+        arsenal_store::query_as(
             "SELECT p.name, pv.version FROM packages p \
              JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1 ORDER BY p.name, pv.version",
@@ -12134,7 +12156,7 @@ mod tests {
 
         import_maven_4691(&worker, &storage, &repo_key).await;
         // Reproduce a pre-fix import: the files are in, the catalog is empty.
-        sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -12260,7 +12282,7 @@ mod tests {
 
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "mvn-3927").await;
         let tmp = tempfile::tempdir().expect("tempdir");
-        let repo_id: Uuid = sqlx::query_scalar(
+        let repo_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $1, $2, 'local', 'maven'::repository_format, true) RETURNING id",
         )
@@ -12291,7 +12313,7 @@ mod tests {
         );
 
         // Pre-fix state: rows present, coordinates missing.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -12300,7 +12322,7 @@ mod tests {
         .await
         .expect("strip coordinates");
 
-        let rerun_id: Uuid = sqlx::query_scalar(
+        let rerun_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO migration_jobs (source_connection_id, job_type, config) \
              VALUES ($1, 'full', $2) RETURNING id",
         )
@@ -12311,7 +12333,7 @@ mod tests {
         .expect("seed re-run job");
         run_job_with_source(&pool, rerun_id, source, config).await;
 
-        let (completed, skipped): (i32, i32) = sqlx::query_as(
+        let (completed, skipped): (i32, i32) = arsenal_store::query_as(
             "SELECT completed_items, skipped_items FROM migration_jobs WHERE id = $1",
         )
         .bind(rerun_id)
@@ -12325,7 +12347,7 @@ mod tests {
             "the re-run's duplicate-skip path backfills the coordinates"
         );
 
-        let _ = sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(rerun_id)
             .execute(&pool)
             .await;
@@ -12354,7 +12376,7 @@ mod tests {
             .expect("maven transfer must succeed");
 
         // Simulate the pre-fix state: the row exists, its coordinates do not.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -12379,7 +12401,7 @@ mod tests {
         worker
             .repair_migrated_maven_metadata(&repo_key, "maven", path)
             .await;
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifact_metadata am \
              JOIN artifacts a ON a.id = am.artifact_id WHERE a.repository_id = $1",
         )
@@ -12415,12 +12437,13 @@ mod tests {
                 .unwrap_or_else(|e| panic!("cran transfer of {p} must succeed: {e}"));
         }
 
-        let mut rows: Vec<(String, String, Option<String>)> =
-            sqlx::query_as("SELECT path, name, version FROM artifacts WHERE repository_id = $1")
-                .bind(repo_id)
-                .fetch_all(&pool)
-                .await
-                .expect("query rows");
+        let mut rows: Vec<(String, String, Option<String>)> = arsenal_store::query_as(
+            "SELECT path, name, version FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .expect("query rows");
         rows.sort();
         assert_eq!(
             rows,
@@ -12520,7 +12543,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("debian transfer of {p} must succeed: {e}"));
         }
 
-        let mut catalog: Vec<(String, String)> = sqlx::query_as(
+        let mut catalog: Vec<(String, String)> = arsenal_store::query_as(
             "SELECT p.name, pv.version FROM packages p \
              JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1 ORDER BY p.name",
@@ -12539,7 +12562,7 @@ mod tests {
             "both migrated .debs must be in the packages catalog"
         );
 
-        let documents: i64 = sqlx::query_scalar(
+        let documents: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifact_metadata am \
              JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1 AND am.format = 'debian' \
@@ -12584,7 +12607,7 @@ mod tests {
             .await
             .expect("first import");
         // Pre-fix state: the row exists, nothing else does.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -12592,7 +12615,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("strip metadata");
-        sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -12918,7 +12941,7 @@ mod tests {
                 .expect("transfer .deb");
         }
 
-        let mut rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        let mut rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT a.path, am.metadata->>'component' FROM artifacts a \
              LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.is_deleted = false",
@@ -13024,7 +13047,7 @@ mod tests {
             .await
             .expect("rpm transfer must succeed");
 
-        let meta: Option<serde_json::Value> = sqlx::query_scalar(
+        let meta: Option<serde_json::Value> = arsenal_store::query_scalar(
             "SELECT am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND am.format = 'rpm'",
@@ -13089,7 +13112,7 @@ mod tests {
         .await
         .expect("docker manifest import must succeed");
 
-        let row: Option<(String, String, i64)> = sqlx::query_as(
+        let row: Option<(String, String, i64)> = arsenal_store::query_as(
             "SELECT p.name, pv.version, pv.size_bytes FROM packages p \
              JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1",
@@ -13156,7 +13179,7 @@ mod tests {
 
         // Artifact row is stored under the canonical module identity, not the
         // raw `v1.8.0.zip` filename.
-        let artifact: (String, Option<String>) = sqlx::query_as(
+        let artifact: (String, Option<String>) = arsenal_store::query_as(
             "SELECT name, version FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -13449,7 +13472,7 @@ mod tests {
 
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "probe-api-cancel").await;
         let (user_id, username) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE migration_jobs SET status='running', started_at=NOW(), created_by=$1 WHERE id=$2")
+        arsenal_store::query("UPDATE migration_jobs SET status='running', started_at=NOW(), created_by=$1 WHERE id=$2")
             .bind(user_id)
             .bind(job_id)
             .execute(&pool)
@@ -13510,12 +13533,12 @@ mod tests {
             "PREMISE: `cancelled` is the cause the worker can actually observe"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
         cleanup_single_repo_job(&pool, job_id, conn_id).await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -13525,8 +13548,8 @@ mod tests {
     // #3590 / #3512: a finished job says what it really did (DB-gated)
     // -----------------------------------------------------------------------
 
-    async fn read_error_summary(pool: &sqlx::PgPool, job_id: Uuid) -> Option<String> {
-        sqlx::query_scalar("SELECT error_summary FROM migration_jobs WHERE id = $1")
+    async fn read_error_summary(pool: &arsenal_store::StorePool, job_id: Uuid) -> Option<String> {
+        arsenal_store::query_scalar("SELECT error_summary FROM migration_jobs WHERE id = $1")
             .bind(job_id)
             .fetch_one(pool)
             .await
@@ -13548,7 +13571,7 @@ mod tests {
     /// Fails-before: `error_summary` is NULL on a `completed` job that did
     /// nothing.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_completed_job_that_moved_no_counter_is_flagged_3590() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -13599,7 +13622,7 @@ mod tests {
             "the warning must name the no-op, not just be non-empty: {warning}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -13609,7 +13632,7 @@ mod tests {
     /// A run that really moved artifacts must NOT be flagged — the warning is
     /// only for the counters-never-moved case.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_successful_job_is_not_flagged_3590() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -13640,7 +13663,7 @@ mod tests {
             "a run that transferred artifacts must not be flagged as a no-op"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;
@@ -13667,7 +13690,7 @@ mod tests {
     /// Fails-before: `total_bytes_transferred` is 31 (the second run's two
     /// artifacts) against `artifacts.migrated: 4`.
     ///
-    /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
+    /// DB-gated via `try_pool` so it skips cleanly without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_report_bytes_are_cumulative_across_a_resumed_job_3512() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -13710,7 +13733,7 @@ mod tests {
         assert_eq!(read_job_status(&pool, job_id).await, "paused");
 
         // The operator resumes; pass two carries the job to completion.
-        sqlx::query("UPDATE migration_jobs SET status = 'running' WHERE id = $1")
+        arsenal_store::query("UPDATE migration_jobs SET status = 'running' WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await
@@ -13744,7 +13767,7 @@ mod tests {
             .expect("generate the migration report");
 
         let summary: serde_json::Value =
-            sqlx::query_scalar("SELECT summary FROM migration_reports WHERE job_id = $1")
+            arsenal_store::query_scalar("SELECT summary FROM migration_reports WHERE job_id = $1")
                 .bind(job_id)
                 .fetch_one(&pool)
                 .await
@@ -13764,7 +13787,7 @@ mod tests {
         );
 
         // Both halves now come from `migration_items`, so they cannot drift.
-        let item_bytes: i64 = sqlx::query_scalar(
+        let item_bytes: i64 = arsenal_store::query_scalar(
             "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM migration_items \
              WHERE job_id = $1 AND status = 'completed'",
         )
@@ -13778,7 +13801,7 @@ mod tests {
             "the report's bytes must be the sum of the items it counted"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await;

@@ -34,7 +34,7 @@ mod tests {
     ];
 
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         repo_id: Uuid,
         repo_key: String,
@@ -43,7 +43,7 @@ mod tests {
     }
 
     impl Rig {
-        async fn new(pool: sqlx::PgPool) -> Self {
+        async fn new(pool: arsenal_store::StorePool) -> Self {
             // A private staging repository: the promotion endpoints read
             // staging repositories, and every other endpoint reads any type.
             let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "staging", "generic").await;

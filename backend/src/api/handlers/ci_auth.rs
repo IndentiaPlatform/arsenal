@@ -448,7 +448,7 @@ async fn mint_ci_session(
 
     // Display-only field, throttled to at most once per 5 minutes per user
     // (#2107) so a pipeline re-exchanging on every job does not churn WAL.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE users SET last_login_at = NOW() \
          WHERE id = $1 \
            AND (last_login_at IS NULL OR last_login_at < NOW() - INTERVAL '5 minutes')",
@@ -617,11 +617,11 @@ mod tests {
         mintable_assertion_expiry, mintable_expiry, parse_optional_body, refuse_zero_lifetime,
     };
     use crate::api::handlers::test_db_helpers as tdh;
+    use arsenal_store::driver::PoolOptions;
     use axum::body::Bytes;
     use axum::extract::State;
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
     /// `{"provider_id": "<uuid>"}` as a raw body.
@@ -630,8 +630,8 @@ mod tests {
     }
 
     fn lazy_test_state() -> crate::api::SharedState {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/artifact_keeper_test")
+        let pool = PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool should build for header-validation tests");
         let storage_path = std::env::temp_dir()
             .join(format!("ci-auth-tests-{}", Uuid::new_v4()))
@@ -744,7 +744,7 @@ mod tests {
         let state = tdh::build_state(pool.clone(), &storage_path);
 
         let provider_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO ci_oidc_providers
                (id, name, provider_type, issuer_url, audience, is_enabled)
                VALUES ($1, $2, $3, $4, $5, false)"#,
@@ -770,11 +770,12 @@ mod tests {
 
         assert!(err.to_string().contains("provider is disabled"));
 
-        let _ = sqlx::query("DELETE FROM ci_oidc_identity_mappings WHERE provider_id = $1")
-            .bind(provider_id)
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM ci_oidc_providers WHERE id = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM ci_oidc_identity_mappings WHERE provider_id = $1")
+                .bind(provider_id)
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM ci_oidc_providers WHERE id = $1")
             .bind(provider_id)
             .execute(&pool)
             .await;
@@ -1054,7 +1055,7 @@ mod tests {
                 "{err}"
             );
             let past_user: Option<Uuid> =
-                sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+                arsenal_store::query_scalar("SELECT id FROM users WHERE username = $1")
                     .bind(format!("ci_5054_past{tag}"))
                     .fetch_optional(&pool)
                     .await
@@ -1063,15 +1064,15 @@ mod tests {
         }
 
         for user_id in users {
-            let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM user_roles WHERE user_id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await;
@@ -1140,13 +1141,13 @@ mod tests {
             service_account_external_id, service_account_username, CiOidcService,
             CreateCiOidcMappingRequest, CreateCiOidcProviderRequest,
         };
+        use arsenal_store::StorePool;
         use serde_json::json;
-        use sqlx::PgPool;
         use std::sync::Arc;
         use uuid::Uuid;
 
         struct Fixture {
-            pool: PgPool,
+            pool: StorePool,
             state: SharedState,
             svc: CiOidcService,
             provider_id: Uuid,
@@ -1205,7 +1206,7 @@ mod tests {
 
             /// A mapping row as an earlier version wrote it: no account yet.
             async fn legacy_mapping(&self, id: Uuid, claim_filters: serde_json::Value) {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO ci_oidc_identity_mappings (id, provider_id, name, claim_filters) \
                      VALUES ($1, $2, 'legacy', $3)",
                 )
@@ -1220,7 +1221,7 @@ mod tests {
             /// A CI account as an earlier version minted it: keyed on a raw
             /// token subject.
             async fn legacy_account(&mut self, username: &str, subject: &str) -> Uuid {
-                let id: Uuid = sqlx::query_scalar(
+                let id: Uuid = arsenal_store::query_scalar(
                     "INSERT INTO users (username, email, auth_provider, external_id) \
                      VALUES ($1, $2, 'ci', $3) RETURNING id",
                 )
@@ -1243,7 +1244,7 @@ mod tests {
 
             /// CI accounts keyed under this fixture's provider.
             async fn provider_accounts(&self) -> Vec<(Uuid, bool)> {
-                sqlx::query_as(
+                arsenal_store::query_as(
                     "SELECT id, is_active FROM users \
                      WHERE auth_provider = 'ci' AND external_id LIKE $1 ORDER BY id",
                 )
@@ -1267,9 +1268,12 @@ mod tests {
                     "DELETE FROM ci_oidc_service_account_rekey_log WHERE user_id = ANY($1)",
                     "DELETE FROM users WHERE id = ANY($1)",
                 ] {
-                    let _ = sqlx::query(sql).bind(&ids).execute(&self.pool).await;
+                    let _ = arsenal_store::query(sql)
+                        .bind(&ids)
+                        .execute(&self.pool)
+                        .await;
                 }
-                let _ = sqlx::query("DELETE FROM ci_oidc_providers WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM ci_oidc_providers WHERE id = $1")
                     .bind(self.provider_id)
                     .execute(&self.pool)
                     .await;
@@ -1351,7 +1355,7 @@ mod tests {
                     .expect("every ref exchanges");
             }
 
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM users WHERE auth_provider = 'ci' AND external_id = $1",
             )
             .bind(service_account_external_id(fx.provider_id, mapping_id))
@@ -1467,7 +1471,7 @@ mod tests {
             fx.legacy_mapping(mapping_id, json!({"project_path": "group/app"}))
                 .await;
             let name = service_account_username(mapping_id);
-            let squatter: Uuid = sqlx::query_scalar(
+            let squatter: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO users (username, email) VALUES ($1, $2) RETURNING id",
             )
             .bind(&name)
@@ -1485,7 +1489,7 @@ mod tests {
             assert!(fx.provider_accounts().await.is_empty());
 
             // Without the squatter the same mapping provisions lazily, once.
-            sqlx::query("UPDATE users SET username = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE users SET username = $2 WHERE id = $1")
                 .bind(squatter)
                 .bind(format!("renamed-{}", Uuid::new_v4()))
                 .execute(&fx.pool)
@@ -1531,7 +1535,7 @@ mod tests {
                 Some(service_account_external_id(fx.provider_id, mapping_id).as_str())
             );
 
-            let logged: (Option<String>, String) = sqlx::query_as(
+            let logged: (Option<String>, String) = arsenal_store::query_as(
                 "SELECT previous_external_id, outcome FROM ci_oidc_service_account_rekey_log \
                  WHERE user_id = $1",
             )
@@ -1579,7 +1583,7 @@ mod tests {
                 .expect_err("an ambiguous account must not be guessed");
             assert!(err.to_string().contains("ambiguous"), "got: {err}");
 
-            let keys: Vec<Option<String>> = sqlx::query_scalar(
+            let keys: Vec<Option<String>> = arsenal_store::query_scalar(
                 "SELECT external_id FROM users WHERE id = ANY($1) ORDER BY username",
             )
             .bind(vec![a, b])
@@ -1628,7 +1632,7 @@ mod tests {
             assert_ne!(user.id, legacy_id);
             assert_eq!(user.username, service_account_username(first));
             let untouched: Option<String> =
-                sqlx::query_scalar("SELECT external_id FROM users WHERE id = $1")
+                arsenal_store::query_scalar("SELECT external_id FROM users WHERE id = $1")
                     .bind(legacy_id)
                     .fetch_one(&fx.pool)
                     .await
@@ -1640,16 +1644,16 @@ mod tests {
             fx.cleanup().await;
         }
 
-        async fn is_active(pool: &PgPool, user_id: Uuid) -> bool {
-            sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        async fn is_active(pool: &StorePool, user_id: Uuid) -> bool {
+            arsenal_store::query_scalar("SELECT is_active FROM users WHERE id = $1")
                 .bind(user_id)
                 .fetch_one(pool)
                 .await
                 .expect("read is_active")
         }
 
-        async fn deactivate(pool: &PgPool, user_id: Uuid) {
-            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        async fn deactivate(pool: &StorePool, user_id: Uuid) {
+            arsenal_store::query("UPDATE users SET is_active = false WHERE id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await
@@ -1731,12 +1735,13 @@ mod tests {
             .expect_err("nothing may be minted for a deactivated account");
             assert!(matches!(err, AppError::Authentication(_)), "got: {err}");
             assert!(!is_active(&fx.pool, account).await);
-            let jtis: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
-                    .bind(account)
-                    .fetch_one(&fx.pool)
-                    .await
-                    .unwrap();
+            let jtis: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1",
+            )
+            .bind(account)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
             assert_eq!(jtis, 0, "no refresh token was persisted");
             fx.cleanup().await;
         }
@@ -1858,13 +1863,13 @@ mod tests {
             UpdateCiOidcMappingRequest,
         };
         use crate::services::repository_service::{RepoAccess, RepositoryService};
+        use arsenal_store::StorePool;
         use serde_json::json;
-        use sqlx::PgPool;
         use std::sync::Arc;
         use uuid::Uuid;
 
         struct Fixture {
-            pool: PgPool,
+            pool: StorePool,
             state: SharedState,
             svc: CiOidcService,
             provider_id: Uuid,
@@ -2023,7 +2028,7 @@ mod tests {
             }
 
             async fn cleanup(self) {
-                let accounts: Vec<Uuid> = sqlx::query_scalar(
+                let accounts: Vec<Uuid> = arsenal_store::query_scalar(
                     "SELECT id FROM users WHERE auth_provider = 'ci' AND external_id LIKE $1",
                 )
                 .bind(format!("ci:{}:%", self.provider_id))
@@ -2036,16 +2041,19 @@ mod tests {
                     "DELETE FROM user_group_members WHERE user_id = ANY($1)",
                     "DELETE FROM users WHERE id = ANY($1)",
                 ] {
-                    let _ = sqlx::query(sql).bind(&accounts).execute(&self.pool).await;
+                    let _ = arsenal_store::query(sql)
+                        .bind(&accounts)
+                        .execute(&self.pool)
+                        .await;
                 }
                 for (repo_id, _) in &self.repos {
-                    let _ = sqlx::query(
+                    let _ = arsenal_store::query(
                         "DELETE FROM permissions WHERE target_type = 'repository' AND target_id = $1",
                     )
                     .bind(repo_id)
                     .execute(&self.pool)
                     .await;
-                    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                         .bind(repo_id)
                         .execute(&self.pool)
                         .await;
@@ -2053,11 +2061,11 @@ mod tests {
                 for (_, dir) in &self.repos {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                let _ = sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+                let _ = arsenal_store::query("DELETE FROM groups WHERE id = ANY($1)")
                     .bind(&self.groups)
                     .execute(&self.pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM ci_oidc_providers WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM ci_oidc_providers WHERE id = $1")
                     .bind(self.provider_id)
                     .execute(&self.pool)
                     .await;
@@ -2270,12 +2278,14 @@ mod tests {
                 .await;
 
             // Hand-wire a membership the mapping never declared.
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(account_id)
-                .bind(other_group)
-                .execute(&fx.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(account_id)
+            .bind(other_group)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
 
             let (user, tokens) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
             assert_eq!(user.id, account_id);
@@ -2301,12 +2311,14 @@ mod tests {
                 .mapping(json!({"project_path": "group/app"}), None, None)
                 .await;
 
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(account_id)
-                .bind(group_id)
-                .execute(&fx.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(account_id)
+            .bind(group_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
 
             let (_user, tokens) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
             assert!(
@@ -2440,11 +2452,12 @@ mod tests {
                 .await
                 .expect("delete mapping");
 
-            let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
-                .bind(account_id)
-                .fetch_one(&fx.pool)
-                .await
-                .unwrap();
+            let active: bool =
+                arsenal_store::query_scalar("SELECT is_active FROM users WHERE id = $1")
+                    .bind(account_id)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .unwrap();
             assert!(!active, "the account is deactivated, not deleted");
 
             let err = fx
@@ -2484,9 +2497,9 @@ mod tests {
 
         /// A service whose every query fails: nothing listens on port 1.
         fn broken_svc() -> CiOidcService {
-            let unreachable = sqlx::postgres::PgPoolOptions::new()
+            let unreachable = arsenal_store::driver::PoolOptions::new()
                 .acquire_timeout(std::time::Duration::from_millis(200))
-                .connect_lazy("postgresql://nobody:nobody@127.0.0.1:1/none")
+                .connect_lazy("http://127.0.0.1:1")
                 .expect("lazy pool");
             CiOidcService::new(unreachable)
         }
@@ -2513,8 +2526,8 @@ mod tests {
             claims
         }
 
-        async fn refresh_jtis(pool: &PgPool, user_id: Uuid) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
+        async fn refresh_jtis(pool: &StorePool, user_id: Uuid) -> i64 {
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
                 .bind(user_id)
                 .fetch_one(pool)
                 .await
@@ -2659,7 +2672,7 @@ mod tests {
             let (_mapping, credentials) = resolved(&fx, &gitlab("group/app", "main")).await;
             // Remove only the mapping row: the account stays active, so the
             // refusal can only come from the reconcile finding no mapping.
-            sqlx::query("DELETE FROM ci_oidc_identity_mappings WHERE id = $1")
+            arsenal_store::query("DELETE FROM ci_oidc_identity_mappings WHERE id = $1")
                 .bind(mapping_id)
                 .execute(&fx.pool)
                 .await
@@ -2798,12 +2811,13 @@ mod tests {
                         String::from_utf8_lossy(&body)
                     );
                 }
-                let minted: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
-                        .bind(user.id)
-                        .fetch_one(&fx.pool)
-                        .await
-                        .unwrap();
+                let minted: i64 = arsenal_store::query_scalar(
+                    "SELECT COUNT(*) FROM api_tokens WHERE user_id = $1",
+                )
+                .bind(user.id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
                 assert_eq!(minted, 0, "{provider_type}: no token row");
                 fx.cleanup().await;
             }
@@ -2821,7 +2835,7 @@ mod tests {
             let display_name = |user_id: Uuid| {
                 let pool = fx.pool.clone();
                 async move {
-                    sqlx::query_scalar::<_, Option<String>>(
+                    arsenal_store::query_scalar::<_, Option<String>>(
                         "SELECT display_name FROM users WHERE id = $1",
                     )
                     .bind(user_id)

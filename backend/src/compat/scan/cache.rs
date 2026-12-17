@@ -13,9 +13,9 @@
 //! summary renders its outcome. Watches are not evaluated on cached items,
 //! so their `violations` status is `NOT_SCANNED`.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::scan::graph::{self, ScanRow};
@@ -29,7 +29,7 @@ pub const ITEM_KEY: &str = "x_remote_cache_item";
 pub const CREATOR: &str = "xray:remote-cache";
 
 /// One cached file of an indexed remote repository.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct Cached {
     pub repository_id: Uuid,
     /// The remote's own key.
@@ -87,10 +87,10 @@ pub fn component_of(format: &str, path: &str) -> Option<String> {
 
 /// The cached item `repo`/`path` names, when `repo` (or the remote behind a
 /// `<remote>-cache` key) is an Xray-indexed remote that has it cached.
-pub async fn find(db: &PgPool, repo: &str, path: &str) -> sqlx::Result<Option<Cached>> {
+pub async fn find(db: &StorePool, repo: &str, path: &str) -> arsenal_store::Result<Option<Cached>> {
     let mut keys = vec![repo];
     keys.extend(stored_key(repo));
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT r.id AS repository_id, r.key AS remote_key, p.path, \
          COALESCE(p.checksum_sha256, '') AS sha256, r.format::text AS format, p.cached_at \
          FROM proxy_cache_artifacts p JOIN repositories r ON r.id = p.repository_id \
@@ -106,8 +106,8 @@ pub async fn find(db: &PgPool, repo: &str, path: &str) -> sqlx::Result<Option<Ca
 }
 
 /// The latest graph scan of `c` started after it was cached.
-pub async fn latest(db: &PgPool, c: &Cached) -> sqlx::Result<Option<ScanRow>> {
-    let id: Option<Uuid> = sqlx::query_scalar(
+pub async fn latest(db: &StorePool, c: &Cached) -> arsenal_store::Result<Option<ScanRow>> {
+    let id: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM compat_xr_graph_scans WHERE created_by = $1 \
          AND request->>$2 = $3 AND created_at >= $4 ORDER BY created_at DESC LIMIT 1",
     )
@@ -135,7 +135,7 @@ pub fn status_of(row: Option<&ScanRow>) -> Status {
 
 /// The scan of `c` (`None`: its path names no package), started, restarted
 /// when stale and retried after a failure.
-pub async fn ensure(db: &PgPool, c: &Cached) -> sqlx::Result<Option<ScanRow>> {
+pub async fn ensure(db: &StorePool, c: &Cached) -> arsenal_store::Result<Option<ScanRow>> {
     let Some(root) = c.component() else {
         return Ok(None);
     };
@@ -170,7 +170,7 @@ pub fn status_doc(sca: Status, time: DateTime<Utc>) -> Value {
 }
 
 /// The `artifact/status` document of `c` (`None`: nothing scans it).
-pub async fn status(db: &PgPool, c: &Cached) -> sqlx::Result<Option<Value>> {
+pub async fn status(db: &StorePool, c: &Cached) -> arsenal_store::Result<Option<Value>> {
     let Some(row) = ensure(db, c).await? else {
         return Ok(None);
     };
@@ -185,9 +185,9 @@ pub async fn status(db: &PgPool, c: &Cached) -> sqlx::Result<Option<Value>> {
 
 /// The issues and components of a completed scan of `c` (`None` before).
 pub async fn findings(
-    db: &PgPool,
+    db: &StorePool,
     c: &Cached,
-) -> sqlx::Result<Option<(Vec<IssueView>, Vec<ComponentView>)>> {
+) -> arsenal_store::Result<Option<(Vec<IssueView>, Vec<ComponentView>)>> {
     let Some(row) = latest(db, c).await? else {
         return Ok(None);
     };

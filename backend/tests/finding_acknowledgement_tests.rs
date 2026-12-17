@@ -7,14 +7,12 @@
 //! shared severity counts.
 //!
 //! ```sh
-//! AK_TESTS_REQUIRE_DB=1 DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test finding_acknowledgement_tests
 //! ```
 
-use std::path::PathBuf;
-
+use arsenal_store::StorePool;
 use chrono::{Duration, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::error::AppError;
@@ -40,7 +38,7 @@ const CVE_A: &str = "CVE-2021-23337";
 const CVE_B: &str = "CVE-2020-8203";
 
 struct Fx {
-    pool: PgPool,
+    pool: StorePool,
     svc: ScanResultService,
     admin: Uuid,
     repos: Vec<Uuid>,
@@ -48,11 +46,11 @@ struct Fx {
 
 impl Fx {
     async fn new() -> Self {
-        let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+        let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
             .await
             .expect("connect");
         let admin = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
              VALUES ($1, $2, $3, 'unused', 'local', true, true)",
         )
@@ -62,7 +60,7 @@ impl Fx {
         .execute(&pool)
         .await
         .expect("insert admin");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id) \
              SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
         )
@@ -92,7 +90,7 @@ impl Fx {
     /// A hosted repository whose enabled policy blocks `high` and above.
     async fn repo(&mut self) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'generic')",
         )
@@ -102,7 +100,7 @@ impl Fx {
         .execute(&self.pool)
         .await
         .expect("insert repo");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'high', false, false, true)",
@@ -119,7 +117,7 @@ impl Fx {
     async fn artifact(&self, repo: Uuid, name: &str, digest: &str) -> Uuid {
         let id = Uuid::new_v4();
         let path = format!("{id}/{name}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key) \
              VALUES ($1, $2, $3, $4, 1, $5, 'application/octet-stream', $4)",
@@ -144,7 +142,7 @@ impl Fx {
         findings: &[RawFinding],
     ) -> Uuid {
         let digest: String =
-            sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
                 .bind(artifact)
                 .fetch_one(&self.pool)
                 .await
@@ -165,7 +163,7 @@ impl Fx {
 
     async fn unfinished_scan(&self, repo: Uuid, artifact: Uuid) -> ScanResult {
         let digest: String =
-            sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
                 .bind(artifact)
                 .fetch_one(&self.pool)
                 .await
@@ -198,11 +196,13 @@ impl Fx {
     }
 
     async fn finding_ids(&self, scan: Uuid) -> Vec<Uuid> {
-        sqlx::query_scalar("SELECT id FROM scan_findings WHERE scan_result_id = $1 ORDER BY id")
-            .bind(scan)
-            .fetch_all(&self.pool)
-            .await
-            .expect("finding ids")
+        arsenal_store::query_scalar(
+            "SELECT id FROM scan_findings WHERE scan_result_id = $1 ORDER BY id",
+        )
+        .bind(scan)
+        .fetch_all(&self.pool)
+        .await
+        .expect("finding ids")
     }
 
     async fn ack_scan(&self, scan: Uuid) {
@@ -245,7 +245,7 @@ impl Fx {
     async fn audit_count(&self, action: &str, needle: &str) -> i64 {
         let mut count = 0;
         for _ in 0..100 {
-            count = sqlx::query_scalar(
+            count = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM audit_log WHERE action = $1 AND details::text LIKE $2",
             )
             .bind(action)
@@ -262,22 +262,22 @@ impl Fx {
     }
 
     async fn cleanup(self) {
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = ANY($1)")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = ANY($1)")
             .bind(&self.repos)
             .execute(&self.pool)
             .await
             .expect("remove artifacts");
-        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(&self.repos)
             .execute(&self.pool)
             .await
             .expect("remove repositories");
-        sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+        arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
             .bind(self.admin)
             .execute(&self.pool)
             .await
             .expect("remove role");
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(self.admin)
             .execute(&self.pool)
             .await
@@ -527,11 +527,13 @@ async fn acknowledgement_survives_promotion_and_the_verdict_travels_with_it() {
     let mut fx = Fx::new().await;
     let staging = fx.repo().await;
     let release = fx.repo().await;
-    sqlx::query("UPDATE scan_policies SET block_unscanned = true WHERE repository_id = $1")
-        .bind(release)
-        .execute(&fx.pool)
-        .await
-        .expect("block_unscanned");
+    arsenal_store::query(
+        "UPDATE scan_policies SET block_unscanned = true WHERE repository_id = $1",
+    )
+    .bind(release)
+    .execute(&fx.pool)
+    .await
+    .expect("block_unscanned");
     let d = digest();
     let original = fx.artifact(staging, "a.tgz", &d).await;
     let source = fx
@@ -557,7 +559,7 @@ async fn acknowledgement_survives_promotion_and_the_verdict_travels_with_it() {
         fx.allowed(release, promoted).await,
         "the promoted copy carries the verdict and the decision"
     );
-    let copied: Uuid = sqlx::query_scalar(
+    let copied: Uuid = arsenal_store::query_scalar(
         "SELECT id FROM scan_results WHERE artifact_id = $1 AND source_scan_id = $2",
     )
     .bind(promoted)
@@ -605,19 +607,20 @@ async fn the_source_of_a_carried_verdict_can_still_be_deleted() {
         .await
         .expect("carry");
 
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(staging)
         .execute(&fx.pool)
         .await
         .expect("the source repository can be deleted");
     fx.repos.retain(|r| *r != staging);
 
-    let (source_scan, reused): (Option<Uuid>, bool) =
-        sqlx::query_as("SELECT source_scan_id, is_reused FROM scan_results WHERE artifact_id = $1")
-            .bind(promoted)
-            .fetch_one(&fx.pool)
-            .await
-            .expect("the copy remains");
+    let (source_scan, reused): (Option<Uuid>, bool) = arsenal_store::query_as(
+        "SELECT source_scan_id, is_reused FROM scan_results WHERE artifact_id = $1",
+    )
+    .bind(promoted)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("the copy remains");
     assert_eq!(source_scan, None);
     assert!(reused);
     assert!(
@@ -909,12 +912,13 @@ async fn an_expired_acknowledgement_stops_covering_without_any_sweep() {
     // not what makes the gate correct.
     let svc = FindingAcknowledgementService::new(fx.pool.clone());
     assert!(svc.record_expired().await.expect("sweep") >= 1);
-    let score_open: i32 =
-        sqlx::query_scalar("SELECT high_count FROM repo_security_scores WHERE repository_id = $1")
-            .bind(repo)
-            .fetch_one(&fx.pool)
-            .await
-            .expect("score");
+    let score_open: i32 = arsenal_store::query_scalar(
+        "SELECT high_count FROM repo_security_scores WHERE repository_id = $1",
+    )
+    .bind(repo)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("score");
     assert_eq!(score_open, 1, "the sweep refreshes the materialized score");
     assert_eq!(
         svc.record_expired().await.expect("second sweep"),
@@ -1109,7 +1113,7 @@ async fn the_security_tab_path_records_the_same_decision() {
 
     // Survives a rescan for both components of CVE_A, and only those.
     let rescan = fx.scan(repo, artifact, "dependency", &findings).await;
-    let ack_rows: i64 = sqlx::query_scalar(
+    let ack_rows: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM scan_findings_effective WHERE scan_result_id = $1 AND is_acknowledged",
     )
     .bind(rescan)
@@ -1196,7 +1200,7 @@ async fn acknowledge_revoke_and_lapse_are_audited() {
 }
 
 async fn stamp_hold(fx: &Fx, artifact: Uuid, source: Option<&str>) {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
          quarantine_reason = 'held', quarantine_source = $2 WHERE id = $1",
     )
@@ -1208,7 +1212,7 @@ async fn stamp_hold(fx: &Fx, artifact: Uuid, source: Option<&str>) {
 }
 
 async fn hold_status(fx: &Fx, artifact: Uuid) -> Option<String> {
-    sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+    arsenal_store::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
         .bind(artifact)
         .fetch_one(&fx.pool)
         .await
@@ -1259,7 +1263,7 @@ async fn acknowledging_the_last_finding_releases_a_scan_policy_hold() {
         .expect("the hold is over");
     let mut audited: i64 = 0;
     for _ in 0..100 {
-        audited = sqlx::query_scalar(
+        audited = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE action = 'QUARANTINE_RELEASED' AND resource_id = $1",
         )
         .bind(artifact)
@@ -1316,33 +1320,12 @@ async fn acknowledging_never_releases_a_hold_that_is_not_a_scan_policy_hold() {
 // Migration
 // ---------------------------------------------------------------------------
 
-/// The migration whose file name ends in `suffix`, whatever its number.
-fn migration_file(suffix: &str) -> String {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let file = std::fs::read_dir(&dir)
-        .expect("migrations dir")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(suffix))
-        })
-        .unwrap_or_else(|| panic!("no migration ending in {suffix}"));
-    std::fs::read_to_string(file).expect("read migration")
-}
-
 fn migration_backfill_sql() -> String {
-    let sql = migration_file("_finding_acknowledgements_backfill.sql");
-    let start = sql
-        .find("-- BEGIN backfill")
-        .expect("backfill start marker");
-    let end = sql.find("-- END backfill").expect("backfill end marker");
-    sql[start..end].to_string()
+    include_str!("fixtures/acknowledgement_backfill.sql").to_string()
 }
 
 async fn legacy_ack(fx: &Fx, finding_id: Uuid, reason: &str) {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE scan_findings SET is_acknowledged = true, acknowledged_by = $2, \
          acknowledged_reason = $3, acknowledged_at = NOW() WHERE id = $1",
     )
@@ -1358,7 +1341,7 @@ async fn decisions_for(
     fx: &Fx,
     digest: &str,
 ) -> Vec<(Option<Uuid>, String, Option<String>, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT repository_id, advisory_key, reason, created_via \
          FROM finding_acknowledgements WHERE checksum_sha256 = $1 \
          ORDER BY advisory_key, repository_id",
@@ -1412,7 +1395,7 @@ async fn the_migration_carries_current_acknowledgements_and_nothing_else() {
     let a5 = fx.artifact(repo, "five.tgz", &d5).await;
     fx.scan(repo, a5, "dependency", &findings).await;
 
-    sqlx::raw_sql(sqlx::AssertSqlSafe(backfill.clone()))
+    arsenal_store::raw_sql(arsenal_store::AssertSqlSafe(backfill.clone()))
         .execute(&fx.pool)
         .await
         .expect("backfill");
@@ -1456,7 +1439,7 @@ async fn the_migration_carries_current_acknowledgements_and_nothing_else() {
     assert!(!fx.allowed(repo, a5).await);
 
     // Running it again changes nothing.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(backfill))
+    arsenal_store::raw_sql(arsenal_store::AssertSqlSafe(backfill))
         .execute(&fx.pool)
         .await
         .expect("backfill twice");
@@ -1481,7 +1464,7 @@ async fn the_migration_carries_current_acknowledgements_and_nothing_else() {
 async fn promotion_rig(fx: &mut Fx) -> (Uuid, Uuid, Uuid, Uuid, String) {
     let source_repo = fx.repo().await;
     let target_repo = fx.repo().await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE scan_policies SET block_unscanned = true, block_on_fail = true \
          WHERE repository_id = ANY($1)",
     )
@@ -1506,7 +1489,7 @@ async fn carry(
 }
 
 async fn scans_on(fx: &Fx, artifact: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
+    arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
         .bind(artifact)
         .fetch_one(&fx.pool)
         .await
@@ -1603,19 +1586,17 @@ async fn a_failed_carry_leaves_nothing_behind() {
     assert!(fx.allowed(source_repo, source).await);
 
     let trigger = format!("fail_5153_{}", Uuid::new_v4().simple());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS \
-           $f$ BEGIN RAISE EXCEPTION 'injected'; END $f$; \
-         CREATE TRIGGER {trigger} BEFORE INSERT ON scan_findings FOR EACH ROW \
-           WHEN (NEW.affected_component = 'boom-5153' AND NEW.artifact_id = '{target}') \
-           EXECUTE FUNCTION {trigger}();"
+    arsenal_store::raw_sql(arsenal_store::AssertSqlSafe(format!(
+        "CREATE TEMP TRIGGER {trigger} BEFORE INSERT ON scan_findings \
+           WHEN NEW.affected_component = 'boom-5153' AND NEW.artifact_id = '{target}' \
+           BEGIN SELECT RAISE(ABORT, 'injected'); END"
     )))
     .execute(&fx.pool)
     .await
     .expect("install failure");
     let result = carry(&fx, source, target).await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP TRIGGER {trigger} ON scan_findings; DROP FUNCTION {trigger}();"
+    arsenal_store::raw_sql(arsenal_store::AssertSqlSafe(format!(
+        "DROP TRIGGER {trigger}"
     )))
     .execute(&fx.pool)
     .await
@@ -1623,7 +1604,7 @@ async fn a_failed_carry_leaves_nothing_behind() {
 
     assert!(result.is_err());
     assert_eq!(scans_on(&fx, target).await, 0, "no partial verdict");
-    let decisions: i64 = sqlx::query_scalar(
+    let decisions: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM finding_acknowledgements WHERE repository_id = $1",
     )
     .bind(target_repo)
@@ -1654,7 +1635,7 @@ async fn a_verdict_dedup_would_not_reuse_is_not_carried() {
         let mut fx = Fx::new().await;
         let (source_repo, target_repo, source, target, _) = promotion_rig(&mut fx).await;
         fx.scan(source_repo, source, "dependency", &[]).await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "UPDATE scan_results SET {update} WHERE artifact_id = $1"
         )))
         .bind(source)
@@ -1706,7 +1687,7 @@ async fn a_principal_who_could_not_acknowledge_carries_the_verdict_and_no_decisi
         !fx.allowed(target_repo, target).await,
         "the finding must be open on the target"
     );
-    let in_target: i64 = sqlx::query_scalar(
+    let in_target: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM finding_acknowledgements \
          WHERE repository_id = $1 AND checksum_sha256 = $2",
     )
@@ -1806,11 +1787,13 @@ async fn a_blind_rescan_does_not_clear_the_promotion_gate() {
     let artifact = fx.artifact(repo, "a.tgz", &digest()).await;
     let critical = finding_from(CVE_A, LODASH, "1", "grype", Severity::Critical);
     let baseline = fx.scan(repo, artifact, "dependency", &[critical]).await;
-    sqlx::query("UPDATE scan_results SET critical_count = 1, high_count = 0 WHERE id = $1")
-        .bind(baseline)
-        .execute(&fx.pool)
-        .await
-        .expect("counts");
+    arsenal_store::query(
+        "UPDATE scan_results SET critical_count = 1, high_count = 0 WHERE id = $1",
+    )
+    .bind(baseline)
+    .execute(&fx.pool)
+    .await
+    .expect("counts");
     let blind = fx.unfinished_scan(repo, artifact).await;
     fx.complete(blind.id, 0, "not_cataloged").await;
 
@@ -1854,7 +1837,7 @@ async fn a_copy_whose_source_was_deleted_is_not_a_dedup_source() {
         .expect("convert");
     assert_eq!(reusable(&fx, &d).await, Some(source));
 
-    sqlx::query("DELETE FROM artifacts WHERE id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
         .bind(original)
         .execute(&fx.pool)
         .await
@@ -1962,7 +1945,7 @@ async fn the_audit_trail_names_the_ceiling_and_records_a_supersede() {
     let needle = cve.to_uppercase();
     fx.ack_scan(scan).await;
     assert_eq!(fx.audit_count("FINDING_ACKNOWLEDGED", &needle).await, 1);
-    let details: serde_json::Value = sqlx::query_scalar(
+    let details: serde_json::Value = arsenal_store::query_scalar(
         "SELECT details FROM audit_log WHERE action = 'FINDING_ACKNOWLEDGED' \
          AND details::text LIKE $1",
     )
@@ -1994,9 +1977,9 @@ async fn revoke_and_expiry_clear_the_frozen_flag() {
         .scan(repo, artifact, "dependency", &[finding(CVE_A, LODASH, "1")])
         .await;
     let id = fx.finding_ids(scan).await[0];
-    let flag = |pool: PgPool| async move {
+    let flag = |pool: StorePool| async move {
         let flagged: bool =
-            sqlx::query_scalar("SELECT is_acknowledged FROM scan_findings WHERE id = $1")
+            arsenal_store::query_scalar("SELECT is_acknowledged FROM scan_findings WHERE id = $1")
                 .bind(id)
                 .fetch_one(&pool)
                 .await
@@ -2004,7 +1987,7 @@ async fn revoke_and_expiry_clear_the_frozen_flag() {
         flagged
     };
     legacy_ack(&fx, id, "legacy").await;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(migration_backfill_sql()))
+    arsenal_store::raw_sql(arsenal_store::AssertSqlSafe(migration_backfill_sql()))
         .execute(&fx.pool)
         .await
         .expect("backfill");
@@ -2042,7 +2025,7 @@ async fn revoke_and_expiry_clear_the_frozen_flag() {
 #[tokio::test]
 #[ignore]
 async fn the_backfill_does_not_share_a_transaction_with_any_blocking_ddl() {
-    let backfill = migration_file("_finding_acknowledgements_backfill.sql");
+    let backfill = migration_backfill_sql();
     let upper = backfill.to_uppercase();
     for forbidden in [
         "ALTER TABLE",
@@ -2055,7 +2038,7 @@ async fn the_backfill_does_not_share_a_transaction_with_any_blocking_ddl() {
             "{forbidden} in the backfill migration"
         );
     }
-    let schema = migration_file("_finding_acknowledgements.sql");
+    let schema = include_str!("../store/src/schema.sql");
     assert!(!schema.to_uppercase().contains("ALTER TABLE SCAN_RESULTS"));
 }
 
@@ -2067,7 +2050,7 @@ async fn the_backfill_does_not_share_a_transaction_with_any_blocking_ddl() {
 /// roles on what it created and no instance-wide role.
 async fn admin_holding_repository_roles(fx: &Fx, created: Uuid) -> Uuid {
     let id = plain_admin(fx).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO role_assignments (user_id, role_id, repository_id) \
          SELECT $1, r.id, $2 FROM roles r WHERE r.name IN ('repository-owner', 'developer')",
     )
@@ -2076,7 +2059,7 @@ async fn admin_holding_repository_roles(fx: &Fx, created: Uuid) -> Uuid {
     .execute(&fx.pool)
     .await
     .expect("repository roles");
-    let (instance_wide, on_repositories): (i64, i64) = sqlx::query_as(
+    let (instance_wide, on_repositories): (i64, i64) = arsenal_store::query_as(
         "SELECT COUNT(*) FILTER (WHERE repository_id IS NULL), \
                 COUNT(*) FILTER (WHERE repository_id IS NOT NULL) \
          FROM role_assignments WHERE user_id = $1",
@@ -2093,7 +2076,7 @@ async fn admin_holding_repository_roles(fx: &Fx, created: Uuid) -> Uuid {
 /// An `is_admin` user with no role row, as `POST /users` creates one.
 async fn plain_admin(fx: &Fx) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
          VALUES ($1, $2, $3, 'unused', 'local', true, true)",
     )
@@ -2107,11 +2090,13 @@ async fn plain_admin(fx: &Fx) -> Uuid {
 }
 
 async fn make_private(fx: &Fx, repo: Uuid) {
-    sqlx::query("UPDATE repositories SET visibility = 'private', is_public = false WHERE id = $1")
-        .bind(repo)
-        .execute(&fx.pool)
-        .await
-        .expect("private");
+    arsenal_store::query(
+        "UPDATE repositories SET visibility = 'private', is_public = false WHERE id = $1",
+    )
+    .bind(repo)
+    .execute(&fx.pool)
+    .await
+    .expect("private");
 }
 
 #[tokio::test]
@@ -2300,7 +2285,7 @@ async fn the_promotion_gate_honours_an_acknowledged_external_finding() {
     )
     .await;
     ingest(&fx, repo, artifact, &[]).await;
-    let summary = |pool: PgPool| async move {
+    let summary = |pool: StorePool| async move {
         PromotionPolicyService::new(pool)
             .evaluate_artifact(artifact, repo)
             .await
@@ -2318,11 +2303,12 @@ async fn the_promotion_gate_honours_an_acknowledged_external_finding() {
         .expect("counts");
     assert_eq!(open.critical, 1, "the tiles agree with the gate about it");
 
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM scan_findings WHERE artifact_id = $1")
-        .bind(artifact)
-        .fetch_one(&fx.pool)
-        .await
-        .expect("finding");
+    let id: Uuid =
+        arsenal_store::query_scalar("SELECT id FROM scan_findings WHERE artifact_id = $1")
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("finding");
     fx.svc
         .acknowledge_finding(
             id,
@@ -2340,7 +2326,7 @@ async fn the_promotion_gate_honours_an_acknowledged_external_finding() {
     // Going somewhere else, it stays closed for a promoter who could carry the
     // decision or once it is for every repository, and only then.
     let target = fx.repo().await;
-    let toward_target = |may_acknowledge: bool, pool: PgPool| async move {
+    let toward_target = |may_acknowledge: bool, pool: StorePool| async move {
         PromotionPolicyService::new(pool)
             .evaluate_promotion(
                 artifact,
@@ -2374,13 +2360,10 @@ async fn the_promotion_gate_honours_an_acknowledged_external_finding() {
     fx.cleanup().await;
 }
 
-#[tokio::test]
-#[ignore]
-async fn the_foreign_key_migration_bounds_its_lock() {
-    let sql = migration_file("_scan_results_source_scan_fk.sql");
-    let set = sql.find("SET LOCAL lock_timeout").expect("a lock timeout");
-    let alter = sql.find("ALTER TABLE").expect("the change");
-    assert!(set < alter, "set before the lock is taken");
+#[test]
+fn removing_scan_preserves_its_dependents() {
+    assert!(include_str!("../store/src/schema.sql")
+        .contains("FOREIGN KEY (source_scan_id) REFERENCES scan_results(id) ON DELETE SET NULL"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,7 +2400,7 @@ async fn gate_rig(fx: &mut Fx) -> GateRig {
             )],
         )
         .await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id, is_enabled, max_cve_severity) \
          VALUES ($1, $2, $3, true, 'high')",
     )
@@ -2601,7 +2584,7 @@ async fn a_scan_claiming_findings_it_has_no_rows_for_still_counts() {
     let repo = fx.repo().await;
     let artifact = fx.artifact(repo, "a.tgz", &digest()).await;
     let scan = fx.scan(repo, artifact, "dependency", &[]).await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE scan_results SET findings_count = 2, critical_count = 1, high_count = 1 WHERE id = $1",
     )
     .bind(scan)
@@ -2633,7 +2616,7 @@ async fn left_effective_counts_only_what_is_still_in_force() {
     fx.ack_scan(scan).await;
     let promoted = fx.artifact(outside, "a.tgz", &d).await;
     carry(&fx, a, promoted).await.expect("carry");
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE finding_acknowledgements SET expires_at = NOW() - INTERVAL '1 hour' \
          WHERE repository_id = $1",
     )
@@ -2705,7 +2688,7 @@ async fn a_carry_replaces_an_expired_decision_in_the_target() {
     let rig = gate_rig(&mut fx).await;
     decide_in(&fx, &rig, rig.source_repo).await;
     decide_in(&fx, &rig, rig.target_repo).await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE finding_acknowledgements SET expires_at = NOW() - INTERVAL '1 hour' \
          WHERE repository_id = $1",
     )
@@ -2728,7 +2711,7 @@ async fn a_carry_replaces_an_expired_decision_in_the_target() {
         fx.allowed(rig.target_repo, rig.target_artifact).await,
         "and the decision the gate relied on arrived"
     );
-    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+    let rows: Vec<(Option<String>, String)> = arsenal_store::query_as(
         "SELECT revoked_reason, created_via FROM finding_acknowledgements \
          WHERE repository_id = $1 ORDER BY created_at",
     )
@@ -2761,8 +2744,8 @@ async fn a_lower_ceiling_live_in_the_target_keeps_the_gate_shut() {
         "the target's own"
     );
 
-    let set_target_ceiling = |rank: i16, pool: PgPool, repo: Uuid| async move {
-        sqlx::query(
+    let set_target_ceiling = |rank: i16, pool: StorePool, repo: Uuid| async move {
+        arsenal_store::query(
             "UPDATE finding_acknowledgements SET max_severity_rank = $1 \
              WHERE repository_id = $2 AND revoked_at IS NULL",
         )

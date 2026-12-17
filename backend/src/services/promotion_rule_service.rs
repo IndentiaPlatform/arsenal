@@ -3,9 +3,9 @@
 //! Manages auto-promotion rules and evaluates artifacts against rule criteria
 //! to determine if they can be automatically promoted from staging to release.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -222,11 +222,11 @@ pub fn check_allowed_licenses(allowed: &[String], found_licenses: &[String]) -> 
 // ---------------------------------------------------------------------------
 
 pub struct PromotionRuleService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PromotionRuleService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -235,7 +235,7 @@ impl PromotionRuleService {
     // -----------------------------------------------------------------------
 
     pub async fn create(&self, input: CreatePromotionRuleInput) -> Result<PromotionRule> {
-        let rule: PromotionRule = sqlx::query_as::<_, PromotionRule>(
+        let rule: PromotionRule = arsenal_store::query_as::<_, PromotionRule>(
             r#"
             INSERT INTO promotion_rules (
                 name, source_repo_id, target_repo_id, is_enabled,
@@ -268,7 +268,7 @@ impl PromotionRuleService {
 
     pub async fn list(&self, source_repo_id: Option<Uuid>) -> Result<Vec<PromotionRule>> {
         let rules: Vec<PromotionRule> = if let Some(repo_id) = source_repo_id {
-            sqlx::query_as::<_, PromotionRule>(
+            arsenal_store::query_as::<_, PromotionRule>(
                 r#"SELECT * FROM promotion_rules WHERE source_repo_id = $1 ORDER BY created_at DESC"#,
             )
             .bind(repo_id)
@@ -276,7 +276,7 @@ impl PromotionRuleService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?
         } else {
-            sqlx::query_as::<_, PromotionRule>(
+            arsenal_store::query_as::<_, PromotionRule>(
                 r#"SELECT * FROM promotion_rules ORDER BY created_at DESC"#,
             )
             .fetch_all(&self.db)
@@ -288,13 +288,14 @@ impl PromotionRuleService {
     }
 
     pub async fn get(&self, id: Uuid) -> Result<PromotionRule> {
-        let rule: PromotionRule =
-            sqlx::query_as::<_, PromotionRule>(r#"SELECT * FROM promotion_rules WHERE id = $1"#)
-                .bind(id)
-                .fetch_optional(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .ok_or_else(|| AppError::NotFound("Promotion rule not found".to_string()))?;
+        let rule: PromotionRule = arsenal_store::query_as::<_, PromotionRule>(
+            r#"SELECT * FROM promotion_rules WHERE id = $1"#,
+        )
+        .bind(id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("Promotion rule not found".to_string()))?;
 
         Ok(rule)
     }
@@ -320,7 +321,7 @@ impl PromotionRuleService {
             .accepted_grade_status
             .unwrap_or_else(|| AcceptedGradeStatus::from_db(&existing.accepted_grade_status));
 
-        let rule: PromotionRule = sqlx::query_as::<_, PromotionRule>(
+        let rule: PromotionRule = arsenal_store::query_as::<_, PromotionRule>(
             r#"
             UPDATE promotion_rules
             SET name = $2, is_enabled = $3, max_cve_severity = $4,
@@ -352,7 +353,7 @@ impl PromotionRuleService {
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<()> {
-        let result = sqlx::query(r#"DELETE FROM promotion_rules WHERE id = $1"#)
+        let result = arsenal_store::query(r#"DELETE FROM promotion_rules WHERE id = $1"#)
             .bind(id)
             .execute(&self.db)
             .await
@@ -515,7 +516,7 @@ impl PromotionRuleService {
         target_repo_id: Uuid,
         promoter_may_acknowledge: bool,
     ) -> Result<Vec<RuleEvaluationResult>> {
-        let rules: Vec<PromotionRule> = sqlx::query_as::<_, PromotionRule>(
+        let rules: Vec<PromotionRule> = arsenal_store::query_as::<_, PromotionRule>(
             r#"
             SELECT * FROM promotion_rules
             WHERE source_repo_id = $1 AND target_repo_id = $2 AND is_enabled = true
@@ -548,7 +549,7 @@ impl PromotionRuleService {
         artifact_id: Uuid,
         source_repo_id: Uuid,
     ) -> Result<Vec<AutoPromotionResult>> {
-        let rules: Vec<PromotionRule> = sqlx::query_as::<_, PromotionRule>(
+        let rules: Vec<PromotionRule> = arsenal_store::query_as::<_, PromotionRule>(
             r#"
             SELECT * FROM promotion_rules
             WHERE source_repo_id = $1 AND is_enabled = true AND auto_promote = true
@@ -588,7 +589,7 @@ impl PromotionRuleService {
     /// shared with `PromotionPolicyService` so both promotion paths agree on
     /// what counts as "unscanned".
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
-        let rows: Vec<ScanStateRow> = sqlx::query_as(SCAN_STATE_SQL)
+        let rows: Vec<ScanStateRow> = arsenal_store::query_as(SCAN_STATE_SQL)
             .bind(artifact_id)
             .fetch_all(&self.db)
             .await
@@ -615,7 +616,7 @@ impl PromotionRuleService {
     ) -> Result<Option<ScanCountsRow>> {
         // The same open findings the policy gate reads: a decision counts only if it
         // reaches this rule's target (#5153).
-        let row: Option<ScanCountsRow> = sqlx::query_as::<_, ScanCountsRow>(
+        let row: Option<ScanCountsRow> = arsenal_store::query_as::<_, ScanCountsRow>(
             crate::services::promotion_policy_service::OPEN_FINDING_COUNTS_SQL,
         )
         .bind(artifact_id)
@@ -629,7 +630,7 @@ impl PromotionRuleService {
     }
 
     async fn get_artifact_licenses(&self, artifact_id: Uuid) -> Result<Vec<String>> {
-        let licenses: Option<Vec<String>> = sqlx::query_scalar::<_, Option<Vec<String>>>(
+        let licenses: Option<Vec<String>> = arsenal_store::query_scalar::<_, Option<Vec<String>>>(
             r#"
             SELECT licenses
             FROM sbom_documents
@@ -648,7 +649,7 @@ impl PromotionRuleService {
     }
 
     async fn get_artifact_created_at(&self, artifact_id: Uuid) -> Result<Option<DateTime<Utc>>> {
-        let ts: Option<DateTime<Utc>> = sqlx::query_scalar::<_, DateTime<Utc>>(
+        let ts: Option<DateTime<Utc>> = arsenal_store::query_scalar::<_, DateTime<Utc>>(
             r#"SELECT created_at FROM artifacts WHERE id = $1"#,
         )
         .bind(artifact_id)
@@ -678,7 +679,7 @@ impl PromotionRuleService {
         }
         // #2535: require the signing key to still be active so a signature from
         // a revoked or rotated-away key does not satisfy the gate.
-        let signed: bool = sqlx::query_scalar::<_, bool>(
+        let signed: bool = arsenal_store::query_scalar::<_, bool>(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM signing_key_audit ska
@@ -700,7 +701,7 @@ impl PromotionRuleService {
     }
 
     async fn get_artifact_health_score(&self, artifact_id: Uuid) -> Result<Option<i32>> {
-        let score: Option<i32> = sqlx::query_scalar::<_, i32>(
+        let score: Option<i32> = arsenal_store::query_scalar::<_, i32>(
             r#"SELECT health_score FROM artifact_health_scores WHERE artifact_id = $1"#,
         )
         .bind(artifact_id)
@@ -713,7 +714,7 @@ impl PromotionRuleService {
 }
 
 /// Internal row type for scan count queries.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ScanCountsRow {
     critical_count: i32,
     high_count: i32,

@@ -24,10 +24,10 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+use arsenal_store::StorePool;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -1485,12 +1485,13 @@ async fn pin_labels(
         .as_deref()
         .ok_or_else(|| "no pinned digest".to_string())?;
     let repo_id = pin.resolved.repository_id;
-    let (backend, path): (String, String) =
-        sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| e.to_string())?;
+    let (backend, path): (String, String) = arsenal_store::query_as(
+        "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| e.to_string())?;
     let storage = state
         .storage_for_repo(&crate::storage::StorageLocation { backend, path })
         .map_err(|e| e.to_string())?;
@@ -1627,15 +1628,18 @@ pub fn refuse_blocking(findings: &[LintFinding]) -> std::result::Result<(), Lint
     }
 }
 
-async fn repo_is_public(db: &PgPool, repo_id: Uuid) -> std::result::Result<bool, LintRefusal> {
-    sqlx::query_scalar("SELECT is_public FROM repositories WHERE id = $1")
+async fn repo_is_public(db: &StorePool, repo_id: Uuid) -> std::result::Result<bool, LintRefusal> {
+    arsenal_store::query_scalar("SELECT is_public FROM repositories WHERE id = $1")
         .bind(repo_id)
         .fetch_one(db)
         .await
         .map_err(|e| LintRefusal::Internal(e.to_string()))
 }
 
-async fn require_oci_label(db: &PgPool, repo_id: Uuid) -> std::result::Result<bool, LintRefusal> {
+async fn require_oci_label(
+    db: &StorePool,
+    repo_id: Uuid,
+) -> std::result::Result<bool, LintRefusal> {
     let rows = crate::services::mcp_settings::load_rows(db, repo_id)
         .await
         .map_err(|e| LintRefusal::Internal(e.to_string()))?;
@@ -1693,7 +1697,7 @@ pub async fn lint_stored_version(
     state: &crate::api::SharedState,
     artifact_id: Uuid,
 ) -> Result<LintRecord> {
-    let row: Option<(Uuid, Value, bool)> = sqlx::query_as(
+    let row: Option<(Uuid, Value, bool)> = arsenal_store::query_as(
         "SELECT a.repository_id, m.metadata, r.is_public FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          JOIN repositories r ON r.id = a.repository_id \
@@ -1751,7 +1755,7 @@ pub struct LintRecord {
 }
 
 /// A stored finding as the lint compares and carries it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, arsenal_store::FromRow)]
 struct StoredFinding {
     source: Option<String>,
     title: String,
@@ -1827,27 +1831,27 @@ pub fn validate_source(source: &str) -> Result<()> {
 /// this source's findings are unchanged nothing is written. Serialised per
 /// artifact, so concurrent sources cannot drop each other's findings.
 pub async fn record_lint_findings(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     findings: &[LintFinding],
     source: &str,
 ) -> Result<LintRecord> {
     validate_source(source)?;
-    let dberr = |e: sqlx::Error| AppError::Database(e.to_string());
+    let dberr = |e: arsenal_store::Error| AppError::Database(e.to_string());
     let mut tx = db.begin().await.map_err(dberr)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext($1))")
         .bind(format!("mcp-lint/{artifact_id}"))
         .execute(&mut *tx)
         .await
         .map_err(dberr)?;
     let repository_id: Uuid =
-        sqlx::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
             .bind(artifact_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(dberr)?
             .ok_or_else(|| AppError::NotFound("artifact not found".to_string()))?;
-    let previous: Option<Uuid> = sqlx::query_scalar(
+    let previous: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM scan_results WHERE artifact_id = $1 AND scan_type = $2 \
            AND status = 'completed' \
          ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
@@ -1858,7 +1862,7 @@ pub async fn record_lint_findings(
     .await
     .map_err(dberr)?;
     let stored: Vec<StoredFinding> = match previous {
-        Some(id) => sqlx::query_as(
+        Some(id) => arsenal_store::query_as(
             "SELECT source, title, affected_component, severity, description, cve_id, \
                     affected_version, finding_class \
              FROM scan_findings WHERE scan_result_id = $1",
@@ -1890,7 +1894,7 @@ pub async fn record_lint_findings(
     carried.sort();
     let raw: Vec<RawFinding> = carried.iter().map(StoredFinding::raw).collect();
     let counts = crate::api::handlers::security::tally_severities(&raw);
-    let scan_id: Uuid = sqlx::query_scalar(
+    let scan_id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, critical_count, high_count, medium_count, low_count, info_count, \
              scanner_version, started_at, completed_at) \
@@ -1927,7 +1931,7 @@ pub async fn record_lint_findings(
 
 /// Record findings after a write, logging (never failing the write) on error.
 pub async fn record_after_write(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     findings: &[LintFinding],
     source: &str,
@@ -1971,7 +1975,7 @@ pub struct LintSummary {
     pub findings: Vec<RecordedFinding>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct RecordedRow {
     id: Uuid,
     severity: String,
@@ -2035,9 +2039,9 @@ pub fn summarise(findings: Vec<RecordedFinding>) -> LintSummary {
 }
 
 /// The current lint verdict (acknowledgements applied).
-pub async fn lint_summary(db: &PgPool, artifact_id: Uuid) -> Result<LintSummary> {
-    let dberr = |e: sqlx::Error| AppError::Database(e.to_string());
-    let current: Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+pub async fn lint_summary(db: &StorePool, artifact_id: Uuid) -> Result<LintSummary> {
+    let dberr = |e: arsenal_store::Error| AppError::Database(e.to_string());
+    let current: Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)> = arsenal_store::query_as(
         "SELECT id, completed_at FROM scan_results WHERE artifact_id = $1 AND scan_type = $2 \
            AND status = 'completed' \
          ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
@@ -2050,7 +2054,7 @@ pub async fn lint_summary(db: &PgPool, artifact_id: Uuid) -> Result<LintSummary>
     let Some((scan_id, linted_at)) = current else {
         return Ok(LintSummary::default());
     };
-    let rows: Vec<RecordedRow> = sqlx::query_as(
+    let rows: Vec<RecordedRow> = arsenal_store::query_as(
         "SELECT id, severity, title, description, affected_component, source, is_acknowledged \
          FROM scan_findings_effective WHERE scan_result_id = $1 \
          ORDER BY finding_severity_rank(severity) DESC, title, affected_component",

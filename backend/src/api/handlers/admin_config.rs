@@ -623,9 +623,9 @@ mod tests {
         .map(|Json(plan)| plan)
     }
 
-    async fn delete_repo_by_key(pool: &sqlx::PgPool, key: &str) {
+    async fn delete_repo_by_key(pool: &arsenal_store::StorePool, key: &str) {
         let id: Option<uuid::Uuid> =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+            arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
                 .bind(key)
                 .fetch_optional(pool)
                 .await
@@ -638,7 +638,7 @@ mod tests {
                 "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
                 "DELETE FROM repositories WHERE id = $1",
             ] {
-                let _ = sqlx::query(sql).bind(id).execute(pool).await;
+                let _ = arsenal_store::query(sql).bind(id).execute(pool).await;
             }
         }
     }
@@ -906,7 +906,7 @@ mod tests {
         // The audit insert is spawned (fire-and-forget): poll for it.
         let mut audited = 0i64;
         for _ in 0..50 {
-            audited = sqlx::query_scalar(
+            audited = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM audit_log \
                  WHERE action = 'CONFIG_IMPORTED' AND user_id = $1",
             )
@@ -923,7 +923,7 @@ mod tests {
 
         delete_repo_by_key(&pool, &virtual_key).await;
         delete_repo_by_key(&pool, &remote_key).await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE user_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;

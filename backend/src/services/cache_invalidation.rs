@@ -1,4 +1,4 @@
-//! Cross-replica cache-invalidation fanout over Postgres `LISTEN`/`NOTIFY`.
+//! Cross-replica cache-invalidation fanout through IndentiaDB revisions.
 //!
 //! Several authorization-sensitive caches are process-local:
 //!
@@ -11,8 +11,8 @@
 //! or group-membership change) is invisible to replicas B..N until their local
 //! TTL expires, leaving a 30–300 s stale-authorization window.
 //!
-//! This module closes that window: database triggers (migration 142) call
-//! `pg_notify` on the [`CACHE_INVALIDATION_CHANNEL`] whenever one of those
+//! This module closes that window: registry triggers call
+//! `registry_event` on the [`CACHE_INVALIDATION_CHANNEL`] whenever one of those
 //! writes commits, and every backend process runs a listener task that maps
 //! each received [`InvalidationEvent`] onto the existing process-local
 //! invalidation helpers.
@@ -26,20 +26,18 @@
 //! emit happens after the write's local invalidation, so a receiving replica
 //! always recomputes from committed state.
 //!
-//! Postgres notifications are delivered only to sessions that are currently
-//! listening, so this is a best-effort latency optimisation layered on top of
-//! the existing TTLs, not a consistency proof: on listener startup and on
-//! every reconnect the affected caches are conservatively flushed because
-//! notifications may have been missed while not listening. If a replica stays
-//! disconnected, the TTL remains the final safety bound.
+//! Each process follows the tenant head and broadcasts events as revisions
+//! are applied. The consumer flushes its caches on startup, after a failed
+//! refresh and when it misses events in the bounded local queue. TTLs still
+//! bound staleness during an outage.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::driver::Listener;
+use arsenal_store::StorePool;
 use metrics::counter;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgListener;
-use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -54,7 +52,7 @@ use crate::services::permission_service::PermissionService;
 /// up quickly (until then the TTLs bound staleness).
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Postgres notification channel the triggers publish on and the listener
+/// Registry event channel the triggers publish on and the listener
 /// subscribes to. Versioned so a future incompatible payload schema can move
 /// to a `_v2` channel without confusing old replicas during a rolling deploy.
 pub const CACHE_INVALIDATION_CHANNEL: &str = "ak_cache_invalidation_v1";
@@ -248,9 +246,7 @@ pub async fn handle_notification_payload(handles: &CacheInvalidationHandles, pay
     }
 }
 
-/// Soft bound on one NOTIFY payload. Postgres rejects payloads over 8000
-/// bytes; chunking well under that keeps a package contained in many virtual
-/// repositories from ever producing an undeliverable notification.
+/// Chunk large virtual repository sets to bound the per-event payload.
 const NOTIFY_PAYLOAD_SOFT_MAX_BYTES: usize = 6000;
 
 /// Serialize the [`InvalidationEvent::RepositoryChanged`] envelope a
@@ -292,9 +288,9 @@ pub fn repository_created_invalidation_payload(key: &str) -> String {
 /// on failure the only consequence is that other replicas converge by TTL
 /// instead of immediately — the behavior before this emitter existed. Errors
 /// are counted and logged, never propagated into the create response.
-pub async fn notify_repository_created(pool: &PgPool, key: &str) {
+pub async fn notify_repository_created(pool: &StorePool, key: &str) {
     let payload = repository_created_invalidation_payload(key);
-    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+    if let Err(e) = arsenal_store::query("SELECT registry_event($1, $2)")
         .bind(CACHE_INVALIDATION_CHANNEL)
         .bind(&payload)
         .execute(pool)
@@ -352,9 +348,13 @@ pub fn npm_packument_invalidation_payloads(repo_keys: &[String], package: &str) 
 /// the local invalidation the caller already performed stands, and other
 /// replicas converge through stale-while-revalidate within their TTL bounds
 /// (the pre-#2490 behavior).
-pub async fn notify_npm_packument_invalidated(pool: &PgPool, repo_keys: &[String], package: &str) {
+pub async fn notify_npm_packument_invalidated(
+    pool: &StorePool,
+    repo_keys: &[String],
+    package: &str,
+) {
     for payload in npm_packument_invalidation_payloads(repo_keys, package) {
-        if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+        if let Err(e) = arsenal_store::query("SELECT registry_event($1, $2)")
             .bind(CACHE_INVALIDATION_CHANNEL)
             .bind(&payload)
             .execute(pool)
@@ -405,8 +405,8 @@ pub fn upstream_filter_changed_payload(repo_id: Uuid) -> String {
 /// replica drops its compiled upstream filter for `repo_id` (#4399).
 /// Best-effort: on failure other replicas converge within the filter cache
 /// TTL (30 s).
-pub async fn notify_upstream_filter_changed(pool: &PgPool, repo_id: Uuid) {
-    if let Err(e) = sqlx::query("SELECT pg_notify($1, $2)")
+pub async fn notify_upstream_filter_changed(pool: &StorePool, repo_id: Uuid) {
+    if let Err(e) = arsenal_store::query("SELECT registry_event($1, $2)")
         .bind(CACHE_INVALIDATION_CHANNEL)
         .bind(upstream_filter_changed_payload(repo_id))
         .execute(pool)
@@ -422,7 +422,7 @@ pub async fn notify_upstream_filter_changed(pool: &PgPool, repo_id: Uuid) {
     }
 }
 
-/// Connect a dedicated [`sqlx::postgres::PgListener`], `LISTEN` on
+/// Connect a dedicated [`arsenal_store::driver::Listener`], `LISTEN` on
 /// [`CACHE_INVALIDATION_CHANNEL`], conservatively flush the local caches
 /// (notifications may have been missed before this point), then spawn the
 /// receive loop and return its handle.
@@ -436,7 +436,7 @@ pub async fn notify_upstream_filter_changed(pool: &PgPool, repo_id: Uuid) {
 /// returned: the spawned task keeps retrying in the background so a
 /// temporarily unreachable database at boot does not abort startup.
 pub async fn start_cache_invalidation_listener(
-    pool: PgPool,
+    pool: StorePool,
     handles: CacheInvalidationHandles,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
@@ -473,21 +473,15 @@ pub async fn start_cache_invalidation_listener(
                         Ok(Some(notification)) => {
                             handle_notification_payload(&handles, notification.payload()).await;
                         }
-                        // sqlx re-established the connection under the hood;
-                        // LISTEN is active again but anything committed in
-                        // the gap was missed.
+                        // A lagging consumer dropped events from its local queue.
                         Ok(None) => {
                             counter!("ak_cache_invalidation_reconnects_total").increment(1);
                             tracing::warn!(
-                                "cache-invalidation listener reconnected; flushing caches"
+                                "cache-invalidation event gap, flushing caches"
                             );
                             conservative_flush_all(&handles).await;
                         }
-                        // Reconnect failed inside sqlx: drop this listener and
-                        // go back to explicit connect-with-backoff so the
-                        // conservative flush runs only once LISTEN is truly
-                        // re-established (flushing earlier would let a cache
-                        // refill go stale again before we are listening).
+                        // Reconnect with backoff and flush after subscribing again.
                         Err(e) => {
                             tracing::warn!(
                                 error = %e,
@@ -507,10 +501,10 @@ pub async fn start_cache_invalidation_listener(
 /// was missed, so every cached authorization is suspect. Returns `None` (after
 /// logging) when the connection or `LISTEN` fails.
 async fn connect_and_flush(
-    pool: &PgPool,
+    pool: &StorePool,
     handles: &CacheInvalidationHandles,
-) -> Option<PgListener> {
-    let mut listener = match PgListener::connect_with(pool).await {
+) -> Option<Listener> {
+    let mut listener = match Listener::connect_with(pool).await {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, "cache-invalidation listener connect failed");
@@ -553,7 +547,7 @@ mod tests {
     /// tests never touch the database: `connect_lazy` defers any real
     /// connection until first use, which never happens here.
     fn lazy_permission_service() -> Arc<PermissionService> {
-        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+        let pool = StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool construction must not fail");
         Arc::new(PermissionService::new(pool))
     }
@@ -874,7 +868,7 @@ mod tests {
 
     // -- npm payload chunking -------------------------------------------------
 
-    /// Every emitted payload must stay under the Postgres NOTIFY bound, parse
+    /// Every emitted payload must stay under the registry event size budget, parse
     /// back, and together cover exactly the input repo keys in order.
     #[test]
     fn npm_payloads_chunk_under_the_notify_bound_and_round_trip() {

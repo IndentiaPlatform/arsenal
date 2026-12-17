@@ -8,8 +8,8 @@
 
 use std::collections::HashSet;
 
+use arsenal_store::StorePool;
 use serde_json::Value;
-use sqlx::PgPool;
 
 /// Default `includesPattern` (DEEP-REPO-006).
 const INCLUDE_ALL: &str = "**/*";
@@ -153,8 +153,8 @@ fn glob_segment(pattern: &str, text: &str) -> bool {
 }
 
 /// The policy of the repository `key` names (`None`: no such repository).
-pub async fn load(db: &PgPool, key: &str) -> Option<RepoPolicy> {
-    let row: Option<(String, Option<Value>)> = sqlx::query_as(
+pub async fn load(db: &StorePool, key: &str) -> Option<RepoPolicy> {
+    let row: Option<(String, Option<Value>)> = arsenal_store::query_as(
         "SELECT r.repo_type::text, c.config FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.key = $1 AND r.key NOT LIKE '~deleting~%'",
@@ -169,8 +169,8 @@ pub async fn load(db: &PgPool, key: &str) -> Option<RepoPolicy> {
 
 /// The direct members of a virtual, in resolution order (`priorityResolution`
 /// members first); the flag is set when that differs from the stored order.
-async fn members(db: &PgPool, key: &str) -> (Vec<RepoPolicy>, bool) {
-    let rows: Vec<(String, String, Option<Value>)> = sqlx::query_as(
+async fn members(db: &StorePool, key: &str) -> (Vec<RepoPolicy>, bool) {
+    let rows: Vec<(String, String, Option<Value>)> = arsenal_store::query_as(
         "SELECT m.key, m.repo_type::text, c.config \
          FROM repositories v \
          JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = v.id \
@@ -225,7 +225,7 @@ pub enum VirtualRead {
 
 /// Walk a virtual depth-first in member order (nested virtuals expand in
 /// place, each repository is visited once, so a cycle terminates).
-pub async fn virtual_walk(db: &PgPool, root: &RepoPolicy, path: &str) -> VirtualWalk {
+pub async fn virtual_walk(db: &StorePool, root: &RepoPolicy, path: &str) -> VirtualWalk {
     let mut visited: HashSet<String> = HashSet::from([root.key.clone()]);
     let (direct, reordered) = members(db, &root.key).await;
     let mut stack: Vec<RepoPolicy> = direct.into_iter().rev().collect();

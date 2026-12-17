@@ -3,21 +3,19 @@
 //! These tests verify that the pagination queries correctly visit all rows
 //! across multiple batches without duplicates or gaps.
 //!
-//! Requires PostgreSQL:
+//! Requires an isolated IndentiaDB tenant:
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test search_reindex_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        "postgresql://registry:registry@localhost:5432/artifact_registry".into()
-    });
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL").unwrap_or_else(|_| "http://127.0.0.1:1".into());
+    StorePool::connect(&url)
         .await
         .expect("Failed to connect to test database")
 }
@@ -26,8 +24,8 @@ fn test_prefix() -> String {
     format!("reindex-test-{}", Uuid::new_v4().as_simple())
 }
 
-async fn create_test_repo(pool: &PgPool, key: &str) -> Uuid {
-    let row: (Uuid,) = sqlx::query_as(
+async fn create_test_repo(pool: &StorePool, key: &str) -> Uuid {
+    let row: (Uuid,) = arsenal_store::query_as(
         "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
          VALUES ($1, $2, 'generic', 'local', '/tmp/test') RETURNING id",
     )
@@ -40,14 +38,14 @@ async fn create_test_repo(pool: &PgPool, key: &str) -> Uuid {
 }
 
 async fn insert_test_artifacts(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     prefix: &str,
     count: usize,
 ) -> Vec<Uuid> {
     let mut ids = Vec::with_capacity(count);
     for i in 0..count {
-        let row: (Uuid,) = sqlx::query_as(
+        let row: (Uuid,) = arsenal_store::query_as(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7) RETURNING id",
         )
@@ -67,10 +65,10 @@ async fn insert_test_artifacts(
     ids
 }
 
-async fn insert_test_downloads(pool: &PgPool, artifact_ids: &[Uuid], downloads_per: usize) {
+async fn insert_test_downloads(pool: &StorePool, artifact_ids: &[Uuid], downloads_per: usize) {
     for &artifact_id in artifact_ids {
         for _ in 0..downloads_per {
-            sqlx::query("INSERT INTO download_statistics (artifact_id) VALUES ($1)")
+            arsenal_store::query("INSERT INTO download_statistics (artifact_id) VALUES ($1)")
                 .bind(artifact_id)
                 .execute(pool)
                 .await
@@ -79,8 +77,8 @@ async fn insert_test_downloads(pool: &PgPool, artifact_ids: &[Uuid], downloads_p
     }
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -91,17 +89,17 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 // Pagination helpers (reproduce production SQL)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct IdRow {
     id: Uuid,
 }
 
-async fn paginate_artifacts(pool: &PgPool, page_size: i64) -> Vec<Uuid> {
+async fn paginate_artifacts(pool: &StorePool, page_size: i64) -> Vec<Uuid> {
     let mut collected = Vec::new();
     let mut last_id: Option<Uuid> = None;
 
     loop {
-        let rows = sqlx::query_as::<_, IdRow>(
+        let rows = arsenal_store::query_as::<_, IdRow>(
             "SELECT a.id FROM artifacts a \
              INNER JOIN repositories r ON a.repository_id = r.id \
              WHERE a.is_deleted = false AND ($1::uuid IS NULL OR a.id > $1) \
@@ -122,12 +120,12 @@ async fn paginate_artifacts(pool: &PgPool, page_size: i64) -> Vec<Uuid> {
     collected
 }
 
-async fn paginate_repositories(pool: &PgPool, page_size: i64) -> Vec<Uuid> {
+async fn paginate_repositories(pool: &StorePool, page_size: i64) -> Vec<Uuid> {
     let mut collected = Vec::new();
     let mut last_id: Option<Uuid> = None;
 
     loop {
-        let rows = sqlx::query_as::<_, IdRow>(
+        let rows = arsenal_store::query_as::<_, IdRow>(
             "SELECT id FROM repositories \
              WHERE ($1::uuid IS NULL OR id > $1) \
              ORDER BY id LIMIT $2",
@@ -147,14 +145,14 @@ async fn paginate_repositories(pool: &PgPool, page_size: i64) -> Vec<Uuid> {
     collected
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct DownloadCountRow {
     artifact_id: Uuid,
     download_count: i64,
 }
 
-async fn batch_download_counts(pool: &PgPool, artifact_ids: &[Uuid]) -> HashMap<Uuid, i64> {
-    sqlx::query_as::<_, DownloadCountRow>(
+async fn batch_download_counts(pool: &StorePool, artifact_ids: &[Uuid]) -> HashMap<Uuid, i64> {
+    arsenal_store::query_as::<_, DownloadCountRow>(
         "SELECT artifact_id, COUNT(*)::BIGINT AS download_count \
          FROM download_statistics WHERE artifact_id = ANY($1) GROUP BY artifact_id",
     )
@@ -172,7 +170,7 @@ async fn batch_download_counts(pool: &PgPool, artifact_ids: &[Uuid]) -> HashMap<
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires a disposable IndentiaDB tenant
 async fn test_cursor_pagination_visits_all_artifacts_across_multiple_batches() {
     let pool = connect_db().await;
     let prefix = test_prefix();
@@ -283,7 +281,7 @@ async fn test_repository_cursor_pagination_visits_all_repos() {
     assert_eq!(unique.len(), 5, "no duplicates");
 
     for id in &expected_ids {
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await

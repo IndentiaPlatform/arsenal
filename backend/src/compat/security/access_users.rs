@@ -154,7 +154,7 @@ pub async fn list(
     OriginalUri(uri): OriginalUri,
     Query(paging): Query<PageQuery>,
 ) -> AccessResult<Json<Value>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT username, auth_provider::text FROM users \
          WHERE NOT is_service_account ORDER BY username",
     )

@@ -24,8 +24,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::RwLock;
 
+use arsenal_store::StorePool;
 use serde::Serialize;
-use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use super::{format_bytes, percent, QuotaRefusal};
@@ -79,8 +79,8 @@ pub fn help_url() -> Option<String> {
 }
 
 /// Bytes the instance stores: the sum of every repository's usage ledger.
-pub async fn instance_used_bytes(db: &PgPool) -> Result<u64> {
-    let total: i64 = sqlx::query_scalar(
+pub async fn instance_used_bytes(db: &StorePool) -> Result<u64> {
+    let total: i64 = arsenal_store::query_scalar(
         "SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT \
            FROM repository_usage_ledger",
     )
@@ -153,7 +153,7 @@ pub fn observe(used: u64) {
 
 /// The instance-quota denial of a write that adds `additional_bytes`, or
 /// `None` when it fits (or adds nothing, or no quota is set).
-pub async fn instance_denial(db: &PgPool, additional_bytes: i64) -> Result<Option<QuotaDenial>> {
+pub async fn instance_denial(db: &StorePool, additional_bytes: i64) -> Result<Option<QuotaDenial>> {
     let quota = settings().quota_bytes;
     if quota == 0 || additional_bytes <= 0 {
         return Ok(None);
@@ -180,7 +180,7 @@ pub(crate) fn declared_write_refused(quota: u64, used: u64, declared: Option<u64
 
 /// The pre-body admission of [`declared_write_refused`], as the refusal to
 /// answer with.
-pub async fn admit_declared(db: &PgPool, declared: Option<u64>) -> Result<Option<QuotaRefusal>> {
+pub async fn admit_declared(db: &StorePool, declared: Option<u64>) -> Result<Option<QuotaRefusal>> {
     let s = settings();
     if s.quota_bytes == 0 {
         return Ok(None);
@@ -199,7 +199,7 @@ pub async fn admit_declared(db: &PgPool, declared: Option<u64>) -> Result<Option
 /// repository consults it before caching an upstream response: at the quota
 /// the response is still served, only not cached. A failed lookup answers
 /// `false` (cache as before).
-pub async fn at_quota(db: &PgPool) -> bool {
+pub async fn at_quota(db: &StorePool) -> bool {
     let quota = settings().quota_bytes;
     if quota == 0 {
         return false;
@@ -242,7 +242,7 @@ impl StorageQuotaStatus {
 }
 
 /// Current storage quota figures.
-pub async fn status(db: &PgPool) -> Result<StorageQuotaStatus> {
+pub async fn status(db: &StorePool) -> Result<StorageQuotaStatus> {
     let s = settings();
     let used = instance_used_bytes(db).await?;
     if s.quota_bytes > 0 {

@@ -1,32 +1,26 @@
 //! Lifecycle policy regexes (#4459, #4461).
 //!
-//! Every regex a policy carries (`pattern` of the `tag_pattern_*` types, each
-//! `exclude.version_patterns` entry, `match.version_pattern`) is executed by
-//! PostgreSQL (`~` / `!~` / `~ ANY`), so PostgreSQL is the judge of whether it
-//! is valid. It is compiled there at create/update time, on its own pooled
-//! connection under a statement timeout, never inside the write transaction.
-//! Static rules on top (length, `\b`/`\B`, back-references) refuse what
-//! PostgreSQL would accept but a retention policy has no business running.
+//! Validation and execution share the same bounded matcher. Existing policy
+//! selectors keep their escape conventions during an offline import.
 
 use super::*;
-use sqlx::Connection;
 
 /// Longest accepted lifecycle regex, in bytes. Versions and tags are short;
-/// a long pattern only adds PostgreSQL compile cost.
+/// a long pattern only adds registry compile cost.
 pub(crate) const MAX_REGEX_BYTES: usize = 512;
 
 /// Most `exclude.version_patterns` entries one policy may carry.
 pub(crate) const MAX_VERSION_PATTERNS: usize = 64;
 
-/// Statement timeout for one PostgreSQL regex compile. Compile time grows
-/// steeply with pattern complexity (`repeat('(a?)', 1000)` takes ~0.5 s), so
-/// every compile this module issues is bounded.
+/// Wall-clock budget for the blocking compiler worker.
 const REGEX_COMPILE_TIMEOUT_MS: u32 = 2_000;
 
 /// SQLSTATE `invalid_regular_expression`.
+#[cfg(test)]
 const INVALID_REGULAR_EXPRESSION: &str = "2201B";
 
 /// SQLSTATE `query_canceled` (here: the statement timeout fired).
+#[cfg(test)]
 const QUERY_CANCELED: &str = "57014";
 
 /// Every regex a policy `config` carries, paired with the config path it came
@@ -99,9 +93,9 @@ pub(crate) fn has_backspace_escape(pattern: &str) -> bool {
 ///
 /// * longer than [`MAX_REGEX_BYTES`];
 /// * `\b` / `\B`: word boundaries in the Rust `regex` crate but "backspace"
-///   and "backslash" in PostgreSQL, so the pattern silently matches nothing
-///   (an exclusion then protects nothing). PostgreSQL spells them `\y`/`\Y`;
-/// * a back-reference `\1`..`\9`: valid in PostgreSQL but useless for
+///   and "backslash" in registry, so the pattern silently matches nothing
+///   (an exclusion then protects nothing). registry spells them `\y`/`\Y`;
+/// * a back-reference `\1`..`\9`: valid in registry but useless for
 ///   matching versions, and the expensive part of its regex engine.
 fn static_regex_problem(field: &str, pattern: &str) -> Option<String> {
     if pattern.len() > MAX_REGEX_BYTES {
@@ -113,7 +107,7 @@ fn static_regex_problem(field: &str, pattern: &str) -> Option<String> {
     let escapes = escapes(pattern);
     if escapes.iter().any(|c| matches!(c, 'b' | 'B')) {
         return Some(format!(
-            "{field}: \\b and \\B are not word boundaries in a PostgreSQL regex; use \\y / \\Y"
+            "{field}: \\b and \\B are not word boundaries in a registry regex; use \\y / \\Y"
         ));
     }
     if escapes.iter().any(|c| matches!(c, '1'..='9')) {
@@ -137,65 +131,55 @@ pub(crate) fn reject_static_regex_problems(field: &str, pattern: &str) -> Result
 pub(crate) fn reject_backspace_escape(field: &str, pattern: &str) -> Result<()> {
     if has_backspace_escape(pattern) {
         return Err(AppError::Validation(format!(
-            "{field}: \\b and \\B are not word boundaries in a PostgreSQL regex; use \\y / \\Y"
+            "{field}: \\b and \\B are not word boundaries in a registry regex; use \\y / \\Y"
         )));
     }
     Ok(())
 }
 
-/// Map a failed PostgreSQL regex compile to a validation error (invalid, or
+/// Map a failed registry regex compile to a validation error (invalid, or
 /// too expensive to compile within the timeout); anything else stays a
 /// database error.
-pub(crate) fn postgres_regex_error(field: &str, code: Option<&str>, message: &str) -> AppError {
+#[cfg(test)]
+pub(crate) fn map_regex_error(field: &str, code: Option<&str>, message: &str) -> AppError {
     match code {
         Some(INVALID_REGULAR_EXPRESSION) => AppError::Validation(format!(
-            "{field} is not a valid PostgreSQL regular expression: {message}"
+            "{field} is not a valid registry regular expression: {message}"
         )),
         Some(QUERY_CANCELED) => AppError::Validation(format!(
-            "{field} is too expensive for PostgreSQL to compile; simplify the pattern"
+            "{field} is too expensive to compile; simplify the pattern"
         )),
         _ => AppError::Database(message.to_string()),
     }
 }
 
-/// Compile `pattern` with PostgreSQL (`SELECT '' ~ $1`) in a throwaway
-/// transaction on `conn` whose `statement_timeout` is `timeout_ms`, so a
-/// pathological pattern costs at most that long and leaves the session as it
-/// found it.
-pub(crate) async fn compile_in_postgres(
-    conn: &mut sqlx::PgConnection,
+/// Compile on a blocking worker with the same bounded matcher used at execution.
+pub(crate) async fn compile_registry_regex(
+    _conn: &mut arsenal_store::StoreConnection,
     field: &str,
     pattern: &str,
     timeout_ms: u32,
 ) -> Result<()> {
-    let db_error = |e: sqlx::Error| AppError::Database(e.to_string());
-    let mut tx = conn.begin().await.map_err(db_error)?;
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(timeout_ms.to_string())
-        .execute(&mut *tx)
+    let owned = pattern.to_owned();
+    let task = tokio::task::spawn_blocking(move || arsenal_store::registry_pattern(&owned));
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.into()), task)
         .await
-        .map_err(db_error)?;
-    let compiled = sqlx::query("SELECT '' ~ $1")
-        .bind(pattern)
-        .execute(&mut *tx)
-        .await;
-    // Read-only; rolling back also drops the LOCAL timeout. A failed compile
-    // aborted the transaction anyway.
-    let _ = tx.rollback().await;
-    compiled
-        .map(|_| ())
-        .map_err(|e| match e.as_database_error() {
-            Some(db) => postgres_regex_error(field, db.code().as_deref(), db.message()),
-            None => db_error(e),
-        })
+        .map_err(|_| AppError::Validation(format!("{field} is too expensive to compile")))?
+        .map_err(|e| AppError::Internal(format!("regex validation failed: {e}")))?
+        .map_err(|e| {
+            AppError::Validation(format!(
+                "{field} is not a valid registry regular expression: {e}"
+            ))
+        })?;
+    Ok(())
 }
 
 /// Validate every regex of a policy config for create/update: the static
-/// rules, then a bounded PostgreSQL compile. Runs on its own pooled
+/// rules, then a bounded registry compile. Runs on its own pooled
 /// connection, BEFORE the caller opens its write transaction, so no lock is
-/// held while PostgreSQL compiles.
-pub(crate) async fn validate_regexes_in_postgres(
-    db: &PgPool,
+/// held during validation.
+pub(crate) async fn validate_registry_regexes(
+    db: &StorePool,
     policy_type: &str,
     config: &serde_json::Value,
 ) -> Result<()> {
@@ -209,7 +193,7 @@ pub(crate) async fn validate_regexes_in_postgres(
         .map_err(|e| AppError::Database(e.to_string()))?;
     for (field, pattern) in regexes {
         reject_static_regex_problems(&field, &pattern)?;
-        compile_in_postgres(&mut conn, &field, &pattern, REGEX_COMPILE_TIMEOUT_MS).await?;
+        compile_registry_regex(&mut conn, &field, &pattern, REGEX_COMPILE_TIMEOUT_MS).await?;
     }
     Ok(())
 }
@@ -217,7 +201,7 @@ pub(crate) async fn validate_regexes_in_postgres(
 /// What is wrong with a regex stored in an existing policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoredRegexIssue {
-    /// PostgreSQL cannot compile it (or not within the timeout): every run
+    /// registry cannot compile it (or not within the timeout): every run
     /// of the policy errors.
     DoesNotCompile,
     /// It uses `\b`/`\B`: it runs, but matches nothing.
@@ -254,7 +238,7 @@ impl StoredRegexProblem {
     /// A live run of a policy of `policy_type` must refuse this problem:
     /// it fails open, or the policy cannot run as stored. A pattern that does
     /// not compile is refused up front with a 400 naming the field, instead
-    /// of reaching PostgreSQL mid-run as a 500 `DATABASE_ERROR` (#4504).
+    /// of reaching registry mid-run as a 500 `DATABASE_ERROR` (#4504).
     pub(crate) fn refuses_live_run(&self, policy_type: &str) -> bool {
         self.fails_open(policy_type) || self.blocks_run(policy_type)
     }
@@ -272,12 +256,12 @@ impl StoredRegexProblem {
 
 /// Re-check the regexes of a policy that is already stored. Validation only
 /// runs on create/update, so policies written before #4461 can still carry a
-/// pattern PostgreSQL rejects or a `\b`; they are reported (preview errors,
+/// pattern registry rejects or a `\b`; they are reported (preview errors,
 /// startup WARN) and, when they fail open, refused for live runs — never
 /// silently rewritten. Each compile is bounded by the same timeout as
 /// create/update. A pattern can have both problems; each is reported.
 pub(crate) async fn stored_regex_problems(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     policy_type: &str,
     config: &serde_json::Value,
 ) -> Result<Vec<StoredRegexProblem>> {
@@ -290,7 +274,7 @@ pub(crate) async fn stored_regex_problems(
                 issue,
             })
         };
-        match compile_in_postgres(conn, &field, &pattern, REGEX_COMPILE_TIMEOUT_MS).await {
+        match compile_registry_regex(conn, &field, &pattern, REGEX_COMPILE_TIMEOUT_MS).await {
             Ok(()) => {}
             Err(AppError::Validation(message)) => report(message, StoredRegexIssue::DoesNotCompile),
             Err(other) => return Err(other),
@@ -304,9 +288,9 @@ pub(crate) async fn stored_regex_problems(
 
 /// Every stored lifecycle policy with a regex problem, with its problems.
 pub(crate) async fn invalid_regex_policies(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
 ) -> Result<Vec<(Uuid, String, Vec<StoredRegexProblem>)>> {
-    let policies: Vec<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
+    let policies: Vec<(Uuid, String, String, serde_json::Value)> = arsenal_store::query_as(
         "SELECT id, name, policy_type, config FROM lifecycle_policies ORDER BY created_at",
     )
     .fetch_all(&mut *conn)
@@ -325,7 +309,7 @@ pub(crate) async fn invalid_regex_policies(
 /// Log one WARN per stored lifecycle policy with a regex problem (#4461).
 /// Runs once per boot; the stored configs are left untouched. Never fails
 /// startup.
-pub async fn warn_invalid_lifecycle_regexes(db: &PgPool) {
+pub async fn warn_invalid_lifecycle_regexes(db: &StorePool) {
     let report = async {
         let mut conn = db
             .acquire()
@@ -340,7 +324,7 @@ pub async fn warn_invalid_lifecycle_regexes(db: &PgPool) {
                 tracing::warn!(
                     policy_id = %id,
                     policy_name = %name,
-                    "lifecycle policy has a regex PostgreSQL does not run as written; a live run \
+                    "lifecycle policy has a regex registry does not run as written; a live run \
                      refuses it when the pattern protects or selects artifacts (fix it with \
                      PATCH /api/v1/admin/lifecycle/{{id}}): {}",
                     messages.join("; ")
@@ -362,7 +346,7 @@ pub(crate) fn live_run_refusal(
     let why = if problem.fails_open(policy_type) {
         "This pattern protects artifacts and would protect nothing as written"
     } else {
-        "PostgreSQL cannot run this pattern as written"
+        "registry cannot run this pattern as written"
     };
     Some(AppError::Validation(format!(
         "Refusing to run lifecycle policy '{policy_name}': {}. {why}; fix the policy",

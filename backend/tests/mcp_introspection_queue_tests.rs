@@ -1,4 +1,4 @@
-//! The MCP introspection job queue against Postgres (#5387): claims are fair
+//! The MCP introspection job queue against IndentiaDB (#5387): claims are fair
 //! across repositories, and a `sandbox_run` timeout is retried once at most.
 //!
 //! Jobs are seeded straight into `mcp_introspection_jobs` with `not_before`
@@ -6,7 +6,7 @@
 //! queued.
 //!
 //! ```sh
-//! DATABASE_URL=... AK_TESTS_REQUIRE_DB=1 \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test mcp_introspection_queue_tests
 //! ```
 
@@ -34,7 +34,7 @@ async fn seed(h: &McpHarness, label: &str) -> (String, Uuid, Uuid) {
         .send("POST", &format!("/mcp/{key}/v0.1/publish"), true, Some(doc))
         .await;
     assert_eq!(r.status, StatusCode::OK, "publish: {}", r.json());
-    let (repo, artifact): (Uuid, Uuid) = sqlx::query_as(
+    let (repo, artifact): (Uuid, Uuid) = arsenal_store::query_as(
         "SELECT r.id, a.id FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE r.key = $1 AND a.is_deleted = false",
     )
@@ -47,17 +47,16 @@ async fn seed(h: &McpHarness, label: &str) -> (String, Uuid, Uuid) {
 
 /// A pending job due `minutes` after 2000-01-01.
 async fn pending(h: &McpHarness, repo: Uuid, artifact: Uuid, target: &str, minutes: i32) -> Uuid {
-    sqlx::query_scalar(
+    let due = chrono::DateTime::from_timestamp(946_684_800 + i64::from(minutes) * 60, 0).unwrap();
+    arsenal_store::query_scalar(
         "INSERT INTO mcp_introspection_jobs (repository_id, artifact_id, kind, target_key, \
            not_before, created_at) \
-         VALUES ($1, $2, 'remote_probe', $3, \
-           TIMESTAMPTZ '2000-01-01 00:00:00+00' + make_interval(mins => $4), \
-           TIMESTAMPTZ '2000-01-01 00:00:00+00' + make_interval(mins => $4)) RETURNING id",
+         VALUES ($1, $2, 'remote_probe', $3, $4, $4) RETURNING id",
     )
     .bind(repo)
     .bind(artifact)
     .bind(target)
-    .bind(minutes)
+    .bind(due)
     .fetch_one(&h.pool)
     .await
     .unwrap()
@@ -74,7 +73,7 @@ async fn claimed(
     attempts: i32,
     token: &str,
 ) -> Uuid {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "INSERT INTO mcp_introspection_jobs (repository_id, artifact_id, kind, target_key, \
            status, attempts, max_attempts, claimed_by, claimed_at, lease_expires_at, \
            claim_token_hash, claimed_by_user_id) \
@@ -117,7 +116,7 @@ async fn time_out(h: &McpHarness, id: Uuid, token: &str) -> Completed {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn claim_prefers_the_repository_with_fewer_claimed_jobs() {
     let Some(h) = McpHarness::new().await else {
         return;
@@ -161,7 +160,7 @@ async fn claim_prefers_the_repository_with_fewer_claimed_jobs() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn sandbox_timeout_on_second_attempt_is_final() {
     let Some(h) = McpHarness::new().await else {
         return;

@@ -2,9 +2,9 @@
 //!
 //! Provides full-text search across artifacts with faceted filtering.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -144,20 +144,7 @@ pub struct FacetCount {
 // Pure helper functions (no DB, testable in isolation)
 // ---------------------------------------------------------------------------
 
-/// Build a PostgreSQL full-text search query from a free-text input.
-///
-/// Each whitespace-separated word is sanitized to a bare lexeme, gets a `:*`
-/// prefix-match suffix, and words are joined with `&` (AND).  Returns None if
-/// the input is None.
-///
-/// The resulting string is fed to the strict `to_tsquery('english', $1)`, which
-/// treats `& | ! ( ) : *` as operators and raises a SQL error on any malformed
-/// expression.  Because the input is free user text, each token is reduced to an
-/// allowlisted lexeme (ASCII alphanumeric plus the package-name characters
-/// `_ - . @ / +`) before the `:*` prefix marker is appended.  Tokens that
-/// sanitize to empty are dropped.  This guarantees the bound `$1` is always a
-/// syntactically valid (or empty) tsquery, so `to_tsquery` never raises and an
-/// all-metacharacter input returns an empty match instead of an HTTP 500.
+/// Bind an AND of package prefixes. Operators in user text have no effect.
 pub(crate) fn build_tsquery_filter(q: Option<&str>) -> Option<String> {
     q.map(|q| {
         q.split_whitespace()
@@ -185,20 +172,9 @@ fn sanitize_tsquery_lexeme(token: &str) -> String {
 /// item query (`execute_search`) and the pagination COUNT (`count_results`) so
 /// the two can never diverge.
 ///
-/// It matches the stored, GIN-indexed `artifacts.search_vector` column (added
-/// in migration 176) against the bound tsquery in `$1`. When `$1` is NULL (no
-/// free-text term) the predicate short-circuits to TRUE and the query browses
-/// by the other filters.
-///
-/// Referencing the stored column -- instead of the old inline
-/// `to_tsvector('english', name || ' ' || path || ' ' || COALESCE(version,''))`
-/// -- is what lets the planner satisfy the predicate with a Bitmap Index Scan
-/// over the partial GIN index instead of recomputing `to_tsvector` for every
-/// live row on a Parallel Seq Scan (#2871). The stored vector is byte-for-byte
-/// the vector the inline predicate used to compute, so match semantics and
-/// result ordering are unchanged.
+/// Evaluate the same prefix set on each authorized IndentiaDB snapshot.
 pub(crate) const SEARCH_VECTOR_MATCH: &str =
-    "($1::text IS NULL OR a.search_vector @@ to_tsquery('english', $1))";
+    "($1::text IS NULL OR registry_matches(a.name, a.path, a.version, $1))";
 
 /// Convert a user-facing wildcard name filter (using `*`) to a SQL ILIKE
 /// pattern (using `%`).  Returns None if the input is None.
@@ -245,9 +221,9 @@ fn field_filter_sql(first: usize) -> String {
 
 /// Bind the parameters of [`field_filter_sql`], in its order.
 fn bind_field_filters<'q, O>(
-    q: sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>,
+    q: arsenal_store::query::QueryAs<'q, arsenal_store::Graph, O, arsenal_store::driver::Arguments>,
     query: &SearchQuery,
-) -> sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments> {
+) -> arsenal_store::query::QueryAs<'q, arsenal_store::Graph, O, arsenal_store::driver::Arguments> {
     q.bind(query.repository_key.clone())
         .bind(build_path_prefix_filter(query.path.as_deref()))
         .bind(query.version.clone())
@@ -394,11 +370,11 @@ fn row_to_search_result(r: SearchResultRow) -> SearchResult {
 
 /// Search service
 pub struct SearchService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl SearchService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -518,16 +494,17 @@ impl SearchService {
             field_filters = field_filter_sql(10),
         );
 
-        let rows = sqlx::query_as::<_, SearchResultRow>(sqlx::AssertSqlSafe(&*sql))
-            .bind(&q_filter)
-            .bind(&query.format)
-            .bind(&name_filter)
-            .bind(offset)
-            .bind(limit)
-            .bind(query.public_only)
-            .bind(&query.accessible_repo_ids)
-            .bind(McpServedOnly::repos_bind(query.mcp_served_only.as_ref()))
-            .bind(McpServedOnly::served_bind(query.mcp_served_only.as_ref()));
+        let rows =
+            arsenal_store::query_as::<_, SearchResultRow>(arsenal_store::AssertSqlSafe(&*sql))
+                .bind(&q_filter)
+                .bind(&query.format)
+                .bind(&name_filter)
+                .bind(offset)
+                .bind(limit)
+                .bind(query.public_only)
+                .bind(&query.accessible_repo_ids)
+                .bind(McpServedOnly::repos_bind(query.mcp_served_only.as_ref()))
+                .bind(McpServedOnly::served_bind(query.mcp_served_only.as_ref()));
         let rows: Vec<SearchResultRow> = bind_field_filters(rows, query)
             .fetch_all(&self.db)
             .await
@@ -562,7 +539,7 @@ impl SearchService {
             field_filters = field_filter_sql(8),
         );
 
-        let count = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(&*sql))
+        let count = arsenal_store::query_as::<_, (i64,)>(arsenal_store::AssertSqlSafe(&*sql))
             .bind(&q_filter)
             .bind(&query.format)
             .bind(&name_filter)
@@ -606,7 +583,7 @@ impl SearchService {
             expr = group_expr,
         );
 
-        let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        let rows: Vec<(String, i64)> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
             .bind(accessible_repo_ids)
             .bind(public_only)
             .bind(McpServedOnly::repos_bind(hidden))
@@ -655,7 +632,7 @@ impl SearchService {
     ) -> Result<Vec<String>> {
         let pattern = build_suggest_pattern(prefix);
 
-        let suggestions: Vec<(String,)> = sqlx::query_as(
+        let suggestions: Vec<(String,)> = arsenal_store::query_as(
             r#"
             SELECT DISTINCT a.name
             FROM artifacts a
@@ -691,7 +668,7 @@ impl SearchService {
         accessible_repo_ids: Option<&[Uuid]>,
         hidden: Option<&McpServedOnly>,
     ) -> Result<Vec<SearchResult>> {
-        let rows: Vec<SearchResultRow> = sqlx::query_as(
+        let rows: Vec<SearchResultRow> = arsenal_store::query_as(
             r#"
                 SELECT
                     a.id,
@@ -743,7 +720,7 @@ impl SearchService {
         accessible_repo_ids: Option<&[Uuid]>,
         hidden: Option<&McpServedOnly>,
     ) -> Result<Vec<SearchResult>> {
-        let rows: Vec<SearchResultRow> = sqlx::query_as(
+        let rows: Vec<SearchResultRow> = arsenal_store::query_as(
             r#"
                 SELECT
                     a.id,
@@ -1629,17 +1606,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_search_vector_match_targets_stored_column_not_inline_tsvector() {
-        // The whole point of #2871: must reference the stored column and must
-        // NOT recompute to_tsvector(...) inline (that was the Seq-Scan bug).
-        assert!(
-            SEARCH_VECTOR_MATCH.contains("a.search_vector @@ to_tsquery('english', $1)"),
-            "predicate must match the stored search_vector column, got {SEARCH_VECTOR_MATCH}"
-        );
-        assert!(
-            !SEARCH_VECTOR_MATCH.contains("to_tsvector"),
-            "predicate must not recompute to_tsvector per row, got {SEARCH_VECTOR_MATCH}"
-        );
+    fn search_matches_name_path_and_version() {
+        assert!(SEARCH_VECTOR_MATCH.contains("registry_matches(a.name, a.path, a.version, $1)"));
     }
 
     #[test]
@@ -1715,7 +1683,7 @@ mod tests {
             "aQb-lib",  // what an unescaped `_` wildcard drags in
             r"a\b-lib", // a name a backslash prefix must be able to reach
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts \
                  (repository_id, path, name, size_bytes, checksum_sha256, content_type, \
                   storage_key) \
@@ -1747,7 +1715,7 @@ mod tests {
         let backslash = suggest(r"a\b").await;
         let plain = suggest("aQb").await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -1795,7 +1763,7 @@ mod tests {
         let (repo_id, _, _dir) = tdh::create_repo(&pool, "local", "generic").await;
 
         for name in ["a_b.jar", "axb.jar", "a%b.jar", "azzb.jar", r"a\b.jar"] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts \
                  (repository_id, path, name, size_bytes, checksum_sha256, content_type, \
                   storage_key) \
@@ -1835,7 +1803,7 @@ mod tests {
         let backslash = by_name(r"a\b.jar").await;
         let star = by_name("a*b.jar").await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;

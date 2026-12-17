@@ -120,7 +120,7 @@ async fn readable_sources(
     state: &SharedState,
     user: &AuthExtension,
 ) -> Result<HashMap<Uuid, String>, ArtifactoryError> {
-    let repos: Vec<(Uuid, String, String)> = sqlx::query_as(
+    let repos: Vec<(Uuid, String, String)> = arsenal_store::query_as(
         "SELECT r.id, r.key, r.visibility::text FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.repo_type::text = 'local' \
@@ -138,7 +138,7 @@ async fn readable_sources(
     Ok(out)
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -158,7 +158,7 @@ async fn aql_items(
         return Ok(Vec::new());
     }
     let ids: Vec<Uuid> = keys.keys().copied().collect();
-    let prop_rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+    let prop_rows: Vec<(Uuid, String, String, String)> = arsenal_store::query_as(
         "SELECT repository_id, path, key, value FROM compat_properties \
          WHERE repository_id = ANY($1) ORDER BY repository_id, path, key, value",
     )
@@ -180,7 +180,7 @@ async fn aql_items(
         DateTime<Utc>,
         DateTime<Utc>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT repository_id, path, size_bytes, checksum_sha1::text, \
                 checksum_sha256::text, created_at, updated_at \
          FROM artifacts WHERE repository_id = ANY($1) AND is_deleted = false \
@@ -290,7 +290,7 @@ async fn load_build(
     state: &SharedState,
     spec: &BuildSpec,
 ) -> Result<(String, DateTime<Utc>, Value), ArtifactoryError> {
-    let row: Option<(String, DateTime<Utc>, Value)> = sqlx::query_as(
+    let row: Option<(String, DateTime<Utc>, Value)> = arsenal_store::query_as(
         "SELECT number, started, body FROM compat_build_info \
          WHERE name = $1 AND ($2::text IS NULL OR number = $2) \
          ORDER BY started DESC, created_at DESC LIMIT 1",
@@ -319,7 +319,7 @@ pub async fn candidates(
         return Ok(Vec::new());
     }
     let readable: Vec<Uuid> = readable_sources(state, user).await?.into_keys().collect();
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, String)> = arsenal_store::query_as(
         "SELECT r.id, r.key, r.visibility::text, a.path FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
@@ -425,7 +425,7 @@ async fn package_files(
     // Readable repositories are filtered inside the query, so the row limit
     // never drops readable files in favour of unreadable ones.
     let readable: Vec<Uuid> = readable_sources(state, user).await?.into_keys().collect();
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT r.id, r.key, r.visibility::text, COALESCE(c.package_type, r.format::text),                 a.path, a.name, a.version          FROM artifacts a JOIN repositories r ON r.id = a.repository_id          LEFT JOIN compat_repo_config c ON c.repository_id = r.id          WHERE a.is_deleted = false AND r.repo_type::text = 'local'            AND COALESCE(c.package_type, '') <> 'releasebundles'            AND ($1::text IS NULL OR r.key = $1)            AND (a.version = $2 OR a.path LIKE '%' || $3 || '%' ESCAPE '\\')            AND r.id = ANY($4)          ORDER BY r.key, a.path LIMIT 10000",
     )
     .bind(&spec.repository_key)

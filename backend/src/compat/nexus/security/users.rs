@@ -98,7 +98,7 @@ pub struct ListQuery {
 
 /// One native user row, with its native role names and its Nexus side row
 /// (`nexus_user_config`, absent for users created natively).
-#[derive(Debug, Clone, Default, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, arsenal_store::FromRow)]
 pub struct NativeUser {
     pub username: String,
     pub email: String,
@@ -247,10 +247,10 @@ const USER_SELECT: &str = "SELECT u.username, u.email, u.display_name, \
      GROUP BY u.id ORDER BY u.username";
 
 pub(crate) async fn load(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     user_id: Option<&str>,
-) -> Result<Vec<NativeUser>, sqlx::Error> {
-    sqlx::query_as::<_, NativeUser>(USER_SELECT)
+) -> Result<Vec<NativeUser>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, NativeUser>(USER_SELECT)
         .bind(user_id)
         .fetch_all(db)
         .await
@@ -298,7 +298,7 @@ fn not_found(user_id: &str) -> NexusError {
     )
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -372,9 +372,9 @@ fn email_violation(v: &mut Violations, email: Option<&str>, required: bool) {
 }
 
 /// The native role ids of `names`, or the Nexus error for the first unknown.
-async fn resolve_roles(db: &sqlx::PgPool, names: &[String]) -> NexusResult<Vec<Uuid>> {
+async fn resolve_roles(db: &arsenal_store::StorePool, names: &[String]) -> NexusResult<Vec<Uuid>> {
     let rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, name FROM roles WHERE name = ANY($1)")
+        arsenal_store::query_as("SELECT id, name FROM roles WHERE name = ANY($1)")
             .bind(names)
             .fetch_all(db)
             .await
@@ -398,11 +398,11 @@ async fn resolve_roles(db: &sqlx::PgPool, names: &[String]) -> NexusResult<Vec<U
 /// The address the native row can carry: the Nexus one unless another
 /// native user already has it (native addresses are unique, Nexus's are not).
 async fn native_email(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     email: &str,
     except: Option<Uuid>,
 ) -> NexusResult<String> {
-    let taken: bool = sqlx::query_scalar(
+    let taken: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower($1) \
          AND ($2::uuid IS NULL OR id <> $2))",
     )
@@ -419,14 +419,14 @@ async fn native_email(
 }
 
 async fn upsert_side(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     id: Uuid,
     first: &str,
     last: &str,
     email: &str,
     status: UserStatus,
 ) -> NexusResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_user_config (user_id, first_name, last_name, email_address, status) \
          VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (user_id) DO UPDATE SET first_name = $2, last_name = $3, \
@@ -443,13 +443,17 @@ async fn upsert_side(
     Ok(())
 }
 
-async fn replace_roles(tx: &mut sqlx::PgConnection, id: Uuid, roles: &[Uuid]) -> NexusResult<()> {
-    sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
+async fn replace_roles(
+    tx: &mut arsenal_store::StoreConnection,
+    id: Uuid,
+    roles: &[Uuid],
+) -> NexusResult<()> {
+    arsenal_store::query("DELETE FROM user_roles WHERE user_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO user_roles (user_id, role_id) SELECT $1, unnest($2::uuid[]) \
          ON CONFLICT DO NOTHING",
     )
@@ -474,8 +478,11 @@ async fn revoke_sessions(state: &SharedState, id: Uuid) {
 }
 
 /// `(id, is_admin, is_active, auth_provider)` of a native user by name.
-async fn find(db: &sqlx::PgPool, user_id: &str) -> NexusResult<Option<(Uuid, bool, bool, String)>> {
-    sqlx::query_as(
+async fn find(
+    db: &arsenal_store::StorePool,
+    user_id: &str,
+) -> NexusResult<Option<(Uuid, bool, bool, String)>> {
+    arsenal_store::query_as(
         "SELECT id, is_admin, is_active, auth_provider::text FROM users WHERE username = $1",
     )
     .bind(user_id)
@@ -487,14 +494,14 @@ async fn find(db: &sqlx::PgPool, user_id: &str) -> NexusResult<Option<(Uuid, boo
 /// Give the built-in anonymous user ([`builtin_anonymous`]) its native row,
 /// with the built-in's fields and role. It cannot log in: its password is a
 /// random value nobody holds. A concurrent first edit inserts nothing twice.
-async fn materialize_anonymous(db: &sqlx::PgPool) -> NexusResult<()> {
+async fn materialize_anonymous(db: &arsenal_store::StorePool) -> NexusResult<()> {
     let builtin = builtin_anonymous();
     let role_ids = resolve_roles(db, &builtin.roles).await?;
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let hash = AuthService::hash_password(&secret).await?;
     let mut tx = db.begin().await.map_err(db_err)?;
     let native = native_email(&mut tx, &builtin.email_address, None).await?;
-    let id: Option<Uuid> = sqlx::query_scalar(
+    let id: Option<Uuid> = arsenal_store::query_scalar(
         "INSERT INTO users (username, email, password_hash, display_name, auth_provider, \
              is_admin, is_active, is_service_account, must_change_password) \
          VALUES ($1, $2, $3, $4, 'local', false, true, false, false) \
@@ -553,7 +560,7 @@ async fn create_user(
 
     let mut tx = state.db.begin().await.map_err(db_err)?;
     let native = native_email(&mut tx, &email, None).await?;
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO users (username, email, password_hash, display_name, auth_provider, \
              is_admin, is_active, is_service_account, must_change_password) \
          VALUES ($1, $2, $3, $4, 'local', $5, $6, false, false) RETURNING id",
@@ -630,7 +637,7 @@ async fn update_user(
     }
 
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    let current: String = sqlx::query_scalar(
+    let current: String = arsenal_store::query_scalar(
         "SELECT COALESCE(c.email_address, u.email) FROM users u \
          LEFT JOIN nexus_user_config c ON c.user_id = u.id WHERE u.id = $1",
     )
@@ -644,7 +651,7 @@ async fn update_user(
         .filter(|e| !e.is_empty())
         .unwrap_or(current);
     let native = native_email(&mut tx, &email, Some(id)).await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE users SET email = $2, display_name = $3, is_active = $4, is_admin = $5, \
              privileges_changed_at = CASE WHEN $6 THEN NOW() ELSE privileges_changed_at END, \
              updated_at = NOW() \
@@ -697,7 +704,7 @@ async fn change_password(
     let hash = AuthService::hash_password(&password).await?;
     invalidate_user_token_cache_entries(id);
     invalidate_user_tokens(id);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE users SET password_hash = $2, must_change_password = false, \
              password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
     )
@@ -718,7 +725,7 @@ async fn delete_user(
         return Err(not_found(&user_id));
     };
     revoke_sessions(&state, id).await;
-    let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
+    let deleted = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await

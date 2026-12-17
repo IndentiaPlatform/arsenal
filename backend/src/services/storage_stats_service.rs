@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqlx::{Acquire, PgPool, Row};
+use arsenal_store::{Acquire, Row, StorePool};
 use uuid::Uuid;
 
 use crate::error::{is_fk_violation, AppError, Result};
@@ -309,7 +309,7 @@ pub fn compute_stats(rows: &[RepoObjectRow], scope: DedupScope) -> ComputedStats
 /// backend-derived dedup scope; the heavy aggregation runs on the scheduler /
 /// post-GC, never on an API read.
 pub struct StorageStatsService {
-    db: PgPool,
+    db: StorePool,
     scope: DedupScope,
 }
 
@@ -322,7 +322,7 @@ pub(crate) const SCHEDULED_STORAGE_STATS_JOB_NAME: &str = "storage_stats_refresh
 impl StorageStatsService {
     /// Construct from the live pool and the configured storage backend string
     /// (`config.storage_backend`).
-    pub fn new(db: PgPool, storage_backend: &str) -> Self {
+    pub fn new(db: StorePool, storage_backend: &str) -> Self {
         Self {
             db,
             scope: DedupScope::from_backend(storage_backend),
@@ -365,10 +365,10 @@ impl StorageStatsService {
             union = REPO_OBJECT_UNION_SQL,
         );
 
-        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        let rows = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .fetch_all(&self.db)
             .await
-            .map_err(AppError::Sqlx)?;
+            .map_err(AppError::Store)?;
 
         rows.into_iter()
             .map(|row| {
@@ -502,17 +502,17 @@ impl StorageStatsService {
     }
 
     async fn recompute_path_stats_once(&self) -> Result<()> {
-        let mut tx = self.db.begin().await.map_err(AppError::Sqlx)?;
+        let mut tx = self.db.begin().await.map_err(AppError::Store)?;
 
         // Serialize whole-table rebuilds: without this, two overlapping
         // refreshers both DELETE against the same snapshot and then collide on
         // the PK during reinsert. Released automatically at commit/rollback.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('repository_path_storage_stats_rebuild'))",
+        arsenal_store::query(
+            "SELECT registry_tx_lease(hashtext('repository_path_storage_stats_rebuild'))",
         )
         .execute(&mut *tx)
         .await
-        .map_err(AppError::Sqlx)?;
+        .map_err(AppError::Store)?;
 
         // Lock the parent rows FIRST, before anything in this transaction
         // touches a table that carries `repositories(id)` (#4004).
@@ -537,15 +537,15 @@ impl StorageStatsService {
         // child table, are unaffected. A repository DELETE that arrives mid
         // rebuild now WAITS for it instead of deadlocking, which is the
         // intended trade — the table is small and the rebuild is short.
-        sqlx::query("SELECT id FROM repositories ORDER BY id FOR KEY SHARE")
+        arsenal_store::query("SELECT id FROM repositories ORDER BY id FOR KEY SHARE")
             .execute(&mut *tx)
             .await
-            .map_err(AppError::Sqlx)?;
+            .map_err(AppError::Store)?;
 
-        sqlx::query("DELETE FROM repository_path_storage_stats")
+        arsenal_store::query("DELETE FROM repository_path_storage_stats")
             .execute(&mut *tx)
             .await
-            .map_err(AppError::Sqlx)?;
+            .map_err(AppError::Store)?;
 
         // Explode each path-bearing reference into its ancestor prefixes:
         // depth 0 is the root (''), depth g is the first g segments joined by
@@ -553,21 +553,17 @@ impl StorageStatsService {
         // cardinality - 1), so leaves aggregate into their parent directory.
         let insert_sql = format!(
             r#"
-            WITH path_ref AS ({union}),
-            exploded AS (
-                SELECT pr.repository_id,
-                       pr.dedup_key,
-                       pr.size_bytes,
-                       g.depth,
-                       CASE WHEN g.depth = 0 THEN ''
-                            ELSE array_to_string((pr.segs)[1:g.depth], '/')
-                       END AS prefix
-                  FROM (SELECT repository_id, dedup_key, size_bytes,
-                               string_to_array(trim(leading '/' from path), '/') AS segs
-                          FROM path_ref) pr
-                 CROSS JOIN LATERAL generate_series(
-                     0, LEAST(cardinality(pr.segs) - 1, {max_depth})
-                 ) AS g(depth)
+            WITH RECURSIVE path_ref AS ({union}),
+            exploded(repository_id, dedup_key, size_bytes, depth, prefix, tail) AS (
+                SELECT repository_id, dedup_key, size_bytes, 0, '', ltrim(path, '/')
+                  FROM path_ref
+                UNION ALL
+                SELECT repository_id, dedup_key, size_bytes, depth + 1,
+                       CASE WHEN depth = 0 THEN '' ELSE prefix || '/' END ||
+                           substr(tail, 1, instr(tail, '/') - 1),
+                       substr(tail, instr(tail, '/') + 1)
+                  FROM exploded
+                 WHERE depth < {max_depth} AND instr(tail, '/') > 0
             ),
             per_prefix_key AS (
                 SELECT repository_id, prefix, depth, dedup_key,
@@ -592,10 +588,10 @@ impl StorageStatsService {
             union = PATH_REF_UNION_SQL,
             max_depth = MAX_MATERIALIZED_PATH_DEPTH,
         );
-        sqlx::query(sqlx::AssertSqlSafe(&*insert_sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*insert_sql))
             .execute(&mut *tx)
             .await
-            .map_err(AppError::Sqlx)?;
+            .map_err(AppError::Store)?;
 
         // OCI layer bytes have no logical path; record them on the root row so
         // the tree total still reconciles with the repo-level logical total.
@@ -623,14 +619,17 @@ impl StorageStatsService {
                    computed_at        = EXCLUDED.computed_at
             "#;
         for attempt in 1..=OCI_ROOT_ROW_FK_ATTEMPTS {
-            let mut savepoint = tx.begin().await.map_err(AppError::Sqlx)?;
-            match sqlx::query(root_row_sql).execute(&mut *savepoint).await {
+            let mut savepoint = tx.begin().await.map_err(AppError::Store)?;
+            match arsenal_store::query(root_row_sql)
+                .execute(&mut *savepoint)
+                .await
+            {
                 Ok(_) => {
-                    savepoint.commit().await.map_err(AppError::Sqlx)?;
+                    savepoint.commit().await.map_err(AppError::Store)?;
                     break;
                 }
                 Err(e) if is_fk_violation(&e) => {
-                    savepoint.rollback().await.map_err(AppError::Sqlx)?;
+                    savepoint.rollback().await.map_err(AppError::Store)?;
                     if attempt == OCI_ROOT_ROW_FK_ATTEMPTS {
                         tracing::warn!(
                             "Repository deleted mid-recompute, skipping the OCI root-row \
@@ -641,12 +640,12 @@ impl StorageStatsService {
                 }
                 Err(e) => {
                     let _ = savepoint.rollback().await;
-                    return Err(AppError::Sqlx(e));
+                    return Err(AppError::Store(e));
                 }
             }
         }
 
-        tx.commit().await.map_err(AppError::Sqlx)
+        tx.commit().await.map_err(AppError::Store)
     }
 
     /// Persist a computed snapshot: upsert every repo row, prune repos that no
@@ -663,7 +662,7 @@ impl StorageStatsService {
             // repository atomically; skipping is correct because the prune
             // step below zeroes rows for repositories with no footprint (and
             // the row itself cascades away with the repository).
-            // Unchecked `sqlx::query` (not `query!`): the offline metadata in
+            // Unchecked `arsenal_store::query` (not `query!`): the offline metadata in
             // `.sqlx/` cannot be regenerated without a live database.
             //
             // The guard is not sufficient on its own (#3957 follow-up): under
@@ -674,7 +673,7 @@ impl StorageStatsService {
             // error in the common case; the 23503 arm below closes the
             // remaining window by skipping that repository instead of failing
             // the whole tick.
-            let upsert = sqlx::query(
+            let upsert = arsenal_store::query(
                 r#"
                 INSERT INTO repository_storage_stats
                     (repository_id, logical_bytes, physical_bytes, unique_bytes,
@@ -710,14 +709,14 @@ impl StorageStatsService {
                     );
                     continue;
                 }
-                return Err(AppError::Sqlx(e));
+                return Err(AppError::Store(e));
             }
         }
 
         // Zero out repositories that no longer reference any object so a stale
         // non-zero footprint is never served after everything is deleted/GC'd.
         let live_ids: Vec<Uuid> = computed.per_repo.keys().copied().collect();
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE repository_storage_stats
                SET logical_bytes = 0, physical_bytes = 0, unique_bytes = 0,
@@ -731,9 +730,9 @@ impl StorageStatsService {
         )
         .execute(&self.db)
         .await
-        .map_err(AppError::Sqlx)?;
+        .map_err(AppError::Store)?;
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO instance_storage_stats (id, unique_bytes, dedup_scope, computed_at)
             VALUES (true, $1, $2, now())
@@ -747,7 +746,7 @@ impl StorageStatsService {
         )
         .execute(&self.db)
         .await
-        .map_err(AppError::Sqlx)?;
+        .map_err(AppError::Store)?;
 
         Ok(())
     }
@@ -980,16 +979,16 @@ mod tests {
 /// own uniquely-keyed repository, so the whole-table rebuild (serialized by
 /// the advisory lock, reading committed data) converges to the same rows for
 /// this repo regardless of concurrently running peers. Skips cleanly when no
-/// `DATABASE_URL` is configured; under [`crate::testing::REQUIRE_DB_ENV`]
+/// `INDENTIADB_URL` is configured; under [`crate::testing::REQUIRE_DB_ENV`]
 /// (CI) an unreachable database fails loudly instead (#2924).
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod db_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
-    use sqlx::PgPool;
+    use arsenal_store::StorePool;
 
-    async fn try_pool() -> Option<PgPool> {
+    async fn try_pool() -> Option<StorePool> {
         crate::testing::try_pool_with(3).await
     }
 
@@ -997,10 +996,10 @@ mod db_tests {
         format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..8])
     }
 
-    async fn insert_repo(pool: &PgPool, backend: &str) -> Uuid {
+    async fn insert_repo(pool: &StorePool, backend: &str) -> Uuid {
         let id = Uuid::new_v4();
         let key = unique("pstats-repo");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO repositories (id, key, name, format, repo_type, storage_backend, storage_path, is_public)
             VALUES ($1, $2, $2, 'generic'::repository_format, 'local'::repository_type, $3, $4, true)
@@ -1016,8 +1015,14 @@ mod db_tests {
         id
     }
 
-    async fn insert_artifact(pool: &PgPool, repo: Uuid, path: &str, storage_key: &str, size: i64) {
-        sqlx::query(
+    async fn insert_artifact(
+        pool: &StorePool,
+        repo: Uuid,
+        path: &str,
+        storage_key: &str,
+        size: i64,
+    ) {
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (id, repository_id, path, name, size_bytes, checksum_sha256,
@@ -1035,8 +1040,8 @@ mod db_tests {
         .expect("failed to insert artifact");
     }
 
-    async fn insert_oci_blob(pool: &PgPool, repo: Uuid, digest: &str, size: i64) {
-        sqlx::query(
+    async fn insert_oci_blob(pool: &StorePool, repo: Uuid, digest: &str, size: i64) {
+        arsenal_store::query(
             r#"
             INSERT INTO oci_blobs (id, repository_id, digest, size_bytes, storage_key)
             VALUES ($1, $2, $3, $4, $5)
@@ -1052,8 +1057,8 @@ mod db_tests {
         .expect("failed to insert oci blob");
     }
 
-    async fn insert_proxy_cache(pool: &PgPool, repo: Uuid, path: &str, size: i64) {
-        sqlx::query(
+    async fn insert_proxy_cache(pool: &StorePool, repo: Uuid, path: &str, size: i64) {
+        arsenal_store::query(
             r#"
             INSERT INTO proxy_cache_artifacts
                 (id, repository_id, path, storage_key, metadata_key, size_bytes)
@@ -1081,8 +1086,8 @@ mod db_tests {
         unattributed: i64,
     }
 
-    async fn read_node(pool: &PgPool, repo: Uuid, prefix: &str) -> Option<Node> {
-        sqlx::query_as::<_, (i32, i64, i64, i64, i64, i64)>(
+    async fn read_node(pool: &StorePool, repo: Uuid, prefix: &str) -> Option<Node> {
+        arsenal_store::query_as::<_, (i32, i64, i64, i64, i64, i64)>(
             r#"
             SELECT depth, logical_bytes, physical_bytes, file_count, blob_count,
                    unattributed_bytes
@@ -1108,13 +1113,13 @@ mod db_tests {
     }
 
     /// Rebuild only the per-prefix tree (the function under test here).
-    async fn recompute_tree(pool: &PgPool) {
+    async fn recompute_tree(pool: &StorePool) {
         tdh::recompute_storage_stats_with_retry(pool, false).await;
     }
 
-    async fn cleanup(pool: &PgPool, repo: Uuid) {
+    async fn cleanup(pool: &StorePool, repo: Uuid) {
         // `repository_path_storage_stats` cascades from `repositories`.
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(pool)
             .await;
@@ -1141,7 +1146,7 @@ mod db_tests {
         let job = SCHEDULED_STORAGE_STATS_JOB_NAME;
 
         // Defensive: a crashed earlier run could have left the lease behind.
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(job)
             .execute(&pool)
             .await;
@@ -1149,7 +1154,7 @@ mod db_tests {
         // Baseline: a real recompute stamps computed_at.
         svc.recompute_all().await.expect("baseline recompute");
         let computed_at = || async {
-            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            arsenal_store::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
                 "SELECT computed_at FROM instance_storage_stats WHERE id = true",
             )
             .fetch_one(&pool)
@@ -1194,7 +1199,7 @@ mod db_tests {
             reclaimable.is_some(),
             "a completed refresh must release the lease, not hold it forever"
         );
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(job)
             .execute(&pool)
             .await;
@@ -1238,7 +1243,7 @@ mod db_tests {
             .await
             .expect("a repository deleted mid-recompute must not fail the tick");
 
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM repository_storage_stats WHERE repository_id = $1",
         )
         .bind(repo)
@@ -1259,7 +1264,7 @@ mod db_tests {
         };
 
         // A row for a repository that does not exist: 23503.
-        let fk = sqlx::query(
+        let fk = arsenal_store::query(
             r#"
             INSERT INTO repository_storage_stats
                 (repository_id, logical_bytes, physical_bytes, unique_bytes,
@@ -1278,7 +1283,7 @@ mod db_tests {
         // The same row twice for a repository that does exist: 23505.
         let repo = insert_repo(&pool, "filesystem").await;
         let insert_stats = || {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO repository_storage_stats
                     (repository_id, logical_bytes, physical_bytes, unique_bytes,
@@ -1335,7 +1340,7 @@ mod db_tests {
             .await
             .expect("persist must skip a vanished repository, not fail the tick");
 
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM repository_storage_stats WHERE repository_id = $1",
         )
         .bind(vanished)
@@ -1532,7 +1537,7 @@ mod db_tests {
 
         // Soft-delete (the artifact-delete path): the reference must drop out
         // of the tree on the next rebuild, not linger as a stale row.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
             .bind(repo)
             .execute(&pool)
             .await
@@ -1605,9 +1610,9 @@ mod db_tests {
     /// Wait until some backend on this database is blocked on a heavyweight
     /// lock, so the two sides below are staged by an observed state rather
     /// than by a sleep. Panics rather than hanging if nothing ever blocks.
-    async fn wait_for_a_blocked_backend(pool: &PgPool) {
+    async fn wait_for_a_blocked_backend(pool: &StorePool) {
         for _ in 0..200 {
-            let waiting: i64 = sqlx::query_scalar(
+            let waiting: i64 = arsenal_store::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity \
                   WHERE datname = current_database() AND wait_event_type = 'Lock'",
             )
@@ -1663,7 +1668,7 @@ mod db_tests {
         // Connection A: hold the repository row the way `DELETE FROM
         // repositories` holds it before the cascade starts.
         let mut deleter = pool.begin().await.expect("begin deleter tx");
-        sqlx::query("SELECT id FROM repositories WHERE id = $1 FOR UPDATE")
+        arsenal_store::query("SELECT id FROM repositories WHERE id = $1 FOR UPDATE")
             .bind(repo)
             .execute(&mut *deleter)
             .await
@@ -1675,7 +1680,7 @@ mod db_tests {
         wait_for_a_blocked_backend(&pool).await;
 
         // Close the would-be cycle.
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&mut *deleter)
             .await

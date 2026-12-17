@@ -212,11 +212,11 @@ fn row_satisfies_request(
 
 /// Live (non-deleted) checksums per path for the given paths in one repository.
 async fn live_checksums(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: Uuid,
     paths: &[String],
 ) -> Result<HashMap<String, HashSet<String>>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT path, lower(checksum_sha256) FROM artifacts \
          WHERE repository_id = $1 AND path = ANY($2) AND is_deleted = false",
     )
@@ -329,7 +329,7 @@ pub(crate) async fn already_present_for_session(
     }
     let sha = normalize_sha256(declared.checksum_sha256)?;
     let (artifact_id, size, version, storage_key): (Uuid, i64, Option<String>, String) =
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT id, size_bytes, version, storage_key FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
                AND lower(checksum_sha256) = $3 \
@@ -634,13 +634,15 @@ mod tests {
     }
 
     async fn set_deleted(fx: &tdh::Fixture, path: &str, deleted: bool) {
-        sqlx::query("UPDATE artifacts SET is_deleted = $3 WHERE repository_id = $1 AND path = $2")
-            .bind(fx.repo_id)
-            .bind(path)
-            .bind(deleted)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE artifacts SET is_deleted = $3 WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(deleted)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     }
 
     /// The route's own body limit: a full batch of maximum-length paths fits,
@@ -727,11 +729,11 @@ mod tests {
             .as_str()
             .and_then(|s| s.parse::<Uuid>().ok())
         {
-            let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
                 .bind(id)
                 .execute(&fx.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
                 .bind(id)
                 .execute(&fx.pool)
                 .await;

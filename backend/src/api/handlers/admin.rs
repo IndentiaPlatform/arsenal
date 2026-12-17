@@ -852,7 +852,7 @@ fn stored_i32(value: &serde_json::Value, default: i32) -> i32 {
     security(("bearer_auth" = []))
 )]
 pub async fn get_settings(State(state): State<SharedState>) -> Result<Json<SystemSettings>> {
-    let settings = sqlx::query_as!(
+    let settings = arsenal_store::query_as!(
         SystemSettingsRow,
         r#"
         SELECT key, value
@@ -1041,7 +1041,7 @@ pub async fn update_settings(
     validate_settings_update(&body, &request, &current, pinned)?;
 
     for (key, before, after) in changed_settings(&request, &current) {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO system_settings (key, value)
             VALUES ($1, $2)
@@ -1113,8 +1113,8 @@ struct LocalTotpCounts {
 /// Population the policy can actually apply to: active, local-provider,
 /// non-service accounts. SSO/LDAP/CI users and service accounts are exempt, so
 /// counting them here would overstate the blast radius of a policy change.
-async fn local_totp_counts(db: &sqlx::PgPool) -> Result<LocalTotpCounts> {
-    let row = sqlx::query!(
+async fn local_totp_counts(db: &arsenal_store::StorePool) -> Result<LocalTotpCounts> {
+    let row = arsenal_store::query!(
         r#"
         SELECT
             COUNT(*) FILTER (WHERE is_admin)                     as "admins!",
@@ -1146,7 +1146,7 @@ async fn build_totp_policy_response(
     let (policy, source) = totp_policy::effective_policy(&state.db, state.config.totp_policy).await;
     let counts = local_totp_counts(&state.db).await?;
     let caller_totp_enabled =
-        sqlx::query_scalar!("SELECT totp_enabled FROM users WHERE id = $1", caller_id)
+        arsenal_store::query_scalar!("SELECT totp_enabled FROM users WHERE id = $1", caller_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?
@@ -1321,7 +1321,7 @@ fn runtime_settings_response(
 
 /// Fresh read of the #5288 switch for the admin endpoints; a read error is a
 /// 503, as for [`read_hidden_nav_items`].
-async fn read_upstream_pause(db: &sqlx::PgPool) -> Result<UpstreamPauseState> {
+async fn read_upstream_pause(db: &arsenal_store::StorePool) -> Result<UpstreamPauseState> {
     upstream_pause::try_state(db).await.map_err(|e| {
         tracing::warn!(error = %e, "failed to read the upstream_jobs_paused setting");
         AppError::ServiceUnavailable(
@@ -1377,7 +1377,7 @@ fn hidden_nav_items_audit_details(before: &[String], after: &[String]) -> serde_
 /// Fresh read of the hidden navigation entries for the admin endpoints. Like
 /// [`read_guest_access`], a database error is a 503 here: the admin form must
 /// not be seeded from a guessed value. (`/system/config` fails open instead.)
-async fn read_hidden_nav_items(db: &sqlx::PgPool) -> Result<Vec<String>> {
+async fn read_hidden_nav_items(db: &arsenal_store::StorePool) -> Result<Vec<String>> {
     hidden_nav_items::try_load(db).await.map_err(|e| {
         tracing::warn!(error = %e, "failed to read the hidden navigation items");
         AppError::ServiceUnavailable(
@@ -1595,8 +1595,8 @@ pub struct UpdateTokenPolicyRequest {
 /// Live never-expiring tokens, split by holder class (users vs service
 /// accounts), counting only tokens that can still authenticate (unrevoked,
 /// owner active).
-async fn live_non_expiring_token_counts(db: &sqlx::PgPool) -> Result<(i64, i64)> {
-    let row: (i64, i64) = sqlx::query_as(
+async fn live_non_expiring_token_counts(db: &arsenal_store::StorePool) -> Result<(i64, i64)> {
+    let row: (i64, i64) = arsenal_store::query_as(
         r#"
         SELECT
             COUNT(*) FILTER (WHERE NOT u.is_service_account),
@@ -1794,13 +1794,14 @@ pub async fn get_system_stats(
 /// exact queries inside its own REPEATABLE READ transaction, where rows
 /// other tests commit concurrently are invisible, so its before/after deltas
 /// are exact (#4250). The queries run one after another either way.
-async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemStats> {
-    let repo_count = sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM repositories")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+async fn collect_system_stats(conn: &mut arsenal_store::StoreConnection) -> Result<SystemStats> {
+    let repo_count =
+        arsenal_store::query_scalar!("SELECT COUNT(*) as \"count!\" FROM repositories")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let artifact_count = sqlx::query_scalar!(
+    let artifact_count = arsenal_store::query_scalar!(
         r#"SELECT COUNT(*) as "count!" FROM artifacts WHERE is_deleted = false"#
     )
     .fetch_one(&mut *conn)
@@ -1823,7 +1824,7 @@ async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemSta
     // backends is the storage-GC footprint report's concern. Virtual
     // repositories own no rows in the source tables, so nothing is
     // double-counted (#2785). Also the O(repositories) shape #3094 asks for.
-    let storage_totals = sqlx::query!(
+    let storage_totals = arsenal_store::query!(
         r#"
         SELECT
             COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT as "total!",
@@ -1836,35 +1837,36 @@ async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemSta
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     let proxy_count =
-        sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!" FROM proxy_cache_artifacts"#)
+        arsenal_store::query_scalar!(r#"SELECT COUNT(*) as "count!" FROM proxy_cache_artifacts"#)
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
     let hosted_download_count =
-        sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM download_statistics")
+        arsenal_store::query_scalar!("SELECT COUNT(*) as \"count!\" FROM download_statistics")
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-    let proxy_download_count =
-        sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM proxy_download_statistics")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let proxy_download_count = arsenal_store::query_scalar!(
+        "SELECT COUNT(*) as \"count!\" FROM proxy_download_statistics"
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let user_count = sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM users")
+    let user_count = arsenal_store::query_scalar!("SELECT COUNT(*) as \"count!\" FROM users")
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let active_edge_count = sqlx::query_scalar!(
+    let active_edge_count = arsenal_store::query_scalar!(
         "SELECT COUNT(*) as \"count!\" FROM peer_instances WHERE status = 'online'"
     )
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let pending_sync_count = sqlx::query_scalar!(
+    let pending_sync_count = arsenal_store::query_scalar!(
         "SELECT COUNT(*) as \"count!\" FROM sync_tasks WHERE status = 'pending'"
     )
     .fetch_one(&mut *conn)
@@ -2117,9 +2119,9 @@ impl TryFrom<String> for DownloadSource {
 
 /// One attributed download event: a hosted artifact download or a proxy
 /// pull-through serve (#4539).
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct DownloadRecord {
-    #[sqlx(try_from = "String")]
+    #[store(try_from = "String")]
     pub source: DownloadSource,
     /// The hosted artifact downloaded. `null` for a proxy serve: proxied
     /// content has no `artifacts` row.
@@ -2164,7 +2166,7 @@ pub(crate) fn parse_rfc3339_bound(
 
 /// Append the shared WHERE clauses for the download-telemetry queries.
 fn push_download_filters(
-    builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    builder: &mut arsenal_store::QueryBuilder<arsenal_store::Graph>,
     query: &ListDownloadsQuery,
     from: Option<chrono::DateTime<chrono::Utc>>,
     to: Option<chrono::DateTime<chrono::Utc>>,
@@ -2235,7 +2237,7 @@ fn validate_downloader_filter(query: &ListDownloadsQuery) -> Result<()> {
 
 /// Shared listing core for the three download-telemetry endpoints.
 async fn query_downloads(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     query: &ListDownloadsQuery,
 ) -> Result<DownloadListResponse> {
     let page = query.page.unwrap_or(1).max(1);
@@ -2245,7 +2247,7 @@ async fn query_downloads(
     let to = parse_rfc3339_bound(query.to.as_deref(), "to")?;
     validate_downloader_filter(query)?;
 
-    let mut count_builder = sqlx::QueryBuilder::new("SELECT COUNT(*)");
+    let mut count_builder = arsenal_store::QueryBuilder::new("SELECT COUNT(*)");
     count_builder.push(DOWNLOAD_EVENTS_FROM);
     push_download_filters(&mut count_builder, query, from, to);
     let total: i64 = count_builder
@@ -2254,7 +2256,7 @@ async fn query_downloads(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let mut builder = sqlx::QueryBuilder::new(
+    let mut builder = arsenal_store::QueryBuilder::new(
         "SELECT d.source, d.artifact_id, \
          COALESCE(d.repository_id, a.repository_id) AS repository_id, \
          COALESCE(d.path, a.path) AS path, \
@@ -2560,7 +2562,7 @@ pub async fn backfill_packages(
     let repository_id = match query.repository_key.as_deref() {
         None => None,
         Some(key) => Some(
-            sqlx::query_scalar::<_, Uuid>(
+            arsenal_store::query_scalar::<_, Uuid>(
                 "SELECT id FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
             )
             .bind(key)
@@ -3463,7 +3465,7 @@ mod tests {
         assert_eq!(details["new_value"], "30");
     }
 
-    /// Regression (DB-backed, no-op without `DATABASE_URL`): `get_settings`
+    /// Regression (DB-backed, no-op without `INDENTIADB_URL`): `get_settings`
     /// must thread `config.environment` into the response. The test config
     /// defaults this to "development", matching the runtime default.
     #[tokio::test]
@@ -3504,12 +3506,12 @@ mod tests {
         };
         let _guard = tdh::admin_settings_serial_lock().await;
         let saved: Vec<(String, serde_json::Value)> =
-            sqlx::query_as("SELECT key, value FROM system_settings WHERE key = ANY($1)")
+            arsenal_store::query_as("SELECT key, value FROM system_settings WHERE key = ANY($1)")
                 .bind(&SETTINGS_KEYS[..])
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        sqlx::query("DELETE FROM system_settings WHERE key = ANY($1)")
+        arsenal_store::query("DELETE FROM system_settings WHERE key = ANY($1)")
             .bind(&SETTINGS_KEYS[..])
             .execute(&pool)
             .await
@@ -3534,7 +3536,7 @@ mod tests {
         let stored = |key: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, serde_json::Value>(
+                arsenal_store::query_scalar::<_, serde_json::Value>(
                     "SELECT value FROM system_settings WHERE key = $1",
                 )
                 .bind(key)
@@ -3570,7 +3572,7 @@ mod tests {
         // The audit write is detached; give it a moment.
         let mut audited: Vec<String> = Vec::new();
         for _ in 0..50 {
-            audited = sqlx::query_scalar(
+            audited = arsenal_store::query_scalar(
                 "SELECT details->>'key' FROM audit_log \
                   WHERE action = 'SETTING_CHANGED' AND user_id = $1 ORDER BY 1",
             )
@@ -3584,20 +3586,20 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        sqlx::query("DELETE FROM system_settings WHERE key = ANY($1)")
+        arsenal_store::query("DELETE FROM system_settings WHERE key = ANY($1)")
             .bind(&SETTINGS_KEYS[..])
             .execute(&pool)
             .await
             .unwrap();
         for (key, value) in &saved {
-            sqlx::query("INSERT INTO system_settings (key, value) VALUES ($1, $2)")
+            arsenal_store::query("INSERT INTO system_settings (key, value) VALUES ($1, $2)")
                 .bind(key)
                 .bind(value)
                 .execute(&pool)
                 .await
                 .unwrap();
         }
-        let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE user_id = $1")
             .bind(admin_id)
             .execute(&pool)
             .await;
@@ -3638,12 +3640,12 @@ mod tests {
         let _guard = tdh::admin_settings_serial_lock().await;
         let key = crate::services::sync_worker::STALE_THRESHOLD_SETTING;
         let saved: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+            arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
                 .bind(key)
                 .fetch_optional(&pool)
                 .await
                 .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO system_settings (key, value) VALUES ($1, '17'::jsonb) \
              ON CONFLICT (key) DO UPDATE SET value = '17'::jsonb",
         )
@@ -3656,10 +3658,10 @@ mod tests {
         let state = tdh::build_state(pool.clone(), "/tmp/admin-settings-5652-stale");
         let reported = get_settings(State(state)).await.unwrap().0;
         match saved {
-            Some(v) => sqlx::query("UPDATE system_settings SET value = $2 WHERE key = $1")
+            Some(v) => arsenal_store::query("UPDATE system_settings SET value = $2 WHERE key = $1")
                 .bind(key)
                 .bind(v),
-            None => sqlx::query("DELETE FROM system_settings WHERE key = $1").bind(key),
+            None => arsenal_store::query("DELETE FROM system_settings WHERE key = $1").bind(key),
         }
         .execute(&pool)
         .await
@@ -3684,7 +3686,7 @@ mod tests {
             cfg.npm_upstream_feed_url = feed_url.clone();
         });
         let feed_key = format!("npm-changes:{feed_url}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO upstream_feed_state (feed_key, last_seq, updated_at) \
              VALUES ($1, '777', now())",
         )
@@ -3701,7 +3703,7 @@ mod tests {
             Extension(admin_auth(Uuid::new_v4(), "feed-admin")),
         )
         .await;
-        sqlx::query("DELETE FROM upstream_feed_state WHERE feed_key = $1")
+        arsenal_store::query("DELETE FROM upstream_feed_state WHERE feed_key = $1")
             .bind(&feed_key)
             .execute(&pool)
             .await
@@ -3724,7 +3726,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // #2805 — 2FA enforcement policy endpoints (DB-backed; no-op without
-    // DATABASE_URL). Serialized on the shared policy-row advisory lock.
+    // INDENTIADB_URL). Serialized on the shared policy-row advisory lock.
     // -----------------------------------------------------------------------
 
     /// Build an `AuthExtension` for `user_id` as an admin caller.
@@ -3781,7 +3783,7 @@ mod tests {
         let refused_err = refused.err();
 
         // 2. Enrol the caller, then the same change is accepted.
-        sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET totp_enabled = true WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -3796,7 +3798,7 @@ mod tests {
         .await;
 
         // 3. Loosening never requires enrollment.
-        sqlx::query("UPDATE users SET totp_enabled = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET totp_enabled = false WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -3860,7 +3862,7 @@ mod tests {
         // middleware (see the sibling TOTP-policy test's rationale).
         let (user_id, username) = tdh::create_user(&pool).await;
         let (sa_id, _sa_name) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_service_account = true WHERE id = $1")
             .bind(sa_id)
             .execute(&pool)
             .await
@@ -4024,7 +4026,7 @@ mod tests {
 
         let (user_id, username) = tdh::create_user(&pool).await;
         // `is_admin` is deliberately left alone -- see the sibling test.
-        sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET totp_enabled = true WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -4125,7 +4127,7 @@ mod tests {
         assert_eq!(json["proxy_storage_bytes"], 2_000_000i64);
     }
 
-    /// DB-backed (skips without `DATABASE_URL`): `get_system_stats` must
+    /// DB-backed (skips without `INDENTIADB_URL`): `get_system_stats` must
     /// surface `proxy_cache_artifacts` rows through `proxy_artifact_count` /
     /// `proxy_storage_bytes`.
     ///
@@ -4216,7 +4218,7 @@ mod tests {
             "proxy serves are a breakdown of total_downloads (#4539)"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -4227,15 +4229,16 @@ mod tests {
     /// (count, ledger proxy_bytes) for the repository before, ... after)`,
     /// all read in a single REPEATABLE READ snapshot that is rolled back.
     async fn proxy_stats_in_one_snapshot(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         sizes: &[i64],
-    ) -> std::result::Result<(SystemStats, SystemStats, (i64, i64), (i64, i64)), sqlx::Error> {
+    ) -> std::result::Result<(SystemStats, SystemStats, (i64, i64), (i64, i64)), arsenal_store::Error>
+    {
         async fn repo_proxy_usage(
-            conn: &mut sqlx::PgConnection,
+            conn: &mut arsenal_store::StoreConnection,
             repo_id: Uuid,
-        ) -> std::result::Result<(i64, i64), sqlx::Error> {
-            sqlx::query_as(
+        ) -> std::result::Result<(i64, i64), arsenal_store::Error> {
+            arsenal_store::query_as(
                 "SELECT \
                    (SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1), \
                    COALESCE((SELECT proxy_bytes FROM repository_usage_ledger \
@@ -4248,9 +4251,7 @@ mod tests {
 
         let mut tx = pool.begin().await?;
         // Must precede the first query: the snapshot is taken there.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await?;
+        // The transaction already pins an IndentiaDB revision.
 
         let before = collect_system_stats(&mut tx)
             .await
@@ -4258,7 +4259,7 @@ mod tests {
         let repo_before = repo_proxy_usage(&mut tx, repo_id).await?;
 
         for (i, size) in sizes.iter().enumerate() {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO proxy_cache_artifacts \
                  (repository_id, path, storage_key, metadata_key, size_bytes) \
                  VALUES ($1, $2, $3, $4, $5)",
@@ -4276,7 +4277,7 @@ mod tests {
             .await?;
         }
         // One proxy serve per seeded entry (#4539).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (proxy_cache_id, repository_id, path) \
              SELECT id, repository_id, path FROM proxy_cache_artifacts WHERE repository_id = $1",
         )
@@ -4293,7 +4294,7 @@ mod tests {
         Ok((before, after, repo_before, repo_after))
     }
 
-    /// DB-backed (skips without `DATABASE_URL`): the proxy-cache aggregate
+    /// DB-backed (skips without `INDENTIADB_URL`): the proxy-cache aggregate
     /// must COALESCE `SUM(size_bytes)` to 0 — not NULL — over an empty set,
     /// since the handler decodes the column as a non-nullable BIGINT
     /// (`"size!"`). Without the COALESCE, `SUM` yields SQL NULL and the
@@ -4322,7 +4323,7 @@ mod tests {
         // empty subset regardless of concurrent suite activity.
         let unused_repo_id = Uuid::new_v4();
 
-        let (count, size): (i64, i64) = sqlx::query_as(
+        let (count, size): (i64, i64) = arsenal_store::query_as(
             "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)::BIGINT \
              FROM proxy_cache_artifacts WHERE repository_id = $1",
         )
@@ -4449,7 +4450,7 @@ mod tests {
 
         for repo in [fx.repo_id, restored_repo] {
             let uid = Uuid::new_v4().simple().to_string();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, 'app', 'v1', $3, 'cafe', 'application/octet-stream', $2)",
@@ -4462,7 +4463,7 @@ mod tests {
             .execute(&fx.pool)
             .await
             .expect("seed artifacts row");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                  VALUES ($1, $2, $3, $4)",
             )
@@ -4473,7 +4474,7 @@ mod tests {
             .execute(&fx.pool)
             .await
             .expect("seed oci_blobs row");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO proxy_cache_artifacts \
                  (repository_id, path, storage_key, metadata_key, size_bytes) \
                  VALUES ($1, $2, $3, $4, $5)",
@@ -4495,7 +4496,7 @@ mod tests {
         // The control's ledger row is whatever the migration-182 triggers made
         // of those inserts — the authoritative answer this test binds to,
         // rather than to a figure recomputed by the code under test.
-        let control: (i64, i64, i64) = sqlx::query_as(
+        let control: (i64, i64, i64) = arsenal_store::query_as(
             "SELECT hosted_bytes, proxy_bytes, oci_bytes \
                FROM repository_usage_ledger WHERE repository_id = $1",
         )
@@ -4506,7 +4507,7 @@ mod tests {
 
         // Restore shape: identical rows, no ledger row. (A restore never
         // writes one because the triggers only fire on live INSERTs.)
-        sqlx::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
             .bind(restored_repo)
             .execute(&fx.pool)
             .await
@@ -4525,7 +4526,7 @@ mod tests {
                 .await
                 .expect("second backfill");
 
-        let after: (i64, i64, i64) = sqlx::query_as(
+        let after: (i64, i64, i64) = arsenal_store::query_as(
             "SELECT hosted_bytes, proxy_bytes, oci_bytes \
                FROM repository_usage_ledger WHERE repository_id = $1",
         )
@@ -4551,7 +4552,7 @@ mod tests {
             .map(|r| r.repository_key.clone())
             .unwrap_or_default();
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(restored_repo)
             .execute(&fx.pool)
             .await
@@ -4699,7 +4700,7 @@ mod tests {
                 format!("proxy-cache/{remote}/legacy.whl"),
             ),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, $3, '1.0.0', $4, $5, 'application/octet-stream', $6)",
@@ -4720,7 +4721,7 @@ mod tests {
             (oci_b, &digest_shared, BLOB_SHARED),
             (oci_a, &digest_solo, BLOB_SOLO),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                  VALUES ($1, $2, $3, $4)",
             )
@@ -4737,7 +4738,7 @@ mod tests {
         // per-REFERENCE counting would inflate the figure; per-repo-row
         // counting (the ledger's) must not.
         for i in 0..2 {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO manifest_blob_refs \
                  (manifest_digest, blob_digest, repository_id, kind) \
                  VALUES ($1, $2, $3, 'layer')",
@@ -4750,7 +4751,7 @@ mod tests {
             .expect("seed manifest_blob_refs row");
         }
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
              (repository_id, path, storage_key, metadata_key, size_bytes) \
              VALUES ($1, $2, $3, $4, $5)",
@@ -4799,7 +4800,7 @@ mod tests {
         );
     }
 
-    /// DB-backed (skips without `DATABASE_URL`): the #3134 ledger aggregate
+    /// DB-backed (skips without `INDENTIADB_URL`): the #3134 ledger aggregate
     /// must COALESCE `SUM(...)` to 0 — not NULL — over an empty
     /// `repository_usage_ledger` set (a fresh install's dashboard), since
     /// the handler decodes both columns as non-nullable BIGINT (`"total!"`,
@@ -4822,7 +4823,7 @@ mod tests {
         // empty subset for it.
         let unused_repo_id = Uuid::new_v4();
 
-        let (total, proxy): (i64, i64) = sqlx::query_as(
+        let (total, proxy): (i64, i64) = arsenal_store::query_as(
             "SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT, \
                     COALESCE(SUM(proxy_bytes), 0)::BIGINT \
              FROM repository_usage_ledger WHERE repository_id = $1",
@@ -4996,7 +4997,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // #2366: GET /admin/audit — admin can read recorded events; a non-admin is
     // refused by the handler's defense-in-depth check. Skips without
-    // `DATABASE_URL`.
+    // `INDENTIADB_URL`.
     // -----------------------------------------------------------------------
 
     #[tokio::test]
@@ -5065,7 +5066,7 @@ mod tests {
         let (status2, _) = tdh::send(app2, req2).await;
         assert_eq!(status2, StatusCode::FORBIDDEN);
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&pool)
             .await;
@@ -5095,12 +5096,12 @@ mod tests {
     async fn test_query_downloads_filters_by_ip_user_and_artifact() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (user_id, username) = tdh::create_user(&pool).await;
         let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'dl-telemetry', '1.0.0', 10, $3, 'application/octet-stream', $2) \
@@ -5247,12 +5248,12 @@ mod tests {
     async fn test_query_downloads_downloader_filter() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (user_id, _username) = tdh::create_user(&pool).await;
         let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'dl-downloader', '1.0.0', 10, $3, 'application/octet-stream', $2) \
@@ -5267,7 +5268,7 @@ mod tests {
         // Two hosted rows (one per kind of downloader) and two proxy rows
         // recorded under the same repository.
         for user in [Some(user_id), None] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO download_statistics (artifact_id, user_id, ip_address) \
                  VALUES ($1, $2, '203.0.113.20')",
             )
@@ -5276,7 +5277,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("insert hosted download");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO proxy_download_statistics (repository_id, path, user_id, ip_address) \
                  VALUES ($1, 'proxied/pkg.bin', $2, '203.0.113.21')",
             )
@@ -5452,7 +5453,7 @@ mod tests {
         let (user_id, _username) = tdh::create_user(&pool).await;
         let (local_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
         let (remote_id, _, _) = tdh::create_repo(&pool, "remote", "generic").await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'mix/a.bin', 'mix', '1.0.0', 1, $2, 'application/octet-stream', \
@@ -5465,7 +5466,7 @@ mod tests {
         .expect("insert artifact");
         // hosted 1 min ago, proxy 2 min ago, hosted 3 min ago.
         for minutes in [1, 3] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO download_statistics (artifact_id, user_id, downloaded_at) \
                  VALUES ($1, $2, NOW() - make_interval(mins => $3))",
             )
@@ -5476,7 +5477,7 @@ mod tests {
             .await
             .expect("hosted row");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (repository_id, path, user_id, downloaded_at) \
              VALUES ($1, 'mix/b.bin', $2, NOW() - make_interval(mins => 2))",
         )
@@ -5537,12 +5538,12 @@ mod tests {
     async fn test_record_download_unresolvable_ip_is_null_not_sentinel() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (user_id, _username) = tdh::create_user(&pool).await;
         let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'dl-null-ip', '1.0.0', 10, $3, 'application/octet-stream', $2) \
@@ -5563,7 +5564,7 @@ mod tests {
             1
         );
 
-        let (ip, uid): (Option<String>, Option<Uuid>) = sqlx::query_as(
+        let (ip, uid): (Option<String>, Option<Uuid>) = arsenal_store::query_as(
             "SELECT ip_address, user_id FROM download_statistics WHERE artifact_id = $1",
         )
         .bind(artifact_id)
@@ -5601,9 +5602,9 @@ mod tests {
     /// Insert an artifact row whose bytes are absent from the repository's
     /// resolved storage root, so the backup enumerates a key it cannot read.
     #[cfg(test)]
-    async fn insert_unreadable_artifact(pool: &sqlx::PgPool, repo_id: Uuid) -> String {
+    async fn insert_unreadable_artifact(pool: &arsenal_store::StorePool, repo_id: Uuid) -> String {
         let key = format!("bk-3327/{}", Uuid::new_v4());
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (repository_id, path, name, size_bytes, checksum_sha256,
@@ -5694,7 +5695,7 @@ mod tests {
         let row = service.get_by_id(backup.id).await.expect("reload backup");
         assert_eq!(row.status, BackupStatus::Failed);
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup.id)
             .execute(&f.pool)
             .await;
@@ -5819,7 +5820,7 @@ mod tests {
         let audited = tdh::audit_count_eventually(&pool, user_id, "SETTING_CHANGED", 2).await;
 
         if before.is_empty() {
-            sqlx::query("DELETE FROM system_settings WHERE key = $1")
+            arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
                 .bind(hidden_nav_items::HIDDEN_NAV_ITEMS_SETTING_KEY)
                 .execute(&pool)
                 .await
@@ -5887,7 +5888,7 @@ mod tests {
                 .await
                 .expect("restore setting"),
             None => {
-                sqlx::query("DELETE FROM system_settings WHERE key = $1")
+                arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
                     .bind(upstream_pause::UPSTREAM_JOBS_PAUSED_SETTING)
                     .execute(&pool)
                     .await
@@ -6044,10 +6045,10 @@ mod tests {
         let mut dead = (*state).clone();
         dead.guest_access_policy = Arc::new(GuestAccessPolicy::new(
             Some(
-                sqlx::postgres::PgPoolOptions::new()
+                arsenal_store::driver::PoolOptions::new()
                     .max_connections(1)
                     .acquire_timeout(std::time::Duration::from_millis(200))
-                    .connect_lazy("postgresql://localhost:1/__admin_guest_access__")
+                    .connect_lazy("http://127.0.0.1:1")
                     .expect("lazy pool"),
             ),
             key.clone(),
@@ -6068,7 +6069,7 @@ mod tests {
         .await
         .err();
 
-        sqlx::query("DELETE FROM system_settings WHERE key = $1")
+        arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
             .bind(&key)
             .execute(&pool)
             .await

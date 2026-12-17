@@ -7,20 +7,20 @@
 //! through `RepositoryService::add_virtual_member` and through the
 //! `AppError -> IntoResponse` conversion that the HTTP handler uses.
 //!
-//! Requires a PostgreSQL database with migrations applied. Run with:
+//! Requires an isolated IndentiaDB tenant. Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test virtual_members_duplicate_test -- --ignored
 //! ```
 //!
 //! Companion to PR #936 / issue #916.
 
 #![allow(clippy::disallowed_methods)] // streaming-invariant: test file exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde_json::Value;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::services::repository_service::RepositoryService;
@@ -29,10 +29,10 @@ use arsenal_backend::AppError;
 /// Insert a minimal `repositories` row directly via SQL so the test does
 /// not depend on the higher-level create-repository flow (which has its
 /// own validation, scope, and storage-provisioning concerns).
-async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str, format: &str) -> Uuid {
+async fn insert_repo(pool: &StorePool, key: &str, repo_type: &str, format: &str) -> Uuid {
     let id = Uuid::new_v4();
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO repositories (id, key, name, format, repo_type, storage_path)
         VALUES ($1, $2, $2, $3::repository_format, $4::repository_type, $5)
@@ -49,13 +49,13 @@ async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str, format: &str) ->
     id
 }
 
-async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_id: Uuid) {
-    sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+async fn cleanup(pool: &StorePool, virtual_id: Uuid, member_id: Uuid) {
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
         .bind(virtual_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id IN ($1, $2)")
+    arsenal_store::query("DELETE FROM repositories WHERE id IN ($1, $2)")
         .bind(virtual_id)
         .bind(member_id)
         .execute(pool)
@@ -66,9 +66,9 @@ async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_id: Uuid) {
 #[tokio::test]
 #[ignore]
 async fn duplicate_add_virtual_member_returns_conflict_not_500() {
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set to run this integration test");
-    let pool = PgPool::connect(&database_url)
+    let database_url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set to run this integration test");
+    let pool = StorePool::connect(&database_url)
         .await
         .expect("failed to connect to database");
 
@@ -136,9 +136,9 @@ async fn duplicate_add_virtual_member_returns_conflict_not_500() {
 #[tokio::test]
 #[ignore]
 async fn concurrent_add_virtual_member_assigns_distinct_priorities() {
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set to run this integration test");
-    let pool = PgPool::connect(&database_url)
+    let database_url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set to run this integration test");
+    let pool = StorePool::connect(&database_url)
         .await
         .expect("failed to connect to database");
 
@@ -177,12 +177,12 @@ async fn concurrent_add_virtual_member_assigns_distinct_priorities() {
         "first auto-priority is 1, second is 2, even under contention"
     );
 
-    sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
         .bind(virtual_id)
         .execute(&pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(&[virtual_id, member_a, member_b][..])
         .execute(&pool)
         .await
@@ -190,8 +190,8 @@ async fn concurrent_add_virtual_member_assigns_distinct_priorities() {
 }
 
 /// Count the members of a virtual repository.
-async fn member_count(pool: &PgPool, virtual_id: Uuid) -> i64 {
-    sqlx::query_scalar::<_, i64>(
+async fn member_count(pool: &StorePool, virtual_id: Uuid) -> i64 {
+    arsenal_store::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM virtual_repo_members WHERE virtual_repo_id = $1",
     )
     .bind(virtual_id)
@@ -207,9 +207,9 @@ async fn member_count(pool: &PgPool, virtual_id: Uuid) -> i64 {
 #[tokio::test]
 #[ignore]
 async fn remove_virtual_member_deletes_only_the_targeted_row() {
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set to run this integration test");
-    let pool = PgPool::connect(&database_url)
+    let database_url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set to run this integration test");
+    let pool = StorePool::connect(&database_url)
         .await
         .expect("failed to connect to database");
 
@@ -248,7 +248,7 @@ async fn remove_virtual_member_deletes_only_the_targeted_row() {
         1,
         "removing one member must not empty the repo (B1 regression)"
     );
-    let remaining = sqlx::query_scalar::<_, Uuid>(
+    let remaining = arsenal_store::query_scalar::<_, Uuid>(
         "SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1",
     )
     .bind(virtual_id)
@@ -257,12 +257,12 @@ async fn remove_virtual_member_deletes_only_the_targeted_row() {
     .expect("fetch remaining member");
     assert_eq!(remaining, member_b, "the surviving member must be B, not A");
 
-    sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
         .bind(virtual_id)
         .execute(&pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(&[virtual_id, member_a, member_b][..])
         .execute(&pool)
         .await
@@ -276,9 +276,9 @@ async fn remove_virtual_member_deletes_only_the_targeted_row() {
 #[tokio::test]
 #[ignore]
 async fn remove_already_removed_member_returns_not_found() {
-    let database_url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set to run this integration test");
-    let pool = PgPool::connect(&database_url)
+    let database_url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set to run this integration test");
+    let pool = StorePool::connect(&database_url)
         .await
         .expect("failed to connect to database");
 
@@ -312,7 +312,7 @@ async fn remove_already_removed_member_returns_not_found() {
         "repeat remove must surface as NotFound (404), got {err:?}"
     );
 
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(&[virtual_id, member_a][..])
         .execute(&pool)
         .await

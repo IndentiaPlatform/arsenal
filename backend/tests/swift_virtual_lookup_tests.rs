@@ -10,24 +10,24 @@
 //! aggregates versions across all members, deduplicated with the
 //! highest-priority member winning on conflict (#2307).
 //!
-//! Requires a PostgreSQL database with migrations applied. Run with:
+//! Requires an isolated IndentiaDB tenant. Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test swift_virtual_lookup_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::swift::{
     query_release_metadata_virtual, query_release_versions_virtual,
 };
 
-async fn pool() -> PgPool {
-    PgPool::connect(
-        &std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must be set to run this integration test"),
+async fn pool() -> StorePool {
+    StorePool::connect(
+        &std::env::var("INDENTIADB_URL")
+            .expect("INDENTIADB_URL must be set to run this integration test"),
     )
     .await
     .expect("connect")
@@ -38,7 +38,7 @@ async fn pool() -> PgPool {
 /// would be (correctly) filtered out — the subject here is the #1554 fan-out,
 /// and the anonymous-vs-private direction is pinned by the unit tests in
 /// `swift.rs`.
-async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
+async fn insert_repo(pool: &StorePool, key: &str, repo_type: &str) -> Uuid {
     let id = Uuid::new_v4();
     let storage_path = format!("/tmp/test-artifacts/{}", id);
     let upstream_url: Option<String> = if repo_type == "remote" {
@@ -46,7 +46,7 @@ async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
     } else {
         None
     };
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO repositories (
             id, key, name, format, repo_type, storage_path, upstream_url, is_public
@@ -65,8 +65,8 @@ async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
     id
 }
 
-async fn add_virtual_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
-    sqlx::query(
+async fn add_virtual_member(pool: &StorePool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
+    arsenal_store::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
          VALUES ($1, $2, $3)",
     )
@@ -81,14 +81,14 @@ async fn add_virtual_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, pr
 /// Insert a Swift artifact row the way `publish_release` stores it: `name` is
 /// the `scope.name` package id and `metadata.manifest` holds the manifest text.
 async fn insert_swift_artifact(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     package_id: &str,
     version: &str,
     manifest: Option<&str>,
 ) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (
             id, repository_id, path, name, version,
@@ -112,7 +112,7 @@ async fn insert_swift_artifact(
         "manifest": manifest,
         "swift_metadata": { "package_id": package_id, "version": version },
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'swift', $2)",
     )
@@ -124,15 +124,15 @@ async fn insert_swift_artifact(
     id
 }
 
-async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_ids: &[Uuid]) {
-    sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+async fn cleanup(pool: &StorePool, virtual_id: Uuid, member_ids: &[Uuid]) {
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
         .bind(virtual_id)
         .execute(pool)
         .await
         .ok();
     for &m in member_ids {
         // artifact_metadata rows cascade via artifact_id FK; delete artifacts.
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(m)
             .execute(pool)
             .await
@@ -140,7 +140,7 @@ async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_ids: &[Uuid]) {
     }
     let mut ids = member_ids.to_vec();
     ids.push(virtual_id);
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(&ids)
         .execute(pool)
         .await

@@ -33,9 +33,9 @@
 
 use std::collections::HashSet;
 
+use arsenal_store::{FromRow, Graph, StorePool, Transaction};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -383,11 +383,11 @@ fn carry_plan(graded: &[(GradedScan, bool)]) -> std::result::Result<Vec<&GradedS
 
 #[derive(Clone)]
 pub struct FindingAcknowledgementService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl FindingAcknowledgementService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -454,7 +454,7 @@ impl FindingAcknowledgementService {
             repository_id: Option<Uuid>,
             live: bool,
         }
-        let reach: Vec<Reach> = sqlx::query_as(
+        let reach: Vec<Reach> = arsenal_store::query_as(
             "SELECT id, repository_id, (expires_at IS NULL OR expires_at > NOW()) AS live \
              FROM finding_acknowledgements \
              WHERE lineage_id = ANY($1) AND revoked_at IS NULL",
@@ -542,7 +542,7 @@ impl FindingAcknowledgementService {
         requested: Option<Uuid>,
     ) -> Result<Uuid> {
         let copy_in = |repository_id: Uuid| async move {
-            sqlx::query_scalar::<_, bool>(COPY_IN_REPOSITORY_SQL)
+            arsenal_store::query_scalar::<_, bool>(COPY_IN_REPOSITORY_SQL)
                 .bind(finding_id)
                 .bind(repository_id)
                 .fetch_one(&self.db)
@@ -557,7 +557,7 @@ impl FindingAcknowledgementService {
                 return Err(not_found());
             }
             self.authorize_repository(actor, repository_id).await?;
-            let holds: bool = sqlx::query_scalar(REPOSITORY_HOLDS_BYTES_SQL)
+            let holds: bool = arsenal_store::query_scalar(REPOSITORY_HOLDS_BYTES_SQL)
                 .bind(repository_id)
                 .bind(&key.checksum_sha256)
                 .fetch_one(&self.db)
@@ -569,7 +569,7 @@ impl FindingAcknowledgementService {
             return Ok(repository_id);
         }
         self.authorize_repository(actor, key.repository_id).await?;
-        let copied_elsewhere: bool = sqlx::query_scalar(
+        let copied_elsewhere: bool = arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM scan_findings sf \
              JOIN scan_results copy ON copy.source_scan_id = sf.scan_result_id \
              WHERE sf.id = $1 AND copy.repository_id <> $2)",
@@ -597,7 +597,7 @@ impl FindingAcknowledgementService {
         repository_id: Uuid,
     ) -> Result<Option<DecisionInRepository>> {
         let key = self.finding_key(finding_id).await?.ok_or_else(not_found)?;
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT id, acknowledged_by, reason, acknowledged_at, expires_at, max_severity_rank \
              FROM finding_acknowledgements \
              WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW()) \
@@ -648,7 +648,7 @@ impl FindingAcknowledgementService {
              FROM scan_findings sf JOIN artifacts a ON a.id = sf.artifact_id \
              WHERE sf.id = $1"
         );
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
             .bind(finding_id)
             .fetch_optional(&self.db)
             .await
@@ -668,13 +668,14 @@ impl FindingAcknowledgementService {
              GROUP BY 1, 2, 3, 4, 5, 6"
         );
         for current_only in [true, false] {
-            let keys: Vec<FindingKey> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(artifact_id)
-                .bind(cve_id)
-                .bind(current_only)
-                .fetch_all(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            let keys: Vec<FindingKey> =
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql.as_str()))
+                    .bind(artifact_id)
+                    .bind(cve_id)
+                    .bind(current_only)
+                    .fetch_all(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
             if !keys.is_empty() {
                 return Ok(keys);
             }
@@ -742,7 +743,7 @@ impl FindingAcknowledgementService {
 
     /// One decision, and the one it replaced if any.
     async fn decide_one(
-        tx: &mut Transaction<'_, Postgres>,
+        tx: &mut Transaction<'_, Graph>,
         key: &FindingKey,
         actor: Option<Uuid>,
         reason: Option<&str>,
@@ -754,7 +755,7 @@ impl FindingAcknowledgementService {
         };
         // Serialize decisions on one identity, so the supersede below cannot
         // race another acknowledgement into the live-decision unique index.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 5153))")
+        arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 5153))")
             .bind(format!(
                 "{:?}|{}|{}|{}|{}|{}",
                 repository_id,
@@ -779,7 +780,7 @@ impl FindingAcknowledgementService {
                AND component_version_key = $6 AND revoked_at IS NULL"
         );
         let previous: Option<FindingAcknowledgement> =
-            sqlx::query_as(sqlx::AssertSqlSafe(previous_sql))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(previous_sql))
                 .bind(repository_id)
                 .bind(&key.checksum_sha256)
                 .bind(&key.finding_class)
@@ -797,7 +798,7 @@ impl FindingAcknowledgementService {
                      WHERE id = $1 RETURNING {ACKNOWLEDGEMENT_COLUMNS}"
                 );
                 let closed: FindingAcknowledgement =
-                    sqlx::query_as(sqlx::AssertSqlSafe(update_sql))
+                    arsenal_store::query_as(arsenal_store::AssertSqlSafe(update_sql))
                         .bind(old.id)
                         .bind(actor)
                         .fetch_one(&mut **tx)
@@ -823,7 +824,7 @@ impl FindingAcknowledgementService {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'api') \
              RETURNING {ACKNOWLEDGEMENT_COLUMNS}"
         );
-        let decision = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let decision = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
             .bind(id)
             .bind(lineage_id)
             .bind(repository_id)
@@ -862,7 +863,7 @@ impl FindingAcknowledgementService {
         let repository_id = self
             .request_repository(finding_id, &key, actor, repository_id)
             .await?;
-        let covering: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        let covering: Vec<(Uuid, Uuid)> = arsenal_store::query_as(
             "SELECT id, lineage_id FROM finding_acknowledgements \
              WHERE revoked_at IS NULL \
                AND (repository_id = $1 OR repository_id IS NULL) \
@@ -895,7 +896,7 @@ impl FindingAcknowledgementService {
             return Ok(None);
         };
         self.authorize_repository(actor, key.repository_id).await?;
-        let covering: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        let covering: Vec<(Uuid, Uuid)> = arsenal_store::query_as(
             "SELECT id, lineage_id FROM finding_acknowledgements \
              WHERE revoked_at IS NULL \
                AND (repository_id = $1 OR repository_id IS NULL) \
@@ -914,12 +915,13 @@ impl FindingAcknowledgementService {
     /// For a decision with no finding row to reach it through. The decision named
     /// must itself be one the actor may undo. `NotFound` when it does not exist.
     pub async fn revoke(&self, id: Uuid, actor: &AckActor) -> Result<RevokeOutcome> {
-        let lineage: Option<Uuid> =
-            sqlx::query_scalar("SELECT lineage_id FROM finding_acknowledgements WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let lineage: Option<Uuid> = arsenal_store::query_scalar(
+            "SELECT lineage_id FROM finding_acknowledgements WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
         let lineage =
             lineage.ok_or_else(|| AppError::NotFound("Acknowledgement not found".into()))?;
         let (allowed, left_effective) = self.partition_reach(actor, &[lineage], &[]).await?;
@@ -930,7 +932,7 @@ impl FindingAcknowledgementService {
         }
         // A separate decision for every repository still covers this finding where
         // the revoked one applied. A revoke by id does not reach it, so count it.
-        let also_covering: i64 = sqlx::query_scalar(OTHER_EVERY_REPOSITORY_DECISIONS_SQL)
+        let also_covering: i64 = arsenal_store::query_scalar(OTHER_EVERY_REPOSITORY_DECISIONS_SQL)
             .bind(id)
             .fetch_one(&self.db)
             .await
@@ -968,12 +970,13 @@ impl FindingAcknowledgementService {
              WHERE id = ANY($1) AND revoked_at IS NULL \
              RETURNING {ACKNOWLEDGEMENT_COLUMNS}"
         );
-        let revoked: Vec<FindingAcknowledgement> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(ids)
-            .bind(actor)
-            .fetch_all(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let revoked: Vec<FindingAcknowledgement> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
+                .bind(ids)
+                .bind(actor)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         for decision in &revoked {
             let mut details = decision_audit_details(decision);
             details["left_effective"] = serde_json::json!(left_effective);
@@ -998,7 +1001,7 @@ impl FindingAcknowledgementService {
     /// See [`CLEAR_FROZEN_FLAG_SQL`]. Best-effort: nothing in this version reads
     /// the flag, so a failure costs only the case it exists for.
     async fn clear_frozen_flag(&self, decision: &FindingAcknowledgement) {
-        if let Err(e) = sqlx::query(CLEAR_FROZEN_FLAG_SQL)
+        if let Err(e) = arsenal_store::query(CLEAR_FROZEN_FLAG_SQL)
             .bind(&decision.checksum_sha256)
             .bind(decision.repository_id)
             .bind(&decision.finding_class)
@@ -1032,18 +1035,19 @@ impl FindingAcknowledgementService {
             "SELECT {ACKNOWLEDGEMENT_COLUMNS} FROM finding_acknowledgements {WHERE} \
              ORDER BY acknowledged_at DESC, id LIMIT $5 OFFSET $6"
         );
-        let rows: Vec<FindingAcknowledgement> = sqlx::query_as(sqlx::AssertSqlSafe(list_sql))
-            .bind(filter.repository_id)
-            .bind(filter.checksum_sha256)
-            .bind(filter.advisory)
-            .bind(filter.include_inactive)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let rows: Vec<FindingAcknowledgement> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(list_sql))
+                .bind(filter.repository_id)
+                .bind(filter.checksum_sha256)
+                .bind(filter.advisory)
+                .bind(filter.include_inactive)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         let count_sql = format!("SELECT COUNT(*) FROM finding_acknowledgements {WHERE}");
-        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
+        let total: i64 = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(count_sql))
             .bind(filter.repository_id)
             .bind(filter.checksum_sha256)
             .bind(filter.advisory)
@@ -1094,7 +1098,7 @@ impl FindingAcknowledgementService {
             version: Option<String>,
             format: String,
         }
-        let rows: Vec<CopyRow> = sqlx::query_as(
+        let rows: Vec<CopyRow> = arsenal_store::query_as(
             "SELECT a.id, a.repository_id, a.checksum_sha256::text AS checksum_sha256, \
                     a.path, a.name, a.version, r.format::text AS format \
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -1145,7 +1149,7 @@ impl FindingAcknowledgementService {
                  ) \
                  RETURNING {ACKNOWLEDGEMENT_COLUMNS}"
             );
-            superseded_in_target = sqlx::query_as(sqlx::AssertSqlSafe(close_sql))
+            superseded_in_target = arsenal_store::query_as(arsenal_store::AssertSqlSafe(close_sql))
                 .bind(source.repository_id)
                 .bind(target.repository_id)
                 .bind(principal.user_id)
@@ -1171,14 +1175,15 @@ impl FindingAcknowledgementService {
                  DO NOTHING \
                  RETURNING {ACKNOWLEDGEMENT_COLUMNS}"
             );
-            let carried: Vec<FindingAcknowledgement> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(source.repository_id)
-                .bind(target.repository_id)
-                .bind(&source.checksum_sha256)
-                .bind(principal.user_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            let carried: Vec<FindingAcknowledgement> =
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
+                    .bind(source.repository_id)
+                    .bind(target.repository_id)
+                    .bind(&source.checksum_sha256)
+                    .bind(principal.user_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
             (carried, Vec::new())
         } else {
             let sql = format!(
@@ -1186,16 +1191,17 @@ impl FindingAcknowledgementService {
                  WHERE repository_id = $1 AND checksum_sha256 = $2::bpchar AND revoked_at IS NULL \
                    AND (expires_at IS NULL OR expires_at > NOW())"
             );
-            let left_behind: Vec<FindingAcknowledgement> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(source.repository_id)
-                .bind(&source.checksum_sha256)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            let left_behind: Vec<FindingAcknowledgement> =
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
+                    .bind(source.repository_id)
+                    .bind(&source.checksum_sha256)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
             (Vec::new(), left_behind)
         };
 
-        let graded: Vec<GradedScan> = sqlx::query_as(
+        let graded: Vec<GradedScan> = arsenal_store::query_as(
             "SELECT sr.id, sr.scan_type, sr.status, sr.error_message, sr.pin_identity \
              FROM scan_results sr \
              WHERE sr.artifact_id = $1 \
@@ -1222,7 +1228,7 @@ impl FindingAcknowledgementService {
         .map(|pin| pin.pin_identity());
         let mut judged = Vec::with_capacity(graded.len());
         for scan in graded {
-            let reusable: bool = sqlx::query_scalar(FIND_CARRYABLE_SCAN_SQL)
+            let reusable: bool = arsenal_store::query_scalar(FIND_CARRYABLE_SCAN_SQL)
                 .bind(&source.checksum_sha256)
                 .bind(&scan.scan_type)
                 .bind(DEDUP_TTL_DAYS.to_string())
@@ -1335,10 +1341,11 @@ impl FindingAcknowledgementService {
              ORDER BY expires_at LIMIT 500 \
              FOR UPDATE SKIP LOCKED"
         );
-        let lapsed: Vec<FindingAcknowledgement> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let lapsed: Vec<FindingAcknowledgement> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         let audit = AuditService::new(self.db.clone());
         let mut recorded = Vec::with_capacity(lapsed.len());
         for decision in &lapsed {
@@ -1352,7 +1359,7 @@ impl FindingAcknowledgementService {
             }
         }
         let ids: Vec<Uuid> = recorded.iter().map(|d| d.id).collect();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE finding_acknowledgements SET expiry_recorded_at = NOW() WHERE id = ANY($1)",
         )
         .bind(&ids)
@@ -1383,7 +1390,7 @@ impl FindingAcknowledgementService {
     /// because the decision is committed either way; the next scan repairs a score.
     async fn apply_change(&self, checksum_sha256: &str, repository_id: Option<Uuid>) {
         quarantine_service::invalidate_listing_decisions();
-        let repositories: Vec<Uuid> = match sqlx::query_scalar(AFFECTED_REPOSITORIES_SQL)
+        let repositories: Vec<Uuid> = match arsenal_store::query_scalar(AFFECTED_REPOSITORIES_SQL)
             .bind(checksum_sha256)
             .bind(repository_id)
             .fetch_all(&self.db)
@@ -1419,7 +1426,7 @@ impl FindingAcknowledgementService {
         repository_id: Option<Uuid>,
         actor: Option<Uuid>,
     ) {
-        let held: Vec<(Uuid, Uuid)> = match sqlx::query_as(HELD_ARTIFACTS_SQL)
+        let held: Vec<(Uuid, Uuid)> = match arsenal_store::query_as(HELD_ARTIFACTS_SQL)
             .bind(checksum_sha256)
             .bind(repository_id)
             .fetch_all(&self.db)
@@ -1599,7 +1606,7 @@ mod tests {
         let (user_id, _) = tdh::create_user(&pool).await;
         let (repo, _, _) = tdh::create_repo(&pool, "local", "generic").await;
         let artifact = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key) \
              VALUES ($1, $2, 'a', $3, 1, $4, 'application/octet-stream', $3)",
@@ -1611,7 +1618,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("artifact");
-        let scan: Uuid = sqlx::query_scalar(
+        let scan: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
         )
@@ -1620,7 +1627,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("scan");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
              VALUES ($1, $2, 'high', 't', 'CVE-2031-5156')",
         )
@@ -1650,7 +1657,7 @@ mod tests {
             .await
             .expect_err("a narrow token is refused");
         assert_eq!(refused.code(), tonic::Code::PermissionDenied);
-        let decided: i64 = sqlx::query_scalar(
+        let decided: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM finding_acknowledgements WHERE repository_id = $1",
         )
         .bind(repo)
@@ -1690,7 +1697,7 @@ mod tests {
         let mut seeded = Vec::new();
         for repo in [inside, outside] {
             let artifact = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                         content_type, storage_key) \
                  VALUES ($1, $2, 'a', $3, 1, $4, 'application/octet-stream', $3)",
@@ -1702,7 +1709,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("artifact");
-            let scan: Uuid = sqlx::query_scalar(
+            let scan: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
                  VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
             )
@@ -1711,7 +1718,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("scan");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
                  VALUES ($1, $2, 'high', 't', 'CVE-2031-5153')",
             )
@@ -1744,7 +1751,7 @@ mod tests {
             server.update_cve_status(call(out_artifact)).await.is_err(),
             "a token restricted to one repository cannot decide for another"
         );
-        let decided: i64 = sqlx::query_scalar(
+        let decided: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM finding_acknowledgements WHERE repository_id = $1",
         )
         .bind(outside)
@@ -1757,7 +1764,7 @@ mod tests {
             .update_cve_status(call(in_artifact))
             .await
             .expect("inside the token");
-        let (by,): (Option<Uuid>,) = sqlx::query_as(
+        let (by,): (Option<Uuid>,) = arsenal_store::query_as(
             "SELECT acknowledged_by FROM finding_acknowledgements WHERE repository_id = $1",
         )
         .bind(inside)

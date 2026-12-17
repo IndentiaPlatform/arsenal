@@ -32,6 +32,7 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -39,7 +40,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -76,12 +76,13 @@ fn internal(e: impl std::fmt::Display) -> AccessError {
 }
 
 /// The stored targets (an array; a missing or malformed row is empty).
-pub async fn load_targets(db: &PgPool) -> Result<Vec<Value>, AccessError> {
-    let v = sqlx::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
-        .bind(TARGETS_KEY)
-        .fetch_optional(db)
-        .await
-        .map_err(internal)?;
+pub async fn load_targets(db: &StorePool) -> Result<Vec<Value>, AccessError> {
+    let v =
+        arsenal_store::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
+            .bind(TARGETS_KEY)
+            .fetch_optional(db)
+            .await
+            .map_err(internal)?;
     Ok(targets_of(v.as_ref()))
 }
 
@@ -230,27 +231,28 @@ pub fn delete_not_found(name: &str) -> AccessError {
 
 /// Lock the target list for the rest of `tx` and read it.
 async fn lock_targets(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
 ) -> Result<Vec<Value>, AccessError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext($1))")
         .bind(TARGETS_KEY)
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
-    let v = sqlx::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
-        .bind(TARGETS_KEY)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(internal)?;
+    let v =
+        arsenal_store::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
+            .bind(TARGETS_KEY)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(internal)?;
     Ok(targets_of(v.as_ref()))
 }
 
 async fn store_targets(
-    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    mut tx: arsenal_store::Transaction<'_, arsenal_store::Graph>,
     targets: Vec<Value>,
     by: uuid::Uuid,
 ) -> Result<(), AccessError> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO system_settings (key, value, updated_by) VALUES ($1, $2, $3) \
          ON CONFLICT (key) DO UPDATE SET value = $2, updated_by = $3, updated_at = NOW()",
     )

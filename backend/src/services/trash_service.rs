@@ -43,9 +43,9 @@
 //! same transaction; the task outlives the row and carries the repository key
 //! and path the sync worker sends it to (#5624).
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -136,7 +136,7 @@ pub struct PurgedArtifact {
 }
 
 /// Row shape shared by the list query and the restore and purge lock queries.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct TrashRow {
     id: Uuid,
     repository_id: Uuid,
@@ -294,13 +294,13 @@ const TRASH_COLUMNS_SQL: &str = "a.id, a.repository_id, r.key AS repository_key,
      a.version, a.size_bytes, a.checksum_sha256, a.storage_key, a.deleted_at";
 
 pub struct TrashService {
-    db: PgPool,
+    db: StorePool,
     storage_registry: Arc<StorageRegistry>,
     retention_days: u32,
 }
 
 impl TrashService {
-    pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>, retention_days: u32) -> Self {
+    pub fn new(db: StorePool, storage_registry: Arc<StorageRegistry>, retention_days: u32) -> Self {
         Self {
             db,
             storage_registry,
@@ -332,7 +332,7 @@ impl TrashService {
                  AND ({scope_param}::uuid[] IS NULL OR a.repository_id = ANY({scope_param}))"
             )
         };
-        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        let total: i64 = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*format!(
             "SELECT COUNT(*) {}",
             filter("$2")
         )))
@@ -340,7 +340,7 @@ impl TrashService {
         .bind(allowed)
         .fetch_one(&self.db)
         .await?;
-        let rows: Vec<TrashRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        let rows: Vec<TrashRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
             "SELECT {TRASH_COLUMNS_SQL} {} \
              ORDER BY a.deleted_at DESC NULLS LAST, a.id \
              LIMIT $2 OFFSET $3",
@@ -378,7 +378,7 @@ impl TrashService {
              FOR UPDATE OF a"
         );
         let candidate: RestoreCandidate =
-            sqlx::query_as::<_, RestoreCandidate>(sqlx::AssertSqlSafe(&*sql))
+            arsenal_store::query_as::<_, RestoreCandidate>(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -402,7 +402,7 @@ impl TrashService {
 
         // The deleted_at trigger (migration 261) clears deleted_at, and the
         // usage-ledger trigger (migration 182) re-charges the bytes.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = false, updated_at = NOW() \
              WHERE id = $1 AND is_deleted = true",
         )
@@ -461,7 +461,7 @@ impl TrashService {
              FOR UPDATE OF a"
         );
         let candidate: PurgeCandidate =
-            sqlx::query_as::<_, PurgeCandidate>(sqlx::AssertSqlSafe(&*sql))
+            arsenal_store::query_as::<_, PurgeCandidate>(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -469,13 +469,13 @@ impl TrashService {
         check_purgeable(candidate.is_deleted, &candidate.row.storage_key)?;
 
         let storage_key = candidate.row.storage_key.clone();
-        sqlx::query(LOCK_KEY_ROWS_SQL)
+        arsenal_store::query(LOCK_KEY_ROWS_SQL)
             .bind(&storage_key)
             .bind(&candidate.storage_backend)
             .bind(&candidate.storage_path)
             .fetch_all(&mut *tx)
             .await?;
-        let still_referenced: bool = sqlx::query_scalar(KEY_STILL_REFERENCED_SQL)
+        let still_referenced: bool = arsenal_store::query_scalar(KEY_STILL_REFERENCED_SQL)
             .bind(&storage_key)
             .bind(&candidate.storage_backend)
             .bind(&candidate.storage_path)
@@ -496,11 +496,11 @@ impl TrashService {
         .await?;
 
         // promotion_approvals has no ON DELETE CASCADE.
-        sqlx::query("DELETE FROM promotion_approvals WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM promotion_approvals WHERE artifact_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM artifacts WHERE id = $1 AND is_deleted = true")
+        arsenal_store::query("DELETE FROM artifacts WHERE id = $1 AND is_deleted = true")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -545,18 +545,18 @@ impl TrashService {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct PurgeCandidate {
-    #[sqlx(flatten)]
+    #[store(flatten)]
     row: TrashRow,
     is_deleted: bool,
     storage_backend: String,
     storage_path: String,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct RestoreCandidate {
-    #[sqlx(flatten)]
+    #[store(flatten)]
     row: TrashRow,
     is_deleted: bool,
     storage_backend: String,
@@ -656,7 +656,7 @@ pub(crate) mod tests {
 
     /// Insert a row at `path` holding `storage_key`; returns the artifact id.
     async fn seed_row(fx: &tdh::Fixture, path: &str, storage_key: &str, is_deleted: bool) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
                  content_type, storage_key, uploaded_by, is_deleted) \
              VALUES ($1, $2, 'trashed', 7, 'cafe', 'application/octet-stream', $3, $4, $5) \
@@ -673,7 +673,7 @@ pub(crate) mod tests {
     }
 
     async fn row_exists(fx: &tdh::Fixture, id: Uuid) -> bool {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1)")
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1)")
             .bind(id)
             .fetch_one(&fx.pool)
             .await
@@ -696,7 +696,7 @@ pub(crate) mod tests {
     /// Register a peer subscribed to the fixture repository in `mode`.
     async fn subscribe_peer_with_mode(fx: &tdh::Fixture, tag: &str, mode: &str) -> Uuid {
         let peer_id = tdh::register_test_peer(&fx.pool, "trash-restore", tag).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO peer_repo_subscriptions \
                  (peer_instance_id, repository_id, sync_enabled, replication_mode) \
              VALUES ($1, $2, true, $3::text::replication_mode)",
@@ -717,7 +717,7 @@ pub(crate) mod tests {
         task_type: &str,
         status: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status) \
              VALUES ($1, $2, $3, $4::text::sync_status)",
         )
@@ -737,7 +737,7 @@ pub(crate) mod tests {
         artifact_id: Uuid,
         task_type: &str,
     ) -> Option<(String, Option<String>)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT status::TEXT, error_message FROM sync_tasks \
              WHERE peer_instance_id = $1 AND artifact_id = $2 AND task_type = $3",
         )
@@ -800,7 +800,7 @@ pub(crate) mod tests {
 
         let restored = svc.restore(id).await;
         let row: (bool, Option<DateTime<Utc>>) =
-            sqlx::query_as("SELECT is_deleted, deleted_at FROM artifacts WHERE id = $1")
+            arsenal_store::query_as("SELECT is_deleted, deleted_at FROM artifacts WHERE id = $1")
                 .bind(id)
                 .fetch_one(&fx.pool)
                 .await
@@ -840,7 +840,7 @@ pub(crate) mod tests {
         // A peer that was offline when the artifact was deleted (#5497): its
         // delete is queued and still pending.
         let offline = subscribe_peer(&fx, &format!("{uid}-offline")).await;
-        sqlx::query("UPDATE peer_instances SET status = 'offline' WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET status = 'offline' WHERE id = $1")
             .bind(offline)
             .execute(&fx.pool)
             .await
@@ -856,7 +856,7 @@ pub(crate) mod tests {
         // pushes nothing to them, so their deletes must still run.
         let pull = subscribe_peer_with_mode(&fx, &format!("{uid}-pull"), "pull").await;
         let excluded = subscribe_peer(&fx, &format!("{uid}-excluded")).await;
-        let policy_id: Uuid = sqlx::query_scalar(
+        let policy_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO sync_policies \
                  (name, repo_selector, peer_selector, artifact_filter, precedence) \
              VALUES ($1, $2, $3, $4, 0) RETURNING id",
@@ -868,7 +868,7 @@ pub(crate) mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("insert sync policy");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_repo_subscriptions SET policy_id = $1 \
              WHERE peer_instance_id = $2 AND repository_id = $3",
         )
@@ -902,7 +902,7 @@ pub(crate) mod tests {
                 sync_task_state(&fx, peer_id, id, "push").await,
             ));
         }
-        let _ = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
             .bind(policy_id)
             .execute(&fx.pool)
             .await;
@@ -951,7 +951,7 @@ pub(crate) mod tests {
 
         let oci_result = svc.restore(oci).await;
         let gone_result = svc.restore(gone).await;
-        let still_trashed: i64 = sqlx::query_scalar(
+        let still_trashed: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE id = ANY($1) AND is_deleted = true",
         )
         .bind(vec![oci, gone])
@@ -1018,7 +1018,7 @@ pub(crate) mod tests {
         fx: &tdh::Fixture,
         peer_id: Uuid,
     ) -> Vec<(Option<Uuid>, String, Option<String>, Option<String>)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT artifact_id, status::TEXT, target_repository_key, target_path \
              FROM sync_tasks WHERE peer_instance_id = $1 AND task_type = 'delete' \
              ORDER BY target_path",
@@ -1051,7 +1051,7 @@ pub(crate) mod tests {
         let disabled = subscribe_peer(&fx, &format!("{uid}-disabled")).await;
         seed_sync_task(&fx, queued, id, "delete", "pending").await;
         seed_sync_task(&fx, disabled, id, "delete", "failed").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_repo_subscriptions SET sync_enabled = false \
              WHERE peer_instance_id = $1 AND repository_id = $2",
         )
@@ -1067,7 +1067,7 @@ pub(crate) mod tests {
         let pull_deletes = peer_deletes(&fx, pull).await;
         let disabled_deletes = peer_deletes(&fx, disabled).await;
         for peer in [queued, unqueued, pull, disabled] {
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&fx.pool)
                 .await;
@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
         let second = seed_trashed(&fx, &path, true).await;
         seed_sync_task(&fx, peer, second, "delete", "pending").await;
         let restored = svc.restore(second).await;
-        let predecessor = sqlx::query_as::<_, (String, Option<String>)>(
+        let predecessor = arsenal_store::query_as::<_, (String, Option<String>)>(
             "SELECT status::TEXT, error_message FROM sync_tasks \
              WHERE peer_instance_id = $1 AND task_type = 'delete' AND artifact_id IS NULL",
         )
@@ -1133,7 +1133,7 @@ pub(crate) mod tests {
         .expect("predecessor delete");
         let own = sync_task_state(&fx, peer, second, "delete").await;
         let push = sync_task_state(&fx, peer, second, "push").await;
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer)
             .execute(&fx.pool)
             .await;
@@ -1258,7 +1258,7 @@ pub(crate) mod tests {
         for (version, checksum, age_days) in [("1.0", "a1", 0), ("2.0", "b2", 60)] {
             let path = format!("com/acme/widget/{version}/widget-{version}.jar");
             put_object(&fx, &path).await;
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key, uploaded_by, created_at) \
                  VALUES ($1, $2, 'widget', $3, 7, $4, 'application/java-archive', $2, $5, \
@@ -1276,7 +1276,7 @@ pub(crate) mod tests {
             .expect("insert maven artifact");
             ids.push(id);
         }
-        let package_id: Uuid = sqlx::query_scalar(
+        let package_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO packages (repository_id, name, version, size_bytes) \
              VALUES ($1, 'com.acme:widget', '2.0', 7) RETURNING id",
         )
@@ -1285,7 +1285,7 @@ pub(crate) mod tests {
         .await
         .expect("insert catalog row");
         for (version, checksum) in [("1.0", "a1"), ("2.0", "b2")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO package_versions (package_id, version, size_bytes, checksum_sha256) \
                  VALUES ($1, $2, 7, $3)",
             )
@@ -1297,7 +1297,7 @@ pub(crate) mod tests {
             .expect("insert catalog version");
         }
         let stored_latest = || async {
-            sqlx::query_scalar::<_, String>("SELECT version FROM packages WHERE id = $1")
+            arsenal_store::query_scalar::<_, String>("SELECT version FROM packages WHERE id = $1")
                 .bind(package_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -1328,7 +1328,7 @@ pub(crate) mod tests {
         let after_sweep = stored_latest().await;
         let restored = service(&fx, 0).restore(ids[1]).await;
         let after_restore = stored_latest().await;
-        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM lifecycle_policies WHERE id = $1")
             .bind(policy.id)
             .execute(&fx.pool)
             .await;

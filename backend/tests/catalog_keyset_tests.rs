@@ -20,10 +20,10 @@
 //! listing never populated `next_cursor`/`has_more`, so the walk's paging
 //! signals are absent on the first page.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test catalog_keyset_tests -- --ignored
 //! ```
 
@@ -32,9 +32,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::extract::{Path, Query, State};
 use axum::Extension;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::repositories::{
@@ -51,7 +51,7 @@ const PER_PAGE: u32 = 100;
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -59,7 +59,7 @@ fn test_config(storage_path: &str) -> Config {
     }
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -142,8 +142,8 @@ async fn walk_keyset(
     collected
 }
 
-async fn insert_repo(pool: &PgPool, repo_id: Uuid, key: &str, storage_path: &str, kind: &str) {
-    sqlx::query(
+async fn insert_repo(pool: &StorePool, repo_id: Uuid, key: &str, storage_path: &str, kind: &str) {
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, $4::repository_type, 'generic'::repository_format, true)",
     )
@@ -158,8 +158,8 @@ async fn insert_repo(pool: &PgPool, repo_id: Uuid, key: &str, storage_path: &str
 
 /// Seed `count` artifacts with paths `pkgs/<prefix><i>/file.bin` (zero-padded,
 /// so path order == numeric order).
-async fn seed_artifacts(pool: &PgPool, repo_id: Uuid, prefix: &str, from: i64, count: i64) {
-    sqlx::query(
+async fn seed_artifacts(pool: &StorePool, repo_id: Uuid, prefix: &str, from: i64, count: i64) {
+    arsenal_store::query(
         "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
@@ -178,7 +178,7 @@ async fn seed_artifacts(pool: &PgPool, repo_id: Uuid, prefix: &str, from: i64, c
     .expect("seed artifacts");
 }
 
-async fn cleanup_repos(pool: &PgPool, repo_ids: &[Uuid]) {
+async fn cleanup_repos(pool: &StorePool, repo_ids: &[Uuid]) {
     for repo_id in repo_ids {
         for table in ["virtual_repo_members", "artifacts", "repositories"] {
             let sql = match table {
@@ -188,7 +188,7 @@ async fn cleanup_repos(pool: &PgPool, repo_ids: &[Uuid]) {
                 }
                 _ => format!("DELETE FROM {table} WHERE repository_id = $1"),
             };
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(repo_id)
                 .execute(pool)
                 .await
@@ -202,7 +202,7 @@ async fn cleanup_repos(pool: &PgPool, repo_ids: &[Uuid]) {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn hosted_flat_listing_keyset_walk_is_exact_and_ordered() {
     let pool = common::require_db_pool().await;
     let repo_id = Uuid::new_v4();
@@ -256,7 +256,7 @@ async fn hosted_flat_listing_keyset_walk_is_exact_and_ordered() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn hosted_flat_listing_search_is_exact_under_keyset_walk() {
     let pool = common::require_db_pool().await;
     let repo_id = Uuid::new_v4();
@@ -298,7 +298,7 @@ async fn hosted_flat_listing_search_is_exact_under_keyset_walk() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn virtual_flat_listing_dedups_by_priority_across_keyset_pages() {
     let pool = common::require_db_pool().await;
     let virt_id = Uuid::new_v4();
@@ -313,7 +313,7 @@ async fn virtual_flat_listing_dedups_by_priority_across_keyset_pages() {
     insert_repo(&pool, member_a, &format!("{key}-a"), sp.as_ref(), "local").await;
     insert_repo(&pool, member_b, &format!("{key}-b"), sp.as_ref(), "local").await;
     for (member, priority) in [(member_a, 1i32), (member_b, 2i32)] {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, $3)",
         )
@@ -350,7 +350,7 @@ async fn virtual_flat_listing_dedups_by_priority_across_keyset_pages() {
     // artifact ids for overlapping paths must come from member A. The
     // response does not expose repository_id, so resolve via the DB.
     let overlap_path = "pkgs/pkg000400/file.bin";
-    let winner: Uuid = sqlx::query_scalar(
+    let winner: Uuid = arsenal_store::query_scalar(
         "SELECT repository_id FROM artifacts WHERE path = $1 AND repository_id = ANY($2)
          ORDER BY array_position($2::uuid[], repository_id) LIMIT 1",
     )

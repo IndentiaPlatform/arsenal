@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
@@ -24,7 +25,6 @@ use futures::FutureExt;
 use moka::future::Cache as MokaCache;
 use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -45,7 +45,7 @@ use crate::models::repository::{RepositoryFormat, RepositoryType};
 /// key unattributed (#2586 / V3b). Best-effort: a release failure is logged but
 /// never masks the original storage error the caller is about to return.
 async fn release_flat_key_claim_best_effort(
-    db: &PgPool,
+    db: &StorePool,
     claim: crate::services::maven_flat_attribution::FlatKeyWriteClaim,
     repository_id: Uuid,
     storage_backend: &str,
@@ -345,7 +345,7 @@ pub fn router() -> Router<SharedState> {
 /// select `is_public` — a handler-populated entry without it would be a
 /// visibility-gate lie the next middleware pass might trust.
 async fn resolve_maven_repo(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     repo_cache: &crate::api::RepoCache,
 ) -> Result<RepoInfo, Response> {
@@ -484,7 +484,7 @@ pub fn snapshot_like_pattern(path: &str) -> Option<String> {
 /// [`snapshot_alias_build`] then keeps only the files that are exactly the
 /// alias's `<artifact>-<base>-<timestamp>-<build><tail>` (#5664).
 async fn resolve_snapshot_artifact(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     snapshot_path: &str,
 ) -> Option<ResolvedSnapshot> {
@@ -546,15 +546,15 @@ fn snapshot_alias_build(alias: &str, candidate: &str) -> Option<(String, u32)> {
 /// gate, #4288 item 2) must not read a database fault as "no artifact here",
 /// or the path would be served without that row's gate.
 async fn fetch_snapshot_artifact(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     snapshot_path: &str,
-) -> Result<Option<ResolvedSnapshot>, sqlx::Error> {
+) -> Result<Option<ResolvedSnapshot>, arsenal_store::Error> {
     let Some(pattern) = snapshot_like_pattern(snapshot_path) else {
         return Ok(None);
     };
 
-    // Use runtime sqlx::query (not the query! macro) to avoid needing an
+    // Use runtime arsenal_store::query (not the query! macro) to avoid needing an
     // offline cache entry.
     //
     // `pattern` is built by `snapshot_like_pattern`, which escapes any LIKE
@@ -566,7 +566,7 @@ async fn fetch_snapshot_artifact(
     // (`-sources`, `-javadoc`), so each candidate is checked against the
     // alias with `snapshot_alias_build` and the newest BUILD wins, not the
     // newest row (#5664).
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT id, storage_key, checksum_sha256, path, size_bytes
         FROM artifacts
@@ -581,7 +581,7 @@ async fn fetch_snapshot_artifact(
     .fetch_all(db)
     .await?;
 
-    use sqlx::Row;
+    use arsenal_store::Row;
     let mut best: Option<((String, u32), ResolvedSnapshot)> = None;
     for row in rows {
         let path: String = row.get("path");
@@ -619,7 +619,7 @@ struct ResolvedSnapshot {
 /// for a given member repository. Returns the parsed `SnapshotEntry`s ready to
 /// feed into [`generate_snapshot_metadata_xml`].
 async fn collect_snapshot_entries(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     group_id: &str,
     artifact_id: &str,
@@ -643,7 +643,7 @@ async fn collect_snapshot_entries(
     // Fetch every artifact under that version directory. We do NOT restrict the
     // filename to timestamp-bearing forms here; the extractor below ignores any
     // filenames that don't match the expected pattern.
-    let rows = match sqlx::query(
+    let rows = match arsenal_store::query(
         r#"
         SELECT path
         FROM artifacts
@@ -661,7 +661,7 @@ async fn collect_snapshot_entries(
         Err(_) => return Vec::new(),
     };
 
-    use sqlx::Row;
+    use arsenal_store::Row;
     let base_version = match version.strip_suffix("-SNAPSHOT") {
         Some(v) => v,
         None => return Vec::new(),
@@ -703,7 +703,7 @@ fn checksum_suffix(ct: ChecksumType) -> &'static str {
 /// Returns the same shape as `local_fetch_by_path` so it can be dropped into
 /// the `resolve_virtual_download` callback.
 async fn maven_local_fetch_snapshot(
-    db: &PgPool,
+    db: &StorePool,
     state: &SharedState,
     repo_id: uuid::Uuid,
     location: &crate::storage::StorageLocation,
@@ -2315,10 +2315,10 @@ async fn maven_virtual_response(
 /// the lookup fails: the header is an optimisation, never a reason to fail
 /// the download.
 async fn hosted_maven_checksums(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: Uuid,
 ) -> Option<(Option<String>, Option<String>)> {
-    sqlx::query_as::<_, (Option<String>, Option<String>)>(
+    arsenal_store::query_as::<_, (Option<String>, Option<String>)>(
         "SELECT checksum_sha1, checksum_md5 FROM artifacts WHERE id = $1",
     )
     .bind(artifact_id)
@@ -3869,7 +3869,7 @@ enum PrefixesError {
     /// `Proxied` instead, so it is not cached. Cacheable: a publish
     /// invalidates the entry.
     NotFound(String),
-    /// A DB error from `collect_local_group_prefixes`. `sqlx::Error` isn't
+    /// A DB error from `collect_local_group_prefixes`. `arsenal_store::Error` isn't
     /// `Clone`, so it's stringified at the call site — the same information
     /// `map_db_err` would derive from it via `Display` anyway. NOT cacheable:
     /// it reflects transient pool/connection state, so pinning it would turn
@@ -4147,11 +4147,11 @@ async fn serve_maven_prefixes_bytes(
 /// with no `artifact_metadata` jsonb probe, and the result is cached for 60s
 /// by [`MAVEN_PREFIXES_CACHE`].
 async fn collect_local_group_prefixes(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
-) -> Result<Vec<String>, sqlx::Error> {
-    use sqlx::Row;
-    let rows = sqlx::query(
+) -> Result<Vec<String>, arsenal_store::Error> {
+    use arsenal_store::Row;
+    let rows = arsenal_store::query(
         r#"
         SELECT DISTINCT regexp_replace(path, '/[^/]+/[^/]+/[^/]+$', '') AS group_path
         FROM artifacts
@@ -4191,7 +4191,7 @@ fn metadata_cache_error_response(err: &str) -> Response {
 }
 
 async fn generate_metadata_for_artifact(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     group_id: &str,
     artifact_id: &str,
@@ -4234,14 +4234,14 @@ async fn generate_metadata_for_artifact(
 /// `maven-metadata.xml` response stabilizes `<lastUpdated>` across requests
 /// instead of always reporting `Utc::now()` like the previous handler did.
 async fn load_maven_metadata_entry(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     group_id: &str,
     artifact_id: &str,
 ) -> Result<Arc<MavenMetadataCacheEntry>, String> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
-    let versions: Vec<String> = sqlx::query(
+    let versions: Vec<String> = arsenal_store::query(
         r#"
         SELECT DISTINCT a.version
         FROM artifacts a
@@ -4264,7 +4264,7 @@ async fn load_maven_metadata_entry(
     .filter_map(|row| row.try_get::<Option<String>, _>("version").ok().flatten())
     .collect();
 
-    let last_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query(
+    let last_updated_at: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query(
         r#"
         SELECT MAX(a.updated_at)
         FROM artifacts a
@@ -4306,8 +4306,8 @@ async fn load_maven_metadata_entry(
 ///
 /// A query failure reports `true` (fail closed), like `flat_key_readable`, so
 /// an unreadable catalog never re-exposes withdrawn bytes.
-async fn soft_deleted_row_exists(db: &PgPool, repository_id: Uuid, path: &str) -> bool {
-    sqlx::query_scalar::<_, bool>(
+async fn soft_deleted_row_exists(db: &StorePool, repository_id: Uuid, path: &str) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS ( \
            SELECT 1 FROM artifacts \
            WHERE repository_id = $1 AND path = $2 AND is_deleted = true \
@@ -4347,7 +4347,7 @@ async fn serve_artifact(
         // NOTE: the SQL string keeps its original 8-space indentation (not the
         // block's) so the compile-time-checked query text matches the committed
         // .sqlx offline cache key byte-for-byte.
-        let artifact = sqlx::query!(
+        let artifact = arsenal_store::query!(
             r#"
         SELECT id, path, size_bytes, checksum_sha256,
                checksum_md5, checksum_sha1,
@@ -5024,11 +5024,11 @@ struct ChecksumTarget {
 /// never `None`, so a database fault cannot let a stored sidecar answer
 /// without its gate.
 async fn resolve_checksum_target(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     base_path: &str,
 ) -> Result<Option<ChecksumTarget>, Response> {
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, checksum_sha256
         FROM artifacts
@@ -5071,7 +5071,7 @@ async fn resolve_checksum_target(
 /// checksum existed: the hash of a held artifact is not served, and the 404
 /// says nothing the artifact route does not. A gate that cannot decide
 /// (database error) is that error, never a served checksum.
-async fn gate_checksum_target(db: &PgPool, target: &ChecksumTarget) -> Result<(), Response> {
+async fn gate_checksum_target(db: &StorePool, target: &ChecksumTarget) -> Result<(), Response> {
     match crate::services::quarantine_service::check_artifact_download(db, target.id).await {
         Ok(()) => Ok(()),
         Err(AppError::Conflict(_)) | Err(AppError::Authorization(_)) => {
@@ -5192,11 +5192,11 @@ const MAVEN_PUBLISH_LOCK_NAMESPACE: &str = "maven-publish";
 /// different objects. A hash collision between two names only serialises two
 /// unrelated publishes; it never lets two holders of one name overlap.
 async fn lock_maven_publish_key(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     super::publish_lock::lock_publish_key(
         conn,
         MAVEN_PUBLISH_LOCK_NAMESPACE,
@@ -5252,7 +5252,7 @@ async fn lock_maven_publish_key(
 /// (#2584). A delete that fails leaves an object with no catalog row, which
 /// the row-driven orphan sweep cannot see, so the warning names the key.
 async fn discard_failed_maven_publish(
-    db: &PgPool,
+    db: &StorePool,
     storage: &Arc<dyn crate::storage::StorageBackend>,
     repository_id: Uuid,
     storage_backend: &str,
@@ -5335,7 +5335,7 @@ async fn upload(
 
     // Reject direct uploads to promotion-only repositories (non-admins). Such
     // repos accept artifacts only via the promotion path, not direct push.
-    let promotion_only = sqlx::query_scalar!(
+    let promotion_only = arsenal_store::query_scalar!(
         "SELECT promotion_only FROM repositories WHERE id = $1",
         repo.id
     )
@@ -5536,7 +5536,7 @@ async fn upload(
     let ct = content_type_for_path(&path);
 
     // Check for active (non-deleted) duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         path,
@@ -5682,7 +5682,7 @@ async fn upload(
         // `WHERE false` guard as the backstop for writers that do not take
         // this lock.
         if !republishable {
-            let taken: bool = sqlx::query_scalar(
+            let taken: bool = arsenal_store::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
             )
@@ -5727,7 +5727,7 @@ async fn upload(
         super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, &path, size_bytes)
             .await?;
         let (artifact_id, artifact_created): (uuid::Uuid, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 r#"
                 INSERT INTO artifacts (
                     repository_id, path, name, version, size_bytes,
@@ -5783,7 +5783,7 @@ async fn upload(
         // additionally keeps ownership after a later soft-delete of the row,
         // matching the #2504 write guard's soft-delete awareness.
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
             VALUES ($1, 'maven', $2)
@@ -5869,7 +5869,7 @@ async fn upload(
     }
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -5933,7 +5933,7 @@ fn sidecar_digest_token(body: &[u8]) -> Option<String> {
 ///   (#5776), up to [`MAX_SHA512_ON_DEMAND_BYTES`]. Above that, or when the
 ///   artifact cannot be read, it is not compared and a stored one keeps its 409.
 async fn check_checksum_sidecar_upload(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn crate::storage::StorageBackend,
     staged: &super::repositories::GenericStagedBody,
     repo_id: Uuid,
@@ -5941,12 +5941,12 @@ async fn check_checksum_sidecar_upload(
     base_path: &str,
     checksum_type: ChecksumType,
 ) -> Result<SidecarUpload, Response> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     if MavenHandler::is_metadata(base_path) {
         return Ok(SidecarUpload::Store);
     }
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT checksum_sha256, checksum_sha1, checksum_md5, storage_key, size_bytes \
          FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -6031,9 +6031,9 @@ const MAX_SHA512_ON_DEMAND_BYTES: i64 = 512 * 1024 * 1024;
 /// when it is over [`MAX_SHA512_ON_DEMAND_BYTES`] or cannot be read
 async fn stored_artifact_sha512(
     storage: &dyn crate::storage::StorageBackend,
-    row: &sqlx::postgres::PgRow,
+    row: &arsenal_store::driver::Record,
 ) -> Option<String> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     let size: i64 = row.try_get("size_bytes").ok()?;
     if size > MAX_SHA512_ON_DEMAND_BYTES {
@@ -6243,7 +6243,7 @@ async fn publish_plugin_prefix_metadata(
         super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, path, size_bytes)
             .await?;
 
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
@@ -6284,7 +6284,7 @@ async fn publish_plugin_prefix_metadata(
             "groupId": group_id,
             "pluginPrefixMetadata": true,
         });
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'maven', $2) \
              ON CONFLICT (artifact_id) DO UPDATE SET \
@@ -6329,7 +6329,7 @@ async fn publish_plugin_prefix_metadata(
             .await;
     }
 
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo.id)
         .execute(&state.db)
         .await;
@@ -7066,7 +7066,7 @@ mod tests {
     async fn test_resolve_maven_repo_cache_hit_never_touches_db_3778() {
         // A pool that fails any query: if the cache path touches the DB, this
         // errors instead of resolving.
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").expect("lazy pool");
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let cache = seeded_repo_cache(
             "maven-central",
             cached_maven_repo_entry(uuid::Uuid::new_v4(), "maven"),
@@ -7096,7 +7096,7 @@ mod tests {
     async fn test_resolve_maven_repo_cache_accepts_gradle_format_3778() {
         // `gradle`-format repositories share the Maven handler (the DB path
         // accepts both via `expected_formats`).
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").expect("lazy pool");
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let cache = seeded_repo_cache(
             "gradle-plugins",
             cached_maven_repo_entry(uuid::Uuid::new_v4(), "gradle"),
@@ -7110,7 +7110,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_maven_repo_cache_rejects_wrong_format_3778() {
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").expect("lazy pool");
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let cache = seeded_repo_cache(
             "npm-proxy",
             cached_maven_repo_entry(uuid::Uuid::new_v4(), "npm"),
@@ -7754,7 +7754,7 @@ mod tests {
         let checksum = format!("{:x}", Sha256::digest(&body));
         // The same bytes, already live at another coordinate and ordered
         // after the row the PUT is about to write.
-        let twin: uuid::Uuid = sqlx::query_scalar(
+        let twin: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, created_at) \
              VALUES ($1, 'org/example/ak5573/twin/1.0/twin-1.0.jar', 'twin', '1.0', $2, $3, \
@@ -7835,7 +7835,7 @@ mod tests {
         }
 
         let queued = tdh::queued_push_paths_settled(&fx.pool, peer_id, fx.repo_id, jar).await;
-        let metadata_rows: i64 = sqlx::query_scalar(
+        let metadata_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -7899,7 +7899,7 @@ mod tests {
 
         let queued =
             tdh::queued_push_paths_settled(&fx.pool, peer_id, fx.repo_id, plugin_path).await;
-        let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        let row: Option<(String, serde_json::Value)> = arsenal_store::query_as(
             "SELECT a.path, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -7910,7 +7910,7 @@ mod tests {
         .await
         .expect("load plugin metadata row");
         let package_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
                 .bind(fx.repo_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -7989,7 +7989,7 @@ mod tests {
         }
 
         let queued = tdh::queued_push_paths_settled(&fx.pool, peer_id, fx.repo_id, jar).await;
-        let metadata_rows: i64 = sqlx::query_scalar(
+        let metadata_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 \
              AND path LIKE '%maven-metadata.xml'",
         )
@@ -8079,11 +8079,13 @@ mod tests {
             tdh::queued_push_paths_settled(&fx.pool, peer_id, fx.repo_id, plugin_path).await;
         // Settle the client deploy's push, so a replicated write that queued
         // (or re-armed) a push back to the source would show as pending.
-        sqlx::query("UPDATE sync_tasks SET status = 'completed' WHERE peer_instance_id = $1")
-            .bind(peer_id)
-            .execute(&fx.pool)
-            .await
-            .expect("settle the client deploy's push");
+        arsenal_store::query(
+            "UPDATE sync_tasks SET status = 'completed' WHERE peer_instance_id = $1",
+        )
+        .bind(peer_id)
+        .execute(&fx.pool)
+        .await
+        .expect("settle the client deploy's push");
 
         // A replicated mapping that lacks the peer-only prefix.
         let (status, _) = tdh::send(
@@ -8098,7 +8100,7 @@ mod tests {
         let (_, merged) = tdh::send(router.clone(), tdh::get(uri.clone())).await;
         let merged_entries =
             crate::formats::maven::parse_plugin_prefix_entries(&String::from_utf8_lossy(&merged));
-        let queued_after_merge: i64 = sqlx::query_scalar(
+        let queued_after_merge: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM sync_tasks WHERE peer_instance_id = $1 \
              AND status = 'pending'",
         )
@@ -8106,7 +8108,7 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("count pending push tasks");
-        let (row_size, row_sha): (i64, String) = sqlx::query_as(
+        let (row_size, row_sha): (i64, String) = arsenal_store::query_as(
             "SELECT size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -8163,7 +8165,7 @@ mod tests {
         );
     }
 
-    // ── DB-backed HTTP-level regression tests (no_op without DATABASE_URL) ──
+    // ── DB-backed HTTP-level regression tests (no_op without INDENTIADB_URL) ──
     //
     // These exercise the maven `download` handler end-to-end through the
     // actual axum Router so a future refactor that breaks virtual-repo
@@ -8356,7 +8358,7 @@ mod tests {
         );
         let (denied, _) = tdh::send(app, tdh::get(format!("/{}/{}.sha1", fx.repo_key, path))).await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -8406,7 +8408,7 @@ mod tests {
         }
         let app = fx.router_with_auth(super::router());
         let (sg, stored) = tdh::send(app, tdh::get(uri.clone())).await;
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2 \
              AND is_deleted = false",
         )
@@ -8474,7 +8476,7 @@ mod tests {
             results.push(h.await.expect("upload task must not panic"));
         }
 
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -8553,7 +8555,7 @@ mod tests {
             statuses.push((path.clone(), status));
         }
 
-        let sizes: Vec<(String, i64, i64)> = sqlx::query_as(
+        let sizes: Vec<(String, i64, i64)> = arsenal_store::query_as(
             r#"
             SELECT pv.version, pv.size_bytes, p.size_bytes
             FROM packages p
@@ -8629,7 +8631,7 @@ mod tests {
             tdh::send(router, tdh::put(format!("/{}/{}", repo_key, path), pom)).await;
 
         let row = if status == StatusCode::CREATED {
-            sqlx::query_as::<
+            arsenal_store::query_as::<
                 _,
                 (
                     String,
@@ -8852,7 +8854,7 @@ mod tests {
         }
 
         let expected_paths: Vec<String> = uploads.iter().map(|(p, _)| p.clone()).collect();
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = arsenal_store::query_as(
             r#"
             SELECT path, storage_key, checksum_sha1, checksum_md5
             FROM artifacts
@@ -8875,7 +8877,7 @@ mod tests {
             assert!(md5.as_deref().is_some_and(|v| v.len() == 32));
         }
 
-        let metadata_rows: i64 = sqlx::query_scalar(
+        let metadata_rows: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM artifact_metadata am
@@ -8892,7 +8894,7 @@ mod tests {
         .expect("count Maven metadata rows");
         assert_eq!(metadata_rows, expected_paths.len() as i64);
 
-        let (package_count, version_count): (i64, i64) = sqlx::query_as(
+        let (package_count, version_count): (i64, i64) = arsenal_store::query_as(
             r#"
             SELECT
               COUNT(DISTINCT p.id)::bigint,
@@ -8972,7 +8974,7 @@ mod tests {
             tdh::assert_no_storage_backend_text("Maven PUT", &body);
         }
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -8993,7 +8995,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9021,7 +9023,7 @@ mod tests {
         );
 
         let scoped_key = format!("maven/{repo_id}/{path}");
-        let db_key: String = sqlx::query_scalar(
+        let db_key: String = arsenal_store::query_scalar(
             "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -9095,10 +9097,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, meta);
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
     }
 
@@ -9108,14 +9111,14 @@ mod tests {
     /// one coordinate without touching any other test sharing the database
     /// (#4837). Returns the SQL that removes it again.
     async fn install_maven_metadata_fault_4837(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         suffix: &str,
         artifact_id: &str,
         declare: &str,
         body: &str,
     ) -> String {
         let func = format!("ak_test_meta_fault_{suffix}");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $f$ \
              {declare} BEGIN \
                IF NEW.metadata::text LIKE '%{artifact_id}%' THEN {body} END IF; \
@@ -9125,7 +9128,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("create fault function");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON artifact_metadata \
              FOR EACH ROW EXECUTE FUNCTION {func}()"
         )))
@@ -9143,7 +9146,7 @@ mod tests {
     /// upsert and therefore while it holds the per-key publish lock -- without
     /// delaying any other artifact. Returns the SQL that removes it again.
     async fn install_maven_artifact_fault_4892(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         suffix: &str,
         checksum_sha256: &str,
         body: &str,
@@ -9174,7 +9177,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9206,13 +9209,13 @@ mod tests {
         )
         .await;
         for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
                 .execute(&pool)
                 .await
                 .expect("drop fault");
         }
         let object_left = mem.objects.lock().unwrap().contains_key(&scoped_key);
-        let live_rows: i64 = sqlx::query_scalar(
+        let live_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -9236,10 +9239,11 @@ mod tests {
         let (retry_get, retry_body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{path}"))).await;
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert!(
@@ -9280,7 +9284,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9372,7 +9376,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9387,10 +9391,12 @@ mod tests {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("race4837x{}", &suffix[..12]);
         let seq = format!("ak_test_race_seq_{suffix}");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SEQUENCE {seq}")))
-            .execute(&pool)
-            .await
-            .expect("create sequence");
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
+            "CREATE SEQUENCE {seq}"
+        )))
+        .execute(&pool)
+        .await
+        .expect("create sequence");
         let drop_sql = install_maven_metadata_fault_4837(
             &pool,
             &suffix,
@@ -9424,18 +9430,18 @@ mod tests {
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
         for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
                 .execute(&pool)
                 .await
                 .expect("drop fault");
         }
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
         .execute(&pool)
         .await;
         let stored = mem.objects.lock().unwrap().get(&scoped_key).cloned();
-        let live_rows: i64 = sqlx::query_scalar(
+        let live_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -9447,10 +9453,11 @@ mod tests {
         let (get_status, get_body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{path}"))).await;
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert!(
@@ -9487,7 +9494,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9502,7 +9509,7 @@ mod tests {
         let path = "com/example/lock4892/demo/1.0.0/demo-1.0.0.jar";
         let scoped_key = format!("maven/{repo_id}/{path}");
         let jar = bytes::Bytes::from_static(b"locked-before-store-jar-4892");
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM maven_flat_object_owner \
              WHERE storage_backend = 's3' AND storage_key = $1",
         )
@@ -9525,7 +9532,7 @@ mod tests {
         // when the claim appears; before #4892 the put had already landed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let claimed: bool = sqlx::query_scalar(
+            let claimed: bool = arsenal_store::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM maven_flat_object_owner \
                  WHERE storage_backend = 's3' AND storage_key = $1)",
             )
@@ -9551,7 +9558,7 @@ mod tests {
 
         let status = put.await.expect("join put").expect("put").status();
         let stored = mem.objects.lock().unwrap().get(&scoped_key).cloned();
-        let claim_owner: Option<uuid::Uuid> = sqlx::query_scalar(
+        let claim_owner: Option<uuid::Uuid> = arsenal_store::query_scalar(
             "SELECT repository_id FROM maven_flat_object_owner \
              WHERE storage_backend = 's3' AND storage_key = $1",
         )
@@ -9562,10 +9569,11 @@ mod tests {
         let (get_status, get_body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{path}"))).await;
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert!(
@@ -9597,7 +9605,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9613,7 +9621,7 @@ mod tests {
         let scoped_key = format!("maven/{repo_id}/{path}");
         let jar = bytes::Bytes::from_static(b"stored-before-ledger-lock-4892");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_usage_ledger (repository_id) VALUES ($1) \
              ON CONFLICT (repository_id) DO NOTHING",
         )
@@ -9622,11 +9630,13 @@ mod tests {
         .await
         .expect("seed ledger row");
         let mut holder = pool.begin().await.expect("ledger holder tx");
-        sqlx::query("SELECT 1 FROM repository_usage_ledger WHERE repository_id = $1 FOR UPDATE")
-            .bind(repo_id)
-            .execute(&mut *holder)
-            .await
-            .expect("lock ledger row");
+        arsenal_store::query(
+            "SELECT 1 FROM repository_usage_ledger WHERE repository_id = $1 FOR UPDATE",
+        )
+        .bind(repo_id)
+        .execute(&mut *holder)
+        .await
+        .expect("lock ledger row");
 
         let put = tokio::spawn(
             router
@@ -9649,10 +9659,11 @@ mod tests {
         let (get_status, get_body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{path}"))).await;
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert!(
@@ -9687,7 +9698,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9702,10 +9713,12 @@ mod tests {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("race4892x{}", &suffix[..12]);
         let seq = format!("ak_test_race_seq_{suffix}");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SEQUENCE {seq}")))
-            .execute(&pool)
-            .await
-            .expect("create sequence");
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
+            "CREATE SEQUENCE {seq}"
+        )))
+        .execute(&pool)
+        .await
+        .expect("create sequence");
 
         let path = format!("com/example/race4892/{aid}/1.0.0/{aid}-1.0.0.jar");
         let scoped_key = format!("maven/{repo_id}/{path}");
@@ -9720,7 +9733,7 @@ mod tests {
             &format!("PERFORM nextval('{seq}'); PERFORM pg_sleep(4);"),
         )
         .await;
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM maven_flat_object_owner \
              WHERE storage_backend = 's3' AND storage_key = $1",
         )
@@ -9738,11 +9751,12 @@ mod tests {
         // flips before the transaction commits.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let parked: bool =
-                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT is_called FROM {seq}")))
-                    .fetch_one(&pool)
-                    .await
-                    .expect("read race sequence");
+            let parked: bool = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
+                "SELECT is_called FROM {seq}"
+            )))
+            .fetch_one(&pool)
+            .await
+            .expect("read race sequence");
             if parked {
                 break;
             }
@@ -9765,19 +9779,19 @@ mod tests {
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
         for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
                 .execute(&pool)
                 .await
                 .expect("drop fault");
         }
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
         .execute(&pool)
         .await;
 
         let stored = mem.objects.lock().unwrap().get(&scoped_key).cloned();
-        let live_rows: i64 = sqlx::query_scalar(
+        let live_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -9786,7 +9800,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("count rows");
-        let row_sha256: Option<String> = sqlx::query_scalar(
+        let row_sha256: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -9798,10 +9812,11 @@ mod tests {
         let (get_status, get_body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{path}"))).await;
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert_eq!(status1, StatusCode::CREATED, "the first publisher wins");
@@ -9848,7 +9863,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9909,10 +9924,11 @@ mod tests {
             tdh::send_with_headers(router.clone(), tdh::head(format!("/{repo_key}/{pom_path}")))
                 .await;
 
-        let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
 
         assert_ne!(
@@ -9972,7 +9988,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -9992,7 +10008,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(flat_key.clone(), jar.clone());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key, uploaded_by) \
@@ -10101,7 +10117,7 @@ mod tests {
 
         // Withdraw it exactly as the artifact delete route does; the bytes stay
         // in storage for the trash/restore window.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -10232,7 +10248,7 @@ mod tests {
             );
         }
 
-        let queued: i64 = sqlx::query_scalar(
+        let queued: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM sync_tasks st
@@ -10251,7 +10267,7 @@ mod tests {
         .expect("count Maven sync tasks");
         assert_eq!(queued, paths.len() as i64);
 
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer.id)
             .execute(&fx.pool)
             .await;
@@ -10315,7 +10331,7 @@ mod tests {
         let artifact_id_db = Uuid::new_v4();
         // The real digest: the serve verifies the bytes against it (#4989).
         let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&jar_bytes));
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (id, repository_id, path, name, version, size_bytes,
@@ -10339,7 +10355,7 @@ mod tests {
 
         // Insert artifact_metadata so `resolve_snapshot_artifact`'s join finds
         // groupId+artifactId. The resolver SELECTs from artifact_metadata.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
             VALUES ($1, 'maven', jsonb_build_object(
@@ -10361,7 +10377,7 @@ mod tests {
         let virtual_key = format!("v-snapj-1444-{}", virtual_id.simple());
         let virtual_dir = std::env::temp_dir().join(format!("snapj-1444-{}", virtual_id));
         std::fs::create_dir_all(&virtual_dir).expect("create virtual storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'maven'::repository_format)",
         )
@@ -10372,7 +10388,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert virtual repo");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -10388,7 +10404,7 @@ mod tests {
         // with private members because the predicate fell open for any
         // authenticated caller; that fail-open is the bug.) Authorization is
         // covered by `repositories::virtual_member_authz_tests`.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![hosted_id])
             .execute(&pool)
             .await
@@ -10413,11 +10429,11 @@ mod tests {
         let recorded = poll_download_count(&pool, artifact_id_db, 1).await;
 
         // -- Cleanup first so a failed assert does not leak DB state.
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
@@ -10446,10 +10462,10 @@ mod tests {
 
     /// Poll (bounded, ~2s) until `artifact_id` has at least `expected`
     /// `download_statistics` rows; `record_download` writes asynchronously (#2522).
-    async fn poll_download_count(pool: &PgPool, artifact_id: Uuid, expected: i64) -> i64 {
+    async fn poll_download_count(pool: &StorePool, artifact_id: Uuid, expected: i64) -> i64 {
         let mut last = -1;
         for _ in 0..100 {
-            last = sqlx::query_scalar(
+            last = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
             )
             .bind(artifact_id)
@@ -10488,7 +10504,7 @@ mod tests {
         let path = "com/example/vdl/counted/1.0.0/counted-1.0.0.jar";
         // The virtual serve verifies the stored bytes against the row (#4323),
         // so the row records the real digest of the seeded `j`.
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
             .bind(crate::services::artifact_service::ArtifactService::calculate_sha256(b"j"))
             .bind(artifact_row_id)
             .execute(&pool)
@@ -10565,7 +10581,7 @@ mod tests {
         let (hosted_id, hosted_key, hosted_dir) = tdh::create_repo(&pool, "local", "maven").await;
         let (virtual_id, virtual_key, virtual_dir) =
             tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -10608,7 +10624,7 @@ mod tests {
         }
         // The zip is the newest primary-extension row, so the storage-direct
         // fallback's Gate 2 anchors on it; mark it scanned so it passes.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW())",
@@ -10640,7 +10656,7 @@ mod tests {
         };
 
         let before = probe(app.clone()).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -10651,14 +10667,14 @@ mod tests {
         .await
         .expect("insert block_unscanned policy");
         let blocked = probe(app.clone()).await;
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(hosted_id)
             .execute(&pool)
             .await;
         let after = probe(app).await;
 
         // Cleanup before asserting so a failure never leaks DB/storage state.
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(hosted_id)
             .execute(&pool)
             .await;
@@ -10794,7 +10810,7 @@ mod tests {
         let before = probe(app.clone()).await;
         // A permanent hold (admin or scan-policy quarantine): 409 on the
         // artifact route, so its checksums must not answer either.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL \
              WHERE id = ANY($1)",
         )
@@ -10803,13 +10819,15 @@ mod tests {
         .await
         .expect("quarantine both artifacts");
         let quarantined = probe(app.clone()).await;
-        sqlx::query("UPDATE artifacts SET quarantine_status = 'released' WHERE id = ANY($1)")
-            .bind(vec![jar_id, snap_id])
-            .execute(&pool)
-            .await
-            .expect("release both artifacts");
+        arsenal_store::query(
+            "UPDATE artifacts SET quarantine_status = 'released' WHERE id = ANY($1)",
+        )
+        .bind(vec![jar_id, snap_id])
+        .execute(&pool)
+        .await
+        .expect("release both artifacts");
         let released = probe(app.clone()).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -10820,7 +10838,7 @@ mod tests {
         .await
         .expect("insert block_unscanned policy");
         let blocked = probe(app.clone()).await;
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(hosted_id)
             .execute(&pool)
             .await;
@@ -10867,7 +10885,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let url = crate::testing::require_db_url().expect("DATABASE_URL");
+        let url = crate::testing::require_db_url().expect("INDENTIADB_URL");
         let (user_id, _username) = tdh::create_user(&pool).await;
         let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "local", "maven").await;
         let state = tdh::build_state(pool.clone(), repo_dir.to_str().unwrap());
@@ -10901,23 +10919,9 @@ mod tests {
 
         let connects = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = connects.clone();
-        let faulty = sqlx::postgres::PgPoolOptions::new()
+        let faulty = arsenal_store::driver::PoolOptions::new()
             .max_connections(1)
-            // sqlx retries a failed `after_connect` until this runs out, so the
-            // injected fault always costs the full timeout. It also has to
-            // cover the first real connect on a loaded runner (#5214).
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .after_connect(move |_conn, _meta| {
-                let n = counter.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move {
-                    if n == 0 {
-                        Ok(())
-                    } else {
-                        Err(sqlx::Error::Protocol("injected fault (#4288)".into()))
-                    }
-                })
-            })
-            .before_acquire(|_conn, _meta| Box::pin(async { Ok(false) }))
+            .count_acquisitions(counter, 1)
             .connect_lazy(&url)
             .expect("lazy pool");
         let faulted = resolve_checksum_target(&faulty, repo_id, snap_alias).await;
@@ -10986,7 +10990,7 @@ mod tests {
             )
             .await;
             let sha256: String =
-                sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+                arsenal_store::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
                     .bind(id)
                     .fetch_one(&pool)
                     .await
@@ -11025,7 +11029,7 @@ mod tests {
                 other,
             ));
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -11042,7 +11046,7 @@ mod tests {
             blocked.push((route.clone(), status));
         }
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(hosted_id)
             .execute(&pool)
             .await;
@@ -11082,7 +11086,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     async fn insert_maven_artifact_row(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         user_id: Uuid,
         group_id: &str,
@@ -11095,7 +11099,7 @@ mod tests {
             group_path, artifact_id, version, artifact_id, version
         );
         let artifact_row_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (id, repository_id, path, name, version, size_bytes,
@@ -11115,7 +11119,7 @@ mod tests {
         .await
         .expect("insert artifact row");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
             VALUES ($1, 'maven', jsonb_build_object(
@@ -11137,7 +11141,7 @@ mod tests {
         // appear — it is seeded only so this fixture matches the shape a real
         // `mvn deploy` leaves behind. The promotion regression test in
         // `handlers::promotion` deliberately omits it.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO packages (repository_id, name, version, size_bytes) VALUES ($1, $2, $3, 1)",
         )
         .bind(repo_id)
@@ -11251,7 +11255,7 @@ mod tests {
         };
         // Nothing listens on port 1: a transport failure, not an HTTP answer.
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind("http://127.0.0.1:1/maven2")
             .bind(remote_id)
             .execute(&pool)
@@ -11399,7 +11403,7 @@ mod tests {
         let virtual_key = format!("v-prfxv-{}", virtual_id.simple());
         let virtual_dir = std::env::temp_dir().join(format!("prfxv-{}", virtual_id));
         std::fs::create_dir_all(&virtual_dir).expect("create virtual storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'maven'::repository_format)",
         )
@@ -11417,7 +11421,7 @@ mod tests {
 
         // `authorize_virtual_members` filters by caller visibility (#3178);
         // publish the members so this fixture stays about merging, not authz.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(&member_ids)
             .execute(&pool)
             .await
@@ -11432,11 +11436,11 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
@@ -11549,7 +11553,7 @@ mod tests {
             let key = format!("v-prfxnest-{}", id.simple());
             let dir = std::env::temp_dir().join(format!("prfxnest-{}", id));
             std::fs::create_dir_all(&dir).expect("create virtual storage dir");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
                  VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'maven'::repository_format, true)",
             )
@@ -11568,7 +11572,7 @@ mod tests {
         tdh::link_virtual_member(&pool, inner_id, leaf_id, 1).await;
         tdh::link_virtual_member(&pool, outer_id, leaf_id, 1).await;
         tdh::link_virtual_member(&pool, outer_id, inner_id, 2).await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(leaf_id)
             .execute(&pool)
             .await
@@ -11586,17 +11590,18 @@ mod tests {
         let (status, body) = tdh::send(router, req).await;
 
         for id in [inner_id, outer_id] {
-            let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
         }
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
             .bind(inner_id)
             .execute(&pool)
             .await;
         for id in [inner_id, outer_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -11662,7 +11667,7 @@ mod tests {
             let key = format!("v-prfxonly-{}", id.simple());
             let dir = std::env::temp_dir().join(format!("prfxonly-{}", id));
             std::fs::create_dir_all(&dir).expect("create virtual storage dir");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
                  VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'maven'::repository_format, true)",
             )
@@ -11681,7 +11686,7 @@ mod tests {
         tdh::link_virtual_member(&pool, inner_id, leaf_id, 1).await;
         tdh::link_virtual_member(&pool, outer_id, inner_id, 1).await;
         tdh::link_virtual_member(&pool, outer_id, direct_id, 2).await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![leaf_id, direct_id])
             .execute(&pool)
             .await
@@ -11699,17 +11704,18 @@ mod tests {
         let (status, body) = tdh::send(router, req).await;
 
         for id in [inner_id, outer_id] {
-            let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
         }
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
             .bind(inner_id)
             .execute(&pool)
             .await;
         for id in [inner_id, outer_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -11765,7 +11771,7 @@ mod tests {
             .await;
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -11808,7 +11814,7 @@ mod tests {
         let mock = wiremock::MockServer::start().await;
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -11861,7 +11867,7 @@ mod tests {
         let (user_id, username) = tdh::create_user(&pool).await;
         insert_maven_artifact_row(&pool, local_id, user_id, "com.local.prfxvr", "widget").await;
         tdh::link_virtual_member(&pool, virtual_id, local_id, 1).await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(local_id)
             .execute(&pool)
             .await
@@ -11878,12 +11884,12 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, _remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -11929,7 +11935,7 @@ mod tests {
         let (user_id, username) = tdh::create_user(&pool).await;
         insert_maven_artifact_row(&pool, local_id, user_id, "com.local.prfxnone", "widget").await;
         tdh::link_virtual_member(&pool, virtual_id, local_id, 1).await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(local_id)
             .execute(&pool)
             .await
@@ -11946,12 +11952,12 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, _remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -11993,12 +11999,12 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12051,12 +12057,12 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12095,7 +12101,7 @@ mod tests {
 
         let (remote_id, _remote_key, virtual_id, virtual_key) =
             tdh::create_remote_and_virtual(&pool, "maven", &mock.uri()).await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![remote_id, virtual_id])
             .execute(&pool)
             .await
@@ -12125,12 +12131,12 @@ mod tests {
         let errored = get("com/boom/lib/1.0/lib-1.0.jar.sha1").await;
         let missed = get("com/miss/lib/1.0/lib-1.0.jar.sha1").await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12255,7 +12261,7 @@ mod tests {
         tdh::link_virtual_member(&pool, virtual_id, local_id, 0).await;
         // The row names a storage key no object exists under: every read of
         // the bytes fails, as on a storage outage.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
@@ -12280,12 +12286,12 @@ mod tests {
             got.push((suffix, status));
         }
 
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(local_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, local_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12324,7 +12330,7 @@ mod tests {
         tdh::link_virtual_member(&pool, virtual_id, local_id, 0).await;
         // The row names a storage key no object exists under: every read of
         // the bytes fails, as on a storage outage.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
@@ -12343,7 +12349,7 @@ mod tests {
         let (unreadable, _) = tdh::send(tdh::router_anon(router(), state.clone()), request()).await;
 
         // A missing row is still a miss, not an outage.
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(local_id)
             .execute(&pool)
             .await
@@ -12351,7 +12357,7 @@ mod tests {
         let (missing, _) = tdh::send(tdh::router_anon(router(), state.clone()), request()).await;
 
         for id in [virtual_id, local_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12404,12 +12410,12 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         for id in [virtual_id, remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12536,7 +12542,7 @@ mod tests {
         }
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -12569,7 +12575,7 @@ mod tests {
         let mut counts = (0i64, 0i64);
         for _ in 0..100 {
             for (idx, jar) in [GATED_JAR, UNGATED_JAR].into_iter().enumerate() {
-                let count: i64 = sqlx::query_scalar(
+                let count: i64 = arsenal_store::query_scalar(
                     "SELECT COUNT(*) FROM proxy_download_statistics d \
                      JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
                      WHERE a.repository_id = $1 AND a.path = $2",
@@ -12591,7 +12597,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -12638,7 +12644,7 @@ mod tests {
     /// DB-backed behavioral test for `download_root` (#1880): an empty/root
     /// request is forwarded to the upstream root for REMOTE and VIRTUAL repos
     /// (200 from upstream) and returns NotFound for a hosted LOCAL repo. Skips
-    /// cleanly without a DATABASE_URL (the `try_pool` convention).
+    /// cleanly without a INDENTIADB_URL (the `try_pool` convention).
     #[tokio::test]
     async fn test_download_root_forwards_remote_and_virtual_but_404s_local() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -12659,7 +12665,7 @@ mod tests {
 
         // Remote member pointed at the mock.
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -12688,7 +12694,7 @@ mod tests {
 
         // VIRTUAL: a virtual repo with the remote as a member forwards the same.
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -12725,7 +12731,7 @@ mod tests {
 
         // cleanup (members cascade on repo delete).
         for id in [virtual_id, remote_id, local_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12822,7 +12828,7 @@ mod tests {
             .await;
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -12831,7 +12837,7 @@ mod tests {
         tdh::publish_repo(&pool, remote_id).await;
 
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -12901,7 +12907,7 @@ mod tests {
         let ungated_primary_ttl = proxy_sidecar_ttl_secs(&ungated_primary_sidecar);
 
         for id in [virtual_id, remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -12985,7 +12991,7 @@ mod tests {
             .await;
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -13039,7 +13045,7 @@ mod tests {
         // Warm GET: served from the jar's own cache entry.
         get_jar(&state, &remote_key, &ctx).await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -13138,7 +13144,7 @@ mod tests {
             .await;
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -13188,7 +13194,7 @@ mod tests {
         let warm = get_jar().await;
         let requests_after = mock.received_requests().await.map(|r| r.len()).unwrap_or(0);
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -13308,7 +13314,7 @@ mod tests {
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
         let upstream_url = mock.uri();
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(&upstream_url)
             .bind(remote_id)
             .execute(&pool)
@@ -13357,7 +13363,7 @@ mod tests {
             .await
             .insert(remote_key.clone(), (entry, std::time::Instant::now()));
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -13385,7 +13391,7 @@ mod tests {
             "the warm hit must serve the cached bytes"
         );
 
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -13443,7 +13449,7 @@ mod tests {
         let (coded_id, coded_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
         let (plain_id, plain_key, _pdir) = tdh::create_repo(&pool, "remote", "maven").await;
         for (id, uri) in [(coded_id, coded_mock.uri()), (plain_id, plain_mock.uri())] {
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(uri)
                 .bind(id)
                 .execute(&pool)
@@ -13454,7 +13460,7 @@ mod tests {
         // Virtual repo whose only member is the coded remote — the second arm
         // of `download_root` that dropped the coding.
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -13541,7 +13547,7 @@ mod tests {
 
         // cleanup (members cascade on repo delete).
         for id in [virtual_id, coded_id, plain_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -13563,15 +13569,15 @@ mod tests {
     // that did not match its own `maven-metadata.xml`. Centralizing both on
     // `fetch_maven_metadata_bytes` closes that gap; these tests pin it shut.
     //
-    // All skip cleanly when `DATABASE_URL` is unset (the `try_pool`
+    // All skip cleanly when `INDENTIADB_URL` is unset (the `try_pool`
     // convention). The CI coverage job (`cargo llvm-cov --lib` with a seeded
-    // Postgres) runs them, so the resolver's new lines are instrumented.
+    // Graph) runs them, so the resolver's new lines are instrumented.
 
     /// Insert an `artifacts` + `artifact_metadata` row so a hosted repo's
     /// `generate_metadata_for_artifact` query (and any version-sort) finds the
     /// version under `group_id`/`artifact_id`.
     async fn seed_maven_version(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: uuid::Uuid,
         user_id: uuid::Uuid,
         group_id: &str,
@@ -13587,7 +13593,7 @@ mod tests {
             artifact_id,
             version
         );
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (id, repository_id, path, name, version, size_bytes,
@@ -13607,7 +13613,7 @@ mod tests {
         .await
         .expect("seed artifact row");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
             VALUES ($1, 'maven', jsonb_build_object(
@@ -13757,7 +13763,7 @@ mod tests {
         let virtual_key = format!("v-cov1922-{}", virtual_id.simple());
         let virtual_dir = std::env::temp_dir().join(format!("cov1922-virt-{}", virtual_id));
         std::fs::create_dir_all(&virtual_dir).expect("create virtual dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'maven'::repository_format)",
         )
@@ -13769,7 +13775,7 @@ mod tests {
         .await
         .expect("insert virtual repo");
         for (i, m) in [member_a, member_b].iter().enumerate() {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, $3)",
             )
@@ -13786,7 +13792,7 @@ mod tests {
             // with private members because the predicate fell open for any
             // authenticated caller; that fail-open is the bug.) Authorization is
             // covered by `repositories::virtual_member_authz_tests`.
-            sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+            arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
                 .bind(vec![member_a, member_b])
                 .execute(&pool)
                 .await
@@ -13807,7 +13813,7 @@ mod tests {
             served_metadata_and_checksum(&state, &auth, &virtual_key, &meta_path, "sha256").await;
 
         // cleanup (members cascade; explicit deletes for the extras).
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
@@ -13883,7 +13889,7 @@ mod tests {
             .await;
 
         let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -14171,7 +14177,7 @@ mod tests {
 
         let (local_id, _lk, dir_l) = tdh::create_repo(&pool, "local", "maven").await;
         let (remote_id, _rk, dir_r) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -14185,7 +14191,7 @@ mod tests {
         let virtual_key = format!("v-cov2069-{}", virtual_id.simple());
         let virtual_dir = std::env::temp_dir().join(format!("cov2069-{}", virtual_id));
         std::fs::create_dir_all(&virtual_dir).expect("create virtual dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'maven'::repository_format)",
         )
@@ -14197,7 +14203,7 @@ mod tests {
         .await
         .expect("insert virtual repo");
         for (i, m) in [local_id, remote_id].iter().enumerate() {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, $3)",
             )
@@ -14214,7 +14220,7 @@ mod tests {
             // with private members because the predicate fell open for any
             // authenticated caller; that fail-open is the bug.) Authorization is
             // covered by `repositories::virtual_member_authz_tests`.
-            sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+            arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
                 .bind(vec![local_id, remote_id])
                 .execute(&pool)
                 .await
@@ -14240,7 +14246,7 @@ mod tests {
         let body_str = String::from_utf8(body.to_vec()).expect("merged metadata is utf-8");
 
         // cleanup
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
@@ -14279,7 +14285,7 @@ mod tests {
 
         let (local_id, _lk, dir_l) = tdh::create_repo(&pool, "local", "maven").await;
         let (remote_id, remote_key, dir_r) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -14338,7 +14344,7 @@ mod tests {
     /// priority = index), for the #5621 metadata-merge tests. Returns the
     /// virtual's id and key and every repo to clean up.
     async fn metadata_outage_virtual_5621(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         upstreams: &[String],
     ) -> (uuid::Uuid, String, Vec<(uuid::Uuid, std::path::PathBuf)>) {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -14347,7 +14353,7 @@ mod tests {
         let mut repos = vec![(virtual_id, dir_v)];
         for (priority, upstream) in upstreams.iter().enumerate() {
             let (id, _, dir) = tdh::create_repo(pool, "remote", "maven").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(upstream)
                 .bind(id)
                 .execute(pool)
@@ -14591,11 +14597,12 @@ mod tests {
             format!("{}/ok", upstream.uri()),
         ];
         let (virtual_id, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
-        let hung_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(repos[1].0)
-            .fetch_one(&pool)
-            .await
-            .expect("hung member key");
+        let hung_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(repos[1].0)
+                .fetch_one(&pool)
+                .await
+                .expect("hung member key");
 
         let started = std::time::Instant::now();
         let mut answers = Vec::new();
@@ -14717,8 +14724,12 @@ mod tests {
 
     /// Set the Virtual's `virtual_member_fallback` (#5810) the way the
     /// repository API stores it.
-    async fn set_member_fallback_5810(pool: &sqlx::PgPool, virtual_id: uuid::Uuid, mode: &str) {
-        sqlx::query(
+    async fn set_member_fallback_5810(
+        pool: &arsenal_store::StorePool,
+        virtual_id: uuid::Uuid,
+        mode: &str,
+    ) {
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
              ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
         )
@@ -14995,13 +15006,14 @@ mod tests {
         let (virtual_id, virtual_key, repos) =
             metadata_outage_virtual_5621(&pool, &[upstream.uri()]).await;
         let remote_id = repos[1].0;
-        let remote_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(remote_id)
-            .fetch_one(&pool)
-            .await
-            .expect("remote key");
+        let remote_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(remote_id)
+                .fetch_one(&pool)
+                .await
+                .expect("remote key");
         // A one-second TTL, so the cached copy is past it a moment later.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'cache_ttl_secs', '1')",
         )
@@ -15038,7 +15050,7 @@ mod tests {
         ] {
             stale.push((repo.to_string(), suffix, get(repo, suffix).await));
         }
-        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -15113,17 +15125,19 @@ mod tests {
         // direct-read middleware still allows an authenticated caller via the
         // looser `is_public || has_auth` model.
         let (remote_id, _remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2")
-            .bind(mock.uri())
-            .bind(remote_id)
-            .execute(&pool)
-            .await
-            .expect("point remote upstream at mock");
+        arsenal_store::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2",
+        )
+        .bind(mock.uri())
+        .bind(remote_id)
+        .execute(&pool)
+        .await
+        .expect("point remote upstream at mock");
 
         // Local member that does NOT hold the artifact, listed at higher
         // priority than the remote so the loop must fall through to it.
         let (local_id, _local_key, _ldir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(local_id)
             .execute(&pool)
             .await
@@ -15131,7 +15145,7 @@ mod tests {
 
         // Virtual repo with [local (prio 1), remote (prio 2)].
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1), ($1, $3, 2)",
         )
@@ -15148,7 +15162,7 @@ mod tests {
         // with private members because the predicate fell open for any
         // authenticated caller; that fail-open is the bug.) Authorization is
         // covered by `repositories::virtual_member_authz_tests`.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![local_id, remote_id])
             .execute(&pool)
             .await
@@ -15173,7 +15187,7 @@ mod tests {
 
         // cleanup (members cascade on repo delete).
         for id in [virtual_id, remote_id, local_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -15299,7 +15313,7 @@ mod tests {
             .await;
 
         let (remote_id, _remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(remote_id)
             .execute(&pool)
@@ -15309,7 +15323,7 @@ mod tests {
         // Local member OWNS 5.2.0 (row + stored bytes), listed at higher
         // priority than the remote.
         let (local_id, local_key, local_dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(local_id)
             .execute(&pool)
             .await
@@ -15335,7 +15349,7 @@ mod tests {
 
         // Virtual repo with [local (prio 1), remote (prio 2)].
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1), ($1, $3, 2)",
         )
@@ -15352,7 +15366,7 @@ mod tests {
         // with private members because the predicate fell open for any
         // authenticated caller; that fail-open is the bug.) Authorization is
         // covered by `repositories::virtual_member_authz_tests`.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![local_id, remote_id])
             .execute(&pool)
             .await
@@ -15384,7 +15398,7 @@ mod tests {
 
         // cleanup (members cascade on repo delete).
         for id in [virtual_id, remote_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -15880,13 +15894,15 @@ mod tests {
         // Over the cap nothing is hashed, the sidecar is stored as before
         let (s, b) = put(jar_at("1.0.2"), jar.clone()).await;
         steps.push(("deploy a third release jar", StatusCode::CREATED, s, b));
-        sqlx::query("UPDATE artifacts SET size_bytes = $3 WHERE repository_id = $1 AND path = $2")
-            .bind(fx.repo_id)
-            .bind(jar_at("1.0.2"))
-            .bind(MAX_SHA512_ON_DEMAND_BYTES + 1)
-            .execute(&fx.pool)
-            .await
-            .expect("mark the jar as over the hashing cap");
+        arsenal_store::query(
+            "UPDATE artifacts SET size_bytes = $3 WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(jar_at("1.0.2"))
+        .bind(MAX_SHA512_ON_DEMAND_BYTES + 1)
+        .execute(&fx.pool)
+        .await
+        .expect("mark the jar as over the hashing cap");
         let (s, b) = put(format!("{}.sha512", jar_at("1.0.2")), text(&wrong)).await;
         steps.push(("a .sha512 of a jar over the cap", StatusCode::CREATED, s, b));
 
@@ -16408,7 +16424,7 @@ mod maven_prefix_reserved_tests {
         );
 
         // Soft-delete version 2.0.0 (the DB effect of the web-UI delete).
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND version = $2",
         )
         .bind(fx.repo_id)
@@ -16460,7 +16476,7 @@ mod maven_prefix_reserved_tests {
 
         // Delete the last remaining version too: metadata now has no versions
         // and 404s (empty-metadata handling), instead of serving a stale list.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND version = $2",
         )
         .bind(fx.repo_id)
@@ -16702,15 +16718,20 @@ mod scan_on_proxy_tests {
         tdh::maven_jar_fixture(GROUP, artifact, version)
     }
 
-    async fn seed_verdict(pool: &PgPool, bytes: &[u8], repo_id: Uuid, vulnerable: bool) -> String {
+    async fn seed_verdict(
+        pool: &StorePool,
+        bytes: &[u8],
+        repo_id: Uuid,
+        vulnerable: bool,
+    ) -> String {
         tdh::seed_proxy_verdict(pool, bytes, repo_id, vulnerable).await
     }
 
-    async fn drop_verdicts(pool: &PgPool, digests: &[String]) {
+    async fn drop_verdicts(pool: &StorePool, digests: &[String]) {
         tdh::drop_proxy_verdicts(pool, digests).await
     }
 
-    async fn recorded(pool: &PgPool, repo_id: Uuid, path: &str) -> i64 {
+    async fn recorded(pool: &StorePool, repo_id: Uuid, path: &str) -> i64 {
         tdh::proxy_downloads_recorded(pool, repo_id, path).await
     }
 
@@ -17538,10 +17559,10 @@ mod scan_on_proxy_tests {
 
     /// Rows in `download_statistics` for a hosted artifact, polled (bounded)
     /// because `record_download` writes asynchronously (#2522).
-    async fn hosted_downloads(pool: &PgPool, artifact_id: Uuid, expected: i64) -> i64 {
+    async fn hosted_downloads(pool: &StorePool, artifact_id: Uuid, expected: i64) -> i64 {
         let mut last = -1;
         for _ in 0..100 {
-            last = sqlx::query_scalar(
+            last = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
             )
             .bind(artifact_id)
@@ -17849,7 +17870,7 @@ mod remote_sha1_header_4963_tests {
         server
     }
 
-    fn proxied_state(pool: &PgPool, dir: &tempfile::TempDir) -> SharedState {
+    fn proxied_state(pool: &StorePool, dir: &tempfile::TempDir) -> SharedState {
         let storage = dir.path().to_str().unwrap();
         let proxy = tdh::build_proxy_service_with_fs(pool.clone(), storage);
         tdh::build_state_with_proxy(pool.clone(), storage, proxy)
@@ -17899,13 +17920,13 @@ mod remote_sha1_header_4963_tests {
 
     /// A second Remote member of `virtual_id`, at `priority`.
     async fn add_remote_member(
-        pool: &PgPool,
+        pool: &StorePool,
         virtual_id: Uuid,
         upstream_url: &str,
         priority: i32,
     ) -> (Uuid, String) {
         let (id, key, _dir) = tdh::create_repo(pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream_url)
             .bind(id)
             .execute(pool)
@@ -18044,7 +18065,7 @@ mod remote_sha1_header_4963_tests {
         tdh::publish_repo(&pool, hosted_id).await;
         let sha1 = sha1_of(body);
         let md5 = compute_checksum(body, ChecksumType::Md5);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, checksum_sha1, checksum_md5, content_type, storage_key) \
              VALUES ($1, $2, 'sha1gap', '1.0', $3, $4, $5, $6, 'application/java-archive', $7)",
@@ -18340,17 +18361,19 @@ mod unreadable_config_route_4365_tests {
         let Some(fx) = tdh::Fixture::setup("remote", "maven").await else {
             return;
         };
-        let Some((faulty, schema)) = tdh::pool_with_unreadable_scan_configs().await else {
+        let Some(faulty) = tdh::pool_with_unreadable_scan_configs().await else {
             fx.teardown().await;
             return;
         };
         let server = upstream().await;
-        sqlx::query("UPDATE repositories SET upstream_url = $2, is_public = true WHERE id = $1")
-            .bind(fx.repo_id)
-            .bind(server.uri())
-            .execute(&fx.pool)
-            .await
-            .expect("point at upstream");
+        arsenal_store::query(
+            "UPDATE repositories SET upstream_url = $2, is_public = true WHERE id = $1",
+        )
+        .bind(fx.repo_id)
+        .bind(server.uri())
+        .execute(&fx.pool)
+        .await
+        .expect("point at upstream");
         tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
         let dir = fx.storage_dir.to_str().unwrap().to_string();
         let state = tdh::build_state_with_proxy(
@@ -18367,16 +18390,15 @@ mod unreadable_config_route_4365_tests {
 
         // A Virtual over the same (scanning) Remote member.
         let Some(vfx) = tdh::Fixture::setup("virtual", "maven").await else {
-            tdh::drop_unreadable_scan_configs(&fx.pool, &schema).await;
             fx.teardown().await;
             return;
         };
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(vfx.repo_id)
             .execute(&vfx.pool)
             .await
             .expect("public virtual");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -18392,9 +18414,8 @@ mod unreadable_config_route_4365_tests {
         .await;
         let virtual_hits = hits(&server).await;
 
-        tdh::drop_unreadable_scan_configs(&fx.pool, &schema).await;
         faulty.close().await;
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(vfx.repo_id)
             .execute(&vfx.pool)
             .await;
@@ -18505,12 +18526,12 @@ mod age_gate_4702_tests {
     }
 
     async fn gated_remote(
-        pool: &PgPool,
+        pool: &StorePool,
         mock: &MockServer,
         mode: &str,
     ) -> (Uuid, String, std::path::PathBuf) {
         let (id, key, dir) = tdh::create_repo(pool, "remote", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET upstream_url = $1, age_gate_enabled = true, \
              age_gate_min_age_days = 7, age_gate_mode = $2 WHERE id = $3",
         )
@@ -18567,7 +18588,7 @@ mod age_gate_4702_tests {
             .mount(&mock)
             .await;
         let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
-        sqlx::query("UPDATE repositories SET age_gate_min_age_days = 0 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET age_gate_min_age_days = 0 WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await
@@ -18591,14 +18612,14 @@ mod age_gate_4702_tests {
             .any(|r| r.url.path() == format!("/{path}"))
     }
 
-    async fn drop_repo(pool: &PgPool, id: Uuid) {
-        let _ = sqlx::query(
+    async fn drop_repo(pool: &StorePool, id: Uuid) {
+        let _ = arsenal_store::query(
             "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
         )
         .bind(id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -18626,7 +18647,7 @@ mod age_gate_4702_tests {
         let meta = get(&state, &key, &format!("{G}/widget/maven-metadata.xml")).await;
         let meta_sha1 = get(&state, &key, &format!("{G}/widget/maven-metadata.xml.sha1")).await;
         let missing = get(&state, &key, &file("9.9.9", "jar")).await;
-        let missing_reviews: i64 = sqlx::query_scalar(
+        let missing_reviews: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM age_gate_reviews WHERE repository_id = $1 \
              AND package_version = '9.9.9'",
         )
@@ -18636,7 +18657,7 @@ mod age_gate_4702_tests {
         .unwrap_or(-1);
         let young_jar_fetched = requested(&mock, &file(YOUNG, "jar")).await;
         let young_sha1_fetched = requested(&mock, &format!("{}.sha1", file(YOUNG, "jar"))).await;
-        let reviews: i64 = sqlx::query_scalar(
+        let reviews: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM age_gate_reviews WHERE repository_id = $1 \
              AND package_name = 'com.example.agegate:widget' AND package_version = $2",
         )
@@ -18645,7 +18666,7 @@ mod age_gate_4702_tests {
         .fetch_one(&pool)
         .await
         .unwrap_or(0);
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(id)
             .execute(&pool)
             .await;
@@ -18741,21 +18762,23 @@ mod age_gate_4702_tests {
             tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
         let meta = get(&state, &key, &format!("{G}/widget/maven-metadata.xml")).await;
         let old = get(&state, &key, &file(OLD, "jar")).await;
-        let observed: i64 = sqlx::query_scalar(
+        let observed: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM age_gate_version_observations WHERE repository_id = $1",
         )
         .bind(id)
         .fetch_one(&pool)
         .await
         .unwrap_or(0);
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM age_gate_version_observations WHERE repository_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        let _ = arsenal_store::query(
+            "DELETE FROM age_gate_version_observations WHERE repository_id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await;
         drop_repo(&pool, id).await;
         let xml = String::from_utf8_lossy(&meta.1).to_string();
         let (_, _, versions) = crate::formats::maven::parse_metadata_versions(&xml).unwrap();
@@ -18779,7 +18802,7 @@ mod age_gate_4702_tests {
         let (remote_id, _remote_key, dir) =
             gated_remote(&pool, &mock, "upstream_publish_time").await;
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -18808,7 +18831,7 @@ mod age_gate_4702_tests {
         )
         .await;
         let young_jar_fetched = requested(&mock, &file(YOUNG, "jar")).await;
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -18910,7 +18933,7 @@ mod age_gate_4702_tests {
         )
         .await;
         let second = get(&state, &key, &path).await;
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(id)
             .execute(&pool)
             .await;
@@ -18990,7 +19013,7 @@ mod age_gate_4702_tests {
         // Reject the newest listed (old, so allowed) version inside the window.
         let newest = format!("1.0.{total}");
         let (user_id, _) = tdh::create_user(&pool).await;
-        let review_id: Uuid = sqlx::query_scalar(
+        let review_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status) \
              VALUES ($1, 'com.example.agegate:many', $2, 'pending') RETURNING id",
         )
@@ -19007,7 +19030,7 @@ mod age_gate_4702_tests {
             .await;
         let after = get(&state, &key, &path).await;
 
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(id)
             .execute(&pool)
             .await;
@@ -19065,7 +19088,7 @@ mod age_gate_4702_tests {
         let (remote_id, _remote_key, dir) =
             gated_remote(&pool, &mock, "upstream_publish_time").await;
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -19101,7 +19124,7 @@ mod age_gate_4702_tests {
         let next = get(&state, &virtual_key, &path).await;
         VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&cache_key).await;
         crate::services::age_gate_maven::forget_listing(&member_memo).await;
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await;
@@ -19162,7 +19185,7 @@ mod age_gate_4702_tests {
         };
         let mock = upstream(None).await;
         let (id, key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(id)
             .execute(&pool)

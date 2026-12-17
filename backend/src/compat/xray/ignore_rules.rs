@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -28,7 +29,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -80,8 +80,8 @@ fn run(r: XResult<Response>) -> Response {
 // ---------------------------------------------------------------------------
 
 /// The rules not deleted, for evaluation and listing.
-pub async fn live(db: &PgPool) -> sqlx::Result<Vec<StoredRule>> {
-    sqlx::query_as(
+pub async fn live(db: &StorePool) -> arsenal_store::Result<Vec<StoredRule>> {
+    arsenal_store::query_as(
         "SELECT id, author, notes, filters, expires_at, expires_raw, created_at, deleted_by, deleted_at \
          FROM compat_xr_ignore_rules WHERE deleted_at IS NULL",
     )
@@ -89,8 +89,8 @@ pub async fn live(db: &PgPool) -> sqlx::Result<Vec<StoredRule>> {
     .await
 }
 
-async fn find(db: &PgPool, id: Uuid) -> sqlx::Result<Option<StoredRule>> {
-    sqlx::query_as(
+async fn find(db: &StorePool, id: Uuid) -> arsenal_store::Result<Option<StoredRule>> {
+    arsenal_store::query_as(
         "SELECT id, author, notes, filters, expires_at, expires_raw, created_at, deleted_by, deleted_at \
          FROM compat_xr_ignore_rules WHERE id = $1",
     )
@@ -99,8 +99,8 @@ async fn find(db: &PgPool, id: Uuid) -> sqlx::Result<Option<StoredRule>> {
     .await
 }
 
-async fn by_ids(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<StoredRule>> {
-    sqlx::query_as(
+async fn by_ids(db: &StorePool, ids: &[Uuid]) -> arsenal_store::Result<Vec<StoredRule>> {
+    arsenal_store::query_as(
         "SELECT id, author, notes, filters, expires_at, expires_raw, created_at, deleted_by, deleted_at \
          FROM compat_xr_ignore_rules WHERE id = ANY($1)",
     )
@@ -110,8 +110,8 @@ async fn by_ids(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<StoredRule>> {
 }
 
 /// Soft-deletes the live rules among `ids`; the number deleted.
-async fn soft_delete(db: &PgPool, ids: &[Uuid], by: &str) -> sqlx::Result<u64> {
-    let done = sqlx::query(
+async fn soft_delete(db: &StorePool, ids: &[Uuid], by: &str) -> arsenal_store::Result<u64> {
+    let done = arsenal_store::query(
         "UPDATE compat_xr_ignore_rules SET deleted_by = $2, deleted_at = now() \
          WHERE id = ANY($1) AND deleted_at IS NULL",
     )
@@ -133,7 +133,7 @@ async fn do_create(state: &SharedState, author: &str, body: &[u8]) -> XResult<Re
             return Err(XrayError::new(StatusCode::BAD_REQUEST, VALIDATION));
         }
     }
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO compat_xr_ignore_rules (author, notes, filters, expires_at, expires_raw) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
@@ -426,12 +426,14 @@ impl Ignored {
     }
 }
 
-async fn watch_known(db: &PgPool, name: &str) -> XResult<bool> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM compat_xr_watches WHERE name = $1)")
-        .bind(name)
-        .fetch_one(db)
-        .await
-        .map_err(db_error)
+async fn watch_known(db: &StorePool, name: &str) -> XResult<bool> {
+    arsenal_store::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM compat_xr_watches WHERE name = $1)",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await
+    .map_err(db_error)
 }
 
 fn invalid_param() -> XrayError {

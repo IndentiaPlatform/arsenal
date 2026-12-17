@@ -185,7 +185,7 @@ async fn traffic_summary(
     Query(q): Query<Window>,
 ) -> ApiResult<Json<Value>> {
     let (from, to) = window(&q, Utc::now().timestamp_millis())?;
-    let totals: (i64, i64, i64, i64) = sqlx::query_as(
+    let totals: (i64, i64, i64, i64) = arsenal_store::query_as(
         "SELECT \
            (SELECT COUNT(*) FROM download_statistics d \
              WHERE d.downloaded_at BETWEEN to_timestamp($1 / 1000.0) AND to_timestamp($2 / 1000.0)), \
@@ -301,7 +301,7 @@ pub(crate) async fn typed_repo(
         uuid::Uuid,
         crate::models::repository::RepositoryVisibility,
         String,
-    )> = sqlx::query_as(
+    )> = arsenal_store::query_as(
         "SELECT r.id, r.visibility, COALESCE(c.package_type, r.format::text) \
              FROM repositories r LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
              WHERE r.key = $1 AND r.key NOT LIKE '~deleting~%'",

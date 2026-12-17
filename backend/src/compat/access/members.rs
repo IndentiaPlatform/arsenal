@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -26,7 +27,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -71,7 +71,7 @@ fn not_a_member(kind: MemberKind, name: &str, project: &str) -> AccessError {
     ))
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -126,7 +126,7 @@ pub fn members_document(mut members: Vec<(String, Vec<String>)>) -> Value {
 
 /// The role names a member of `project_id` may hold: the global roles plus
 /// the project's own.
-async fn known_roles(db: &PgPool, project_id: Uuid) -> AccessResult<HashSet<String>> {
+async fn known_roles(db: &StorePool, project_id: Uuid) -> AccessResult<HashSet<String>> {
     let mut names: HashSet<String> = list_roles(db, RoleScope::Global)
         .await?
         .into_iter()
@@ -142,12 +142,16 @@ async fn known_roles(db: &PgPool, project_id: Uuid) -> AccessResult<HashSet<Stri
 }
 
 /// The id of user or group `name`, `404` when it does not exist.
-pub(super) async fn principal_id(db: &PgPool, kind: MemberKind, name: &str) -> AccessResult<Uuid> {
+pub(super) async fn principal_id(
+    db: &StorePool,
+    kind: MemberKind,
+    name: &str,
+) -> AccessResult<Uuid> {
     let sql = match kind {
         MemberKind::User => "SELECT id FROM users WHERE username = $1",
         MemberKind::Group => "SELECT id FROM groups WHERE name = $1",
     };
-    sqlx::query_scalar(sql)
+    arsenal_store::query_scalar(sql)
         .bind(name)
         .fetch_optional(db)
         .await
@@ -157,7 +161,7 @@ pub(super) async fn principal_id(db: &PgPool, kind: MemberKind, name: &str) -> A
 
 /// Replace (or add) the roles of a member.
 pub async fn put_member(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project_key: &str,
     name: &str,
@@ -186,7 +190,7 @@ pub async fn put_member(
              DO UPDATE SET roles = EXCLUDED.roles, updated_at = now()"
         }
     };
-    sqlx::query(sql)
+    arsenal_store::query(sql)
         .bind(project.id)
         .bind(principal)
         .bind(&roles)
@@ -199,7 +203,7 @@ pub async fn put_member(
 
 /// Every member of one kind: `(name, roles)`.
 pub async fn list_members(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project_key: &str,
 ) -> AccessResult<Vec<(String, Vec<String>)>> {
@@ -214,7 +218,7 @@ pub async fn list_members(
              JOIN groups g ON g.id = m.group_id WHERE m.project_id = $1"
         }
     };
-    sqlx::query_as(sql)
+    arsenal_store::query_as(sql)
         .bind(project.id)
         .fetch_all(db)
         .await
@@ -223,7 +227,7 @@ pub async fn list_members(
 
 /// One member's roles, `404` when not a member.
 pub async fn get_member(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project_key: &str,
     name: &str,
@@ -238,7 +242,7 @@ pub async fn get_member(
 
 /// Remove a member, `404` when not a member.
 pub async fn delete_member(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project_key: &str,
     name: &str,
@@ -256,7 +260,7 @@ pub async fn delete_member(
              RETURNING m.user_id, m.group_id"
         }
     };
-    let done: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(sql)
+    let done: Option<(Option<Uuid>, Option<Uuid>)> = arsenal_store::query_as(sql)
         .bind(project.id)
         .bind(name)
         .fetch_optional(db)

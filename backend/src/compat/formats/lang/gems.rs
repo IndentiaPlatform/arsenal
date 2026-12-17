@@ -565,7 +565,7 @@ async fn local_rows(
     name: Option<&str>,
 ) -> Result<Vec<GemRow>, String> {
     type Row = (String, String, Option<Value>);
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT a.path, btrim(a.checksum_sha256::text), m.metadata \
          FROM artifacts a LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND a.path LIKE '%.gem' \
@@ -607,7 +607,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
     if spec.name.is_empty() || spec.version.is_empty() {
         return Ok(false);
     }
-    let row: Option<(Uuid, i64, String)> = sqlx::query_as(
+    let row: Option<(Uuid, i64, String)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
          RETURNING id, size_bytes, btrim(checksum_sha256::text)",
@@ -626,7 +626,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         "gemspec": serde_json::to_value(&spec).unwrap_or_default(),
         "filename": store::file_name(path),
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'rubygems', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -680,7 +680,7 @@ impl FormatHooks for GemsHooks {
         repo: &FmtRepo,
         _scope: &str,
     ) -> Result<(), String> {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE '%.gem' AND a.is_deleted = false \

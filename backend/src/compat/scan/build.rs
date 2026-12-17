@@ -12,10 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 
 use crate::compat::scan::findings::severity_rank;
 use crate::compat::scan::graph::{Comp, Outcome, StoredHit};
@@ -28,7 +28,7 @@ use crate::compat::xray::summary::Located;
 pub const NO_FAIL_BUILD: &str = "No Xray \u{201c}Fail build in case of a violation\u{201d} policy rule has been defined on this build. The Xray scan will run in parallel to the deployment of the build and will not obstruct the build. To review the Xray scan results, see the Xray Violations tab in the UI.";
 
 /// The latest run of one build number.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct BuildRun {
     pub name: String,
     pub number: String,
@@ -213,8 +213,12 @@ pub fn outcome(root: &str, components: &[ComponentView], issues: &[IssueView]) -
 // ---------------------------------------------------------------------------
 
 /// The latest run of build `name` number `number`.
-pub async fn load(db: &PgPool, name: &str, number: &str) -> sqlx::Result<Option<BuildRun>> {
-    sqlx::query_as(
+pub async fn load(
+    db: &StorePool,
+    name: &str,
+    number: &str,
+) -> arsenal_store::Result<Option<BuildRun>> {
+    arsenal_store::query_as(
         "SELECT name, number, started, body FROM compat_build_info \
          WHERE name = $1 AND number = $2 ORDER BY started DESC, created_at DESC LIMIT 1",
     )
@@ -226,11 +230,11 @@ pub async fn load(db: &PgPool, name: &str, number: &str) -> sqlx::Result<Option<
 
 /// The live artifacts of indexed repositories a build references, one per
 /// checksum (the first repository key wins), in checksum order.
-pub async fn members(db: &PgPool, sums: &[String]) -> sqlx::Result<Vec<Located>> {
+pub async fn members(db: &StorePool, sums: &[String]) -> arsenal_store::Result<Vec<Located>> {
     if sums.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<Located> = sqlx::query_as(
+    let rows: Vec<Located> = arsenal_store::query_as(
         "SELECT DISTINCT ON (a.checksum_sha256) a.id, r.key AS repo_key, a.path, \
          a.checksum_sha256::text AS sha256, r.format::text AS format \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \

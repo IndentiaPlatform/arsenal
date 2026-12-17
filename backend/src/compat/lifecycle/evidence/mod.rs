@@ -248,7 +248,7 @@ mod tests {
             return;
         };
         let repo = format!("ev-{}", Uuid::new_v4().simple());
-        let bundle: Uuid = sqlx::query_scalar(
+        let bundle: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_lc_bundles (repository_key, name, version, created_by, \
              created_millis) VALUES ($1, 'rb', '1', 'admin', 1) RETURNING id",
         )
@@ -295,14 +295,14 @@ mod tests {
             .await
             .unwrap());
         // a deleted version takes no new evidence
-        sqlx::query("UPDATE compat_lc_bundles SET deleted_at = now() WHERE id = $1")
+        arsenal_store::query("UPDATE compat_lc_bundles SET deleted_at = now() WHERE id = $1")
             .bind(bundle)
             .execute(&db)
             .await
             .unwrap();
         assert!(!store::insert(&db, &e).await.unwrap());
         assert!(store::by_id(&db, &id).await.unwrap().is_none());
-        sqlx::query("DELETE FROM compat_lc_bundles WHERE id = $1")
+        arsenal_store::query("DELETE FROM compat_lc_bundles WHERE id = $1")
             .bind(bundle)
             .execute(&db)
             .await

@@ -294,7 +294,7 @@ pub async fn archive(
         .into_response())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Blob {
     storage_key: String,
     size_bytes: i64,
@@ -318,7 +318,7 @@ async fn assemble(state: &SharedState, found: &[Found]) -> ApiResult<Vec<u8>> {
         if !entries.insert(f.entry.clone()) {
             continue;
         }
-        let blob: Option<Blob> = sqlx::query_as(
+        let blob: Option<Blob> = arsenal_store::query_as(
             "SELECT a.storage_key, a.size_bytes, r.storage_backend AS backend, r.storage_path \
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
              WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",

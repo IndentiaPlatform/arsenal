@@ -20,6 +20,7 @@
 //!
 //! Every route is admin-only: anonymous gets `401`.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{OriginalUri, Path, State},
     http::StatusCode,
@@ -28,7 +29,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use super::model::CU;
 use super::policy::{with_defaults, PolicyKind};
@@ -127,14 +127,14 @@ fn project_key(doc: &Value) -> Option<String> {
 pub mod store {
     use super::*;
 
-    fn db_err(e: sqlx::Error) -> ArtifactoryError {
+    fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
         tracing::error!("compat cleanup policies: {e}");
         ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     }
 
     /// The explicit repositories and live bundle names validation needs.
     pub async fn known(
-        db: &PgPool,
+        db: &StorePool,
         kind: PolicyKind,
         doc: &Value,
     ) -> Result<Known, ArtifactoryError> {
@@ -143,13 +143,14 @@ pub mod store {
             PolicyKind::Package => {
                 let keys = explicit_repos(doc);
                 if !keys.is_empty() {
-                    let rows: Vec<(String, RepositoryFormat, RepositoryType)> = sqlx::query_as(
-                        "SELECT key, format, repo_type FROM repositories WHERE key = ANY($1)",
-                    )
-                    .bind(&keys)
-                    .fetch_all(db)
-                    .await
-                    .map_err(db_err)?;
+                    let rows: Vec<(String, RepositoryFormat, RepositoryType)> =
+                        arsenal_store::query_as(
+                            "SELECT key, format, repo_type FROM repositories WHERE key = ANY($1)",
+                        )
+                        .bind(&keys)
+                        .fetch_all(db)
+                        .await
+                        .map_err(db_err)?;
                     for (key, format, t) in rows {
                         known.repos.insert(
                             key,
@@ -162,7 +163,7 @@ pub mod store {
                 }
             }
             PolicyKind::ReleaseBundle => {
-                known.bundle_names = sqlx::query_scalar(
+                known.bundle_names = arsenal_store::query_scalar(
                     "SELECT DISTINCT name FROM compat_lc_bundles WHERE deleted_at IS NULL",
                 )
                 .fetch_all(db)
@@ -176,11 +177,11 @@ pub mod store {
 
     /// The stored document and `enabled` of a policy of `kind`.
     pub async fn get(
-        db: &PgPool,
+        db: &StorePool,
         kind: PolicyKind,
         key: &str,
     ) -> Result<Option<(Value, bool)>, ArtifactoryError> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT document, enabled FROM compat_cu_policies \
              WHERE policy_key = $1 AND item_type = $2",
         )
@@ -191,8 +192,8 @@ pub mod store {
         .map_err(db_err)
     }
 
-    pub async fn list(db: &PgPool, kind: PolicyKind) -> Result<Vec<Value>, ArtifactoryError> {
-        sqlx::query_scalar(
+    pub async fn list(db: &StorePool, kind: PolicyKind) -> Result<Vec<Value>, ArtifactoryError> {
+        arsenal_store::query_scalar(
             "SELECT document FROM compat_cu_policies WHERE item_type = $1 ORDER BY policy_key",
         )
         .bind(kind.item_type())
@@ -203,12 +204,12 @@ pub mod store {
 
     /// Insert; `false` when the key is taken (by any kind).
     pub async fn insert(
-        db: &PgPool,
+        db: &StorePool,
         kind: PolicyKind,
         key: &str,
         doc: &Value,
     ) -> Result<bool, ArtifactoryError> {
-        let r = sqlx::query(
+        let r = arsenal_store::query(
             "INSERT INTO compat_cu_policies (policy_key, item_type, enabled, project_key, document) \
              VALUES ($1, $2, false, $3, $4) ON CONFLICT (policy_key) DO NOTHING",
         )
@@ -222,9 +223,9 @@ pub mod store {
         Ok(r.rows_affected() == 1)
     }
 
-    pub async fn update(db: &PgPool, key: &str, doc: &Value) -> Result<(), ArtifactoryError> {
+    pub async fn update(db: &StorePool, key: &str, doc: &Value) -> Result<(), ArtifactoryError> {
         let enabled = doc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE compat_cu_policies SET document = $2, enabled = $3, project_key = $4, \
              updated_at = now() WHERE policy_key = $1",
         )
@@ -240,12 +241,12 @@ pub mod store {
 
     /// Set `enabled` (column and document); `false` when unknown.
     pub async fn set_enabled(
-        db: &PgPool,
+        db: &StorePool,
         kind: PolicyKind,
         key: &str,
         enabled: bool,
     ) -> Result<bool, ArtifactoryError> {
-        let r = sqlx::query(
+        let r = arsenal_store::query(
             "UPDATE compat_cu_policies SET enabled = $3, \
              document = jsonb_set(document, '{enabled}', to_jsonb($3)), updated_at = now() \
              WHERE policy_key = $1 AND item_type = $2",
@@ -260,8 +261,8 @@ pub mod store {
     }
 
     /// Disable every policy of `kind`.
-    pub async fn disable_all(db: &PgPool, kind: PolicyKind) -> Result<u64, ArtifactoryError> {
-        let r = sqlx::query(
+    pub async fn disable_all(db: &StorePool, kind: PolicyKind) -> Result<u64, ArtifactoryError> {
+        let r = arsenal_store::query(
             "UPDATE compat_cu_policies SET enabled = false, \
              document = jsonb_set(document, '{enabled}', 'false'::jsonb), updated_at = now() \
              WHERE item_type = $1 AND enabled",
@@ -274,23 +275,24 @@ pub mod store {
     }
 
     pub async fn delete(
-        db: &PgPool,
+        db: &StorePool,
         kind: PolicyKind,
         key: &str,
     ) -> Result<bool, ArtifactoryError> {
-        let r =
-            sqlx::query("DELETE FROM compat_cu_policies WHERE policy_key = $1 AND item_type = $2")
-                .bind(key)
-                .bind(kind.item_type())
-                .execute(db)
-                .await
-                .map_err(db_err)?;
+        let r = arsenal_store::query(
+            "DELETE FROM compat_cu_policies WHERE policy_key = $1 AND item_type = $2",
+        )
+        .bind(key)
+        .bind(kind.item_type())
+        .execute(db)
+        .await
+        .map_err(db_err)?;
         Ok(r.rows_affected() == 1)
     }
 
     /// Whether a run of the policy is still in progress.
-    pub async fn is_running(db: &PgPool, key: &str) -> Result<bool, ArtifactoryError> {
-        sqlx::query_scalar(
+    pub async fn is_running(db: &StorePool, key: &str) -> Result<bool, ArtifactoryError> {
+        arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM compat_cu_runs \
              WHERE policy_key = $1 AND status = 'RUNNING')",
         )

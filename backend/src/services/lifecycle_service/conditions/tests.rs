@@ -204,8 +204,8 @@ fn composite_sql_ands_the_single_condition_predicates_2024() {
 
 // ── behaviour against Postgres ────────────────────────────────────────────
 
-async fn downloaded(conn: &mut sqlx::PgConnection, artifact_id: Uuid, days_ago: i32) {
-    sqlx::query(
+async fn downloaded(conn: &mut arsenal_store::StoreConnection, artifact_id: Uuid, days_ago: i32) {
+    arsenal_store::query(
         "INSERT INTO download_statistics (artifact_id, downloaded_at) \
          VALUES ($1, NOW() - make_interval(days => $2::INT))",
     )
@@ -216,7 +216,12 @@ async fn downloaded(conn: &mut sqlx::PgConnection, artifact_id: Uuid, days_ago: 
     .expect("insert download");
 }
 
-async fn artifact(conn: &mut sqlx::PgConnection, repo: Uuid, label: &str, days_ago: i32) -> Uuid {
+async fn artifact(
+    conn: &mut arsenal_store::StoreConnection,
+    repo: Uuid,
+    label: &str,
+    days_ago: i32,
+) -> Uuid {
     let key = format!("generic/{}", Uuid::new_v4());
     let path = format!("{label}-{repo}");
     insert_max_age_test_artifact(conn, repo, &path, "1", &key, days_ago).await
@@ -291,11 +296,13 @@ async fn single_condition_composite_matches_its_plain_policy_2024() {
         for policy in [plain, composite] {
             preview_then_run(&mut tx, &policy).await;
             deleted.push(deleted_ids(&mut tx, repo).await);
-            sqlx::query("UPDATE artifacts SET is_deleted = false WHERE repository_id = $1")
-                .bind(repo)
-                .execute(&mut *tx)
-                .await
-                .expect("restore fixture");
+            arsenal_store::query(
+                "UPDATE artifacts SET is_deleted = false WHERE repository_id = $1",
+            )
+            .bind(repo)
+            .execute(&mut *tx)
+            .await
+            .expect("restore fixture");
         }
         assert_eq!(deleted[0], deleted[1], "{single_type}");
         assert!(
@@ -307,10 +314,10 @@ async fn single_condition_composite_matches_its_plain_policy_2024() {
 }
 
 async fn deleted_ids(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo: Uuid,
 ) -> std::collections::BTreeSet<Uuid> {
-    sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted")
+    arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted")
         .bind(repo)
         .fetch_all(conn)
         .await
@@ -408,7 +415,7 @@ async fn version_scope_and_null_version_2024() {
         let mut tx = pool.begin().await.expect("begin test transaction");
         let repo = insert_max_age_test_repository(&mut tx).await;
         let id = artifact(&mut tx, repo, "unversioned", 365).await;
-        sqlx::query("UPDATE artifacts SET version = NULL WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET version = NULL WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -516,7 +523,7 @@ async fn composite_requires_a_repository_2024() {
     assert!(err.to_string().contains("repository_id"), "{err}");
 }
 
-// ── day windows and the PostgreSQL regex dialect ──────────────────────────
+// ── day windows and the registry regex dialect ──────────────────────────
 
 #[tokio::test]
 async fn day_windows_are_bounded_and_never_wrap_2024() {
@@ -588,11 +595,11 @@ async fn version_pattern_rejects_rust_only_word_boundaries_2024() {
         )
         .expect("escaped backslash");
     assert!(matches!(
-        postgres_regex_error("match.version_pattern", Some("2201B"), "bad"),
-        AppError::Validation(m) if m.contains("PostgreSQL regular expression: bad")
+        map_regex_error("match.version_pattern", Some("2201B"), "bad"),
+        AppError::Validation(m) if m.contains("registry regular expression: bad")
     ));
     assert!(matches!(
-        postgres_regex_error(
+        map_regex_error(
             "match.version_pattern",
             Some("40001"),
             "serialization failure"
@@ -601,11 +608,11 @@ async fn version_pattern_rejects_rust_only_word_boundaries_2024() {
     ));
 }
 
-/// Patterns the Rust `regex` crate accepts but PostgreSQL cannot compile are
+/// Patterns the Rust `regex` crate accepts but registry cannot compile are
 /// refused at create and update, instead of failing every scheduled run. An
 /// escaped metacharacter, valid in both, still works end to end.
 #[tokio::test]
-async fn version_pattern_is_validated_by_postgres_2024() {
+async fn version_pattern_is_validated_by_registry_2024() {
     let Some(pool) = crate::testing::try_pool_with(1).await else {
         return;
     };
@@ -619,7 +626,7 @@ async fn version_pattern_is_validated_by_postgres_2024() {
     for pattern in [r"^v\d+\z", r"\pL", r"(?P<n>sha)", r"^sha-(?i)abc"] {
         regex::Regex::new(pattern).expect("the Rust crate accepts it");
         match service.create_policy(create(pattern)).await {
-            Err(AppError::Validation(m)) => assert!(m.contains("PostgreSQL"), "{pattern}: {m}"),
+            Err(AppError::Validation(m)) => assert!(m.contains("registry"), "{pattern}: {m}"),
             other => panic!("{pattern}: expected a validation error, got {other:?}"),
         }
     }
@@ -637,7 +644,7 @@ async fn version_pattern_is_validated_by_postgres_2024() {
         )
         .await
     {
-        Err(AppError::Validation(m)) => assert!(m.contains("PostgreSQL"), "{m}"),
+        Err(AppError::Validation(m)) => assert!(m.contains("registry"), "{m}"),
         other => panic!("update: expected a validation error, got {other:?}"),
     }
     service.delete_policy(created.id).await.expect("cleanup");

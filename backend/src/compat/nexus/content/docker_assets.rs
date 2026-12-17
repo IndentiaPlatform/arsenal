@@ -129,7 +129,7 @@ pub fn platform_of(config: &Value) -> Option<(String, String)> {
     Some((os.to_string(), arch.to_string()))
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct BlobRow {
     id: Uuid,
     digest: String,
@@ -190,8 +190,8 @@ pub(crate) async fn asset_rows(
     state: &SharedState,
     r: &Resolved,
     rows: Vec<AssetRow>,
-) -> sqlx::Result<Vec<AssetRow>> {
-    let blobs: Vec<BlobRow> = sqlx::query_as(
+) -> arsenal_store::Result<Vec<AssetRow>> {
+    let blobs: Vec<BlobRow> = arsenal_store::query_as(
         "SELECT id, digest, size_bytes, storage_key, created_at FROM oci_blobs \
          WHERE repository_id = $1 AND pending_delete_at IS NULL ORDER BY digest",
     )

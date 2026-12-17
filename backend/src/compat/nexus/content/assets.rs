@@ -8,6 +8,7 @@
 //! were computed for; the uploader's address is recorded there by the content
 //! dispatcher after a successful `PUT` ([`record_upload`]).
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -18,7 +19,6 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -45,7 +45,7 @@ pub struct ListQuery {
 }
 
 /// One live native artifact with everything an asset document shows.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct AssetRow {
     pub id: Uuid,
     pub path: String,
@@ -65,16 +65,16 @@ pub struct AssetRow {
     pub last_downloaded: Option<DateTime<Utc>>,
     /// The format object, when it is computed outside the native row
     /// (docker/oci: from the manifest and its config blob).
-    #[sqlx(skip)]
+    #[store(skip)]
     pub attributes: Option<Value>,
     /// Searchable fields beyond the format object (a PyPI upload's form:
     /// `pypi.keywords`, `pypi.summary`, ...).
-    #[sqlx(skip)]
+    #[store(skip)]
     pub search_attributes: Option<Value>,
     /// An asset with no native `artifacts` row (a docker blob, a manifest by
     /// digest): its missing digests are cached by sha256 in
     /// `nexus_docker_digests`, not in `nexus_asset_extra`.
-    #[sqlx(skip)]
+    #[store(skip)]
     pub content_addressed: bool,
 }
 
@@ -266,9 +266,9 @@ macro_rules! asset_select {
 }
 
 /// Every live asset of `repository_id`, by path.
-pub async fn rows(db: &PgPool, repository_id: Uuid) -> sqlx::Result<Vec<AssetRow>> {
+pub async fn rows(db: &StorePool, repository_id: Uuid) -> arsenal_store::Result<Vec<AssetRow>> {
     super::proxy::mirror_cached(db, repository_id).await;
-    sqlx::query_as::<_, AssetRow>(asset_select!(
+    arsenal_store::query_as::<_, AssetRow>(asset_select!(
         "WHERE a.repository_id = $1 AND a.is_deleted = false ORDER BY a.path, a.id"
     ))
     .bind(repository_id)
@@ -277,9 +277,13 @@ pub async fn rows(db: &PgPool, repository_id: Uuid) -> sqlx::Result<Vec<AssetRow
 }
 
 /// The live asset `id` of `repository_id`.
-pub async fn row(db: &PgPool, repository_id: Uuid, id: Uuid) -> sqlx::Result<Option<AssetRow>> {
+pub async fn row(
+    db: &StorePool,
+    repository_id: Uuid,
+    id: Uuid,
+) -> arsenal_store::Result<Option<AssetRow>> {
     super::proxy::mirror_cached(db, repository_id).await;
-    sqlx::query_as::<_, AssetRow>(asset_select!(
+    arsenal_store::query_as::<_, AssetRow>(asset_select!(
         "WHERE a.repository_id = $1 AND a.id = $2 AND a.is_deleted = false"
     ))
     .bind(repository_id)
@@ -293,7 +297,7 @@ pub async fn row(db: &PgPool, repository_id: Uuid, id: Uuid) -> sqlx::Result<Opt
 pub(crate) async fn nexus_rows(
     state: &SharedState,
     r: &handlers::Resolved,
-) -> sqlx::Result<Vec<AssetRow>> {
+) -> arsenal_store::Result<Vec<AssetRow>> {
     let all = rows(&state.db, r.repo.id).await?;
     Ok(if r.format == "pypi" {
         super::pypi::asset_rows(state, r, all).await
@@ -323,7 +327,7 @@ pub(crate) async fn nexus_row(
     state: &SharedState,
     r: &handlers::Resolved,
     id: Uuid,
-) -> sqlx::Result<Option<AssetRow>> {
+) -> arsenal_store::Result<Option<AssetRow>> {
     if super::docker::is_docker(&r.format) || (r.format == "go" && r.kind == NexusType::Hosted) {
         // Blobs and by-digest manifests (go: `.info`, `@v/list`, `@latest`)
         // have no native row of their own.
@@ -457,7 +461,7 @@ pub(crate) async fn complete(state: &SharedState, r: &handlers::Resolved, rows: 
         }
         let (md5, sha1, sha512) = d.finish();
         let cached = if row.content_addressed {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO nexus_docker_digests \
                    (sha256, checksum_md5, checksum_sha1, checksum_sha512) \
                  VALUES ($1, $2, $3, $4) ON CONFLICT (sha256) DO NOTHING",
@@ -469,7 +473,7 @@ pub(crate) async fn complete(state: &SharedState, r: &handlers::Resolved, rows: 
             .execute(&state.db)
             .await
         } else {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO nexus_asset_extra \
                (artifact_id, digests_for, checksum_md5, checksum_sha1, checksum_sha512) \
              VALUES ($1, $2, $3, $4, $5) \
@@ -500,8 +504,8 @@ pub(crate) async fn complete(state: &SharedState, r: &handlers::Resolved, rows: 
 
 /// Fills the digests of the content-addressed `row` from
 /// `nexus_docker_digests`; whether they were cached.
-async fn cached_digests(db: &PgPool, row: &mut AssetRow) -> bool {
-    let hit = sqlx::query_as::<_, (String, String, String)>(
+async fn cached_digests(db: &StorePool, row: &mut AssetRow) -> bool {
+    let hit = arsenal_store::query_as::<_, (String, String, String)>(
         "SELECT checksum_md5, checksum_sha1, checksum_sha512 FROM nexus_docker_digests \
          WHERE sha256 = $1",
     )
@@ -523,10 +527,10 @@ async fn cached_digests(db: &PgPool, row: &mut AssetRow) -> bool {
 
 /// Records the uploading client's address on the asset now at `path` of
 /// `repository_id` (called by the dispatcher after a successful `PUT`).
-pub async fn record_upload(db: &PgPool, repository_id: Uuid, path: &str, ip: Option<String>) {
+pub async fn record_upload(db: &StorePool, repository_id: Uuid, path: &str, ip: Option<String>) {
     let Some(ip) = ip else { return };
     let bare = path.trim_start_matches('/');
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "INSERT INTO nexus_asset_extra (artifact_id, uploader_ip) \
          SELECT id, $3 FROM artifacts \
           WHERE repository_id = $1 AND path IN ($2, '/' || $2) AND is_deleted = false \
@@ -543,7 +547,7 @@ pub async fn record_upload(db: &PgPool, repository_id: Uuid, path: &str, ip: Opt
     }
 }
 
-pub(crate) fn db_err(e: sqlx::Error) -> Response {
+pub(crate) fn db_err(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 

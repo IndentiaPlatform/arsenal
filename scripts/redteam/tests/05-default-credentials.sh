@@ -1,7 +1,7 @@
 #!/bin/bash
 # Red Team Test 05: Default Credentials
 # Tests whether default/well-known credentials are still active in production.
-# Checks admin login, peer API key, and PostgreSQL.
+# Checks admin login and peer API key.
 
 source "$(dirname "$0")/../lib.sh"
 
@@ -101,53 +101,6 @@ elif [ "$PEER_STATUS" = "404" ]; then
 else
     warn "Unexpected peer announce response: HTTP ${PEER_STATUS}"
     info "Response: $(echo "$PEER_BODY" | head -c 300)"
-fi
-
-# --- Test 4: PostgreSQL direct access with default credentials ---
-DB_HOST="${DB_HOST:-postgres}"
-DB_PORT="${DB_PORT:-5432}"
-DB_USER="${DB_USER:-registry}"
-DB_PASS="${DB_PASS:-registry}"
-DB_NAME="${DB_NAME:-artifact_registry}"
-
-info "Testing PostgreSQL direct access at ${DB_HOST}:${DB_PORT} with default credentials"
-
-if command -v psql &>/dev/null; then
-    PG_RESULT=$(PGPASSWORD="$DB_PASS" psql -h "$DB_HOST" -p "$DB_PORT" \
-        -U "$DB_USER" -d "$DB_NAME" -c "SELECT 1;" 2>&1 && echo "CONNECTED") || true
-
-    if echo "$PG_RESULT" | grep -q "CONNECTED"; then
-        fail "PostgreSQL accessible with default credentials (${DB_USER}:${DB_PASS})"
-        add_finding "HIGH" "default-creds/postgres-direct" \
-            "PostgreSQL database is directly accessible from the test container with default credentials (${DB_USER}:${DB_PASS}). In production, the database should not be reachable from untrusted networks and must use strong credentials." \
-            "Connected to ${DB_HOST}:${DB_PORT} as ${DB_USER} to database ${DB_NAME} successfully."
-
-        # Try to enumerate sensitive data
-        TABLE_COUNT=$(PGPASSWORD="$DB_PASS" psql -h "$DB_HOST" -p "$DB_PORT" \
-            -U "$DB_USER" -d "$DB_NAME" -t -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';" 2>&1) || true
-        TABLE_COUNT=$(echo "$TABLE_COUNT" | tr -d '[:space:]')
-
-        if [ -n "$TABLE_COUNT" ] && [ "$TABLE_COUNT" -gt 0 ] 2>/dev/null; then
-            warn "Database contains ${TABLE_COUNT} public tables (data exposure risk)"
-        fi
-    else
-        pass "PostgreSQL not reachable or credentials rejected"
-    fi
-else
-    # Fallback: try with pg_isready or raw TCP check
-    if command -v pg_isready &>/dev/null; then
-        PG_READY=$(pg_isready -h "$DB_HOST" -p "$DB_PORT" 2>&1) || true
-        if echo "$PG_READY" | grep -q "accepting connections"; then
-            warn "PostgreSQL is accepting connections at ${DB_HOST}:${DB_PORT} (psql not available to test auth)"
-            add_finding "MEDIUM" "default-creds/postgres-reachable" \
-                "PostgreSQL at ${DB_HOST}:${DB_PORT} is accepting connections from the test container. Could not fully test auth (psql not installed). Ensure database is not exposed to untrusted networks." \
-                "$PG_READY"
-        else
-            pass "PostgreSQL not reachable at ${DB_HOST}:${DB_PORT}"
-        fi
-    else
-        info "Neither psql nor pg_isready available; skipping PostgreSQL direct access test"
-    fi
 fi
 
 exit 0

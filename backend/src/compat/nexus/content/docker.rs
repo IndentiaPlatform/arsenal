@@ -9,13 +9,13 @@
 //! - `Location` headers point at `/repository/<name>/v2/...`;
 //! - a write to a group is refused with the Community licence answer.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Body,
     http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::docker_v2;
@@ -63,8 +63,11 @@ pub fn is_tags_list(method: &Method, path: &str) -> bool {
 
 /// The images of `repository` (a group: itself and its members, in order),
 /// sorted and without duplicates.
-pub async fn catalog_names(db: &PgPool, repository: Uuid) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
+pub async fn catalog_names(
+    db: &StorePool,
+    repository: Uuid,
+) -> Result<Vec<String>, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, String>(
         "SELECT DISTINCT t.name FROM oci_tags t \
          WHERE t.name <> '' AND t.repository_id IN ( \
              SELECT $1::uuid UNION \
@@ -80,7 +83,7 @@ pub async fn catalog_names(db: &PgPool, repository: Uuid) -> Result<Vec<String>,
 /// `last` (docker) or `n` and a signed `cursor` (oci, a forged one is
 /// `403 UNAUTHORIZED`), with a `Link` to the next page.
 pub async fn catalog(
-    db: &PgPool,
+    db: &StorePool,
     repository: Uuid,
     method: &Method,
     oci: bool,

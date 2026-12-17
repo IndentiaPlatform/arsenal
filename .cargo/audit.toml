@@ -5,8 +5,7 @@
 # List of advisory IDs to ignore
 ignore = [
     # rsa 0.9.10 - Marvin Attack timing sidechannel
-    # No fix available upstream. This is a transitive dependency from sqlx-mysql
-    # which we don't use (we use postgres). The vulnerability requires:
+    # Review the remaining RSA callers when upgrading their dependencies.
     # 1. An attacker to have network access to the server
     # 2. Ability to measure timing differences with high precision
     # 3. The server to be using RSA for authentication
@@ -83,21 +82,6 @@ ignore = [
     "RUSTSEC-2026-0391",
     "RUSTSEC-2026-0398",
     "RUSTSEC-2026-0403",
-
-    # libsqlite3-sys 0.30.1 bundles a C SQLite affected by CVE-2026-119375
-    # (RUSTSEC-2026-0459, patched in libsqlite3-sys >= 0.39.0). It is in
-    # Cargo.lock only as the dependency of sqlx-sqlite 0.9.0, which sqlx and
-    # sqlx-macros-core name through weak `sqlx-sqlite?/...` features (any,
-    # chrono, json, uuid, migrate). Cargo writes such optional deps into the
-    # lockfile even when they are never activated; we enable only the
-    # postgres driver, so `cargo tree -i libsqlite3-sys -e normal,build,dev
-    # --target all` prints nothing: no SQLite code is compiled, linked or
-    # executed. Same situation as rsa via sqlx-mysql above. It cannot be
-    # updated away: sqlx 0.9.0 is the latest release and sqlx-sqlite 0.9.0
-    # requires libsqlite3-sys < 0.38, and turning off sqlx's default features
-    # leaves it in the lock. Remove once sqlx allows libsqlite3-sys >= 0.39 or
-    # the lock no longer contains it (#5555).
-    "RUSTSEC-2026-0459",
 
     # wasmtime batch of 2026-11-16. 0566, 0569 and 0571 are fixed by the bump to
     # 36.0.21 (#6273). The two below have no fix on the 36.x line (patched only

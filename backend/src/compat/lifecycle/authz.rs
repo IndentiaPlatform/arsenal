@@ -64,7 +64,7 @@ async fn rows(
     keys: &[String],
     ids: &[Uuid],
 ) -> Result<Vec<(Uuid, String, RepositoryVisibility)>, ArtifactoryError> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, key, visibility FROM repositories \
          WHERE (key = ANY($1) OR id = ANY($2)) AND key NOT LIKE '~deleting~%' ORDER BY key",
     )
@@ -183,7 +183,7 @@ pub async fn promoted_repo_ids(
     bundle_id: Uuid,
     promotion: Option<Uuid>,
 ) -> Result<Vec<Uuid>, ArtifactoryError> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+    let ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT DISTINCT f.repository_id FROM compat_lc_promoted_files f \
          JOIN compat_lc_promotions p ON p.id = f.promotion_id \
          WHERE p.bundle_id = $1 AND ($2::uuid IS NULL OR p.id = $2)",

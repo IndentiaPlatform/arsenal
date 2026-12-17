@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 
+use arsenal_store::{driver::Record, FromRow, Row, StorePool};
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -20,7 +21,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::{postgres::PgRow, FromRow, PgPool, Row};
 use uuid::Uuid;
 
 use super::create::{bundle_file_path, iso};
@@ -41,7 +41,7 @@ pub const VERSIONS_DEFAULT_LIMIT: usize = 25;
 
 type Answer = Result<Value, ArtifactoryError>;
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -100,8 +100,8 @@ pub struct UiFile {
     pub has_evidence: bool,
 }
 
-impl FromRow<'_, PgRow> for UiFile {
-    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
+impl FromRow<'_, Record> for UiFile {
+    fn from_row(row: &Record) -> arsenal_store::Result<Self> {
         Ok(Self {
             source_repository_key: row.try_get("source_repository_key")?,
             source_path: row.try_get("source_path")?,
@@ -620,9 +620,9 @@ pub fn retention_body(
 
 /// The files of version `bundle_id` with whether evidence is attached to
 /// the source file or to its bundle copy.
-pub async fn ui_files(db: &PgPool, row: &VersionRow) -> Result<Vec<UiFile>, AppError> {
+pub async fn ui_files(db: &StorePool, row: &VersionRow) -> Result<Vec<UiFile>, AppError> {
     let prefix = format!("{}/{}/artifacts/", row.name, row.version);
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT a.source_repository_key, a.source_path, a.sha256, a.size_bytes, a.package_type, \
          a.package_name, a.package_version, a.build_refs, \
          EXISTS (SELECT 1 FROM compat_lc_evidence e \
@@ -642,8 +642,8 @@ pub async fn ui_files(db: &PgPool, row: &VersionRow) -> Result<Vec<UiFile>, AppE
     .map_err(db_err)
 }
 
-async fn signing(db: &PgPool, bundle_id: Uuid) -> Result<Signing, AppError> {
-    let (key_name, sha256): (Option<String>, Option<String>) = sqlx::query_as(
+async fn signing(db: &StorePool, bundle_id: Uuid) -> Result<Signing, AppError> {
+    let (key_name, sha256): (Option<String>, Option<String>) = arsenal_store::query_as(
         "SELECT signing_key_name, release_bundle_sha256 FROM compat_lc_bundles WHERE id = $1",
     )
     .bind(bundle_id)
@@ -819,10 +819,10 @@ async fn graph(
 
 /// The evidence rows of version `bundle_id`, oldest first.
 async fn bundle_evidence(
-    db: &PgPool,
+    db: &StorePool,
     bundle_id: Uuid,
 ) -> Result<Vec<crate::compat::lifecycle::evidence::model::EvidenceRow>, AppError> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT e.id, e.subject_repository_key, e.subject_path, e.subject_sha256, \
          e.name, e.predicate_type, e.selector, e.created_by, e.created_at, \
          b.name AS bundle_name, b.version AS bundle_version \
@@ -837,7 +837,7 @@ async fn bundle_evidence(
 
 /// The live versions of `name` with their promotion records, newest first.
 async fn with_promotions(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     name: &str,
 ) -> Result<(Vec<VersionRow>, Vec<Vec<promotion::RecordRow>>), AppError> {
@@ -1261,7 +1261,7 @@ mod tests {
             return;
         };
         let repo = format!("lcui-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_lc_bundles (repository_key, name, version, created_by, \
              created_millis, signing_key_name, release_bundle_sha256) \
              VALUES ($1, 'rb', '1', 'admin', 1, 'k', 's') RETURNING id",
@@ -1270,7 +1270,7 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_bundle_artifacts (bundle_id, position, source_repository_key, \
              source_path, sha256, size_bytes, storage_key) \
              VALUES ($1, 0, 'src', 'a.txt', 'x', 2, 'k'), ($1, 1, 'src', 'b.txt', 'y', 3, 'k')",
@@ -1279,7 +1279,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_evidence (id, subject_repository_key, subject_path, name, \
              predicate_type, dsse, created_by) \
              VALUES ($1, $2, 'rb/1/artifacts/generic/b.txt', 'e', 't', '{}', 'admin')",
@@ -1300,12 +1300,12 @@ mod tests {
         assert_eq!(s.key_name.as_deref(), Some("k"));
         assert!(bundle_evidence(&db, id).await.unwrap().is_empty());
 
-        sqlx::query("DELETE FROM compat_lc_evidence WHERE id = $1")
+        arsenal_store::query("DELETE FROM compat_lc_evidence WHERE id = $1")
             .bind(format!("ev-{repo}"))
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM compat_lc_bundles WHERE repository_key = $1")
+        arsenal_store::query("DELETE FROM compat_lc_bundles WHERE repository_key = $1")
             .bind(&repo)
             .execute(&db)
             .await

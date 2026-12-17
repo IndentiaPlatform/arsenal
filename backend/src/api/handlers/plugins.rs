@@ -82,8 +82,8 @@ pub fn format_admin_router() -> Router<SharedState> {
 }
 
 /// Plugin status
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type, Serialize, Deserialize, ToSchema)]
-#[sqlx(type_name = "plugin_status", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type, Serialize, Deserialize, ToSchema)]
+#[store(type_name = "plugin_status", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum PluginStatus {
     Active,
@@ -92,8 +92,8 @@ pub enum PluginStatus {
 }
 
 /// Plugin type
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type, Serialize, Deserialize, ToSchema)]
-#[sqlx(type_name = "plugin_type", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type, Serialize, Deserialize, ToSchema)]
+#[store(type_name = "plugin_type", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum PluginType {
     FormatHandler,
@@ -172,7 +172,7 @@ pub async fn list_plugins(
     let status = query.status.as_ref().and_then(|s| parse_status(s));
     let plugin_type = query.plugin_type.as_ref().and_then(|t| parse_type(t));
 
-    let plugins = sqlx::query!(
+    let plugins = arsenal_store::query!(
         r#"
         SELECT
             id, name, version, display_name, description, author, homepage,
@@ -279,7 +279,7 @@ pub async fn install_plugin(
     })?;
 
     // Insert plugin record
-    let plugin = sqlx::query!(
+    let plugin = arsenal_store::query!(
         r#"
         INSERT INTO plugins (name, version, display_name, description, author, homepage, plugin_type, config_schema)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -343,7 +343,7 @@ pub async fn get_plugin(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<PluginResponse>> {
-    let plugin = sqlx::query!(
+    let plugin = arsenal_store::query!(
         r#"
         SELECT
             id, name, version, display_name, description, author, homepage,
@@ -396,7 +396,7 @@ pub async fn uninstall_plugin(
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<()> {
-    let result = sqlx::query!("DELETE FROM plugins WHERE id = $1", id)
+    let result = arsenal_store::query!("DELETE FROM plugins WHERE id = $1", id)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -428,7 +428,7 @@ pub async fn enable_plugin(
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<()> {
-    let result = sqlx::query!(
+    let result = arsenal_store::query!(
         r#"
         UPDATE plugins
         SET status = 'active', enabled_at = NOW()
@@ -442,10 +442,11 @@ pub async fn enable_plugin(
 
     if result.rows_affected() == 0 {
         // Check if plugin exists
-        let exists = sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM plugins WHERE id = $1)", id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let exists =
+            arsenal_store::query_scalar!("SELECT EXISTS(SELECT 1 FROM plugins WHERE id = $1)", id)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         if exists != Some(true) {
             return Err(AppError::NotFound("Plugin not found".to_string()));
@@ -476,7 +477,7 @@ pub async fn disable_plugin(
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<()> {
-    let result = sqlx::query!(
+    let result = arsenal_store::query!(
         r#"
         UPDATE plugins
         SET status = 'disabled'
@@ -489,10 +490,11 @@ pub async fn disable_plugin(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     if result.rows_affected() == 0 {
-        let exists = sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM plugins WHERE id = $1)", id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let exists =
+            arsenal_store::query_scalar!("SELECT EXISTS(SELECT 1 FROM plugins WHERE id = $1)", id)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         if exists != Some(true) {
             return Err(AppError::NotFound("Plugin not found".to_string()));
@@ -538,7 +540,7 @@ pub async fn get_plugin_config(
     // this is defense-in-depth, matching the sibling lifecycle/policy handlers.
     auth.require_admin()?;
 
-    let plugin = sqlx::query!(
+    let plugin = arsenal_store::query!(
         r#"
         SELECT config, config_schema
         FROM plugins
@@ -600,7 +602,7 @@ pub async fn update_plugin_config(
     // cloud-metadata targets never make it into a stored plugin config.
     validate_plugin_config_urls(&payload.config)?;
 
-    let plugin = sqlx::query!(
+    let plugin = arsenal_store::query!(
         r#"
         UPDATE plugins
         SET config = $2

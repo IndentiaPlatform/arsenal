@@ -7,6 +7,7 @@
 //! A live file with another checksum at a target path refuses the copy
 //! (`409`) before anything is written; the same file is kept.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -15,7 +16,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use super::apply::{self, Placement, Resolved};
 use crate::api::SharedState;
@@ -100,10 +100,10 @@ pub fn copied_body(v: &VersionRow, targets: &[String]) -> Value {
 
 /// The package type of each local repository named in `keys`.
 async fn package_types(
-    db: &PgPool,
+    db: &StorePool,
     keys: &[String],
 ) -> Result<std::collections::HashMap<String, String>, AppError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT r.key, COALESCE(c.package_type, r.format::text) FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.key = ANY($1) AND r.repo_type::text = 'local'",
@@ -118,11 +118,11 @@ async fn package_types(
 /// Write the artifact rows of the copies in one transaction, re-checking
 /// each path. `Err(Some((repo, path)))` is a conflict.
 async fn write_rows(
-    db: &PgPool,
+    db: &StorePool,
     uploaded_by: uuid::Uuid,
     files: &[Resolved<'_>],
 ) -> Result<Option<(String, String)>, AppError> {
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
     let mut tx = db.begin().await.map_err(db_err)?;
     for r in files {
         let path = r.placement.path();
@@ -134,7 +134,7 @@ async fn write_rows(
         if live.is_some() {
             continue;
         }
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
         )
         .bind(r.repo.id)

@@ -4,7 +4,7 @@
 //!
 //! Database operations only; nothing here opens an outbound connection.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::services::audit_service::{
@@ -17,12 +17,12 @@ use crate::services::audit_service::{
 /// server.json row insert and outlives a trash purge, so such a version can
 /// never be published again.
 pub async fn version_tombstoned(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM mcp_version_tombstones \
          WHERE repository_id = $1 AND name = $2 AND version = $3)",
     )
@@ -41,13 +41,13 @@ pub async fn version_tombstoned(
 /// 327 refuses it as well). Always `false` for other formats and other
 /// paths.
 pub async fn copy_reuses_recorded_version(
-    db: &PgPool,
+    db: &StorePool,
     target_format: &crate::models::repository::RepositoryFormat,
     target_repo_id: Uuid,
     path: &str,
     name: &str,
     version: Option<&str>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     if !copy_is_mcp_server_json(target_format, path) {
         return Ok(false);
     }
@@ -93,12 +93,12 @@ pub fn mark_resolution_after_edit(doc: &mut serde_json::Value) {
 /// the version number: see [`version_reserved`] and
 /// [`release_failed_version`]. A failure after an admin edit does not count.
 pub async fn failed_version(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+) -> Result<Option<Uuid>, arsenal_store::Error> {
+    arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
         "SELECT a.id FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false \
            AND {FAILED_NEVER_SERVED}"
@@ -113,11 +113,11 @@ pub async fn failed_version(
 /// ([`version_tombstoned`]) and is not a version whose resolution failed
 /// ([`failed_version`]). A taken version answers `409 mcp_version_exists`.
 pub async fn version_reserved(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     if !version_tombstoned(db, repo_id, name, version).await? {
         return Ok(false);
     }
@@ -130,23 +130,24 @@ pub async fn version_reserved(
 /// transaction. Whether a failed version was released. A version that was
 /// ever served, or that was deleted, keeps its tombstone.
 pub async fn release_failed_version(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    let row: Option<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT a.id, a.checksum_sha256 FROM artifacts a \
+    let row: Option<(Uuid, String)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
+            "SELECT a.id, a.checksum_sha256 FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false \
            AND {FAILED_NEVER_SERVED} \
          FOR UPDATE OF a"
-    )))
-    .bind(repo_id)
-    .bind(crate::formats::mcp::storage_path(name, version))
-    .fetch_optional(&mut *tx)
-    .await?;
+        )))
+        .bind(repo_id)
+        .bind(crate::formats::mcp::storage_path(name, version))
+        .fetch_optional(&mut *tx)
+        .await?;
     let Some((id, checksum)) = row else {
         return Ok(false);
     };
@@ -155,7 +156,7 @@ pub async fn release_failed_version(
         "DELETE FROM mcp_resolve_jobs WHERE artifact_id = $1",
         "DELETE FROM artifacts WHERE id = $1",
     ] {
-        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        arsenal_store::query(sql).bind(id).execute(&mut *tx).await?;
     }
     if let Err(e) = crate::services::package_service::prune_catalog_for_purged_artifact(
         &mut tx, repo_id, &checksum,
@@ -164,7 +165,7 @@ pub async fn release_failed_version(
     {
         tracing::warn!(artifact_id = %id, error = %e, "MCP: catalog rows of a failed version not pruned");
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM mcp_version_tombstones \
          WHERE repository_id = $1 AND name = $2 AND version = $3",
     )
@@ -194,20 +195,21 @@ pub fn pin_probes(repo_id: Uuid, name: &str, digest: &str) -> [serde_json::Value
 /// `digest` of image `name` in the OCI repository `repo_id`. A soft-deleted
 /// version still counts: `include_deleted=true` serves it.
 pub async fn digest_pinned_by_mcp(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     digest: &str,
-) -> Result<bool, sqlx::Error> {
-    let any_mcp: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE format = 'mcp')")
-            .fetch_one(db)
-            .await?;
+) -> Result<bool, arsenal_store::Error> {
+    let any_mcp: bool = arsenal_store::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repositories WHERE format = 'mcp')",
+    )
+    .fetch_one(db)
+    .await?;
     if !any_mcp {
         return Ok(false);
     }
     let [by_index, by_child] = pin_probes(repo_id, name, digest);
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM artifact_metadata m JOIN artifacts a ON a.id = m.artifact_id \
          WHERE m.format = 'mcp' AND a.is_deleted = false \
            AND (m.metadata @> $1::jsonb OR m.metadata @> $2::jsonb))",
@@ -231,7 +233,7 @@ pub enum Actor {
 /// and `version`.
 #[allow(clippy::too_many_arguments)]
 pub fn audit(
-    db: &PgPool,
+    db: &StorePool,
     action: AuditAction,
     actor: Actor,
     repo_key: &str,

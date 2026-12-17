@@ -119,7 +119,7 @@ async fn containers(
 ) -> ApiResult<Vec<(Uuid, String)>> {
     let ids: Vec<Uuid> = keys.keys().copied().collect();
     let rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, format::text FROM repositories WHERE id = ANY($1)")
+        arsenal_store::query_as("SELECT id, format::text FROM repositories WHERE id = ANY($1)")
             .bind(&ids)
             .fetch_all(&state.db)
             .await
@@ -147,7 +147,7 @@ pub async fn with_container_layout(
         return Ok(items);
     }
     let ids: Vec<Uuid> = repos.iter().map(|(id, _)| *id).collect();
-    let prop_rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+    let prop_rows: Vec<(Uuid, String, String, String)> = arsenal_store::query_as(
         "SELECT repository_id, path, key, value FROM compat_properties \
          WHERE repository_id = ANY($1) ORDER BY repository_id, path, key, value LIMIT $2",
     )

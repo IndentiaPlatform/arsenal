@@ -16,17 +16,12 @@
 #   web      http://localhost:41000
 #   backend  http://localhost:41080     (metrics 41081)
 #   jaeger   http://localhost:41686
-#   postgres localhost:41432
+
 #
 # Nothing here is meant to ship; it exists so the conda work can be exercised
 # end to end by hand.
 
 services:
-  postgres:
-    container_name: akconda-postgres
-    ports: !override
-      - "41432:5432"
-
   trivy:
     container_name: akconda-trivy
     ports: !override

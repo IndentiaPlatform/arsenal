@@ -109,7 +109,7 @@ fn warn_ignored_replication_header(auth: &crate::api::middleware::auth::AuthExte
 /// request's headers so a peer replication write is never fanned back out to
 /// other peers.
 pub(crate) async fn queue_push_sync_tasks_for_upload(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     headers: &HeaderMap,
     repository_id: uuid::Uuid,
     artifact_id: uuid::Uuid,
@@ -126,7 +126,7 @@ pub(crate) async fn queue_push_sync_tasks_for_upload(
 /// write is not a replication (it threaded an `enqueue_sync_tasks: bool` down
 /// from its handler instead of the `HeaderMap`).
 pub(crate) async fn queue_push_sync_tasks_now(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: uuid::Uuid,
     artifact_id: uuid::Uuid,
     path: &str,
@@ -148,11 +148,11 @@ pub(crate) async fn queue_push_sync_tasks_now(
 /// fire-and-forget cleanup: if the DELETE fails or finds nothing we just
 /// continue with the INSERT.
 pub async fn cleanup_soft_deleted_artifact(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: uuid::Uuid,
     path: &str,
 ) {
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
     )
     .bind(repository_id)
@@ -171,14 +171,14 @@ pub async fn cleanup_soft_deleted_artifact(
 /// object only if nothing else references the key. Fire-and-forget like the
 /// plain cleanup: a failure only leaves the old object where it was.
 pub async fn cleanup_soft_deleted_artifact_reclaiming(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: uuid::Uuid,
     location: &crate::storage::StorageLocation,
     path: &str,
     new_storage_key: &str,
 ) {
     let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "WITH purged AS ( \
              DELETE FROM artifacts \
               WHERE repository_id = $1 AND path = $2 AND is_deleted = true \
@@ -219,7 +219,7 @@ pub async fn cleanup_soft_deleted_artifact_reclaiming(
 /// genuine mutable index files are always allowed — the purge proceeds as
 /// before.
 pub async fn cleanup_soft_deleted_artifact_checked(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     format: &crate::models::repository::RepositoryFormat,
     repository_id: uuid::Uuid,
     path: &str,
@@ -232,7 +232,7 @@ pub async fn cleanup_soft_deleted_artifact_checked(
     // freely re-uploadable; everything else is a candidate release coordinate.
     if !cache_classifier::is_explicitly_mutable_index(format, path) {
         // Inspect the tombstone (if any) BEFORE it is purged.
-        let prior = sqlx::query!(
+        let prior = arsenal_store::query!(
             "SELECT checksum_sha256, version FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
             repository_id,
@@ -307,7 +307,7 @@ pub fn json_response(value: &serde_json::Value) -> axum::response::Response {
 /// Map a database error to an HTTP response.
 ///
 /// Centralizes the boilerplate that every format handler otherwise repeats
-/// after `sqlx::query!(...).fetch_*().await.map_err(...)` calls.
+/// after `arsenal_store::query!(...).fetch_*().await.map_err(...)` calls.
 ///
 /// Every failure goes through `map_db_err` -> `AppError::Database`, which is
 /// the same sanitizer the generic routes use: the client gets the stable
@@ -326,7 +326,7 @@ pub fn db_err(e: impl std::fmt::Display) -> axum::response::Response {
 
 /// Whether a database error, as its rendered text, means the database could
 /// not be reached or could not answer (#4750). Format handlers only hold the
-/// error's `Display` (a `sqlx::Error`, or the `String` a cache or service
+/// error's `Display` (a `arsenal_store::Error`, or the `String` a cache or service
 /// wrapped it in), so this routes it through the same
 /// [`crate::error::AppError::is_db_unavailable`] the generic path uses
 /// instead of keeping a second list of markers (#4765).
@@ -892,7 +892,7 @@ mod tests {
     fn test_db_err_pool_timeout_returns_503() {
         // A stringified sqlx pool timeout must shed to 503 (transient capacity),
         // not 500, so format-handler clients back off under saturation (#2083).
-        let resp = db_err(sqlx::Error::PoolTimedOut.to_string());
+        let resp = db_err(arsenal_store::Error::PoolTimedOut.to_string());
         assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -902,12 +902,12 @@ mod tests {
         // pass db_status for the status: 503 on pool timeout (#2083) or an
         // unreachable database (#4765), 500 for a query or data error.
         assert_eq!(
-            db_status(&sqlx::Error::PoolTimedOut.to_string()),
+            db_status(&arsenal_store::Error::PoolTimedOut.to_string()),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
         for outage in [
-            sqlx::Error::PoolClosed.to_string(),
-            sqlx::Error::Io(std::io::Error::new(
+            arsenal_store::Error::PoolClosed.to_string(),
+            arsenal_store::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "Connection refused (os error 111)",
             ))
@@ -927,7 +927,7 @@ mod tests {
             );
         }
         for fault in [
-            sqlx::Error::RowNotFound.to_string(),
+            arsenal_store::Error::RowNotFound.to_string(),
             "error returned from database: relation \"t\" does not exist".to_string(),
             r#"error returned from database: invalid byte sequence for encoding "UTF8": 0x00"#
                 .to_string(),
@@ -1036,7 +1036,7 @@ mod tests {
     async fn test_db_err_pool_timeout_body_matches_generic_path() {
         // The 503 shed keeps its own user-facing message and Retry-After, and
         // still carries no driver text.
-        let resp = db_err(sqlx::Error::PoolTimedOut.to_string());
+        let resp = db_err(arsenal_store::Error::PoolTimedOut.to_string());
         assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
@@ -1085,7 +1085,7 @@ mod tests {
         // A saturated pool is transient capacity, and `db_status` sheds it to
         // 503; the body must say the same thing the generic 503 says so the
         // two paths stay indistinguishable to a client (#2083).
-        let timeout = sqlx::Error::PoolTimedOut.to_string();
+        let timeout = arsenal_store::Error::PoolTimedOut.to_string();
         assert_eq!(
             db_err_message(&timeout),
             "Database connection pool is saturated, retry shortly"
@@ -1099,8 +1099,8 @@ mod tests {
     #[test]
     fn test_db_err_message_accepts_a_sqlx_error_by_reference_3667() {
         // Call sites pass `&e` straight out of a `map_err` closure, where `e`
-        // is a `sqlx::Error`; a `?Sized` bound also lets them pass a `&str`.
-        let e = sqlx::Error::RowNotFound;
+        // is a `arsenal_store::Error`; a `?Sized` bound also lets them pass a `&str`.
+        let e = arsenal_store::Error::RowNotFound;
         assert_eq!(db_err_message(&e), "Database operation failed");
     }
 
@@ -1245,7 +1245,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // cleanup_soft_deleted_artifact_checked — release-immutability swap guard
     //
-    // DB-backed; no-ops cleanly when DATABASE_URL is unset (CI seeds Postgres
+    // DB-backed; no-ops cleanly when INDENTIADB_URL is unset (CI seeds Postgres
     // before `cargo llvm-cov --lib`). Validates that a DELETE + re-upload of
     // DIFFERENT bytes to a structurally-immutable coordinate is rejected with
     // a 409, while identical-bytes republish, mutable paths, and the
@@ -1256,7 +1256,7 @@ mod tests {
 
     /// Create a hosted repo of the given `format` (a `repository_format` enum
     /// literal such as `'maven'`). Returns its id.
-    async fn make_repo(pool: &sqlx::PgPool, format: &str) -> uuid::Uuid {
+    async fn make_repo(pool: &arsenal_store::StorePool, format: &str) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         let key = format!("immut-test-{}", id);
         let dir = std::env::temp_dir().join(&key);
@@ -1265,7 +1265,7 @@ mod tests {
              VALUES ($1, $2, $3, $4, 'local'::repository_type, '{}'::repository_format)",
             format
         );
-        sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(id)
             .bind(&key)
             .bind(&key)
@@ -1278,8 +1278,13 @@ mod tests {
 
     /// Insert a SOFT-DELETED (tombstoned) artifact row at `(repo, path)` with
     /// the given sha256 — simulating a prior publish that was then DELETEd.
-    async fn insert_tombstone(pool: &sqlx::PgPool, repo: uuid::Uuid, path: &str, sha: &str) {
-        sqlx::query(
+    async fn insert_tombstone(
+        pool: &arsenal_store::StorePool,
+        repo: uuid::Uuid,
+        path: &str,
+        sha: &str,
+    ) {
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key, is_deleted) \
@@ -1313,7 +1318,7 @@ mod tests {
         let journaled = |key: String| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT count(*) FROM oci_gc_candidates \
                      WHERE storage_key = $1 AND storage_backend = 's3' AND source_repository_id = $2",
                 )
@@ -1327,7 +1332,7 @@ mod tests {
         let tombstones = |path: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
                 )
                 .bind(repo)
@@ -1350,19 +1355,20 @@ mod tests {
         assert_eq!(tombstones("lfs/moved").await, 0);
         assert_eq!(journaled(flat.clone()).await, 1);
         assert_eq!(journaled(scoped).await, 0);
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
-            .bind(repo)
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
+                .bind(repo)
+                .execute(&pool)
+                .await;
         cleanup_repo(&pool, repo).await;
     }
 
-    async fn cleanup_repo(pool: &sqlx::PgPool, repo: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    async fn cleanup_repo(pool: &arsenal_store::StorePool, repo: uuid::Uuid) {
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(repo)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(pool)
             .await;
@@ -1398,7 +1404,7 @@ mod tests {
         );
         // Tombstone must still be present (purge refused).
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo)
                 .fetch_one(&pool)
                 .await
@@ -1434,7 +1440,7 @@ mod tests {
         .await;
         assert!(res.is_ok(), "identical-bytes republish must be allowed");
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo)
                 .fetch_one(&pool)
                 .await
@@ -1456,7 +1462,7 @@ mod tests {
         let path = "myorg/myapp/releases/download/v1/app.tar.gz";
         insert_tombstone(&pool, repo, path, &"a".repeat(64)).await;
         // No version was assigned: generic behaviour must remain unchanged.
-        sqlx::query("UPDATE artifacts SET version = NULL WHERE repository_id = $1")
+        arsenal_store::query("UPDATE artifacts SET version = NULL WHERE repository_id = $1")
             .bind(repo)
             .execute(&pool)
             .await
@@ -1471,7 +1477,7 @@ mod tests {
         .await
         .unwrap();
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo)
                 .fetch_one(&pool)
                 .await
@@ -1509,7 +1515,7 @@ mod tests {
             "mutable maven-metadata.xml swap must be allowed"
         );
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo)
                 .fetch_one(&pool)
                 .await
@@ -1549,7 +1555,7 @@ mod tests {
             "non-unique SNAPSHOT redeploy over a tombstone must be allowed, got {res:?}",
         );
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo)
                 .fetch_one(&pool)
                 .await
@@ -2670,7 +2676,7 @@ mod raw_error_body_class_tests {
     //     point there, and the fixes in this class all MOVE the error into one.
     //   * A `format!` handed to an `AppError` variant whose `user_message` is
     //     already generic (`Internal`, `Storage`, `Io`, `Config`, `Database`,
-    //     `Sqlx`, `Migration`, `Json`, `Jwt`, `Wasm`, `AddrParse`): those bodies
+    //     `Store`, `Migration`, `Json`, `Jwt`, `Wasm`, `AddrParse`): those bodies
     //     are sanitised by `AppError::into_response`, and the `format!` is what
     //     reaches the log.
     //   * The sites in [`CLASSIFIED`], each of which interpolates the CALLER's
@@ -2716,7 +2722,7 @@ mod raw_error_body_class_tests {
         "AppError::Io(",
         "AppError::Config(",
         "AppError::Database(",
-        "AppError::Sqlx(",
+        "AppError::Store(",
         "AppError::Migration(",
         "AppError::Json(",
         "AppError::Jwt(",

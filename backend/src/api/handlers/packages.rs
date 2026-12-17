@@ -1,12 +1,12 @@
 //! Package management handlers.
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Path, Query, State},
     routing::get,
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -62,8 +62,8 @@ fn split_visibility_bind(bind: VisibilityBind) -> (Option<Uuid>, Option<Vec<Uuid
 }
 
 /// Check if the packages table exists in the database.
-async fn packages_table_exists(db: &sqlx::PgPool) -> bool {
-    sqlx::query_scalar(
+async fn packages_table_exists(db: &arsenal_store::StorePool) -> bool {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'packages')",
     )
     .fetch_one(db)
@@ -111,7 +111,7 @@ impl ResolvedRepoFilter {
 /// resolves to an empty set (nothing matches). `None` (no `repository_key`)
 /// omits the repository predicate entirely.
 async fn resolve_package_filter(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_key: Option<&str>,
     auth: Option<&AuthExtension>,
 ) -> Result<ResolvedRepoFilter> {
@@ -337,11 +337,12 @@ pub async fn list_packages(
             LIMIT $5
             "#
         );
-        let mcp_query =
-            sqlx::query_as::<_, (Uuid, Uuid, String, String)>(sqlx::AssertSqlSafe(&*mcp_sql))
-                .bind(filter.repo_ids.clone())
-                .bind(&query.format)
-                .bind(&search_pattern);
+        let mcp_query = arsenal_store::query_as::<_, (Uuid, Uuid, String, String)>(
+            arsenal_store::AssertSqlSafe(&*mcp_sql),
+        )
+        .bind(filter.repo_ids.clone())
+        .bind(&query.format)
+        .bind(&search_pattern);
         let mcp_query = match &count_ids {
             Some(ids) => mcp_query.bind(ids.clone()),
             None => mcp_query.bind(count_user_id),
@@ -382,12 +383,13 @@ pub async fn list_packages(
         LIMIT $5
         "#
     );
-    let page_query = sqlx::query_as::<_, PackageRow>(sqlx::AssertSqlSafe(&*page_sql))
-        .bind(filter.repo_ids.clone())
-        .bind(&query.format)
-        .bind(&search_pattern)
-        .bind(offset)
-        .bind(per_page as i64);
+    let page_query =
+        arsenal_store::query_as::<_, PackageRow>(arsenal_store::AssertSqlSafe(&*page_sql))
+            .bind(filter.repo_ids.clone())
+            .bind(&query.format)
+            .bind(&search_pattern)
+            .bind(offset)
+            .bind(per_page as i64);
     // $6 shape depends on the visibility variant (single uuid vs uuid[]).
     let page_query = match &page_ids {
         Some(ids) => page_query.bind(ids.clone()),
@@ -417,10 +419,11 @@ pub async fn list_packages(
           AND ($5::uuid[] IS NULL OR r.format::text <> 'mcp' OR p.id = ANY($5))
         "#
     );
-    let count_query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*count_sql))
-        .bind(filter.repo_ids.clone())
-        .bind(&query.format)
-        .bind(&search_pattern);
+    let count_query =
+        arsenal_store::query_scalar::<_, i64>(arsenal_store::AssertSqlSafe(&*count_sql))
+            .bind(filter.repo_ids.clone())
+            .bind(&query.format)
+            .bind(&search_pattern);
     // $4 shape depends on the visibility variant (single uuid vs uuid[]).
     let count_query = match &count_ids {
         Some(ids) => count_query.bind(ids.clone()),
@@ -523,7 +526,7 @@ pub async fn get_package(
           AND {live_packages}
         "#
     );
-    let query = sqlx::query_as::<_, PackageRow>(sqlx::AssertSqlSafe(&*sql))
+    let query = arsenal_store::query_as::<_, PackageRow>(arsenal_store::AssertSqlSafe(&*sql))
         .bind(id)
         .bind(filter.repo_ids);
     // $3 shape depends on the visibility variant (single uuid vs uuid[]).
@@ -647,9 +650,10 @@ pub async fn get_package_versions(
         )
         "#
     );
-    let exists_query = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(&*exists_sql))
-        .bind(id)
-        .bind(filter.repo_ids);
+    let exists_query =
+        arsenal_store::query_scalar::<_, bool>(arsenal_store::AssertSqlSafe(&*exists_sql))
+            .bind(id)
+            .bind(filter.repo_ids);
     // $3 shape depends on the visibility variant (single uuid vs uuid[]).
     let exists_query = match &ids {
         Some(ids) => exists_query.bind(ids.clone()),
@@ -662,7 +666,7 @@ pub async fn get_package_versions(
     }
 
     // Check if package_versions table exists
-    let versions_table_exists: bool = sqlx::query_scalar(
+    let versions_table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'package_versions')"
     )
     .fetch_one(&state.db)
@@ -689,11 +693,12 @@ pub async fn get_package_versions(
           AND {live_versions}
         "#
     );
-    let mut versions: Vec<PackageVersionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*versions_sql))
-        .bind(id)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let mut versions: Vec<PackageVersionRow> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*versions_sql))
+            .bind(id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
     if let Some(visible) = mcp_visible_versions(&state, auth.as_ref(), id).await {
         versions.retain(|v| visible.contains(&v.version));
@@ -746,11 +751,12 @@ async fn with_live_latest(
           AND {live_versions}
         "#
     );
-    let live: Vec<(Uuid, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(&ids)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let live: Vec<(Uuid, String, i64)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(&ids)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
     let mut by_package: std::collections::HashMap<Uuid, Vec<(String, i64)>> =
         std::collections::HashMap::new();
     for (id, version, size) in live {
@@ -822,7 +828,7 @@ async fn apply_mcp_catalog_views(
             continue;
         }
         let repo_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+            arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
                 .bind(&row.repository_key)
                 .fetch_optional(&state.db)
                 .await
@@ -886,7 +892,7 @@ async fn shown_version_figures(
     chrono::DateTime<chrono::Utc>,
     chrono::DateTime<chrono::Utc>,
 )> {
-    let pv: Option<(i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    let pv: Option<(i64, chrono::DateTime<chrono::Utc>)> = arsenal_store::query_as(
         "SELECT size_bytes, created_at FROM package_versions \
          WHERE package_id = $1 AND version = $2",
     )
@@ -898,11 +904,13 @@ async fn shown_version_figures(
     if let Some((size, created)) = pv {
         return Some((size, created, created));
     }
-    sqlx::query_as("SELECT size_bytes, created_at, updated_at FROM artifacts WHERE id = $1")
-        .bind(artifact_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()?
+    arsenal_store::query_as(
+        "SELECT size_bytes, created_at, updated_at FROM artifacts WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()?
 }
 
 /// For an MCP package, the versions `auth` may list (`None`: all of them, a
@@ -912,7 +920,7 @@ async fn mcp_visible_versions(
     auth: Option<&AuthExtension>,
     package_id: Uuid,
 ) -> Option<std::collections::HashSet<String>> {
-    let row: Option<(Uuid, String)> = match sqlx::query_as(
+    let row: Option<(Uuid, String)> = match arsenal_store::query_as(
         "SELECT p.repository_id, p.name FROM packages p \
          JOIN repositories r ON r.id = p.repository_id \
          WHERE p.id = $1 AND r.format = 'mcp'",
@@ -953,9 +961,9 @@ mod tests {
     /// list is empty (fail closed), never every version.
     #[tokio::test]
     async fn mcp_visible_versions_fails_closed() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(200))
-            .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool");
         let dir = tempfile::tempdir().unwrap();
         let state =
@@ -1351,7 +1359,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // DB-backed visibility tests: the listing/detail/versions endpoints must
     // enforce per-user repository visibility (skip cleanly without
-    // DATABASE_URL, same as the other handler suites).
+    // INDENTIADB_URL, same as the other handler suites).
     // -----------------------------------------------------------------------
     mod visibility_db {
         use super::*;
@@ -1506,7 +1514,7 @@ mod tests {
                 let Some(f) = VirtualCatalog::setup().await else {
                     return;
                 };
-                sqlx::query(
+                arsenal_store::query(
                     "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
                 )
                 .bind(f.fixture.user_id)
@@ -1544,7 +1552,7 @@ mod tests {
                 };
                 let (nested_id, nested_key, nested_dir) =
                     tdh::create_repo(&f.fixture.pool, "virtual", "docker").await;
-                sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 AND member_repo_id = $2")
+                arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 AND member_repo_id = $2")
                     .bind(f.fixture.repo_id).bind(f.member_id).execute(&f.fixture.pool).await.unwrap();
                 tdh::link_virtual_member(&f.fixture.pool, f.fixture.repo_id, nested_id, 1).await;
                 tdh::link_virtual_member(&f.fixture.pool, nested_id, f.member_id, 1).await;
@@ -1579,12 +1587,14 @@ mod tests {
             let Some(f) = VirtualCatalog::setup().await else {
                 return;
             };
-            sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
-                .bind(f.fixture.user_id)
-                .bind(f.fixture.repo_id)
-                .execute(&f.fixture.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
+            )
+            .bind(f.fixture.user_id)
+            .bind(f.fixture.repo_id)
+            .execute(&f.fixture.pool)
+            .await
+            .unwrap();
             let auth = make_auth(f.fixture.user_id, false, None);
             let (status, _) = tdh::send(
                 app_for(&f.fixture, Some(auth.clone())),
@@ -1638,12 +1648,14 @@ mod tests {
                 .await;
                 assert_eq!(status, StatusCode::NOT_FOUND);
             }
-            sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
-                .bind(f.fixture.user_id)
-                .bind(f.member_id)
-                .execute(&f.fixture.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
+            )
+            .bind(f.fixture.user_id)
+            .bind(f.member_id)
+            .execute(&f.fixture.pool)
+            .await
+            .unwrap();
             tdh::grant_repo_actions(&f.fixture.pool, f.member_id, f.fixture.user_id, &["write"])
                 .await;
             let (status, body) = f
@@ -1666,12 +1678,14 @@ mod tests {
             let Some(f) = VirtualCatalog::setup().await else {
                 return;
             };
-            sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1 OR id = $2")
-                .bind(f.fixture.repo_id)
-                .bind(f.member_id)
-                .execute(&f.fixture.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "UPDATE repositories SET visibility = 'public' WHERE id = $1 OR id = $2",
+            )
+            .bind(f.fixture.repo_id)
+            .bind(f.member_id)
+            .execute(&f.fixture.pool)
+            .await
+            .unwrap();
             let (status, body) = tdh::send(
                 app_for(&f.fixture, None),
                 tdh::get(format!("/?repository_key={}", f.fixture.repo_key)),
@@ -1682,17 +1696,19 @@ mod tests {
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap()["pagination"]["total"],
                 1
             );
-            sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
                 .bind(f.member_id)
                 .execute(&f.fixture.pool)
                 .await
                 .unwrap();
-            sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
-                .bind(f.fixture.user_id)
-                .bind(f.member_id)
-                .execute(&f.fixture.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
+            )
+            .bind(f.fixture.user_id)
+            .bind(f.member_id)
+            .execute(&f.fixture.pool)
+            .await
+            .unwrap();
             let (status, body) = f
                 .request(format!("/?repository_key={}", f.fixture.repo_key))
                 .await;
@@ -1719,14 +1735,14 @@ mod tests {
         /// `package_versions` row: since #3660 the read paths hide catalog
         /// rows whose artifacts are all gone, so an unbacked row would be
         /// invisible regardless of visibility and prove nothing here.
-        async fn seed_package(pool: &sqlx::PgPool, repo_id: Uuid) -> Uuid {
+        async fn seed_package(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Uuid {
             super::catalog_liveness_db::seed_backed_package(pool, repo_id, "vis-test-pkg", "1.0.0")
                 .await
                 .0
         }
 
-        async fn set_repo_public(pool: &sqlx::PgPool, repo_id: Uuid) {
-            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        async fn set_repo_public(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+            arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await
@@ -1920,7 +1936,7 @@ mod tests {
             };
             let (virtual_id, virtual_key, virtual_dir) =
                 tdh::create_repo(&member.pool, "virtual", "docker").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, 1)",
             )
@@ -1949,7 +1965,7 @@ mod tests {
                 "virtual rows report the virtual key"
             );
 
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(virtual_id)
                 .execute(&member.pool)
                 .await
@@ -1972,7 +1988,7 @@ mod tests {
             };
             let (virtual_id, virtual_key, virtual_dir) =
                 tdh::create_repo(&member.pool, "virtual", "docker").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, 1)",
             )
@@ -2004,7 +2020,7 @@ mod tests {
                 virtual_key
             );
 
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(virtual_id)
                 .execute(&member.pool)
                 .await
@@ -2024,7 +2040,7 @@ mod tests {
             };
             let (virtual_id, virtual_key, virtual_dir) =
                 tdh::create_repo(&member.pool, "virtual", "docker").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, 1)",
             )
@@ -2061,7 +2077,7 @@ mod tests {
                 virtual_key
             );
 
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(virtual_id)
                 .execute(&member.pool)
                 .await
@@ -2088,7 +2104,7 @@ mod tests {
         /// Seed a catalog row backed by a live artifact, returning
         /// `(package_id, checksum)`.
         pub(super) async fn seed_backed_package(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             repo_id: Uuid,
             name: &str,
             version: &str,
@@ -2098,7 +2114,7 @@ mod tests {
             use sha2::{Digest, Sha256};
             let checksum = format!("{:x}", Sha256::digest(format!("{name}@{version}")));
 
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, $3, $4, 1, $5, 'application/octet-stream', $2)",
@@ -2112,7 +2128,7 @@ mod tests {
             .await
             .expect("seed artifact");
 
-            let package_id: Uuid = sqlx::query_scalar(
+            let package_id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO packages (repository_id, name, version, size_bytes) \
                  VALUES ($1, $2, $3, 1) \
                  ON CONFLICT (repository_id, name) DO UPDATE SET version = EXCLUDED.version \
@@ -2125,7 +2141,7 @@ mod tests {
             .await
             .expect("seed package");
 
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO package_versions (package_id, version, size_bytes, checksum_sha256) \
                  VALUES ($1, $2, 1, $3)",
             )
@@ -2139,8 +2155,13 @@ mod tests {
             (package_id, checksum)
         }
 
-        async fn set_deleted(pool: &sqlx::PgPool, repo_id: Uuid, checksum: &str, deleted: bool) {
-            sqlx::query(
+        async fn set_deleted(
+            pool: &arsenal_store::StorePool,
+            repo_id: Uuid,
+            checksum: &str,
+            deleted: bool,
+        ) {
+            arsenal_store::query(
                 "UPDATE artifacts SET is_deleted = $3 \
                  WHERE repository_id = $1 AND checksum_sha256 = $2",
             )
@@ -2200,12 +2221,13 @@ mod tests {
 
             // The catalog rows are still there — nothing deleted them, which
             // is exactly what makes the restore below possible.
-            let rows: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
-                    .bind(f.repo_id)
-                    .fetch_one(&f.pool)
-                    .await
-                    .expect("count packages");
+            let rows: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM packages WHERE repository_id = $1",
+            )
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("count packages");
             assert_eq!(rows, 1, "a soft delete must not remove the catalog row");
 
             set_deleted(&f.pool, f.repo_id, &checksum, false).await;
@@ -2287,7 +2309,7 @@ mod tests {
 
             // Restore through the real trash restore (its object must exist).
             let path = "latest-chart/2.0.0/asset.bin";
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
             )
             .bind(f.repo_id)
@@ -2331,7 +2353,7 @@ mod tests {
             let Some(f) = tdh::Fixture::setup("remote", "maven").await else {
                 return;
             };
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO packages (repository_id, name, version, size_bytes) \
                  VALUES ($1, 'com.example:cached', '1.0.0', 1)",
             )
@@ -2410,8 +2432,12 @@ mod tests {
                 .collect()
         }
 
-        async fn artifact_id(pool: &sqlx::PgPool, repo_id: Uuid, checksum: &str) -> Uuid {
-            sqlx::query_scalar(
+        async fn artifact_id(
+            pool: &arsenal_store::StorePool,
+            repo_id: Uuid,
+            checksum: &str,
+        ) -> Uuid {
+            arsenal_store::query_scalar(
                 "SELECT id FROM artifacts WHERE repository_id = $1 AND checksum_sha256 = $2",
             )
             .bind(repo_id)
@@ -2422,9 +2448,9 @@ mod tests {
         }
 
         /// What `record_download`'s batch flush writes: one row per served body.
-        async fn record_downloads(pool: &sqlx::PgPool, artifact_id: Uuid, n: usize) {
+        async fn record_downloads(pool: &arsenal_store::StorePool, artifact_id: Uuid, n: usize) {
             for _ in 0..n {
-                sqlx::query("INSERT INTO download_statistics (artifact_id) VALUES ($1)")
+                arsenal_store::query("INSERT INTO download_statistics (artifact_id) VALUES ($1)")
                     .bind(artifact_id)
                     .execute(pool)
                     .await
@@ -2434,13 +2460,13 @@ mod tests {
 
         /// One proxy serve as `proxy_catalog::record_proxy_download` writes it.
         async fn record_proxy_download(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             repo_id: Uuid,
             path: &str,
             checksum: Option<&str>,
             proxy_cache_id: Option<Uuid>,
         ) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO proxy_download_statistics \
                  (proxy_cache_id, repository_id, path, checksum_sha256) VALUES ($1, $2, $3, $4)",
             )
@@ -2454,13 +2480,13 @@ mod tests {
         }
 
         async fn seed_remote_version(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             repo_id: Uuid,
             name: &str,
             version: &str,
             checksum: &str,
         ) -> Uuid {
-            let pkg: Uuid = sqlx::query_scalar(
+            let pkg: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO packages (repository_id, name, version, size_bytes) \
                  VALUES ($1, $2, $3, 1) \
                  ON CONFLICT (repository_id, name) DO UPDATE SET version = EXCLUDED.version \
@@ -2472,7 +2498,7 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("seed remote package");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO package_versions (package_id, version, size_bytes, checksum_sha256) \
                  VALUES ($1, $2, 1, $3)",
             )
@@ -2498,7 +2524,7 @@ mod tests {
             let (pkg, v1) = seed_backed_package(&f.pool, f.repo_id, "dl-chart", "1.0.0").await;
             let (_, v2) = seed_backed_package(&f.pool, f.repo_id, "dl-chart", "2.0.0").await;
             let (quiet, _) = seed_backed_package(&f.pool, f.repo_id, "quiet-chart", "1.0.0").await;
-            let extra: Uuid = sqlx::query_scalar(
+            let extra: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
                  VALUES ($1, 'dl-chart/1.0.0/extra.bin', 'dl-chart', '1.0.0', 1, $2, \
@@ -2548,7 +2574,7 @@ mod tests {
                 seed_remote_version(&f.pool, f.repo_id, "com.example:streamed", "1.0.0", "").await;
 
             let path = "com/example/proxied/1.0.0/proxied-1.0.0.jar";
-            let cache_id: Uuid = sqlx::query_scalar(
+            let cache_id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO proxy_cache_artifacts \
                  (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
                  VALUES ($1, $2, $2, $2, 1, $3) RETURNING id",

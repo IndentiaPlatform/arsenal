@@ -18,6 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::Request,
     http::{header, HeaderValue, StatusCode, Uri},
@@ -25,7 +26,6 @@ use axum::{
     Router,
 };
 use serde_json::Value;
-use sqlx::PgPool;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -198,7 +198,7 @@ struct Running {
 
 /// Start the reconciler: connectors bind on `bind_ip` (or
 /// `NEXUS_CONNECTOR_BIND` when set) and serve `app`.
-pub fn start(app: Router, db: PgPool, bind_ip: IpAddr, shutdown: CancellationToken) {
+pub fn start(app: Router, db: StorePool, bind_ip: IpAddr, shutdown: CancellationToken) {
     // The Nexus task scheduler shares this startup hook (PLAN-nexus N5.2).
     crate::compat::nexus::system::tasks::spawn_scheduler(db.clone(), shutdown.clone());
     // And the root form of `pathEnabled` docker repositories (N6.1).
@@ -239,7 +239,7 @@ fn port_range(spec: Option<&str>) -> std::ops::RangeInclusive<u16> {
 
 async fn reconcile(
     app: &Router,
-    db: &PgPool,
+    db: &StorePool,
     bind_ip: IpAddr,
     running: &mut HashMap<u16, Running>,
 ) {

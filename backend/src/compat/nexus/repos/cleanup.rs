@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -23,7 +24,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -60,7 +60,7 @@ const CRITERIA_KEYS: &[&str] = &[
 /// there, a 400 here).
 const NOTES_MAX: usize = 400;
 
-pub(super) fn db_err(e: sqlx::Error) -> NexusError {
+pub(super) fn db_err(e: arsenal_store::Error) -> NexusError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -251,7 +251,7 @@ pub fn parse_request(
 }
 
 /// One stored policy.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct StoredPolicy {
     pub lifecycle_policy_id: Uuid,
     pub name: String,
@@ -278,8 +278,8 @@ impl StoredPolicy {
     }
 }
 
-pub async fn load_all(db: &PgPool) -> Result<Vec<StoredPolicy>, sqlx::Error> {
-    sqlx::query_as::<_, StoredPolicy>(
+pub async fn load_all(db: &StorePool) -> Result<Vec<StoredPolicy>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, StoredPolicy>(
         "SELECT lifecycle_policy_id, name, format, notes, criteria \
          FROM nexus_cleanup_policies ORDER BY name",
     )
@@ -287,8 +287,11 @@ pub async fn load_all(db: &PgPool) -> Result<Vec<StoredPolicy>, sqlx::Error> {
     .await
 }
 
-pub async fn load(db: &PgPool, name: &str) -> Result<Option<StoredPolicy>, sqlx::Error> {
-    sqlx::query_as::<_, StoredPolicy>(
+pub async fn load(
+    db: &StorePool,
+    name: &str,
+) -> Result<Option<StoredPolicy>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, StoredPolicy>(
         "SELECT lifecycle_policy_id, name, format, notes, criteria \
          FROM nexus_cleanup_policies WHERE name = $1",
     )
@@ -298,8 +301,8 @@ pub async fn load(db: &PgPool, name: &str) -> Result<Option<StoredPolicy>, sqlx:
 }
 
 /// The live repositories assigned to each policy, sorted by name.
-async fn users(db: &PgPool) -> Result<HashMap<Uuid, Vec<String>>, sqlx::Error> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+async fn users(db: &StorePool) -> Result<HashMap<Uuid, Vec<String>>, arsenal_store::Error> {
+    let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT a.policy_id, r.key FROM lifecycle_policy_repositories a \
          JOIN nexus_cleanup_policies p ON p.lifecycle_policy_id = a.policy_id \
          JOIN repositories r ON r.id = a.repository_id \
@@ -324,10 +327,10 @@ fn render_with(p: &StoredPolicy, users: &HashMap<Uuid, Vec<String>>) -> Value {
     )
 }
 
-async fn insert(db: &PgPool, req: &PolicyRequest) -> Result<(), sqlx::Error> {
+async fn insert(db: &StorePool, req: &PolicyRequest) -> Result<(), arsenal_store::Error> {
     let (policy_type, config, enabled) = native_policy(&req.criteria);
     let mut tx = db.begin().await?;
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO lifecycle_policies \
              (name, description, enabled, policy_type, config, applies_to_all) \
          VALUES ($1, $2, $3, $4, $5, false) RETURNING id",
@@ -339,7 +342,7 @@ async fn insert(db: &PgPool, req: &PolicyRequest) -> Result<(), sqlx::Error> {
     .bind(config)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_cleanup_policies \
              (lifecycle_policy_id, name, name_lower, format, notes, criteria) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -355,10 +358,14 @@ async fn insert(db: &PgPool, req: &PolicyRequest) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-async fn replace(db: &PgPool, id: Uuid, req: &PolicyRequest) -> Result<(), sqlx::Error> {
+async fn replace(
+    db: &StorePool,
+    id: Uuid,
+    req: &PolicyRequest,
+) -> Result<(), arsenal_store::Error> {
     let (policy_type, config, enabled) = native_policy(&req.criteria);
     let mut tx = db.begin().await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE lifecycle_policies SET description = $2, enabled = $3, policy_type = $4, \
              config = $5, updated_at = NOW() WHERE id = $1",
     )
@@ -369,7 +376,7 @@ async fn replace(db: &PgPool, id: Uuid, req: &PolicyRequest) -> Result<(), sqlx:
     .bind(config)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_cleanup_policies SET notes = $2, criteria = $3, format = $4, \
              updated_at = NOW() WHERE lifecycle_policy_id = $1",
     )
@@ -385,9 +392,9 @@ async fn replace(db: &PgPool, id: Uuid, req: &PolicyRequest) -> Result<(), sqlx:
 /// Delete a policy: repositories that reference it read back
 /// `cleanup: null` (the oracle's behaviour); the native policy and its
 /// assignments go with it.
-async fn remove(db: &PgPool, policy: &StoredPolicy) -> Result<(), sqlx::Error> {
+async fn remove(db: &StorePool, policy: &StoredPolicy) -> Result<(), arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_repo_config SET document = jsonb_set(document, '{cleanup}', 'null'::jsonb), \
              updated_at = NOW() \
          WHERE jsonb_typeof(document->'cleanup'->'policyNames') = 'array' \
@@ -396,7 +403,7 @@ async fn remove(db: &PgPool, policy: &StoredPolicy) -> Result<(), sqlx::Error> {
     .bind(&policy.name)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+    arsenal_store::query("DELETE FROM lifecycle_policies WHERE id = $1")
         .bind(policy.lifecycle_policy_id)
         .execute(&mut *tx)
         .await?;
@@ -458,7 +465,7 @@ pub fn reference_error(
 /// Check the `cleanup.policyNames` of a create/update body
 /// (REQ-NEXUS-REPOS-017): 400 with an id ending `cleanup`.
 pub async fn check_references(
-    db: &PgPool,
+    db: &StorePool,
     body: &Map<String, Value>,
     repo: &str,
     format: &str,
@@ -482,13 +489,13 @@ pub async fn check_references(
 /// Make the native assignments of `repository_id` match the policies its
 /// document names (other native lifecycle assignments are left alone).
 pub async fn sync_assignments(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     doc: &Map<String, Value>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let names = policy_names(doc).unwrap_or_default();
     let mut tx = db.begin().await?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM lifecycle_policy_repositories WHERE repository_id = $1 \
            AND policy_id IN (SELECT lifecycle_policy_id FROM nexus_cleanup_policies)",
     )
@@ -496,7 +503,7 @@ pub async fn sync_assignments(
     .execute(&mut *tx)
     .await?;
     if !names.is_empty() {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO lifecycle_policy_repositories (policy_id, repository_id) \
              SELECT lifecycle_policy_id, $1 FROM nexus_cleanup_policies WHERE name = ANY($2) \
              ON CONFLICT DO NOTHING",
@@ -546,7 +553,7 @@ async fn list(
     let run = async {
         let users = users(&state.db).await?;
         let all = load_all(&state.db).await?;
-        Ok::<_, sqlx::Error>(
+        Ok::<_, arsenal_store::Error>(
             all.iter()
                 .filter(|p| q.format.as_deref().is_none_or(|f| p.format == f))
                 .map(|p| render_with(p, &users))
@@ -560,7 +567,7 @@ async fn list(
 }
 
 /// The stored policy rendered with its repositories.
-async fn rendered(db: &PgPool, name: &str) -> NexusResult<Option<Value>> {
+async fn rendered(db: &StorePool, name: &str) -> NexusResult<Option<Value>> {
     let Some(p) = load(db, name).await.map_err(db_err)? else {
         return Ok(None);
     };
@@ -587,8 +594,8 @@ async fn get_one(
 
 /// The exact name is taken (a twin differing in case is accepted, as on
 /// the oracle).
-async fn name_taken(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+async fn name_taken(db: &StorePool, name: &str) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM nexus_cleanup_policies WHERE name = $1)",
     )
     .bind(name)
@@ -685,7 +692,7 @@ async fn delete(
             return Ok(false);
         };
         remove(&state.db, &p).await?;
-        Ok::<_, sqlx::Error>(true)
+        Ok::<_, arsenal_store::Error>(true)
     };
     match run.await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -713,7 +720,7 @@ async fn list_repositories(
         let Some(p) = load(&state.db, &name).await? else {
             return Ok(None);
         };
-        let rows: Vec<UserRow> = sqlx::query_as(
+        let rows: Vec<UserRow> = arsenal_store::query_as(
             "SELECT r.key, c.nexus_format, c.nexus_type, r.format::text, r.repo_type::text \
              FROM lifecycle_policy_repositories a \
              JOIN repositories r ON r.id = a.repository_id \
@@ -724,7 +731,7 @@ async fn list_repositories(
         .bind(DELETING_PREFIX)
         .fetch_all(&state.db)
         .await?;
-        Ok::<_, sqlx::Error>(Some(
+        Ok::<_, arsenal_store::Error>(Some(
             rows.into_iter()
                 .map(|(key, fmt, kind, native_fmt, native_kind)| {
                     json!({
@@ -770,9 +777,13 @@ pub fn with_policy(names: Vec<String>, policy: &str, add: bool) -> Vec<String> {
 
 /// Make `targets` exactly the repositories using `policy`: the documents'
 /// `cleanup.policyNames` and the native assignments follow.
-async fn assign(db: &PgPool, policy: &StoredPolicy, targets: &[Uuid]) -> sqlx::Result<()> {
+async fn assign(
+    db: &StorePool,
+    policy: &StoredPolicy,
+    targets: &[Uuid],
+) -> arsenal_store::Result<()> {
     let mut tx = db.begin().await?;
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Value)> = arsenal_store::query_as(
         "SELECT repository_id, document FROM nexus_repo_config \
          WHERE repository_id = ANY($1) \
             OR (jsonb_typeof(document->'cleanup'->'policyNames') = 'array' \
@@ -790,7 +801,7 @@ async fn assign(db: &PgPool, policy: &StoredPolicy, targets: &[Uuid]) -> sqlx::R
             targets.contains(&id),
         );
         doc.insert("cleanup".into(), json!({ "policyNames": names }));
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE nexus_repo_config SET document = $2, updated_at = NOW() \
              WHERE repository_id = $1",
         )
@@ -799,7 +810,7 @@ async fn assign(db: &PgPool, policy: &StoredPolicy, targets: &[Uuid]) -> sqlx::R
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM lifecycle_policy_repositories \
          WHERE policy_id = $1 AND NOT (repository_id = ANY($2))",
     )
@@ -807,7 +818,7 @@ async fn assign(db: &PgPool, policy: &StoredPolicy, targets: &[Uuid]) -> sqlx::R
     .bind(targets)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO lifecycle_policy_repositories (policy_id, repository_id) \
          SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
     )

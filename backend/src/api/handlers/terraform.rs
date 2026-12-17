@@ -55,10 +55,10 @@ use bytes::Bytes;
 // upload handlers stream the body and take their digests from the shared
 // staging primitive (#2517), so gate this import to test builds to keep the
 // production build free of unused-import warnings.
+use arsenal_store::StorePool;
 use futures::StreamExt;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -181,7 +181,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_terraform_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_terraform_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["terraform"], "a Terraform").await
 }
 
@@ -378,11 +378,11 @@ async fn list_module_versions(
 
 /// The versions a hosted repository holds of a module.
 async fn hosted_module_versions(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     module_name: &str,
 ) -> Result<Vec<String>, Response> {
-    let versions: Vec<Option<String>> = sqlx::query_scalar!(
+    let versions: Vec<Option<String>> = arsenal_store::query_scalar!(
         r#"
         SELECT DISTINCT version
         FROM artifacts
@@ -472,7 +472,7 @@ async fn download_module(
         version: &version,
     };
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key
         FROM artifacts
@@ -956,13 +956,14 @@ async fn hosted_module_archive_type(
     artifact_id: uuid::Uuid,
     coords: &ModuleCoords<'_>,
 ) -> ModuleArchiveType {
-    let recorded: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-            .bind(artifact_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+    let recorded: Option<serde_json::Value> = arsenal_store::query_scalar(
+        "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
     if let Some(archive) = recorded.as_ref().and_then(ModuleArchiveType::from_metadata) {
         return archive;
     }
@@ -1333,11 +1334,11 @@ async fn remote_module_archive(
 
 /// A hosted repository's artifact id for a module version, if it holds one.
 async fn hosted_module_artifact_id(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     coords: &ModuleCoords<'_>,
 ) -> Result<Option<uuid::Uuid>, Response> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         r#"
         SELECT id
         FROM artifacts
@@ -1512,7 +1513,7 @@ async fn latest_module_version(
     let repo = resolve_terraform_repo(&state.db, &repo_key).await?;
     let module_name = build_module_name(&namespace, &name, &provider);
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT version, created_at
         FROM artifacts
@@ -1590,7 +1591,7 @@ async fn search_modules(
     let query = params.q.unwrap_or_default();
     let search_pattern = build_search_pattern(&query);
 
-    let modules = sqlx::query!(
+    let modules = arsenal_store::query!(
         r#"
         SELECT DISTINCT name, version, created_at
         FROM artifacts
@@ -1667,7 +1668,7 @@ async fn upload_module(
     let module_name = build_module_name(&namespace, &name, &provider);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false",
         repo.id,
         module_name,
@@ -1743,7 +1744,7 @@ async fn upload_module(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -1780,7 +1781,7 @@ async fn upload_module(
     // Store metadata
     let metadata = build_module_metadata(&namespace, &name, &provider, &version, archive);
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'terraform', $2)
@@ -1793,7 +1794,7 @@ async fn upload_module(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -1867,7 +1868,7 @@ async fn list_provider_versions(
     // downstream, its `zh:` hash) the download routes then 409/403. The
     // predicate mirrors `quarantine_service::check_download_allowed`: a
     // `quarantined` row becomes listable again once its hold window expires.
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT DISTINCT a.version, a.path, am.metadata as "metadata?"
         FROM artifacts a
@@ -1945,7 +1946,7 @@ async fn download_provider(
     // by, so a document can only be produced for a package that route can serve.
     let artifact_path = build_provider_artifact_path(&namespace, &type_name, &version, &os, &arch);
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256, path
         FROM artifacts
@@ -2071,12 +2072,13 @@ async fn download_provider(
 
     // Protocols the uploader declared (or the manifest in the archive did); a
     // package stored before this was recorded keeps the legacy default.
-    let metadata: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-            .bind(artifact.id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(crate::api::handlers::db_err)?;
+    let metadata: Option<serde_json::Value> = arsenal_store::query_scalar(
+        "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+    )
+    .bind(artifact.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(crate::api::handlers::db_err)?;
     let protocols = provider_protocols_from_metadata(metadata.as_ref());
 
     // Only a hosted repo can vouch for its packages: it holds the bytes the
@@ -2439,7 +2441,7 @@ async fn upload_provider(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND path = $4 AND is_deleted = false",
         repo.id,
         provider_name,
@@ -2520,7 +2522,7 @@ async fn upload_provider(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -2564,7 +2566,7 @@ async fn upload_provider(
         protocols.as_deref(),
     );
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'terraform', $2)
@@ -2577,7 +2579,7 @@ async fn upload_provider(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -2955,7 +2957,7 @@ fn local_packages_to_archive_inputs(
 
 /// List the versions of a provider a hosted repo stores.
 async fn local_provider_versions(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     namespace: &str,
     type_name: &str,
@@ -2964,7 +2966,7 @@ async fn local_provider_versions(
     // Held packages are excluded (#2662): `mirror_download` refuses their
     // bytes, so `index.json` must not advertise the version. Same predicate as
     // `list_provider_versions` / `local_provider_packages`.
-    let versions: Vec<Option<String>> = sqlx::query_scalar!(
+    let versions: Vec<Option<String>> = arsenal_store::query_scalar!(
         r#"
         SELECT DISTINCT version
         FROM artifacts
@@ -2996,7 +2998,7 @@ async fn local_provider_versions(
 /// List the packages (one per platform) a hosted repo stores for one provider
 /// version.
 async fn local_provider_packages(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     namespace: &str,
     type_name: &str,
@@ -3006,7 +3008,7 @@ async fn local_provider_packages(
     // Held packages are excluded (#2662): `<version>.json` would otherwise
     // publish the exact `zh:` SHA-256 of a package whose bytes the mirror's
     // download route refuses. Same predicate as `local_provider_versions`.
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT a.path, a.checksum_sha256, am.metadata as "metadata?"
         FROM artifacts a
@@ -6681,7 +6683,7 @@ mod tests {
         let (tgz_pub, _) = publish_module(&fx, "acme/tgzmod/aws/1.0.0", tgz.clone()).await;
         let zip_dl = fetch_module_like_client(&fx, "acme/zipmod/aws/1.0.0").await;
         let tgz_dl = fetch_module_like_client(&fx, "acme/tgzmod/aws/1.0.0").await;
-        let recorded: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        let recorded: Vec<(String, Option<String>, String)> = arsenal_store::query_as(
             "SELECT a.name, m.metadata->>'archive_type', a.content_type
                FROM artifacts a LEFT JOIN artifact_metadata m ON m.artifact_id = a.id
               WHERE a.repository_id = $1 ORDER BY a.name",
@@ -6763,7 +6765,7 @@ mod tests {
         let (plain_tar, tar_body) =
             publish_module(&fx, "acme/plain/aws/1.0.0", tar.into_inner().unwrap()).await;
         let stored: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(fx.repo_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -6794,7 +6796,7 @@ mod tests {
         let zip = zip_module();
         let (published, _) = publish_module(&fx, "acme/legacy/aws/1.0.0", zip.clone()).await;
         // Make it look exactly like a pre-#4590 upload.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata - 'archive_type'
               WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -6802,7 +6804,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET content_type = 'application/gzip' WHERE repository_id = $1",
         )
         .bind(fx.repo_id)
@@ -6991,7 +6993,7 @@ mod tests {
 
         // Enable a policy that blocks unscanned artifacts. The published
         // provider has no `scan_results` rows at all, so it is unscanned.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -7008,7 +7010,7 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -7082,7 +7084,7 @@ mod tests {
         let published_held = publish_provider_version(&fx, "2.0.0", held_zip).await;
 
         // Put 2.0.0 under an active quarantine hold.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NOW() + interval '1 hour' \
              WHERE repository_id = $1 AND version = '2.0.0'",
@@ -7126,7 +7128,7 @@ mod tests {
 
         // Expire the hold: the version must become listable again without any
         // status transition having run.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_until = NOW() - interval '1 minute' \
              WHERE repository_id = $1 AND version = '2.0.0'",
         )

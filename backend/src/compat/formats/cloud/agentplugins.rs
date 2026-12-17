@@ -318,7 +318,7 @@ pub fn rewrite_document(
 
 /// The recorded git commits of the indexed versions of a repository.
 async fn commits(state: &SharedState, repo_id: Uuid) -> Vec<(String, String, Option<String>)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT a.name, a.version, am.metadata->>'git_commit' \
          FROM artifacts a JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND am.format = 'agentplugins' \

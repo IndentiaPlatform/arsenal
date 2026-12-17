@@ -533,7 +533,7 @@ pub async fn pending_summary(
 ) -> Result<Json<PendingSummary>> {
     let auth = require_auth(auth)?;
     auth.require_scope("read:repositories")?;
-    let remotes: Vec<(Uuid, String)> = sqlx::query_as(
+    let remotes: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT id, key FROM repositories WHERE format = 'mcp' AND repo_type = 'remote' \
            AND key NOT LIKE '~deleting~%' ORDER BY key",
     )
@@ -556,7 +556,7 @@ pub async fn pending_summary(
         }
     }
     let ids: Vec<Uuid> = visible.iter().map(|v| v.0).collect();
-    let counts: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(
+    let counts: Vec<(Uuid, i64, i64, i64)> = arsenal_store::query_as(
         "SELECT staging_repo_id, \
                 count(*) FILTER (WHERE version = '*' AND status = 'pending'), \
                 count(*) FILTER (WHERE version = '*' AND status = 'review'), \
@@ -878,7 +878,7 @@ mod tests {
         async fn setup(cloud: Option<&str>) -> Option<(Self, Option<Arc<tdh::MemStorage>>)> {
             let fx = tdh::Fixture::setup("remote", "mcp").await?;
             let (upstream, guard) = tdh::non_loopback_mock_server().await;
-            sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
                 .bind(fx.repo_id)
                 .bind(upstream.uri())
                 .execute(&fx.pool)
@@ -892,7 +892,7 @@ mod tests {
                     None,
                 ),
                 Some(backend) => {
-                    sqlx::query(
+                    arsenal_store::query(
                         "UPDATE repositories SET storage_backend = $2, storage_path = key \
                          WHERE id = $1",
                     )
@@ -1050,7 +1050,7 @@ mod tests {
         }
 
         async fn config(&self, key: &str, value: &str) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = $3",
             )
@@ -1083,7 +1083,10 @@ mod tests {
                 "DELETE FROM age_gate_version_observations WHERE repository_id = $1",
                 "DELETE FROM age_gate_reviews WHERE repository_id = $1",
             ] {
-                let _ = sqlx::query(sql).bind(self.fx.repo_id).execute(&pool).await;
+                let _ = arsenal_store::query(sql)
+                    .bind(self.fx.repo_id)
+                    .execute(&pool)
+                    .await;
             }
             for (id, dir) in &self.extra {
                 tdh::cleanup_member_repo(&pool, *id, dir).await;
@@ -1242,7 +1245,7 @@ mod tests {
             .await;
         assert_eq!(s, StatusCode::OK);
         assert!(env.listed().await.is_empty());
-        sqlx::query("UPDATE curation_packages SET status = 'approved' WHERE id = $1")
+        arsenal_store::query("UPDATE curation_packages SET status = 'approved' WHERE id = $1")
             .bind(Uuid::parse_str(&a_id).unwrap())
             .execute(&env.fx.pool)
             .await
@@ -1492,7 +1495,7 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
         // Back to pending for the race check below.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE curation_packages SET status = 'pending' WHERE staging_repo_id = $1 \
              AND version = '*'",
         )
@@ -1504,7 +1507,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "{b}");
 
         // A row blocked after selection is not approved by the bulk write.
-        let c_id: Uuid = sqlx::query_scalar(
+        let c_id: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM curation_packages WHERE staging_repo_id = $1 \
              AND package_name = 'com.other/c' AND version = '*'",
         )
@@ -1512,7 +1515,7 @@ mod tests {
         .fetch_one(&env.fx.pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE curation_packages SET status = 'blocked' WHERE id = $1")
+        arsenal_store::query("UPDATE curation_packages SET status = 'blocked' WHERE id = $1")
             .bind(c_id)
             .execute(&env.fx.pool)
             .await
@@ -1526,7 +1529,7 @@ mod tests {
         .await;
         assert!(approved.is_empty());
         let status: String =
-            sqlx::query_scalar("SELECT status FROM curation_packages WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status FROM curation_packages WHERE id = $1")
                 .bind(c_id)
                 .fetch_one(&env.fx.pool)
                 .await
@@ -1534,13 +1537,13 @@ mod tests {
         assert_eq!(status, "blocked");
 
         for u in [reader_id, owner_id] {
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                 .bind(u)
                 .execute(&env.fx.pool)
                 .await;
             tdh::cleanup_user(&env.fx.pool, u).await;
         }
-        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
             .bind(env.fx.repo_id)
             .execute(&env.fx.pool)
             .await;
@@ -1568,7 +1571,7 @@ mod tests {
             .await;
         env.sync().await;
         let b = env.item("io.github.acme%2Fb").await;
-        sqlx::query("UPDATE curation_packages SET status = 'review' WHERE id = $1")
+        arsenal_store::query("UPDATE curation_packages SET status = 'review' WHERE id = $1")
             .bind(Uuid::parse_str(b["id"].as_str().unwrap()).unwrap())
             .execute(&env.fx.pool)
             .await
@@ -1761,7 +1764,7 @@ mod tests {
         assert_eq!(again.drifted, 0, "{again:?}");
 
         // The scheduler finds the repository once it is due.
-        sqlx::query("UPDATE mcp_remote_sync_state SET last_started_at = now() - interval '2 hours' WHERE repository_id = $1")
+        arsenal_store::query("UPDATE mcp_remote_sync_state SET last_started_at = now() - interval '2 hours' WHERE repository_id = $1")
             .bind(env.fx.repo_id)
             .execute(&env.fx.pool)
             .await
@@ -1801,7 +1804,7 @@ mod tests {
         assert!(st["lastError"].is_string(), "{st}");
         // A held lock answers 409.
         let lease = crate::services::cluster_lock::ClusterLock::try_acquire(
-            &crate::services::cluster_lock::PgAdvisoryLock::new(env.fx.pool.clone()),
+            &crate::services::cluster_lock::RegistryLock::new(env.fx.pool.clone()),
             crate::services::mcp_remote::SYNC_LOCK_CLASS,
             crate::services::cluster_lock::lease_object_id(&format!(
                 "mcp-remote-sync/{}",
@@ -1935,7 +1938,7 @@ mod tests {
         let Some(env) = Env::new().await else { return };
         let func = format!("ak_test_6249_{}", Uuid::new_v4().simple());
         let pool = env.fx.pool.clone();
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $f$ \
              BEGIN \
                IF NEW.repository_id = '{repo}'::uuid THEN \
@@ -1951,7 +1954,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("create trigger function");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON mcp_remote_sync_state \
              FOR EACH ROW EXECUTE FUNCTION {func}()"
         )))
@@ -1972,17 +1975,17 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "DROP TRIGGER IF EXISTS {func} ON mcp_remote_sync_state"
         )))
         .execute(&pool)
         .await;
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             "DROP FUNCTION IF EXISTS {func}()"
         )))
         .execute(&pool)
         .await;
-        let _ = sqlx::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
             .bind(env.fx.repo_id)
             .execute(&pool)
             .await;
@@ -2021,11 +2024,12 @@ mod tests {
                 serde_json::to_vec(&body).unwrap().into(),
             )
             .await;
-            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repositories WHERE key = $1")
-                .bind(&key)
-                .fetch_one(&self.fx.pool)
-                .await
-                .unwrap();
+            let n: i64 =
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM repositories WHERE key = $1")
+                    .bind(&key)
+                    .fetch_one(&self.fx.pool)
+                    .await
+                    .unwrap();
             let repo = match created {
                 Ok(r) => r.0,
                 Err(e) => {
@@ -2040,7 +2044,7 @@ mod tests {
 
         /// Age the repositories past the first-sync grace.
         async fn age(&self, ids: &[Uuid]) {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET created_at = now() - interval '10 minutes' \
                  WHERE id = ANY($1)",
             )
@@ -2340,7 +2344,7 @@ mod tests {
                 .contains("cache-only"),
             "{b}"
         );
-        let jobs: i64 = sqlx::query_scalar(
+        let jobs: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM mcp_remote_seed_jobs WHERE repository_id = $1",
         )
         .bind(env.fx.repo_id)
@@ -2364,7 +2368,7 @@ mod tests {
     #[tokio::test]
     async fn curation_sync_trigger_runs_the_pass_in_the_background() {
         let Some(env) = Env::new().await else { return };
-        sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
             .bind(env.fx.repo_id)
             .execute(&env.fx.pool)
             .await
@@ -2507,12 +2511,13 @@ mod tests {
         }
         // Nothing changed: no catalog row, no sync or seed started, no
         // upstream request.
-        let rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM curation_packages WHERE staging_repo_id = $1")
-                .bind(env.fx.repo_id)
-                .fetch_one(&env.fx.pool)
-                .await
-                .unwrap();
+        let rows: i64 = arsenal_store::query_scalar(
+            "SELECT count(*) FROM curation_packages WHERE staging_repo_id = $1",
+        )
+        .bind(env.fx.repo_id)
+        .fetch_one(&env.fx.pool)
+        .await
+        .unwrap();
         assert_eq!(rows, 0);
         let st = env.settled().await;
         assert!(st["lastStartedAt"].is_null(), "{st}");
@@ -2583,7 +2588,7 @@ mod tests {
         /// same storage backend as the first.
         async fn second_remote(&mut self) -> (Uuid, String) {
             let (id, key, dir) = tdh::create_repo(&self.fx.pool, "remote", "mcp").await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET upstream_url = $2, storage_backend = r.storage_backend, \
                  storage_path = repositories.key \
                  FROM repositories r WHERE repositories.id = $1 AND r.id = $3",
@@ -2600,7 +2605,7 @@ mod tests {
         }
 
         async fn server_row_key(&self, repo_id: Uuid) -> Option<String> {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT storage_key FROM artifacts WHERE repository_id = $1 \
                  AND path LIKE 'servers/%/server.json' AND is_deleted = false",
             )
@@ -2755,7 +2760,7 @@ mod tests {
             &admitted.sha256,
         );
         let (other, _) = env.second_remote().await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'squatter/server.json', 'squatter', '1', 1, $2, 'application/json', $3)",

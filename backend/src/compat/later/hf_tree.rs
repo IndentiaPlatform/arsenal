@@ -162,7 +162,7 @@ pub async fn serve(state: &SharedState, repo: &FmtRepo, t: TreeReq, request: Req
     }
     let root = root(t.kind, &t.id);
     let info_name = t.kind.info_file();
-    let infos: Result<Vec<(String, Option<String>)>, _> = sqlx::query_as(
+    let infos: Result<Vec<(String, Option<String>)>, _> = arsenal_store::query_as(
         "SELECT a.path, p.value FROM artifacts a \
          LEFT JOIN compat_properties p ON p.repository_id = a.repository_id \
            AND p.path = a.path AND p.key = $4 \
@@ -193,7 +193,7 @@ pub async fn serve(state: &SharedState, repo: &FmtRepo, t: TreeReq, request: Req
         };
     };
     let files_root = format!("{folder}/{}/", t.kind.singular());
-    let rows: Result<Vec<(String, i64, Option<String>)>, _> = sqlx::query_as(
+    let rows: Result<Vec<(String, i64, Option<String>)>, _> = arsenal_store::query_as(
         "SELECT substr(path, $3), size_bytes, checksum_sha1::text FROM artifacts \
          WHERE repository_id = $1 AND NOT is_deleted AND starts_with(path, $2) ORDER BY path",
     )

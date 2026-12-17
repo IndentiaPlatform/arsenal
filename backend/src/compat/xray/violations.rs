@@ -205,7 +205,7 @@ pub fn parse_request(body: &Map<String, Value>) -> (Filters, Paging) {
 // ---------------------------------------------------------------------------
 
 /// One stored violation row with its names.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct Row {
     pub id: Uuid,
     pub watch_id: Uuid,
@@ -444,11 +444,11 @@ pub fn violation_doc(l: &Listed, issue: Option<&IssueView>, origin: &str, detail
 /// The violation rows of live artifacts, optionally of one watch: the
 /// ignored ones when `ignored`, else the others.
 pub async fn load(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     watch_name: Option<&str>,
     ignored: bool,
-) -> sqlx::Result<Vec<Row>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Vec<Row>> {
+    arsenal_store::query_as(
         "SELECT v.id, v.watch_id, w.name AS watch_name, p.name AS policy_name, v.rule_name, \
          v.kind, v.issue_id, v.artifact_id, r.key AS repo_key, a.path, v.components, \
          v.severity, v.is_blocking, v.fail_build, v.created_at, v.ignore_rule_id \
@@ -491,7 +491,7 @@ pub async fn readable_rows(
 
 /// The security issues of the rows' artifacts, by (artifact, issue id).
 pub async fn security_issues(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     rows: &[Row],
 ) -> Result<HashMap<(Uuid, String), IssueView>, XrayError> {
     let mut issues = HashMap::new();

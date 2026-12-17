@@ -141,7 +141,7 @@ mod tests {
         // stringifying them. A pool timeout must surface as 503 (capacity
         // shed) so saturated clients back off, not 500 (#1437). Reproduce the
         // exact sqlx Display string rather than a synthetic one.
-        let resp = map_db_err(sqlx::Error::PoolTimedOut.to_string());
+        let resp = map_db_err(arsenal_store::Error::PoolTimedOut.to_string());
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 

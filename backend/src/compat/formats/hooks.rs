@@ -219,7 +219,7 @@ pub async fn repo(state: &SharedState, key: &str) -> Option<FmtRepo> {
         Option<String>,
         Option<serde_json::Value>,
     );
-    let row: Option<Row> = match sqlx::query_as(
+    let row: Option<Row> = match arsenal_store::query_as(
         "SELECT r.id, r.key, r.repo_type::text, c.rclass, \
                 COALESCE(c.package_type, r.format::text), c.config \
          FROM repositories r LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
@@ -399,11 +399,12 @@ pub async fn after_read(
 
 /// Rebuild one scope of a repository: the index queue's worker body.
 pub(crate) async fn build(state: &SharedState, repo_id: Uuid, scope: &str) -> Result<(), String> {
-    let key: Option<String> = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-        .bind(repo_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let key: Option<String> =
+        arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| e.to_string())?;
     let Some(key) = key else {
         return Ok(()); // the repository is gone
     };

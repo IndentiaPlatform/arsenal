@@ -784,7 +784,7 @@ struct Ctx<'a> {
 
 type Res<T> = Result<T, Response>;
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     tracing::error!(error = %e, "terraform compat query failed");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
 }
@@ -842,7 +842,7 @@ impl Ctx<'_> {
                     ))
                     .into_response());
                 }
-                let inserted = sqlx::query(
+                let inserted = arsenal_store::query(
                     "INSERT INTO compat_terraform_workspaces (repository_id, name) VALUES ($1, $2) \
                      ON CONFLICT DO NOTHING",
                 )
@@ -873,7 +873,7 @@ impl Ctx<'_> {
                 let id = self.backend_for(&org, Some(Need::Delete)).await?;
                 self.workspace(id, &org, &name).await?;
                 // A locked workspace is not deleted (M2 of the wave-core review).
-                let gone = sqlx::query(
+                let gone = arsenal_store::query(
                     "DELETE FROM compat_terraform_workspaces \
                      WHERE repository_id = $1 AND name = $2 AND NOT locked",
                 )
@@ -908,7 +908,7 @@ impl Ctx<'_> {
             }
             Route::WorkspaceListAll { org } => {
                 let id = self.backend(&org, false).await?;
-                let rows = sqlx::query_as::<_, (String, bool, DateTime<Utc>)>(
+                let rows = arsenal_store::query_as::<_, (String, bool, DateTime<Utc>)>(
                     "SELECT name, locked, created_at FROM compat_terraform_workspaces \
                      WHERE repository_id = $1 ORDER BY name",
                 )
@@ -970,7 +970,7 @@ impl Ctx<'_> {
                 // unlocks it; `force-unlock` breaks anyone's lock (the
                 // caller already holds write on the backend repository).
                 let changed = match action {
-                    Action::Lock => sqlx::query(
+                    Action::Lock => arsenal_store::query(
                         "UPDATE compat_terraform_workspaces SET locked = true, \
                          lock_reason = $3, locked_by = $4, locked_at = now() \
                          WHERE repository_id = $1 AND name = $2 AND NOT locked",
@@ -979,7 +979,7 @@ impl Ctx<'_> {
                     .bind(&name)
                     .bind(reason)
                     .bind(&self.user.username),
-                    Action::Unlock | Action::ForceUnlock => sqlx::query(
+                    Action::Unlock | Action::ForceUnlock => arsenal_store::query(
                         "UPDATE compat_terraform_workspaces SET locked = false, \
                          lock_reason = NULL, locked_by = NULL, locked_at = NULL \
                          WHERE repository_id = $1 AND name = $2 \
@@ -1197,7 +1197,7 @@ impl Ctx<'_> {
             )
             .into_response());
         }
-        let moved = sqlx::query(
+        let moved = arsenal_store::query(
             "UPDATE compat_terraform_workspaces SET name = $3 \
              WHERE repository_id = $1 AND name = $2 AND NOT locked",
         )
@@ -1207,7 +1207,7 @@ impl Ctx<'_> {
         .execute(&self.state.db)
         .await
         .map_err(|e| match &e {
-            sqlx::Error::Database(d) if d.is_unique_violation() => ArtifactoryError::new(
+            arsenal_store::Error::Database(d) if d.is_unique_violation() => ArtifactoryError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Name has already been taken",
             )
@@ -1262,7 +1262,7 @@ impl Ctx<'_> {
 
     /// `(id, package type, config)` of the compat repository `key`.
     async fn repo(&self, key: &str) -> Res<Option<(Uuid, String, Value)>> {
-        sqlx::query_as::<_, (Uuid, String, Value)>(
+        arsenal_store::query_as::<_, (Uuid, String, Value)>(
             "SELECT r.id, c.package_type, c.config FROM repositories r \
              JOIN compat_repo_config c ON c.repository_id = r.id WHERE r.key = $1",
         )
@@ -1275,7 +1275,7 @@ impl Ctx<'_> {
     /// `409` when another user holds the workspace's lock: only the
     /// holder writes state while it is locked (M2 of the wave-core review).
     async fn refuse_foreign_lock(&self, id: Uuid, name: &str) -> Res<()> {
-        let holder: Option<Option<String>> = sqlx::query_scalar(
+        let holder: Option<Option<String>> = arsenal_store::query_scalar(
             "SELECT locked_by FROM compat_terraform_workspaces \
              WHERE repository_id = $1 AND name = $2 AND locked",
         )
@@ -1297,7 +1297,7 @@ impl Ctx<'_> {
     }
 
     async fn workspace(&self, id: Uuid, org: &str, name: &str) -> Res<Workspace> {
-        let row = sqlx::query_as::<_, (bool, DateTime<Utc>)>(
+        let row = arsenal_store::query_as::<_, (bool, DateTime<Utc>)>(
             "SELECT locked, created_at FROM compat_terraform_workspaces \
              WHERE repository_id = $1 AND name = $2",
         )

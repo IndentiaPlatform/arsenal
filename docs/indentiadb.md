@@ -31,10 +31,11 @@ source download verification script remain in the checkout. The smaller
 `sh registry/package.sh` bundle includes a bearer-only Node.js API
 (`node registry/cli.mjs serve`) for installations without a Rust executable.
 
-The combined Rust binary selects the same API with the process environment
-variable `ARSENAL_RUNTIME=indentiadb` before loading the legacy configuration.
-It never falls back to the old database when IndentiaDB is unavailable.
-The default combined mode still runs the legacy backend.
+The combined Rust binary selects this standalone API with
+`ARSENAL_RUNTIME=indentiadb`. By default it runs the
+[full registry](registry-store.md), which also stores its state in
+IndentiaDB. The two services use different account and catalog graphs.
+Use the import procedure for the service that will receive traffic.
 
 ### Start the API and worker
 
@@ -115,9 +116,9 @@ digest and account version. The JSON token fields stay empty. A session
 lasts 15 minutes. POST to `/api/v1/auth/refresh` to rotate the cookie, up
 to eight hours from login. POST to `/api/v1/auth/logout` to invalidate it.
 Rotation, disablement and permission edits invalidate prior cookies.
-Use the bearer API for service integrations. Source SSO, MFA and password
-flows require the legacy installation. Do not remove required controls
-when selecting accounts for migration.
+Use the bearer API for service integrations. Choose the [full registry](registry-store.md)
+to retain the original SSO, MFA and password flows. Keep all required
+controls in place when selecting accounts for migration.
 
 ### Generic files
 

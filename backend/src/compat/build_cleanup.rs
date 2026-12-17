@@ -222,7 +222,7 @@ pub async fn serve(
 
 async fn names(state: &SharedState) -> ApiResult<Response> {
     let names: Vec<String> =
-        sqlx::query_scalar("SELECT DISTINCT name FROM compat_build_info ORDER BY name")
+        arsenal_store::query_scalar("SELECT DISTINCT name FROM compat_build_info ORDER BY name")
             .fetch_all(&state.db)
             .await
             .map_err(db_err)?;
@@ -238,7 +238,7 @@ fn millis(t: i64) -> DateTime<Utc> {
 async fn numbers(state: &SharedState, request: Request) -> ApiResult<Response> {
     let body = builds::read_body(request.into_body()).await?;
     let req = numbers_request(&body).map_err(|m| refuse(StatusCode::BAD_REQUEST, m))?;
-    let rows: Vec<RunRow> = sqlx::query_as(
+    let rows: Vec<RunRow> = arsenal_store::query_as(
         "SELECT c.number, c.started, c.body->>'artifactoryPrincipal', u.username \
          FROM compat_build_info c LEFT JOIN users u ON u.id = c.created_by \
          WHERE c.name = $1 AND c.started < $2 \

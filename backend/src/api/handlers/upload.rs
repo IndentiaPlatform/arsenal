@@ -184,7 +184,7 @@ async fn create_session(
     // (the soft-delete pattern lives on `artifacts`); the previous
     // `AND is_deleted = false` predicate was a copy-paste from artifact
     // queries that crashed every session create (issue #1168).
-    let repo = sqlx::query_as::<_, (Uuid, bool)>(
+    let repo = arsenal_store::query_as::<_, (Uuid, bool)>(
         "SELECT id, promotion_only FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
     .bind(&req.repository_key)
@@ -535,12 +535,12 @@ async fn get_session_status(
 /// failed one its error, so a client that completed with
 /// `Prefer: respond-async` learns the outcome by polling (#1846).
 async fn session_status_response(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     session: &upload_service::UploadSession,
     status: &str,
 ) -> SessionStatusResponse {
     let artifact_id = if status == "completed" {
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "SELECT id FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -1351,7 +1351,7 @@ async fn complete_session_commit(
             }
             None => LockedPreconditionGate::default(),
         };
-        let inserted = sqlx::query_scalar::<_, Uuid>(
+        let inserted = arsenal_store::query_scalar::<_, Uuid>(
             r#"
             INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
                                    checksum_sha256, content_type, storage_key, uploaded_by)
@@ -1773,12 +1773,12 @@ fn is_protobuf_label_index_path(path: &str) -> bool {
 /// same document. A document without a revision (a peer older than #4916) is
 /// accepted as before.
 async fn stale_label_index_replication(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     path: &str,
     incoming_checksum: &str,
     incoming_metadata: Option<&serde_json::Value>,
-) -> Result<Option<(Uuid, i64, String)>, sqlx::Error> {
+) -> Result<Option<(Uuid, i64, String)>, arsenal_store::Error> {
     let Some(incoming_metadata) = incoming_metadata else {
         return Ok(None);
     };
@@ -1789,7 +1789,7 @@ async fn stale_label_index_replication(
         // Backward compatibility: pre-#4916 peers send no revision.
         return Ok(None);
     };
-    let existing: Option<(Uuid, i64, String, Option<serde_json::Value>)> = sqlx::query_as(
+    let existing: Option<(Uuid, i64, String, Option<serde_json::Value>)> = arsenal_store::query_as(
         "SELECT a.id, a.size_bytes, a.checksum_sha256, am.metadata \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -1879,11 +1879,11 @@ struct LockedPreconditionGate {
 /// Lock the row at the session's path and evaluate `precondition` against it
 /// (#4989). `Ok(None)` when the precondition does not hold.
 async fn locked_precondition_gate(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     session: &upload_service::UploadSession,
     precondition: &crate::services::artifact_service::WritePrecondition,
 ) -> crate::error::Result<Option<LockedPreconditionGate>> {
-    let row = sqlx::query_as::<_, (String, String, bool)>(
+    let row = arsenal_store::query_as::<_, (String, String, bool)>(
         "SELECT checksum_sha256, storage_key, is_deleted FROM artifacts \
          WHERE repository_id = $1 AND path = $2 FOR UPDATE",
     )
@@ -1908,12 +1908,12 @@ async fn locked_precondition_gate(
 /// the bytes `checksum_sha256` names (#4792). A lookup error reads as `false`,
 /// which keeps the full immutability gate in force.
 async fn is_identical_live_artifact(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     path: &str,
     checksum_sha256: &str,
 ) -> bool {
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
            AND LOWER(checksum_sha256) = LOWER($3))",
@@ -2052,7 +2052,7 @@ fn map_upload_err(e: UploadError) -> Response {
 /// no longer safe: token-fence the session to `failed`, matching the existing
 /// post-commit metadata-failure policy, and propagate the database error.
 async fn settle_completed_session(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     session: &upload_service::UploadSession,
     finalize_result: Result<bool, UploadError>,
 ) -> Result<(), UploadError> {
@@ -2089,7 +2089,7 @@ async fn settle_completed_session(
 /// the lease back so the client can re-issue the completion, and answer 500.
 /// The caller must already have dropped (rolled back) its transaction.
 async fn release_after_precommit_failure(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     session: &upload_service::UploadSession,
     error: impl std::fmt::Display,
 ) -> Response {
@@ -2496,7 +2496,7 @@ async fn purge_session_staging_best_effort(
 /// ended `failed` (terminal). A session released back to `in_progress` keeps
 /// its chunks so the client can retry the completion.
 async fn reclaim_failed_session_staging(state: &SharedState, session_id: Uuid) {
-    let row = sqlx::query_as::<_, (Uuid, i32)>(
+    let row = arsenal_store::query_as::<_, (Uuid, i32)>(
         "SELECT repository_id, total_chunks FROM upload_sessions \
          WHERE id = $1 AND status = 'failed' \
            AND staged_in_storage AND staging_purged_at IS NULL",
@@ -2509,10 +2509,10 @@ async fn reclaim_failed_session_staging(state: &SharedState, session_id: Uuid) {
     }
 }
 
-async fn cleanup_completed_upload_session(db: &sqlx::PgPool, session_id: Uuid) {
+async fn cleanup_completed_upload_session(db: &arsenal_store::StorePool, session_id: Uuid) {
     // A row whose staged chunks were not purged is kept: it is the reaper's
     // only record of those objects (#3922).
-    match sqlx::query(
+    match arsenal_store::query(
         "DELETE FROM upload_sessions WHERE id = $1 AND status = 'completed' \
          AND (NOT staged_in_storage OR staging_purged_at IS NOT NULL)",
     )
@@ -2542,7 +2542,7 @@ async fn cleanup_stale_replication_upload_sessions(
     repository_id: Uuid,
     artifact_path: &str,
 ) {
-    let stale = match sqlx::query_as::<_, (Uuid, String, bool, bool, i32)>(
+    let stale = match arsenal_store::query_as::<_, (Uuid, String, bool, bool, i32)>(
         r#"
         DELETE FROM upload_sessions
         WHERE repository_id = $1
@@ -4104,7 +4104,7 @@ mod tests {
     #[tokio::test]
     async fn test_map_upload_err_database_hides_details() {
         // Database errors should NOT leak SQL details to the client
-        let db_err = sqlx::Error::Configuration("secret connection string".into());
+        let db_err = arsenal_store::Error::Configuration("secret connection string".into());
         let resp = map_upload_err(UploadError::Database(db_err));
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
@@ -4118,7 +4118,7 @@ mod tests {
     fn test_map_upload_err_database_pool_timeout_returns_503() {
         // A saturated pool during publish must shed to 503 (transient capacity),
         // not 500, so clients back off instead of retrying into it (#2083).
-        let resp = map_upload_err(UploadError::Database(sqlx::Error::PoolTimedOut));
+        let resp = map_upload_err(UploadError::Database(arsenal_store::Error::PoolTimedOut));
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -4315,7 +4315,7 @@ mod tests {
     // handler crashed with a database error. These DB-backed tests exercise
     // the rewritten repository lookup end-to-end through the axum router.
     //
-    // No-ops without `DATABASE_URL` (matches the project-wide handler test
+    // No-ops without `INDENTIADB_URL` (matches the project-wide handler test
     // pattern); CI runs `cargo llvm-cov --workspace --lib` with Postgres up
     // and applied migrations so the coverage gate sees these instrumented.
     // -----------------------------------------------------------------------
@@ -4384,11 +4384,11 @@ mod tests {
         // tables may use ON DELETE CASCADE in some environments.
         let session_id: Uuid =
             serde_json::from_value(json["session_id"].clone()).expect("session_id is a UUID");
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -4402,14 +4402,14 @@ mod tests {
         let Some(f) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
-        let project_id: Uuid = sqlx::query_scalar(
+        let project_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO projects (key, name, quota_bytes) VALUES ($1, $1, 100) RETURNING id",
         )
         .bind(format!("upl-pq-{}", Uuid::new_v4().simple()))
         .fetch_one(&f.pool)
         .await
         .expect("create project");
-        sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
             .bind(f.repo_id)
             .bind(project_id)
             .execute(&f.pool)
@@ -4426,7 +4426,7 @@ mod tests {
         }));
         let (status, body) = tdh::send(app, req).await;
         f.teardown().await;
-        let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM projects WHERE id = $1")
             .bind(project_id)
             .execute(&f.pool)
             .await;
@@ -4469,13 +4469,13 @@ mod tests {
     /// actions on the repository. Used to exercise the #817 write-authorization
     /// gate on the session-create path.
     async fn grant_repo_permission(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         principal_id: Uuid,
         actions: &[&str],
     ) {
         let actions: Vec<String> = actions.iter().map(|s| s.to_string()).collect();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions \
              (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ('user', $1, 'repository', $2, $3)",
@@ -4488,8 +4488,8 @@ mod tests {
         .expect("insert permission rule");
     }
 
-    async fn delete_repo_permissions(pool: &sqlx::PgPool, repo_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+    async fn delete_repo_permissions(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -4498,7 +4498,7 @@ mod tests {
     /// Delete any `upload_sessions`/`upload_chunks` rows the handler created in
     /// response to a successful `create_session` call, parsing the session id
     /// out of the JSON response body. Fail-soft on every step.
-    async fn cleanup_created_session(pool: &sqlx::PgPool, body: &[u8]) {
+    async fn cleanup_created_session(pool: &arsenal_store::StorePool, body: &[u8]) {
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
             return;
         };
@@ -4509,24 +4509,28 @@ mod tests {
         else {
             return;
         };
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(pool)
             .await;
     }
 
-    async fn upload_session_row_counts(pool: &sqlx::PgPool, session_id: Uuid) -> (i64, i64) {
-        let sessions =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(pool)
-                .await
-                .expect("count upload session rows");
-        let chunks = sqlx::query_scalar::<_, i64>(
+    async fn upload_session_row_counts(
+        pool: &arsenal_store::StorePool,
+        session_id: Uuid,
+    ) -> (i64, i64) {
+        let sessions = arsenal_store::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .expect("count upload session rows");
+        let chunks = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM upload_chunks WHERE session_id = $1",
         )
         .bind(session_id)
@@ -4659,7 +4663,7 @@ mod tests {
             .await
             .expect("write stale temp file");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO upload_sessions
                 (id, user_id, repository_id, repository_key, artifact_path,
@@ -4681,7 +4685,7 @@ mod tests {
         .await
         .expect("insert stale replication session");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO upload_chunks (session_id, chunk_index, byte_offset, byte_length, status) \
              VALUES ($1, 0, 0, 52428800, 'completed')",
         )
@@ -4717,7 +4721,7 @@ mod tests {
         let create_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let new_session_id: Uuid =
             serde_json::from_value(create_resp["session_id"].clone()).expect("session_id");
-        let (is_replication, metadata_format): (bool, Option<String>) = sqlx::query_as(
+        let (is_replication, metadata_format): (bool, Option<String>) = arsenal_store::query_as(
             "SELECT is_replication, artifact_metadata_format FROM upload_sessions WHERE id = $1",
         )
         .bind(new_session_id)
@@ -4726,11 +4730,11 @@ mod tests {
         .expect("query new upload session");
 
         cleanup_created_session(&f.pool, &body).await;
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(stale_session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(stale_session_id)
             .execute(&f.pool)
             .await;
@@ -4810,7 +4814,7 @@ mod tests {
         // Make the fixture user a pure non-member: drop the developer role
         // assignment that `Fixture::setup` granted, so the only authz signal is
         // the (absent) per-principal grant.
-        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
@@ -4835,12 +4839,13 @@ mod tests {
             "non-member on a ruled repo must be denied"
         );
         // No session must have been created for this repo.
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_sessions WHERE repository_id = $1")
-                .bind(f.repo_id)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap_or(0);
+        let count: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM upload_sessions WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap_or(0);
         assert_eq!(count, 0, "denied request must not create a session");
 
         delete_repo_permissions(&f.pool, f.repo_id).await;
@@ -4949,7 +4954,7 @@ mod tests {
         );
         let stored = f.storage_dir.join(&key).exists();
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -5032,7 +5037,7 @@ mod tests {
         let path = "models/tiny/versions/1/artifacts/model.safetensors";
         let (status, body, _stored, _rows) =
             chunked_upload(&f, &payload, path, replication_metadata, as_admin).await;
-        let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        let row: Option<(String, serde_json::Value)> = arsenal_store::query_as(
             "SELECT am.format, am.metadata FROM artifact_metadata am \
              JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -5203,12 +5208,13 @@ mod tests {
                 .exists(),
             "staged chunk must be purged after completion"
         );
-        let purged: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar("SELECT staging_purged_at FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("purge marker");
+        let purged: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
+            "SELECT staging_purged_at FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("purge marker");
         assert!(purged.is_some(), "completion must record the staging purge");
 
         // 4) The new path uses content-addressable storage under the
@@ -5251,11 +5257,11 @@ mod tests {
         );
 
         // Clean up everything we wrote.
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5310,7 +5316,7 @@ mod tests {
         artifact_path: &str,
     ) -> (Uuid, StagedPayload) {
         let session_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO upload_sessions \
                  (id, user_id, repository_id, repository_key, artifact_path, \
                   total_size, chunk_size, total_chunks, completed_chunks, \
@@ -5351,7 +5357,7 @@ mod tests {
     ) -> crate::api::SharedState {
         const BACKEND_NAME: &str = "chunked-complete-recording";
 
-        sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
             .bind(BACKEND_NAME)
             .bind(f.repo_id)
             .execute(&f.pool)
@@ -5378,7 +5384,7 @@ mod tests {
             String,
             Option<Uuid>,
             Option<chrono::DateTime<chrono::Utc>>,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             "SELECT status, state_token, committing_expires_at \
              FROM upload_sessions WHERE id = $1",
         )
@@ -5403,11 +5409,11 @@ mod tests {
 
     async fn cleanup_staged_session(f: &tdh::Fixture, session_id: Uuid, temp_path: &StagedPayload) {
         let _ = temp_path.storage.delete(&temp_path.key).await;
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5434,7 +5440,7 @@ mod tests {
         let err = settle_completed_session(
             &f.pool,
             &session,
-            Err(UploadError::Database(sqlx::Error::PoolClosed)),
+            Err(UploadError::Database(arsenal_store::Error::PoolClosed)),
         )
         .await
         .expect_err("a failed terminal update must not report success");
@@ -5451,7 +5457,7 @@ mod tests {
             Option<Uuid>,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<String>,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             "SELECT status, state_token, committing_expires_at, error_message \
              FROM upload_sessions WHERE id = $1",
         )
@@ -5482,7 +5488,7 @@ mod tests {
             !temp_path.exists().await,
             "#3922: a terminally failed completion must reclaim its staged chunks"
         );
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -5538,7 +5544,7 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
 
-        let stored: String = sqlx::query_scalar(
+        let stored: String = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -5613,7 +5619,7 @@ mod tests {
     }
 
     async fn live_checksum_at(f: &tdh::Fixture, path: &str) -> Option<String> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -5722,7 +5728,7 @@ mod tests {
             crate::services::artifact_service::ArtifactService::storage_key_from_checksum(
                 &sha256_hex(original),
             );
-        let candidates: i64 = sqlx::query_scalar(
+        let candidates: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_gc_candidates \
              WHERE storage_key = $1 AND source_repository_id = $2",
         )
@@ -5734,10 +5740,11 @@ mod tests {
         assert_eq!(candidates, 1, "the replaced object is journalled for GC");
         staged.push((session, temp));
 
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
-            .bind(f.repo_id)
-            .execute(&f.pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
+                .bind(f.repo_id)
+                .execute(&f.pool)
+                .await;
         for (session, temp) in &staged {
             cleanup_staged_session(&f, *session, temp).await;
         }
@@ -5832,17 +5839,18 @@ mod tests {
         let key = crate::services::artifact_service::ArtifactService::storage_key_from_checksum(
             &sha256_hex(payload),
         );
-        let (backend, path): (String, String) =
-            sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-                .bind(f.repo_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("repo");
+        let (backend, path): (String, String) = arsenal_store::query_as(
+            "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("repo");
         let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(
             &crate::storage::StorageLocation { backend, path },
         );
         // GC's orphan-key claim journals a key it is deleting this way.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path) \
              VALUES ($1, $2, $3)",
         )
@@ -5857,7 +5865,7 @@ mod tests {
             stage_completable_session_in(&f, storage.clone(), payload, "gc/second.bin").await;
         let app = upload_router_with_auth(state.clone(), tdh::make_auth(f.user_id, &f.username));
         let (status, body) = tdh::send(app, complete_req(second_session)).await;
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = 'gc/second.bin' \
              AND NOT is_deleted",
         )
@@ -5866,13 +5874,13 @@ mod tests {
         .await
         .expect("rows");
         let session_status: String =
-            sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
                 .bind(second_session)
                 .fetch_one(&f.pool)
                 .await
                 .expect("session");
 
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&key)
             .execute(&f.pool)
             .await
@@ -6041,12 +6049,13 @@ mod tests {
         let auth = tdh::make_auth(f.user_id, &f.username);
         let app = upload_router_with_auth(state, auth);
         let (status, body) = tdh::send(app, complete_req(session_id)).await;
-        let (session_status, message): (String, Option<String>) =
-            sqlx::query_as("SELECT status, error_message FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read session");
+        let (session_status, message): (String, Option<String>) = arsenal_store::query_as(
+            "SELECT status, error_message FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read session");
         let staged_exists = staged.exists().await;
 
         assert_eq!(
@@ -6117,12 +6126,13 @@ mod tests {
         let auth = tdh::make_auth(f.user_id, &f.username);
         let app = upload_router_with_auth(state, auth);
         let (status, body) = tdh::send(app, complete_req(session_id)).await;
-        let (session_status, message): (String, Option<String>) =
-            sqlx::query_as("SELECT status, error_message FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read session");
+        let (session_status, message): (String, Option<String>) = arsenal_store::query_as(
+            "SELECT status, error_message FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read session");
 
         assert_eq!(
             status,
@@ -6180,11 +6190,13 @@ mod tests {
             );
         let (session_id, staged) =
             stage_completable_session_in(&f, storage.clone(), payload, "authz/short.bin").await;
-        sqlx::query("UPDATE upload_sessions SET total_size = total_size + 1 WHERE id = $1")
-            .bind(session_id)
-            .execute(&f.pool)
-            .await
-            .expect("inflate the declared size");
+        arsenal_store::query(
+            "UPDATE upload_sessions SET total_size = total_size + 1 WHERE id = $1",
+        )
+        .bind(session_id)
+        .execute(&f.pool)
+        .await
+        .expect("inflate the declared size");
 
         let auth = tdh::make_auth(f.user_id, &f.username);
         let app = upload_router_with_auth(state, auth);
@@ -6245,7 +6257,7 @@ mod tests {
             !storage.contains(&upload_service::staged_assembly_key(session_id)),
             "a failed promotion must delete its staging object"
         );
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -6293,7 +6305,7 @@ mod tests {
         let (session_id, staged) =
             stage_completable_session_in(&f, storage.clone(), payload, "authz/over-quota.bin")
                 .await;
-        sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
@@ -6308,7 +6320,7 @@ mod tests {
             "body: {}",
             String::from_utf8_lossy(&body)
         );
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -6318,7 +6330,7 @@ mod tests {
         .expect("count rows");
         assert_eq!(rows, 0, "a quota denial must not publish a row");
         let session_status: String =
-            sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .fetch_one(&f.pool)
                 .await
@@ -6586,7 +6598,7 @@ mod tests {
         };
         let payload: &[u8] = b"legacy-session-bytes";
         let (session_id, staged) = stage_completable_session(&f, payload).await;
-        sqlx::query("UPDATE upload_sessions SET staged_in_storage = FALSE WHERE id = $1")
+        arsenal_store::query("UPDATE upload_sessions SET staged_in_storage = FALSE WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -6631,7 +6643,7 @@ mod tests {
         f: &tdh::Fixture,
         session_id: Uuid,
     ) -> (String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT status, state_token, committing_expires_at \
              FROM upload_sessions WHERE id = $1",
         )
@@ -6701,7 +6713,7 @@ mod tests {
                IF NEW.path = '{path}' THEN RAISE EXCEPTION 'injected upsert failure'; END IF; \
                RETURN NEW; END; $$ LANGUAGE plpgsql"
         );
-        sqlx::query(sqlx::AssertSqlSafe(&*create_fn))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*create_fn))
             .execute(&f.pool)
             .await
             .expect("create failing trigger function");
@@ -6709,7 +6721,7 @@ mod tests {
             "CREATE TRIGGER {trigger} BEFORE INSERT ON artifacts \
              FOR EACH ROW EXECUTE FUNCTION {func}()"
         );
-        sqlx::query(sqlx::AssertSqlSafe(&*create_trg))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*create_trg))
             .execute(&f.pool)
             .await
             .expect("create failing trigger");
@@ -6721,11 +6733,11 @@ mod tests {
         let (status, _body) = tdh::send(app, complete_req(session_id)).await;
 
         let drop_trg = format!("DROP TRIGGER IF EXISTS {trigger} ON artifacts");
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_trg))
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*drop_trg))
             .execute(&f.pool)
             .await;
         let drop_fn = format!("DROP FUNCTION IF EXISTS {func}()");
-        let _ = sqlx::query(sqlx::AssertSqlSafe(&*drop_fn))
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*drop_fn))
             .execute(&f.pool)
             .await;
 
@@ -6769,7 +6781,7 @@ mod tests {
         let path = "replication/stale-staged.bin";
         let (session_id, staged) =
             stage_completable_session_at(&f, b"stale replication bytes", path).await;
-        sqlx::query("UPDATE upload_sessions SET is_replication = true WHERE id = $1")
+        arsenal_store::query("UPDATE upload_sessions SET is_replication = true WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await
@@ -6778,18 +6790,19 @@ mod tests {
 
         cleanup_stale_replication_upload_sessions(&f.state, f.repo_id, path).await;
 
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upload_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_one(&f.pool)
-            .await
-            .expect("count");
+        let rows: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("count");
         assert_eq!(rows, 0, "the stale replication session is removed");
         assert!(
             !staged.exists().await,
             "its storage-staged chunks are purged inline"
         );
 
-        let _ = sqlx::query("DELETE FROM upload_staging_orphans WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_staging_orphans WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6812,7 +6825,7 @@ mod tests {
         // Revoke: drop the fixture's role assignment and leave only a rule
         // that grants a different principal, so the caller is a non-member on
         // a ruled repo (403 under the deny-by-default choke-point).
-        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
@@ -6828,12 +6841,13 @@ mod tests {
             "a revoked writer must not be able to commit a staged session"
         );
 
-        let (session_status, token): (String, Option<Uuid>) =
-            sqlx::query_as("SELECT status, state_token FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read session state");
+        let (session_status, token): (String, Option<Uuid>) = arsenal_store::query_as(
+            "SELECT status, state_token FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read session state");
         assert_eq!(
             session_status, "in_progress",
             "a denied commit must release the lease, not wedge the session in 'committing'"
@@ -6854,11 +6868,11 @@ mod tests {
         );
 
         drop(temp_path);
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -6896,12 +6910,13 @@ mod tests {
                 "checksum_sha256": "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
             }));
             let (status, body) = tdh::send(app, req).await;
-            let sessions: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM upload_sessions WHERE repository_id = $1")
-                    .bind(f.repo_id)
-                    .fetch_one(&f.pool)
-                    .await
-                    .unwrap_or(-1);
+            let sessions: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM upload_sessions WHERE repository_id = $1",
+            )
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap_or(-1);
             cleanup_created_session(&f.pool, &body).await;
             f.teardown().await;
             assert_eq!(
@@ -6932,14 +6947,15 @@ mod tests {
         let (session_id, staged) = stage_completable_session(&f, payload).await;
         let app = upload_router_with_auth(f.state.clone(), tdh::make_auth(f.user_id, &f.username));
         let (status, body) = tdh::send(app, complete_req(session_id)).await;
-        let (session_status, error): (String, Option<String>) =
-            sqlx::query_as("SELECT status, error_message FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("read session");
+        let (session_status, error): (String, Option<String>) = arsenal_store::query_as(
+            "SELECT status, error_message FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read session");
         let artifacts: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -7073,7 +7089,7 @@ mod tests {
             3,
             "create and chunk as the peer, complete as the narrower token"
         );
-        let forged: Option<String> = sqlx::query_scalar(
+        let forged: Option<String> = arsenal_store::query_scalar(
             "SELECT am.format FROM artifact_metadata am JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1 AND a.path = $2 AND am.format = 'debian'",
         )
@@ -7082,7 +7098,7 @@ mod tests {
         .fetch_optional(&f.pool)
         .await
         .unwrap();
-        let description: Option<Option<String>> = sqlx::query_scalar(
+        let description: Option<Option<String>> = arsenal_store::query_scalar(
             "SELECT description FROM packages WHERE repository_id = $1 AND description = 'forged description'",
         )
         .bind(f.repo_id)
@@ -7140,15 +7156,16 @@ mod tests {
             "replication upload complete must not leave stale upload session/chunk rows"
         );
 
-        let artifact_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(f.repo_id)
-                .bind(artifact_path)
-                .fetch_one(&f.pool)
-                .await
-                .expect("query replicated artifact");
+        let artifact_id: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(f.repo_id)
+        .bind(artifact_path)
+        .fetch_one(&f.pool)
+        .await
+        .expect("query replicated artifact");
 
-        let metadata: (String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+        let metadata: (String, serde_json::Value, serde_json::Value) = arsenal_store::query_as(
             "SELECT format, metadata, properties FROM artifact_metadata WHERE artifact_id = $1",
         )
         .bind(artifact_id)
@@ -7159,7 +7176,7 @@ mod tests {
         assert_eq!(metadata.1["architecture"], "amd64");
         assert_eq!(metadata.2["source"], "lux");
 
-        let pkg: (String, Option<String>, Option<serde_json::Value>) = sqlx::query_as(
+        let pkg: (String, Option<String>, Option<serde_json::Value>) = arsenal_store::query_as(
             "SELECT version, description, metadata FROM packages WHERE repository_id = $1 AND name = $2",
         )
         .bind(f.repo_id)
@@ -7171,11 +7188,11 @@ mod tests {
         assert_eq!(pkg.1.as_deref(), Some("replicated Debian package"));
         assert_eq!(pkg.2.expect("package metadata")["component"], "main");
 
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -7226,7 +7243,7 @@ mod tests {
         )
         .await;
 
-        let rows: Vec<(Uuid, Option<serde_json::Value>)> = sqlx::query_as(
+        let rows: Vec<(Uuid, Option<serde_json::Value>)> = arsenal_store::query_as(
             "SELECT a.id, am.metadata FROM artifacts a \
              LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -7237,11 +7254,11 @@ mod tests {
         .await
         .expect("query replayed artifact");
         for session_id in [first, second] {
-            let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
@@ -7302,7 +7319,7 @@ mod tests {
         )
         .await;
 
-        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        let rows: Vec<(String, serde_json::Value)> = arsenal_store::query_as(
             "SELECT a.checksum_sha256, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -7312,7 +7329,7 @@ mod tests {
         .fetch_all(&f.pool)
         .await
         .expect("query label index");
-        let label_packages: i64 = sqlx::query_scalar(
+        let label_packages: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM packages \
              WHERE repository_id = $1 AND version = '_labels'",
         )
@@ -7321,11 +7338,11 @@ mod tests {
         .await
         .expect("count label packages");
         for session_id in [first, second] {
-            let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
@@ -7393,7 +7410,7 @@ mod tests {
         )
         .await;
 
-        let (checksum, metadata): (String, serde_json::Value) = sqlx::query_as(
+        let (checksum, metadata): (String, serde_json::Value) = arsenal_store::query_as(
             "SELECT a.checksum_sha256, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -7404,11 +7421,11 @@ mod tests {
         .await
         .expect("label index row");
         for session_id in [newer, older] {
-            let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
@@ -7467,7 +7484,7 @@ mod tests {
             );
         }
 
-        let (checksum, metadata): (String, serde_json::Value) = sqlx::query_as(
+        let (checksum, metadata): (String, serde_json::Value) = arsenal_store::query_as(
             "SELECT a.checksum_sha256, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -7478,11 +7495,11 @@ mod tests {
         .await
         .expect("label index row");
         for session_id in sessions {
-            let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
                 .bind(session_id)
                 .execute(&f.pool)
                 .await;
@@ -7539,7 +7556,7 @@ mod tests {
         )
         .await;
 
-        let artifact: (String, String) = sqlx::query_as(
+        let artifact: (String, String) = arsenal_store::query_as(
             "SELECT name, version FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -7550,7 +7567,7 @@ mod tests {
         assert_eq!(artifact.0, "ak-core");
         assert_eq!(artifact.1, "1.0.0");
 
-        let package: (String, String, Option<String>, Option<serde_json::Value>) = sqlx::query_as(
+        let package: (String, String, Option<String>, Option<serde_json::Value>) = arsenal_store::query_as(
             "SELECT name, version, description, metadata FROM packages WHERE repository_id = $1",
         )
         .bind(f.repo_id)
@@ -7565,11 +7582,11 @@ mod tests {
         assert_eq!(metadata["groupId"], "org.example.ak.maven");
         assert_eq!(metadata["artifactId"], "ak-core");
 
-        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session_id)
             .execute(&f.pool)
             .await;
@@ -7645,7 +7662,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
@@ -7724,7 +7741,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
@@ -7739,7 +7756,7 @@ mod tests {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(&payload))
         });
-        let journal: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        let journal: Option<(Option<Uuid>, bool)> = arsenal_store::query_as(
             "SELECT source_repository_id, leased_at IS NOT NULL FROM oci_gc_candidates \
              WHERE storage_key = $1",
         )
@@ -7747,7 +7764,7 @@ mod tests {
         .fetch_optional(&f.pool)
         .await
         .unwrap();
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&key)
             .execute(&f.pool)
             .await;
@@ -7768,7 +7785,7 @@ mod tests {
             .chunked_upload(path, b"bytes to hold", serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let held: Option<String> = sqlx::query_scalar(
+        let held: Option<String> = arsenal_store::query_scalar(
             "SELECT quarantine_status FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -7790,7 +7807,7 @@ mod tests {
     }
 
     async fn repo_row_counts(f: &tdh::Fixture) -> (i64, i64) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT (SELECT COUNT(*) FROM artifacts WHERE repository_id = $1), \
                     (SELECT COUNT(*) FROM upload_sessions WHERE repository_id = $1)",
         )
@@ -7847,18 +7864,19 @@ mod tests {
                 true,
             )
             .await;
-        let artifact: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(f.repo_id)
-                .bind(path)
-                .fetch_optional(&f.pool)
-                .await
-                .unwrap();
+        let artifact: Option<Uuid> = arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(f.repo_id)
+        .bind(path)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap();
         let audit = match artifact {
             Some(id) => Some(tdh::audit_row_eventually(&f.pool, id, "MCP_SERVER_PUBLISHED").await),
             None => None,
         };
-        let _ = sqlx::query("DELETE FROM mcp_version_tombstones WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM mcp_version_tombstones WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
@@ -7920,7 +7938,7 @@ mod tests {
         .await;
         let (artifacts, _) = repo_row_counts(&f).await;
         let error: Option<String> =
-            sqlx::query_scalar("SELECT error_message FROM upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT error_message FROM upload_sessions WHERE id = $1")
                 .bind(session)
                 .fetch_optional(&f.pool)
                 .await

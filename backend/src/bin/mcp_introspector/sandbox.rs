@@ -1915,7 +1915,7 @@ mod tests {
             ("AK_MCP_INTROSPECTOR_TOKEN", "secret"),
             ("AK_TOKEN", "secret"),
             ("AK_URL", "https://ak"),
-            ("DATABASE_URL", "postgres://x"),
+            ("INDENTIADB_URL", "http://127.0.0.1:1"),
             ("AK_MCP_SANDBOX_NAMESPACE", "sbx"),
             ("EXTRA_ONE", "1"),
         ]

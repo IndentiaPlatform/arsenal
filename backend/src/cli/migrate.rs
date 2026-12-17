@@ -34,8 +34,8 @@ pub struct MigrateCli {
     #[arg(long, env = "ARTIFACTORY_PASSWORD", global = true)]
     pub password: Option<String>,
 
-    /// Database URL (can also be set via DATABASE_URL env var)
-    #[arg(long, env = "DATABASE_URL", global = true)]
+    /// Database URL (can also be set via INDENTIADB_URL env var)
+    #[arg(long, env = "INDENTIADB_URL", global = true)]
     pub database_url: Option<String>,
 
     /// Output format (json, text)

@@ -1,6 +1,6 @@
 //! The transfer meter counts every presigned redirect a download `GET` can
 //! answer at the object's size (#6035), through the production router and
-//! against a real database (each test skips without `DATABASE_URL`).
+//! against a real database (each test skips without `INDENTIADB_URL`).
 //!
 //! With presigned downloads on, the object's bytes leave storage without
 //! passing through the backend, so the size has to be added when the URL is
@@ -12,12 +12,12 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -29,7 +29,7 @@ use crate::services::proxy_service::{CacheMetadata, ProxyService};
 use crate::storage::StorageLocation;
 
 struct Walk {
-    pool: PgPool,
+    pool: StorePool,
     state: SharedState,
     app: Router,
     cache: Arc<tdh::PresignMemBackend>,
@@ -66,7 +66,7 @@ impl Walk {
     /// A repository whose objects live on the presigning `s3` backend.
     async fn repo(&mut self, repo_type: &str, format: &str) -> (Uuid, String) {
         let (id, key, dir) = tdh::create_repo(&self.pool, repo_type, format).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(id)
@@ -96,7 +96,7 @@ impl Walk {
         let storage_key = format!("t6035/{}", Uuid::new_v4());
         self.put_object(repo.1, &storage_key, size).await;
         let name = path.rsplit('/').next().unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, '1.0', $4, $5, 'application/octet-stream', $6)",
@@ -117,7 +117,7 @@ impl Walk {
         let digest = format!("sha256:{:064x}", Uuid::new_v4().as_u128());
         let storage_key = format!("t6035/blobs/{}", &digest[7..]);
         self.put_object(repo.1, &storage_key, size).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
              VALUES ($1, $2, $3, $4)",
         )
@@ -194,7 +194,7 @@ impl Walk {
             "DELETE FROM oci_blobs WHERE repository_id = ANY($1)",
             "DELETE FROM virtual_repo_members WHERE virtual_repo_id = ANY($1)",
         ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                 .bind(&ids)
                 .execute(&self.pool)
                 .await;
@@ -209,12 +209,12 @@ impl Walk {
 }
 
 /// An admin with a bcrypt password, as `Basic` credentials.
-async fn admin_basic(pool: &PgPool) -> (Uuid, String) {
+async fn admin_basic(pool: &StorePool) -> (Uuid, String) {
     use base64::Engine;
     let id = Uuid::new_v4();
     let username = format!("quota6035-{id}");
     let hash = bcrypt::hash("quotapass", 4).unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
          is_active, password_changed_at, privileges_changed_at, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, 'local', true, true, NOW() - INTERVAL '60 seconds', \

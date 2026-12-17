@@ -24,6 +24,7 @@
 //! database and downloadable under every `{arch}`, as on the official mirrors.
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -35,7 +36,6 @@ use base64::Engine as _;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::collections::HashMap;
 use tracing::info;
 
@@ -253,7 +253,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_pacman_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_pacman_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["pacman"], "a pacman").await
 }
 
@@ -274,7 +274,7 @@ fn reject_unsupported_repo_type(repo_type: &str) -> Result<(), Response> {
 // Queries
 // ---------------------------------------------------------------------------
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct PackageRow {
     id: uuid::Uuid,
     size_bytes: i64,
@@ -302,11 +302,11 @@ impl PackageRow {
 /// Live packages visible in `arch`'s databases (that arch plus `any`), newest
 /// first. File lists are not read here; see [`load_file_lists`].
 async fn list_packages(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     arch: &str,
 ) -> Result<Vec<IndexedPackage>, Response> {
-    let rows: Vec<PackageRow> = sqlx::query_as(
+    let rows: Vec<PackageRow> = arsenal_store::query_as(
         r#"
         SELECT a.id, a.size_bytes, a.checksum_sha256, a.created_at, am.metadata
         FROM artifacts a
@@ -331,10 +331,10 @@ async fn list_packages(
 
 /// The stored file lists of `artifact_ids`, for the `.files` database.
 async fn load_file_lists(
-    db: &PgPool,
+    db: &StorePool,
     artifact_ids: &[uuid::Uuid],
-) -> Result<HashMap<uuid::Uuid, Vec<String>>, sqlx::Error> {
-    let rows: Vec<(uuid::Uuid, Vec<String>)> = sqlx::query_as(
+) -> Result<HashMap<uuid::Uuid, Vec<String>>, arsenal_store::Error> {
+    let rows: Vec<(uuid::Uuid, Vec<String>)> = arsenal_store::query_as(
         "SELECT artifact_id, files FROM pacman_file_lists WHERE artifact_id = ANY($1)",
     )
     .bind(artifact_ids)
@@ -373,11 +373,11 @@ pub(crate) fn take_file_list(metadata: &mut serde_json::Value) -> Option<Vec<Str
 
 /// Store (or replace, on a re-sync of the same artifact) a package's list.
 pub(crate) async fn store_file_list(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: uuid::Uuid,
     files: &[String],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET files = EXCLUDED.files",
     )
@@ -390,11 +390,11 @@ pub(crate) async fn store_file_list(
 
 /// The live artifact row behind one of `paths`, with its metadata.
 async fn find_package(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     paths: &[String],
 ) -> Result<Option<(uuid::Uuid, String, Option<serde_json::Value>)>, Response> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         r#"
         SELECT a.id, a.path, am.metadata
         FROM artifacts a
@@ -497,7 +497,7 @@ async fn serve_database(
 /// package set is unchanged since the last render. Only a miss reads the
 /// file lists, and only those of the selected (newest per name) packages.
 async fn files_database(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     packages: Vec<IndexedPackage>,
 ) -> Result<Bytes, String> {
@@ -667,7 +667,7 @@ fn check_upload_filename(filename: &str, info: &PkgInfo) -> Result<(), Response>
 /// metadata could not be written must not be published at all (it would be
 /// invisible to pacman yet block re-upload with a 409).
 async fn insert_package_rows(
-    db: &PgPool,
+    db: &StorePool,
     artifact: proxy_helpers::NewArtifact<'_>,
     metadata: &PacmanMetadata,
     files: Option<&[String]>,
@@ -687,7 +687,7 @@ async fn insert_package_rows(
     )
     .await?;
     let artifact_id = proxy_helpers::insert_artifact_row(&mut tx, artifact).await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'pacman', $2)",
     )
     .bind(artifact_id)
@@ -696,7 +696,7 @@ async fn insert_package_rows(
     .await
     .map_err(super::db_err)?;
     if let Some(files) = files {
-        sqlx::query("INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)")
             .bind(artifact_id)
             .bind(files)
             .execute(&mut *tx)
@@ -705,7 +705,7 @@ async fn insert_package_rows(
     }
     tx.commit().await.map_err(super::db_err)?;
 
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repository_id)
         .execute(db)
         .await;
@@ -877,7 +877,7 @@ async fn attach_signature(
     // Set-once: a writer must not be able to swap the signature on someone
     // else's (immutable) package. The guard also closes the race between the
     // check above and this write.
-    let updated = sqlx::query(
+    let updated = arsenal_store::query(
         "UPDATE artifact_metadata \
          SET metadata = jsonb_set(metadata, '{pgpsig}', to_jsonb($2::text)) \
          WHERE artifact_id = $1 AND NOT (metadata ? 'pgpsig')",
@@ -895,7 +895,7 @@ async fn attach_signature(
     // peer that already received the package needs it delivered again. The
     // queue re-arms a finished push of a now-signed package; a push still in
     // flight is re-armed when it finishes (see `rearm_superseded_push`).
-    match sqlx::query_scalar::<_, i64>("SELECT size_bytes FROM artifacts WHERE id = $1")
+    match arsenal_store::query_scalar::<_, i64>("SELECT size_bytes FROM artifacts WHERE id = $1")
         .bind(artifact_id)
         .fetch_one(&state.db)
         .await
@@ -1441,7 +1441,7 @@ mod db_tests {
 
     /// Status of the push task queued for `path` to `peer_id`.
     async fn push_task_status(fx: &tdh::Fixture, peer_id: uuid::Uuid, path: &str) -> String {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT st.status::TEXT FROM sync_tasks st \
              JOIN artifacts a ON a.id = st.artifact_id \
              WHERE st.peer_instance_id = $1 AND st.task_type = 'push' \
@@ -1474,7 +1474,7 @@ mod db_tests {
         let other_path = format!("any/{other}");
 
         // Both packages have reached the peer.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() \
              WHERE peer_instance_id = $1",
         )
@@ -1661,7 +1661,7 @@ mod db_tests {
         let renders = || super::files_renders(fx.repo_id);
         assert_eq!(put(&fx, MARKER_FILE, MARKER_PKG).await, StatusCode::CREATED);
 
-        let (has_files_key, list): (bool, Vec<String>) = sqlx::query_as(
+        let (has_files_key, list): (bool, Vec<String>) = arsenal_store::query_as(
             "SELECT am.metadata ? 'files', fl.files \
              FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -1751,100 +1751,12 @@ mod db_tests {
         fx.teardown().await;
     }
 
-    /// Migration 276 moves a file list written by the pre-#4424 handler out
-    /// of `artifact_metadata`, and running it again changes nothing.
-    #[tokio::test]
-    async fn migration_276_moves_legacy_file_lists() {
-        let Some(fx) = tdh::Fixture::setup("local", "pacman").await else {
-            return;
-        };
-        let (file, pkg) = build_package("legacy", "1.0-1", "x86_64");
-        assert_eq!(put(&fx, &file, pkg).await, StatusCode::CREATED);
-        let (bad_file, bad_pkg) = build_package("odd", "1.0-1", "x86_64");
-        assert_eq!(put(&fx, &bad_file, bad_pkg).await, StatusCode::CREATED);
-        // Rewrite both rows into the old shape: the list inside the document
-        // (one with a JSON null entry, one malformed), no pacman_file_lists row.
-        sqlx::query(
-            "WITH ids AS (SELECT id, name FROM artifacts WHERE repository_id = $1) \
-             UPDATE artifact_metadata am \
-             SET metadata = jsonb_set(am.metadata, '{files}', \
-                 CASE WHEN ids.name = 'legacy' THEN '[\"usr/\", null, \"usr/bin/legacy\"]'::jsonb \
-                      ELSE '\"not-a-list\"'::jsonb END) \
-             FROM ids WHERE am.artifact_id = ids.id",
-        )
-        .bind(fx.repo_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "DELETE FROM pacman_file_lists WHERE artifact_id IN \
-             (SELECT id FROM artifacts WHERE repository_id = $1)",
-        )
-        .bind(fx.repo_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-
-        // Another format's `files` (Maven records one, migration 179) must
-        // survive: the migration only touches pacman rows.
-        let maven_id = crate::api::handlers::proxy_helpers::insert_artifact(
-            &fx.pool,
-            crate::api::handlers::proxy_helpers::NewArtifact {
-                repository_id: fx.repo_id,
-                path: "maven/lib-1.0.jar",
-                name: "lib",
-                version: "1.0",
-                size_bytes: 1,
-                checksum_sha256: "00",
-                content_type: "application/java-archive",
-                storage_key: "maven/lib-1.0.jar",
-                uploaded_by: fx.user_id,
-            },
-        )
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
-             VALUES ($1, 'maven', '{\"files\": [\"lib/A.class\"]}')",
-        )
-        .bind(maven_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-
-        let migration = include_str!("../../../migrations/276_pacman_file_lists.sql");
-        for _ in 0..2 {
-            sqlx::raw_sql(migration).execute(&fx.pool).await.unwrap();
+    #[test]
+    fn registry_schema_carries_pacman_file_lists() {
+        let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+        for required in ["pacman_file_lists"] {
+            assert!(ddl.contains(required), "missing {required}");
         }
-
-        let rows: Vec<(String, bool, Option<Vec<String>>)> = sqlx::query_as(
-            "SELECT a.name, am.metadata ? 'files', fl.files \
-             FROM artifacts a \
-             JOIN artifact_metadata am ON am.artifact_id = a.id \
-             LEFT JOIN pacman_file_lists fl ON fl.artifact_id = a.id \
-             WHERE a.repository_id = $1 ORDER BY a.name",
-        )
-        .bind(fx.repo_id)
-        .fetch_all(&fx.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    "legacy".to_string(),
-                    false,
-                    Some(vec!["usr/".to_string(), "usr/bin/legacy".to_string()])
-                ),
-                ("lib".to_string(), true, None),
-                ("odd".to_string(), false, None),
-            ]
-        );
-        let (_, files) = get(&fx, "x86_64/myrepo.files").await;
-        let members = db_members(&files);
-        assert_eq!(members[1].0, "legacy-1.0-1/files");
-        assert_eq!(members[1].1, "%FILES%\nusr/\nusr/bin/legacy\n");
-        fx.teardown().await;
     }
 
     /// Push `{pkg}-1.0-1-any` through a chunked replication session (trusted
@@ -1880,7 +1792,7 @@ mod db_tests {
         assert!(replicate(&fx, "peer", true).await.is_success());
         assert!(replicate(&fx, "forged", false).await.is_success());
 
-        let rows: Vec<(String, bool, Option<Vec<String>>)> = sqlx::query_as(
+        let rows: Vec<(String, bool, Option<Vec<String>>)> = arsenal_store::query_as(
             "SELECT a.name, am.metadata ? 'files', fl.files \
              FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \

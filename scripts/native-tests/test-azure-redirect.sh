@@ -30,6 +30,7 @@
 # Cost estimate: ~$0.01 (minimal blob operations)
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/../indentiadb/fixture.sh"
 
 API_URL="${API_URL:-http://localhost:8080}"
 AZURE_STORAGE_ACCOUNT="${AZURE_STORAGE_ACCOUNT:-}"
@@ -151,11 +152,7 @@ pass "Repository created"
 
 # Configure for Azure storage
 info "Configuring Azure storage backend..."
-docker exec artifact-keeper-db psql -U registry -d artifact_registry -c "
-    UPDATE repositories
-    SET storage_backend = 'azure', storage_path = '${TEST_REPO}'
-    WHERE key = '${TEST_REPO}'
-" > /dev/null 2>&1 || fail "Failed to configure storage"
+registry_fixture storage "$TEST_REPO" azure > /dev/null 2>&1 || fail "Failed to configure storage"
 pass "Storage configured"
 
 # Upload test artifact
@@ -172,10 +169,7 @@ curl -sf -X PUT "${API_URL}/api/v1/repositories/${TEST_REPO}/artifacts/test/azur
     --data-binary "@${TEST_FILE}" > /dev/null || fail "Upload failed"
 
 # Get storage key and upload to Azure
-STORAGE_KEY=$(docker exec artifact-keeper-db psql -U registry -d artifact_registry -t -c "
-    SELECT storage_key FROM artifacts
-    WHERE repository_id = '$REPO_ID' AND path = 'test/azure-test.txt'
-" | tr -d ' \n')
+STORAGE_KEY=$(registry_fixture artifact "$TEST_REPO" "test/azure-test.txt" "storage_key" | tr -d ' \n')
 
 info "Uploading to Azure Blob..."
 az storage blob upload \

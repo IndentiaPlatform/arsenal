@@ -1,14 +1,14 @@
 //! SBOM (Software Bill of Materials) models.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// SBOM format types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "VARCHAR", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "VARCHAR", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum SbomFormat {
     CycloneDX,
@@ -133,7 +133,7 @@ pub struct CveHistoryEntry {
     /// After a revoke: how many copies of the decision stay effective in
     /// repositories the caller has no authority over. Absent on any other read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[sqlx(default)]
+    #[store(default)]
     pub acknowledgements_left_effective: Option<i64>,
 }
 
@@ -169,8 +169,8 @@ impl CveStatus {
 }
 
 /// Policy action for license violations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "VARCHAR", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "VARCHAR", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyAction {
     Allow,

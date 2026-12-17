@@ -15,7 +15,7 @@
 # Prerequisites:
 #   - AWS CLI v2 configured with valid credentials
 #   - Backend built but NOT yet running (this script manages the backend process)
-#   - PostgreSQL running (DATABASE_URL accessible, or via DB_CONTAINER docker)
+#   - Disposable IndentiaDB tenant
 #   - jq, curl installed
 #
 # Required environment variables:
@@ -27,8 +27,6 @@
 #   API_URL          - Backend URL (default: http://localhost:8080)
 #   ADMIN_USER       - Admin username (default: admin)
 #   ADMIN_PASS       - Admin password (default: $AK_TEST_ADMIN_PASSWORD, see .env.test)
-#   DATABASE_URL     - PostgreSQL URL
-#   DB_CONTAINER     - Docker container for psql fallback (default: arsenal-dev-db)
 #   BACKEND_BIN      - Path to backend binary (default: auto-detect from cargo)
 #   STS_DURATION     - STS credential duration in seconds (default: 900)
 #   WAIT_FOR_EXPIRY  - Set to "true" to wait for credential expiry (~16 min)
@@ -71,12 +69,12 @@ _ak_test_env="$(dirname "$0")/../lib/test-env.sh"
 # shellcheck source=/dev/null
 [ -r "$_ak_test_env" ] && . "$_ak_test_env"
 ADMIN_PASS="${ADMIN_PASS:-${AK_TEST_ADMIN_PASSWORD:-}}"
-DATABASE_URL="${DATABASE_URL:-postgresql://registry:registry@localhost:30432/artifact_registry}"
+: "${INDENTIADB_URL:?Supply an isolated IndentiaDB URL}" "${ARSENAL_TENANT:?Set a disposable tenant}" "${INDENTIADB_TOKEN:?Supply a tenant token}"
+source "$(dirname "${BASH_SOURCE[0]}")/../indentiadb/fixture.sh"
 BACKEND_BIN="${BACKEND_BIN:-}"
 STS_DURATION="${STS_DURATION:-900}"
 WAIT_FOR_EXPIRY="${WAIT_FOR_EXPIRY:-false}"
 SKIP_CLEANUP="${SKIP_CLEANUP:-false}"
-DB_CONTAINER="${DB_CONTAINER:-arsenal-dev-db}"
 
 # For fast credential rotation test (passed by setup-sts-test.sh)
 IAM_ADMIN_ACCESS_KEY_ID="${IAM_ADMIN_ACCESS_KEY_ID:-}"
@@ -104,26 +102,6 @@ header() { echo -e "\n${CYAN}=== $1 ===${NC}"; }
 
 FAILURES=0
 
-# Helper: run SQL via local psql or docker exec
-run_sql() {
-    local sql="$1"
-    if command -v psql &>/dev/null; then
-        psql "$DATABASE_URL" -c "$sql" 2>&1
-    else
-        docker exec "$DB_CONTAINER" psql -U registry -d artifact_registry -c "$sql" 2>&1
-    fi
-}
-
-# Helper: run SQL and return raw value (no headers, no alignment)
-run_sql_value() {
-    local sql="$1"
-    if command -v psql &>/dev/null; then
-        psql "$DATABASE_URL" -t -A -c "$sql" 2>/dev/null
-    else
-        docker exec "$DB_CONTAINER" psql -U registry -d artifact_registry -t -A -c "$sql" 2>/dev/null
-    fi
-}
-
 # ---------------------------------------------------------------------------
 # Cleanup
 # ---------------------------------------------------------------------------
@@ -143,12 +121,7 @@ cleanup() {
     aws s3 rm "s3://${S3_BUCKET}/${TEST_REPO}/" --recursive --quiet 2>/dev/null || true
 
     info "Cleaning up database..."
-    run_sql "
-        DELETE FROM artifacts WHERE repository_id IN (
-            SELECT id FROM repositories WHERE key LIKE 'sts-test-${TEST_ID}%'
-        );
-        DELETE FROM repositories WHERE key LIKE 'sts-test-${TEST_ID}%';
-    " > /dev/null 2>&1 || true
+    registry_fixture cleanup "$TEST_REPO" > /dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -163,15 +136,6 @@ for cmd in curl jq aws; do
         exit 1
     fi
 done
-# Check for psql locally or via docker
-if command -v psql &>/dev/null; then
-    pass "Required tools installed (curl, jq, aws, psql)"
-elif docker exec "$DB_CONTAINER" pg_isready -U registry 2>/dev/null | grep -q "accepting"; then
-    pass "Required tools installed (curl, jq, aws, psql via docker)"
-else
-    echo "ERROR: Neither psql nor DB container ($DB_CONTAINER) available"
-    exit 1
-fi
 
 # Verify AWS identity
 info "Verifying AWS credentials..."
@@ -208,8 +172,8 @@ fi
 pass "Backend binary found: $BACKEND_BIN"
 
 # Verify database connectivity
-run_sql "SELECT 1;" > /dev/null 2>&1 || {
-    echo "ERROR: Cannot connect to PostgreSQL"
+registry_fixture check > /dev/null 2>&1 || {
+    echo "ERROR: Cannot connect to IndentiaDB"
     exit 1
 }
 pass "Database accessible"
@@ -287,7 +251,6 @@ S3_REGION="$S3_REGION" \
 S3_REDIRECT_DOWNLOADS=true \
 S3_PRESIGN_EXPIRY_SECS=3600 \
 STORAGE_BACKEND=s3 \
-DATABASE_URL="$DATABASE_URL" \
 JWT_SECRET="${JWT_SECRET:-test-secret-for-sts-rotation}" \
 ADMIN_PASSWORD="${ADMIN_PASS}" \
 RUST_LOG=info \
@@ -363,20 +326,11 @@ pass "Artifact uploaded to S3"
 # Insert artifact record directly in the database
 TEST_SIZE=${#TEST_CONTENT}
 info "Seeding artifact record in database..."
-run_sql "
-    INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key)
-    VALUES ('${REPO_ID}', 'test-pkg/1.0.0/test-artifact.txt', 'test-artifact.txt', '1.0.0',
-            ${TEST_SIZE}, '${TEST_SHA256}', 'text/plain', '${STORAGE_KEY}')
-    ON CONFLICT (repository_id, path) DO NOTHING;
-" > /dev/null 2>&1
+registry_fixture seed "$TEST_REPO" "$TEST_SIZE" "$TEST_SHA256" "$STORAGE_KEY" > /dev/null 2>&1
 pass "Artifact record seeded"
 
 # Switch repository to S3 storage backend
-run_sql "
-    UPDATE repositories
-    SET storage_backend = 's3'
-    WHERE key = '${TEST_REPO}'
-" > /dev/null 2>&1
+registry_fixture storage "$TEST_REPO" s3 > /dev/null 2>&1
 pass "Repository switched to S3 storage backend"
 
 # ---------------------------------------------------------------------------
@@ -528,7 +482,6 @@ if [ "$WAIT_FOR_EXPIRY" = "true" ] && [ "$HTTP_STATUS" = "302" ] && [ -n "$LOCAT
         S3_REDIRECT_DOWNLOADS=true \
         S3_PRESIGN_EXPIRY_SECS=3600 \
         STORAGE_BACKEND=s3 \
-        DATABASE_URL="$DATABASE_URL" \
         JWT_SECRET="${JWT_SECRET:-test-secret-for-sts-rotation}" \
         ADMIN_PASSWORD="${ADMIN_PASS}" \
         RUST_LOG=info \
@@ -627,7 +580,6 @@ S3_REGION="$S3_REGION" \
 S3_REDIRECT_DOWNLOADS=true \
 S3_PRESIGN_EXPIRY_SECS=3600 \
 STORAGE_BACKEND=s3 \
-DATABASE_URL="$DATABASE_URL" \
 JWT_SECRET="${JWT_SECRET:-test-secret-for-sts-rotation}" \
 ADMIN_PASSWORD="${ADMIN_PASS}" \
 RUST_LOG=debug \
@@ -710,7 +662,6 @@ if [ -n "$SIGNING_ACCESS_KEY" ] && [ -n "$SIGNING_SECRET_KEY" ]; then
     S3_PRESIGN_ACCESS_KEY_ID="$SIGNING_ACCESS_KEY" \
     S3_PRESIGN_SECRET_ACCESS_KEY="$SIGNING_SECRET_KEY" \
     STORAGE_BACKEND=s3 \
-    DATABASE_URL="$DATABASE_URL" \
     JWT_SECRET="${JWT_SECRET:-test-secret-for-sts-rotation}" \
     ADMIN_PASSWORD="${ADMIN_PASS}" \
     RUST_LOG=info \

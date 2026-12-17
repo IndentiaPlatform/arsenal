@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -33,7 +33,7 @@ pub fn spawn(state: SharedState, id: i64) {
         tokio::time::sleep(START_DELAY).await;
         if let Err(e) = run(&state, id).await {
             tracing::warn!(error = %e, id, "compat xray report failed");
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE compat_xr_reports SET status = 'failed', error = $2, end_time = now() \
                  WHERE id = $1 AND status IN ('pending', 'running')",
             )
@@ -57,7 +57,7 @@ pub fn resume(state: &SharedState) {
     };
     let state = state.clone();
     handle.spawn(async move {
-        let ids: Vec<i64> = sqlx::query_scalar(
+        let ids: Vec<i64> = arsenal_store::query_scalar(
             "SELECT id FROM compat_xr_reports WHERE status IN ('pending', 'running') ORDER BY id",
         )
         .fetch_all(&state.db)
@@ -69,9 +69,9 @@ pub fn resume(state: &SharedState) {
     });
 }
 
-async fn still_running(db: &PgPool, id: i64) -> sqlx::Result<bool> {
+async fn still_running(db: &StorePool, id: i64) -> arsenal_store::Result<bool> {
     let s: Option<String> =
-        sqlx::query_scalar("SELECT status FROM compat_xr_reports WHERE id = $1")
+        arsenal_store::query_scalar("SELECT status FROM compat_xr_reports WHERE id = $1")
             .bind(id)
             .fetch_optional(db)
             .await?;
@@ -79,9 +79,9 @@ async fn still_running(db: &PgPool, id: i64) -> sqlx::Result<bool> {
 }
 
 /// Produces report `id`.
-pub async fn run(state: &SharedState, id: i64) -> sqlx::Result<()> {
+pub async fn run(state: &SharedState, id: i64) -> arsenal_store::Result<()> {
     let db = &state.db;
-    let row: Option<(String, Value)> = sqlx::query_as(
+    let row: Option<(String, Value)> = arsenal_store::query_as(
         "UPDATE compat_xr_reports SET status = 'running' \
          WHERE id = $1 AND status IN ('pending', 'running') RETURNING kind, request",
     )
@@ -95,7 +95,7 @@ pub async fn run(state: &SharedState, id: i64) -> sqlx::Result<()> {
         return Ok(());
     };
     let artifacts = scope(db, &request).await?;
-    sqlx::query("UPDATE compat_xr_reports SET total_artifacts = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE compat_xr_reports SET total_artifacts = $2 WHERE id = $1")
         .bind(id)
         .bind(artifacts.len() as i32)
         .execute(db)
@@ -106,13 +106,13 @@ pub async fn run(state: &SharedState, id: i64) -> sqlx::Result<()> {
             return Ok(());
         }
         rows.extend(artifact_rows(state, kind, &request, a).await?);
-        sqlx::query("UPDATE compat_xr_reports SET processed_artifacts = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE compat_xr_reports SET processed_artifacts = $2 WHERE id = $1")
             .bind(id)
             .bind((n + 1) as i32)
             .execute(db)
             .await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_xr_reports SET status = 'completed', rows = $2, end_time = now(), \
          processed_artifacts = total_artifacts WHERE id = $1 AND status = 'running'",
     )
@@ -140,7 +140,7 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 }
 
 /// The live artifacts a report's `resources` name.
-pub async fn scope(db: &PgPool, request: &Value) -> sqlx::Result<Vec<Located>> {
+pub async fn scope(db: &StorePool, request: &Value) -> arsenal_store::Result<Vec<Located>> {
     let res = request.get("resources").cloned().unwrap_or(json!({}));
     let mut out: Vec<Located> = Vec::new();
     for r in res
@@ -154,7 +154,7 @@ pub async fn scope(db: &PgPool, request: &Value) -> sqlx::Result<Vec<Located>> {
         keys.extend(state::stored_key(name).map(str::to_string));
         let include = strings(r.get("include_path_patterns"));
         let exclude = strings(r.get("exclude_path_patterns"));
-        let rows: Vec<Located> = sqlx::query_as(
+        let rows: Vec<Located> = arsenal_store::query_as(
             "SELECT a.id, r.key AS repo_key, a.path, \
              COALESCE(a.checksum_sha256::text, '') AS sha256, r.format::text AS format \
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -176,7 +176,7 @@ pub async fn scope(db: &PgPool, request: &Value) -> sqlx::Result<Vec<Located>> {
     Ok(out)
 }
 
-async fn build_members(db: &PgPool, builds: &Value) -> sqlx::Result<Vec<Located>> {
+async fn build_members(db: &StorePool, builds: &Value) -> arsenal_store::Result<Vec<Located>> {
     let latest = builds
         .get("number_of_latest_versions")
         .and_then(Value::as_i64)
@@ -200,9 +200,10 @@ async fn build_members(db: &PgPool, builds: &Value) -> sqlx::Result<Vec<Located>
     let include = strings(builds.get("include_patterns"));
     let exclude = strings(builds.get("exclude_patterns"));
     if !include.is_empty() {
-        let all: Vec<String> = sqlx::query_scalar("SELECT DISTINCT name FROM compat_build_info")
-            .fetch_all(db)
-            .await?;
+        let all: Vec<String> =
+            arsenal_store::query_scalar("SELECT DISTINCT name FROM compat_build_info")
+                .fetch_all(db)
+                .await?;
         names.extend(
             all.into_iter()
                 .filter(|n| path_selected(n, &include, &exclude)),
@@ -210,7 +211,7 @@ async fn build_members(db: &PgPool, builds: &Value) -> sqlx::Result<Vec<Located>
     }
     let mut out = Vec::new();
     for name in names {
-        let bodies: Vec<Value> = sqlx::query_scalar(
+        let bodies: Vec<Value> = arsenal_store::query_scalar(
             "SELECT body FROM compat_build_info WHERE name = $1 \
              ORDER BY started DESC, created_at DESC LIMIT $2",
         )
@@ -226,8 +227,12 @@ async fn build_members(db: &PgPool, builds: &Value) -> sqlx::Result<Vec<Located>
 }
 
 /// Whether build `name` has run `number`.
-pub async fn build_version_exists(db: &PgPool, name: &str, number: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
+pub async fn build_version_exists(
+    db: &StorePool,
+    name: &str,
+    number: &str,
+) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_build_info WHERE name = $1 AND number = $2)",
     )
     .bind(name)
@@ -236,12 +241,13 @@ pub async fn build_version_exists(db: &PgPool, name: &str, number: &str) -> sqlx
     .await
 }
 
-async fn scanned_at(db: &PgPool, id: Uuid) -> sqlx::Result<Option<DateTime<Utc>>> {
-    let t: Option<Option<DateTime<Utc>>> =
-        sqlx::query_scalar("SELECT scanned_at FROM compat_xr_artifacts WHERE artifact_id = $1")
-            .bind(id)
-            .fetch_optional(db)
-            .await?;
+async fn scanned_at(db: &StorePool, id: Uuid) -> arsenal_store::Result<Option<DateTime<Utc>>> {
+    let t: Option<Option<DateTime<Utc>>> = arsenal_store::query_scalar(
+        "SELECT scanned_at FROM compat_xr_artifacts WHERE artifact_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
     Ok(t.flatten())
 }
 
@@ -251,11 +257,11 @@ pub async fn artifact_rows(
     kind: Kind,
     request: &Value,
     a: &Located,
-) -> sqlx::Result<Vec<Value>> {
+) -> arsenal_store::Result<Vec<Value>> {
     let db = &state.db;
     let runs = state::latest_runs(db, &[a.id])
         .await
-        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+        .map_err(|e| arsenal_store::Error::Protocol(e.to_string()))?
         .remove(&a.id)
         .unwrap_or_default();
     if state::sca(&runs) != state::Status::Done {
@@ -311,9 +317,9 @@ pub async fn artifact_rows(
 
 /// The operational-risk row fields of `comps`, by component id.
 async fn oprisk_fields(
-    db: &PgPool,
+    db: &StorePool,
     comps: &[view::ComponentView],
-) -> sqlx::Result<HashMap<String, Map<String, Value>>> {
+) -> arsenal_store::Result<HashMap<String, Map<String, Value>>> {
     Ok(oprisk::assessments(db, comps)
         .await?
         .into_iter()
@@ -339,7 +345,7 @@ pub fn oprisk_matches(row: &Value, filters: &Value) -> bool {
     true
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ViolationRow {
     kind: String,
     severity: String,
@@ -358,8 +364,11 @@ struct ViolationRow {
 
 /// The stored violations of an artifact, with the ignore rule that covers
 /// each of them.
-async fn violation_facts(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Vec<rows::ViolationFact>> {
-    let found: Vec<ViolationRow> = sqlx::query_as(
+async fn violation_facts(
+    db: &StorePool,
+    artifact_id: Uuid,
+) -> arsenal_store::Result<Vec<rows::ViolationFact>> {
+    let found: Vec<ViolationRow> = arsenal_store::query_as(
         "SELECT v.kind, v.severity, v.issue_id, v.components, w.id AS watch_id, \
          w.name AS watch_name, p.name AS policy_name, v.created_at, v.updated_at, \
          g.id AS rule_id, g.author AS rule_author, g.created_at AS rule_created, \

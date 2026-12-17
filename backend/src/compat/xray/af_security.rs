@@ -20,6 +20,7 @@
 //! `notifyByEmail` are dormant (nothing expires), so they are kept in
 //! `compat_xr_settings` under [`EXPIRY_KEY`] and read back as written.
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -27,7 +28,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::access::config::{effective, merge_patch, plan_change};
@@ -89,13 +89,8 @@ pub fn repositories_map(pairs: &[(String, String)]) -> Value {
 }
 
 async fn repositories_policies(State(state): State<SharedState>, _u: CompatUser) -> Response {
-    let pairs: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
-        "SELECT r->>'name', p.name FROM compat_xr_watches w \
-         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(w.resources) = 'array' \
-           THEN w.resources ELSE '[]'::jsonb END) r \
-         JOIN compat_xr_watch_policies wp ON wp.watch_id = w.id \
-         JOIN compat_xr_policies p ON p.id = wp.policy_id \
-         WHERE w.active AND r->>'type' = 'repository' AND r->>'name' IS NOT NULL",
+    let pairs: Result<Vec<(String, String)>, arsenal_store::Error> = arsenal_store::query_as(
+        r#"SELECT r.value->>'name', p.name FROM compat_xr_watches w CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(w.resources) = 'array' THEN w.resources ELSE '[]'::jsonb END) r JOIN compat_xr_watch_policies wp ON wp.watch_id = w.id JOIN compat_xr_policies p ON p.id = wp.policy_id WHERE w.active AND r.value->>'type' = 'repository' AND r.value->>'name' IS NOT NULL"#,
     )
     .fetch_all(&state.db)
     .await;
@@ -213,21 +208,21 @@ pub fn plan_expiry(current: &Value, days: u32, body: &[u8]) -> Result<Option<Val
     })))
 }
 
-async fn stored_expiry(db: &PgPool) -> Result<Option<Value>, sqlx::Error> {
-    sqlx::query_scalar("SELECT value FROM compat_xr_settings WHERE name = $1")
+async fn stored_expiry(db: &StorePool) -> Result<Option<Value>, arsenal_store::Error> {
+    arsenal_store::query_scalar("SELECT value FROM compat_xr_settings WHERE name = $1")
         .bind(EXPIRY_KEY)
         .fetch_optional(db)
         .await
 }
 
-async fn current_expiry(state: &SharedState) -> Result<Value, sqlx::Error> {
+async fn current_expiry(state: &SharedState) -> Result<Value, arsenal_store::Error> {
     let c = &state.config;
     let notify = c.password_expiry_days > 0 && !c.password_expiry_warning_days.is_empty();
     let stored = stored_expiry(&state.db).await?;
     Ok(expiry_doc(c.password_expiry_days, notify, stored.as_ref()))
 }
 
-fn af_db(e: sqlx::Error) -> Response {
+fn af_db(e: arsenal_store::Error) -> Response {
     ArtifactoryError::from(AppError::Database(e.to_string())).into_response()
 }
 
@@ -246,7 +241,7 @@ async fn expiry_write(State(state): State<SharedState>, _a: CompatAdmin, body: B
     match plan_expiry(&current, state.config.password_expiry_days, &body) {
         Ok(None) => text_ok(EXPIRY_UPDATED),
         Ok(Some(doc)) => {
-            let stored = sqlx::query(
+            let stored = arsenal_store::query(
                 "INSERT INTO compat_xr_settings (name, value) VALUES ($1, $2)
                  ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
             )

@@ -69,7 +69,7 @@
 
 use std::collections::HashSet;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::ExpandedMember;
@@ -134,7 +134,7 @@ fn walk_err(_: axum::response::Response) -> McpError {
     McpError::Internal("virtual member walk failed".into())
 }
 
-fn db_err(e: sqlx::Error) -> McpError {
+fn db_err(e: arsenal_store::Error) -> McpError {
     McpError::Internal(e.to_string())
 }
 
@@ -197,7 +197,7 @@ fn pypi_row_matches(
 /// The hosted files of PyPI `project@version` in `repo_ids`, in the order of
 /// `repo_ids`, then by path.
 async fn pypi_files(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     project: &str,
     version: &str,
@@ -205,7 +205,7 @@ async fn pypi_files(
     // Candidates: the project's rows, plus any row whose file name carries
     // the project's normalised name (a file uploaded under another project
     // is still served for this one's file name). Filtered exactly in Rust.
-    let rows: Vec<(Uuid, Uuid, String, String, String, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Uuid, String, String, String, String)> = arsenal_store::query_as(
         "SELECT a.id, a.repository_id, a.checksum_sha256::text, a.path, a.name, \
                 COALESCE(a.version, '') \
          FROM artifacts a \
@@ -235,7 +235,7 @@ async fn pypi_files(
 /// The rows of npm, NuGet or Cargo `name@version` in `repo_ids`, matched as
 /// each format's download route matches them.
 async fn coordinate_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     registry_type: &str,
     name: &str,
@@ -247,13 +247,14 @@ async fn coordinate_rows(
          ORDER BY array_position($1, a.repository_id), a.path",
         name_predicate(registry_type)
     );
-    let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(repo_ids)
-        .bind(name)
-        .bind(version)
-        .fetch_all(db)
-        .await
-        .map_err(db_err)?;
+    let rows: Vec<(Uuid, Uuid, String)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
+            .bind(repo_ids)
+            .bind(name)
+            .bind(version)
+            .fetch_all(db)
+            .await
+            .map_err(db_err)?;
     Ok(rows
         .into_iter()
         .map(|(id, repository_id, checksum)| HostedRow {
@@ -267,7 +268,7 @@ async fn coordinate_rows(
 /// The rows a pin of `registry_type` `identifier@version` (as submitted)
 /// covers in `repo_ids` (PyPI: every file of the version).
 pub async fn repo_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     registry_type: &str,
     identifier: &str,
@@ -293,7 +294,7 @@ fn npm_tarball(name: &str, version: &str) -> String {
 /// `members` with the format's guard applied. Hosted members are always
 /// kept.
 async fn guarded_members(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     leaves: &[ExpandedMember],
     registry_type: &str,
@@ -351,7 +352,7 @@ fn serves_upstream(m: &Repository) -> bool {
 
 /// The leaf members of Virtual `virtual_id` in walk order (the one
 /// expansion a decision reads, #5537).
-async fn leaves_of(db: &PgPool, virtual_id: Uuid) -> Result<Vec<ExpandedMember>, McpError> {
+async fn leaves_of(db: &StorePool, virtual_id: Uuid) -> Result<Vec<ExpandedMember>, McpError> {
     Ok(proxy_helpers::fetch_virtual_expansion(db, virtual_id)
         .await
         .map_err(walk_err)?
@@ -366,7 +367,7 @@ async fn leaves_of(db: &PgPool, virtual_id: Uuid) -> Result<Vec<ExpandedMember>,
 /// withholds every Remote member). PyPI, and a registry type the model does
 /// not cover (OCI): the first Remote member with an upstream in walk order.
 pub async fn fill_remote(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     registry_type: &str,
     identifier: &str,
@@ -393,7 +394,7 @@ pub async fn fill_remote(
 /// The serve model of `registry_type` `identifier@version` (as submitted) in
 /// Virtual `virtual_id`.
 pub async fn serve_model(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     registry_type: &str,
     identifier: &str,
@@ -406,7 +407,7 @@ pub async fn serve_model(
 /// [`serve_model`] over the Virtual's expansion `leaves`: every guard reads
 /// that one expansion.
 async fn serve_model_of(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     leaves: &[ExpandedMember],
     registry_type: &str,
@@ -508,7 +509,7 @@ async fn serve_model_of(
 ///
 /// Instance administrators read every repository and are left out.
 pub async fn member_covers_virtual(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     member_id: Uuid,
 ) -> Result<bool, McpError> {
@@ -556,7 +557,7 @@ pub async fn member_covers_virtual(
          END \
          FROM repositories v, repositories m WHERE v.id = $1 AND m.id = $2"
     );
-    let covers: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let covers: Option<bool> = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(sql))
         .bind(virtual_id)
         .bind(member_id)
         .fetch_optional(db)
@@ -572,7 +573,7 @@ pub async fn member_covers_virtual(
 /// ([`member_covers_virtual`]). `covers` memoises the coverage answers.
 /// `None` for PyPI (see the module docs) and when nothing serves.
 pub async fn hidden_member_shadow(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     model: &ServeModel,
     covers: &mut std::collections::HashMap<(Uuid, Uuid), bool>,

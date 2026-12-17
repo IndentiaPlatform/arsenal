@@ -1,10 +1,10 @@
 # Isolated S3 + Maven test environment for reproducing issue #361
 #
-# Spins up MinIO (S3-compatible), Postgres, and the backend configured
+
 # to use S3 storage. Maven test container exercises the full deploy flow.
 #
 # Usage:
-#   docker compose -f docker-compose.s3-maven-test.yml up -d minio postgres
+#   docker compose -f docker-compose.s3-maven-test.yml up -d minio
 #   docker compose -f docker-compose.s3-maven-test.yml up backend
 #   docker compose -f docker-compose.s3-maven-test.yml run maven-test
 #
@@ -46,33 +46,16 @@ services:
       "
     restart: "no"
 
-  postgres:
-    image: postgres:18-alpine
-    container_name: s3-maven-test-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    volumes:
-      - s3_test_postgres_data:/var/lib/postgresql
-    ports:
-      - "30433:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
   backend:
     image: ghcr.io/indentiaplatform/arsenal-backend:dev
     container_name: s3-maven-test-backend
     depends_on:
-      postgres:
-        condition: service_healthy
       minio-init:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       # S3 storage configuration pointing to MinIO
       STORAGE_BACKEND: s3
       S3_BUCKET: artifact-keeper
@@ -115,7 +98,6 @@ services:
 
 volumes:
   s3_test_minio_data:
-  s3_test_postgres_data:
   s3_test_maven_cache:
 
 networks:

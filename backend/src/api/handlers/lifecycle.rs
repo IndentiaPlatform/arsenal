@@ -412,7 +412,7 @@ mod tests {
         let state = tdh::build_state(pool.clone(), "tmp/lifecycle-handler-3794");
         let (member, _) = tdh::create_user(&pool).await;
         let (admin, _) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE users SET is_admin=true WHERE id=$1")
+        arsenal_store::query("UPDATE users SET is_admin=true WHERE id=$1")
             .bind(admin)
             .execute(&pool)
             .await
@@ -441,7 +441,7 @@ mod tests {
             .await
             .unwrap();
         let repo_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO repositories(id,key,name,repo_type,format,storage_path) VALUES ($1,$2,$2,'local','generic',$2)")
+        arsenal_store::query("INSERT INTO repositories(id,key,name,repo_type,format,storage_path) VALUES ($1,$2,$2,'local','generic',$2)")
             .bind(repo_id).bind(repo_id.to_string()).execute(&pool).await.unwrap();
         let association = format!(
             "/api/v1/admin/lifecycle/{}/repositories/{repo_id}",
@@ -540,12 +540,12 @@ mod tests {
             }
         }
         service.delete_policy(policy.id).await.unwrap();
-        sqlx::query("DELETE FROM repositories WHERE id=$1")
+        arsenal_store::query("DELETE FROM repositories WHERE id=$1")
             .bind(repo_id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM users WHERE id=ANY($1)")
+        arsenal_store::query("DELETE FROM users WHERE id=ANY($1)")
             .bind([member, admin])
             .execute(&pool)
             .await

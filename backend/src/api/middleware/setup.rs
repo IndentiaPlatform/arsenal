@@ -113,7 +113,7 @@ mod tests {
         // Seed the DB-side condition `setup_still_required` re-checks: the
         // built-in admin account must still change its password.
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (username, email, password_hash, is_admin, must_change_password) \
              VALUES ($1, $2, 'x', true, true)",
         )
@@ -165,7 +165,7 @@ mod tests {
             "REST surface keeps the instructional body"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(admin)
             .execute(&pool)
             .await;
@@ -183,7 +183,7 @@ mod tests {
         };
         let pool = iso.pool.clone();
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, is_active) \
              VALUES ($1, $2, 'x', true, true, false)",
         )
@@ -203,7 +203,7 @@ mod tests {
         let latched_off = !state.setup_required.load(Ordering::Relaxed);
 
         // Control: the same row, active, still gates.
-        sqlx::query("UPDATE users SET is_active = true WHERE username = $1")
+        arsenal_store::query("UPDATE users SET is_active = true WHERE username = $1")
             .bind(admin)
             .execute(&pool)
             .await
@@ -213,7 +213,7 @@ mod tests {
 
         // Clean up BEFORE asserting: a leaked local pending admin poisons
         // every later run of the bin-side provisioning test on this DB.
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(admin)
             .execute(&pool)
             .await;
@@ -245,7 +245,7 @@ mod tests {
         };
         let pool = iso.pool.clone();
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, is_active) \
              VALUES ($1, $2, 'x', true, true, false)",
         )
@@ -258,7 +258,7 @@ mod tests {
         // The caller: an OIDC-provisioned admin (federated, no local password).
         let sso_id = uuid::Uuid::new_v4();
         let sso_name = format!("setup-3723-oidc-{}", sso_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, external_id, \
                                 is_admin, is_active) \
              VALUES ($1, $2, $3, NULL, 'oidc', $4, true, true)",
@@ -286,7 +286,7 @@ mod tests {
         let body = String::from_utf8_lossy(&bytes).into_owned();
 
         // Clean up BEFORE asserting (see the sibling test).
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1 OR id = $2")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1 OR id = $2")
             .bind(admin)
             .bind(sso_id)
             .execute(&pool)
@@ -304,13 +304,13 @@ mod tests {
     /// Seed a local admin named `name` with a pending password change and the
     /// given `is_active`, returning its id. Callers delete it by id.
     async fn seed_pending_local_admin(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         name: &str,
         is_active: bool,
     ) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         let name = name.to_owned();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
                                 must_change_password, is_active) \
              VALUES ($1, $2, $3, 'x', 'local', true, true, $4)",
@@ -326,10 +326,10 @@ mod tests {
     }
 
     /// Seed an OIDC-provisioned admin (federated, no local password).
-    async fn seed_oidc_admin(pool: &sqlx::PgPool) -> uuid::Uuid {
+    async fn seed_oidc_admin(pool: &arsenal_store::StorePool) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         let name = format!("setup-3723-oidc-{}", id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, external_id, \
                                 is_admin, is_active) \
              VALUES ($1, $2, $3, NULL, 'oidc', $4, true, true)",
@@ -397,7 +397,7 @@ mod tests {
 
         // Clean up BEFORE asserting: the reactivated row is an active pending
         // admin, i.e. exactly what arms the gate for every other test.
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1 OR id = $2")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1 OR id = $2")
             .bind(admin_id)
             .bind(sso_id)
             .execute(&pool)
@@ -454,7 +454,7 @@ mod tests {
         let body = String::from_utf8_lossy(&bytes).into_owned();
 
         // Clean up BEFORE asserting (active pending admin, see above).
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(admin_id)
             .execute(&pool)
             .await;
@@ -484,7 +484,7 @@ mod tests {
         // Built-in admin rotated; two other admins still hold a temporary
         // password.
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
                                 must_change_password) \
              VALUES ($1, $2, 'x', 'local', true, false)",
@@ -502,7 +502,7 @@ mod tests {
         let latched_off = !state.setup_required.load(Ordering::Relaxed);
 
         // Control: the same state with `admin` itself pending still gates.
-        sqlx::query("UPDATE users SET must_change_password = true WHERE username = $1")
+        arsenal_store::query("UPDATE users SET must_change_password = true WHERE username = $1")
             .bind(admin)
             .execute(&pool)
             .await
@@ -510,7 +510,7 @@ mod tests {
         state.setup_required.store(true, Ordering::Relaxed);
         let builtin_still_required = state.setup_still_required().await;
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1 OR id = $2")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1 OR id = $2")
             .bind(other_a)
             .bind(other_b)
             .execute(&pool)

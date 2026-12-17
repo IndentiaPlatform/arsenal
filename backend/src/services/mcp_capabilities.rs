@@ -21,10 +21,10 @@
 //! Nothing in this module opens a connection: snapshots arrive through the
 //! HTTP API or are built from stored metadata.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::formats::mcp::PUBLISHER_META_KEY;
@@ -837,7 +837,7 @@ pub struct NewSnapshot {
 }
 
 /// A stored snapshot.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct SnapshotRow {
     pub id: Uuid,
     pub repository_id: Uuid,
@@ -993,12 +993,12 @@ impl Inserted {
 /// The newest successful snapshot of `source` for `artifact_id` (for a
 /// declaration, of the same `origin`), excluding `except`.
 async fn previous_ok(
-    db: &mut sqlx::PgConnection,
+    db: &mut arsenal_store::StoreConnection,
     artifact_id: Uuid,
     source: Source,
     origin: Option<&str>,
     except: Option<Uuid>,
-) -> sqlx::Result<Option<SnapshotRow>> {
+) -> arsenal_store::Result<Option<SnapshotRow>> {
     let sql = format!(
         "SELECT {SNAPSHOT_COLUMNS} FROM mcp_capability_snapshots \
          WHERE artifact_id = $1 AND source = $2 AND outcome = 'ok' \
@@ -1006,7 +1006,7 @@ async fn previous_ok(
            AND ($4::uuid IS NULL OR id <> $4) \
          ORDER BY {FRESHEST_FIRST} LIMIT 1"
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(artifact_id)
         .bind(source.as_str())
         .bind(origin)
@@ -1016,7 +1016,7 @@ async fn previous_ok(
 }
 
 /// Store a snapshot in its own transaction. See [`insert_snapshot_in`].
-pub async fn insert_snapshot(db: &PgPool, s: &NewSnapshot) -> sqlx::Result<Inserted> {
+pub async fn insert_snapshot(db: &StorePool, s: &NewSnapshot) -> arsenal_store::Result<Inserted> {
     let mut tx = db.begin().await?;
     let ins = insert_snapshot_in(&mut tx, s).await?;
     tx.commit().await?;
@@ -1026,16 +1026,16 @@ pub async fn insert_snapshot(db: &PgPool, s: &NewSnapshot) -> sqlx::Result<Inser
 /// The newest snapshot of (version, source, origin) when it already records
 /// what `s` saw: same `content_hash`, `outcome` and `auth_state` (#5386).
 async fn repeat_of_latest(
-    db: &mut sqlx::PgConnection,
+    db: &mut arsenal_store::StoreConnection,
     s: &NewSnapshot,
     origin: Option<&str>,
-) -> sqlx::Result<Option<SnapshotRow>> {
+) -> arsenal_store::Result<Option<SnapshotRow>> {
     let sql = format!(
         "SELECT {SNAPSHOT_COLUMNS} FROM mcp_capability_snapshots \
          WHERE artifact_id = $1 AND source = $2 AND origin IS NOT DISTINCT FROM $3 \
          ORDER BY {FRESHEST_FIRST} LIMIT 1"
     );
-    let latest: Option<SnapshotRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let latest: Option<SnapshotRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(s.artifact_id)
         .bind(s.source.as_str())
         .bind(origin)
@@ -1058,12 +1058,12 @@ async fn repeat_of_latest(
 /// cannot both insert. A declaration stays idempotent through its unique
 /// index.
 pub async fn insert_snapshot_in(
-    db: &mut sqlx::PgConnection,
+    db: &mut arsenal_store::StoreConnection,
     s: &NewSnapshot,
-) -> sqlx::Result<Inserted> {
+) -> arsenal_store::Result<Inserted> {
     let origin = s.origin.as_deref().map(|o| truncate(o, MAX_URI_LEN));
     if s.source != Source::PublisherDeclared {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 0))")
             .bind(format!(
                 "mcp-snapshot/{}/{}/{}",
                 s.artifact_id,
@@ -1079,7 +1079,7 @@ pub async fn insert_snapshot_in(
                    ttl_ms = $3 \
                  WHERE id = $1 RETURNING {SNAPSHOT_COLUMNS}"
             );
-            let snapshot: SnapshotRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            let snapshot: SnapshotRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
                 .bind(latest.id)
                 .bind(s.observed_at)
                 .bind(s.ttl_ms)
@@ -1107,7 +1107,7 @@ pub async fn insert_snapshot_in(
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) \
          ON CONFLICT DO NOTHING RETURNING {SNAPSHOT_COLUMNS}"
     );
-    let row: Option<SnapshotRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Option<SnapshotRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(s.repository_id)
         .bind(s.artifact_id)
         .bind(&s.server_name)
@@ -1146,7 +1146,7 @@ pub async fn insert_snapshot_in(
                  WHERE artifact_id = $1 AND source = 'publisher_declared' \
                    AND COALESCE(origin, '') = COALESCE($2, '') AND content_hash = $3 LIMIT 1"
             );
-            let snapshot: SnapshotRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            let snapshot: SnapshotRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
                 .bind(s.artifact_id)
                 .bind(&s.origin)
                 .bind(s.set.content_hash())
@@ -1173,9 +1173,9 @@ fn truncate(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
-pub async fn get_snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<SnapshotRow>> {
+pub async fn get_snapshot(db: &StorePool, id: Uuid) -> arsenal_store::Result<Option<SnapshotRow>> {
     let sql = format!("SELECT {SNAPSHOT_COLUMNS} FROM mcp_capability_snapshots WHERE id = $1");
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(db)
         .await
@@ -1184,17 +1184,17 @@ pub async fn get_snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Snapshot
 /// Snapshots of one server version, freshest first ([`FRESHEST_FIRST`]),
 /// optionally of one source.
 pub async fn list_snapshots(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     artifact_id: Uuid,
     source: Option<Source>,
     limit: i64,
-) -> sqlx::Result<Vec<SnapshotRow>> {
+) -> arsenal_store::Result<Vec<SnapshotRow>> {
     let sql = format!(
         "SELECT {SNAPSHOT_COLUMNS} FROM mcp_capability_snapshots \
          WHERE artifact_id = $1 AND ($2::text IS NULL OR source = $2) \
          ORDER BY {FRESHEST_FIRST} LIMIT $3"
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(artifact_id)
         .bind(source.map(Source::as_str))
         .bind(limit)
@@ -1216,7 +1216,7 @@ pub async fn list_snapshots(
 ///   re-probe schedule reads that snapshot's `ttlMs`). An older job's
 ///   `snapshot_id` is cleared by the foreign key (`ON DELETE SET NULL`);
 ///   the job row itself keeps its status and timestamps.
-pub async fn prune_snapshots(db: &PgPool) -> sqlx::Result<u64> {
+pub async fn prune_snapshots(db: &StorePool) -> arsenal_store::Result<u64> {
     let sql = format!(
         "WITH ranked AS ( \
            SELECT id, artifact_id, outcome, \
@@ -1244,7 +1244,7 @@ pub async fn prune_snapshots(db: &PgPool) -> sqlx::Result<u64> {
            LIMIT $2) \
          DELETE FROM mcp_capability_snapshots s USING victims v WHERE s.id = v.id"
     );
-    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let r = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
         .bind(SNAPSHOT_KEEP)
         .bind(SNAPSHOT_PRUNE_BATCH)
         .bind(DRIFT_FINDING_SOURCE)
@@ -1263,7 +1263,7 @@ pub fn pick_current(rows: &[SnapshotRow], source: Option<Source>) -> Option<&Sna
 }
 
 /// The columns [`pick_current`] ranks a snapshot by, without its lists.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct SnapshotRank {
     pub id: Uuid,
     pub source: String,
@@ -1309,16 +1309,16 @@ pub fn pick_current_rank(ranks: &[SnapshotRank], source: Option<Source>) -> Opti
 /// (the transaction that stored it). Reads only the ranking columns: this
 /// runs while the job row is locked.
 pub async fn is_current_in(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     artifact_id: Uuid,
     id: Uuid,
-) -> sqlx::Result<bool> {
+) -> arsenal_store::Result<bool> {
     let sql = format!(
         "SELECT id, source, outcome, observed_at, last_seen_at, created_at \
          FROM mcp_capability_snapshots WHERE artifact_id = $1 \
          ORDER BY {FRESHEST_FIRST} LIMIT $2"
     );
-    let ranks: Vec<SnapshotRank> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let ranks: Vec<SnapshotRank> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(artifact_id)
         .bind(HISTORY_WINDOW)
         .fetch_all(conn)
@@ -1363,7 +1363,7 @@ fn audit_details(s: &SnapshotRow, repo_key: &str) -> Value {
 }
 
 /// `MCP_CAPABILITIES_INGESTED` for a stored snapshot.
-pub fn audit_ingested(db: &PgPool, user_id: Option<Uuid>, s: &SnapshotRow, repo_key: &str) {
+pub fn audit_ingested(db: &StorePool, user_id: Option<Uuid>, s: &SnapshotRow, repo_key: &str) {
     use crate::services::audit_service::{
         audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
     };
@@ -1428,7 +1428,7 @@ pub fn drift_finding(
 /// with one finding (so the findings UI, acknowledgement flow and the scan
 /// policy gate apply), and `MCP_TOOLS_DRIFT`. Returns the scan id.
 pub async fn record_drift_if_any(
-    db: &PgPool,
+    db: &StorePool,
     ins: &Inserted,
     repo_key: &str,
 ) -> crate::error::Result<Option<Uuid>> {
@@ -1485,7 +1485,7 @@ pub async fn record_drift_if_any(
 
 /// Store a snapshot, audit it, and raise `tool_drift` when it changed.
 pub async fn store(
-    db: &PgPool,
+    db: &StorePool,
     s: &NewSnapshot,
     repo_key: &str,
 ) -> crate::error::Result<(Inserted, Option<Uuid>)> {
@@ -1503,7 +1503,7 @@ pub async fn store(
 /// snapshot, which is history and never the current view (#5464). Returns
 /// the drift scan id.
 pub async fn record_stored(
-    db: &PgPool,
+    db: &StorePool,
     s: &NewSnapshot,
     ins: &Inserted,
     repo_key: &str,
@@ -1529,7 +1529,7 @@ pub fn lint_source(s: &NewSnapshot) -> Option<String> {
 }
 
 /// The server version a snapshot attaches to.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct VersionRef {
     pub artifact_id: Uuid,
     pub repository_id: Uuid,
@@ -1543,10 +1543,10 @@ pub struct VersionRef {
 /// executor: a pool, or the transaction that holds a job's claim locked, so a
 /// completion reads it on its one connection (#5460).
 pub async fn version_ref(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     artifact_id: Uuid,
-) -> sqlx::Result<Option<VersionRef>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Option<VersionRef>> {
+    arsenal_store::query_as(
         "SELECT a.id AS artifact_id, a.repository_id, r.key AS repository_key, a.name, a.version, \
                 m.metadata \
          FROM artifacts a \
@@ -1566,7 +1566,7 @@ pub async fn version_ref(
 /// be called by the Remote ingest and the MCPB bundle upload. Returns the ids
 /// of the snapshots (new or existing).
 pub async fn record_declared_snapshot(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> crate::error::Result<Vec<Uuid>> {
     let Some(v) = version_ref(db, artifact_id)
@@ -2004,7 +2004,7 @@ mod db_tests {
     use crate::api::handlers::test_db_helpers as tdh;
 
     async fn seed_version(fx: &tdh::Fixture, metadata: Value) -> Uuid {
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'com.acme/x', '1.0.0', 2, $3, 'application/json', $2) RETURNING id",
@@ -2015,7 +2015,7 @@ mod db_tests {
         .fetch_one(&fx.pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'mcp', $2)",
         )
         .bind(id)
@@ -2106,7 +2106,7 @@ mod db_tests {
         .unwrap();
         let scan_id = d2.expect("drift recorded");
         assert_eq!(b.previous.unwrap().id, same.snapshot.id);
-        let (title, severity, class): (String, String, String) = sqlx::query_as(
+        let (title, severity, class): (String, String, String) = arsenal_store::query_as(
             "SELECT title, severity, finding_class FROM scan_findings WHERE scan_result_id = $1",
         )
         .bind(scan_id)
@@ -2133,7 +2133,7 @@ mod db_tests {
         let v = version_ref(&fx.pool, id).await.unwrap().unwrap();
         assert_eq!(v.repository_key, fx.repo_key);
 
-        let _ = sqlx::query("DELETE FROM artifacts WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
             .bind(id)
             .execute(&fx.pool)
             .await;

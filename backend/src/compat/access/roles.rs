@@ -16,6 +16,7 @@
 //! the parsing and the action vocabulary are pure so project roles (task
 //! 3.5) reuse them with `RoleScope::Project`.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -25,7 +26,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -89,10 +89,10 @@ impl RoleScope {
 }
 
 /// A role as stored and answered.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct Role {
     pub name: String,
-    #[sqlx(rename = "type")]
+    #[store(rename = "type")]
     pub role_type: String,
     pub description: String,
     pub environments: Vec<String>,
@@ -124,7 +124,7 @@ fn not_found(name: &str) -> AccessError {
     AccessError::new(StatusCode::NOT_FOUND, format!("Role {name} not found"))
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -209,8 +209,8 @@ pub fn missing_environments<'a>(wanted: &'a [String], known: &[String]) -> Vec<&
 
 /// Names of the environments a role in `scope` may reference: the global
 /// ones plus, for a project, its own.
-async fn known_environments(db: &PgPool, scope: RoleScope) -> AccessResult<Vec<String>> {
-    sqlx::query_scalar(
+async fn known_environments(db: &StorePool, scope: RoleScope) -> AccessResult<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT name FROM compat_ax_environments \
          WHERE project_id IS NULL OR project_id = $1",
     )
@@ -221,7 +221,7 @@ async fn known_environments(db: &PgPool, scope: RoleScope) -> AccessResult<Vec<S
 }
 
 /// `400` when the role names an environment that does not exist.
-pub async fn check_environments(db: &PgPool, scope: RoleScope, role: &Role) -> AccessResult<()> {
+pub async fn check_environments(db: &StorePool, scope: RoleScope, role: &Role) -> AccessResult<()> {
     let known = known_environments(db, scope).await?;
     let missing = missing_environments(&role.environments, &known);
     if missing.is_empty() {
@@ -235,8 +235,8 @@ pub async fn check_environments(db: &PgPool, scope: RoleScope, role: &Role) -> A
 }
 
 /// Global roles, or the roles of one project (without the global ones).
-pub async fn list_roles(db: &PgPool, scope: RoleScope) -> AccessResult<Vec<Role>> {
-    sqlx::query_as::<_, Role>(
+pub async fn list_roles(db: &StorePool, scope: RoleScope) -> AccessResult<Vec<Role>> {
+    arsenal_store::query_as::<_, Role>(
         "SELECT name, type, description, environments, actions FROM compat_ax_roles \
          WHERE project_id IS NOT DISTINCT FROM $1 ORDER BY created_at, name",
     )
@@ -246,8 +246,8 @@ pub async fn list_roles(db: &PgPool, scope: RoleScope) -> AccessResult<Vec<Role>
     .map_err(db_err)
 }
 
-pub async fn find_role(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<Option<Role>> {
-    sqlx::query_as::<_, Role>(
+pub async fn find_role(db: &StorePool, scope: RoleScope, name: &str) -> AccessResult<Option<Role>> {
+    arsenal_store::query_as::<_, Role>(
         "SELECT name, type, description, environments, actions FROM compat_ax_roles \
          WHERE project_id IS NOT DISTINCT FROM $1 AND name = $2",
     )
@@ -258,7 +258,7 @@ pub async fn find_role(db: &PgPool, scope: RoleScope, name: &str) -> AccessResul
     .map_err(db_err)
 }
 
-async fn existing(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<Role> {
+async fn existing(db: &StorePool, scope: RoleScope, name: &str) -> AccessResult<Role> {
     find_role(db, scope, name)
         .await?
         .ok_or_else(|| not_found(name))
@@ -277,7 +277,7 @@ fn refuse_builtin(role: &Role) -> AccessResult<()> {
 
 /// Validate and insert a new custom role (`409` when the name is taken in
 /// the scope, or, for a project role, by a global role).
-pub async fn create_role(db: &PgPool, scope: RoleScope, body: &[u8]) -> AccessResult<Role> {
+pub async fn create_role(db: &StorePool, scope: RoleScope, body: &[u8]) -> AccessResult<Role> {
     let role = parse_role(&parse_object(body)?, scope, None)?;
     check_environments(db, scope, &role).await?;
     let taken = find_role(db, scope, &role.name).await?.is_some()
@@ -291,7 +291,7 @@ pub async fn create_role(db: &PgPool, scope: RoleScope, body: &[u8]) -> AccessRe
             format!("Role {} already exists", role.name),
         ));
     }
-    let inserted = sqlx::query(
+    let inserted = arsenal_store::query(
         "INSERT INTO compat_ax_roles \
          (project_id, name, type, description, environments, actions) \
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
@@ -316,7 +316,7 @@ pub async fn create_role(db: &PgPool, scope: RoleScope, body: &[u8]) -> AccessRe
 
 /// Replace a custom role's description, environments and actions.
 pub async fn replace_role(
-    db: &PgPool,
+    db: &StorePool,
     scope: RoleScope,
     name: &str,
     body: &[u8],
@@ -329,7 +329,7 @@ pub async fn replace_role(
     }
     let role = parse_role(&parse_object(body)?, scope, Some(name))?;
     check_environments(db, scope, &role).await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_ax_roles \
          SET description = $3, environments = $4, actions = $5, updated_at = now() \
          WHERE project_id IS NOT DISTINCT FROM $1 AND name = $2",
@@ -346,10 +346,10 @@ pub async fn replace_role(
 }
 
 /// Delete a custom role (`404` unknown, `400` built-in).
-pub async fn delete_role(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<()> {
+pub async fn delete_role(db: &StorePool, scope: RoleScope, name: &str) -> AccessResult<()> {
     let current = existing(db, scope, name).await?;
     refuse_builtin(&current)?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_ax_roles \
          WHERE project_id IS NOT DISTINCT FROM $1 AND name = $2",
     )
@@ -567,11 +567,19 @@ mod tests {
 
     #[test]
     fn seeded_roles_use_only_upper_case_wire_actions() {
-        let sql = include_str!("../../../migrations/1000_compat_ax_base.sql");
-        let seed = sql.split("INSERT INTO compat_ax_roles").nth(1).unwrap();
-        for quoted in seed.split('\'').skip(1).step_by(2) {
-            if quoted.contains('_') && quoted.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-                assert!(ROLE_ACTIONS.contains(&quoted), "{quoted}");
+        let seed = include_str!("../../../store/src/seed.sql");
+        for line in seed
+            .lines()
+            .filter(|l| l.starts_with("INSERT INTO \"compat_ax_roles\""))
+        {
+            let actions = line
+                .split('\'')
+                .filter(|part| part.starts_with('['))
+                .nth(1)
+                .unwrap();
+            let parsed: Vec<String> = serde_json::from_str(actions).unwrap();
+            for action in parsed {
+                assert!(ROLE_ACTIONS.contains(&action.as_str()), "{action}");
             }
         }
         for name in [

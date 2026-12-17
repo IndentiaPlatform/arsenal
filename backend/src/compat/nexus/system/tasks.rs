@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration as StdDuration;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -22,7 +23,6 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -104,10 +104,10 @@ pub struct TaskXo {
     pub time_zone_offset: Option<String>,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct TaskRow {
     pub id: Uuid,
-    #[sqlx(rename = "type")]
+    #[store(rename = "type")]
     pub kind: String,
     pub name: String,
     pub enabled: bool,
@@ -292,12 +292,12 @@ macro_rules! columns {
     };
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
-pub async fn load(db: &PgPool, id: Uuid) -> Result<Option<TaskRow>, sqlx::Error> {
-    sqlx::query_as::<_, TaskRow>(concat!(
+pub async fn load(db: &StorePool, id: Uuid) -> Result<Option<TaskRow>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, TaskRow>(concat!(
         "SELECT ",
         columns!(),
         " FROM nexus_tasks WHERE id = $1"
@@ -307,15 +307,18 @@ pub async fn load(db: &PgPool, id: Uuid) -> Result<Option<TaskRow>, sqlx::Error>
     .await
 }
 
-async fn load_param(db: &PgPool, id: &str) -> NexusResult<Option<TaskRow>> {
+async fn load_param(db: &StorePool, id: &str) -> NexusResult<Option<TaskRow>> {
     match Uuid::parse_str(id) {
         Ok(id) => load(db, id).await.map_err(db_err),
         Err(_) => Ok(None),
     }
 }
 
-pub async fn load_all(db: &PgPool, kind: Option<&str>) -> Result<Vec<TaskRow>, sqlx::Error> {
-    sqlx::query_as::<_, TaskRow>(concat!(
+pub async fn load_all(
+    db: &StorePool,
+    kind: Option<&str>,
+) -> Result<Vec<TaskRow>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, TaskRow>(concat!(
         "SELECT ",
         columns!(),
         " FROM nexus_tasks WHERE ($1::text IS NULL OR type = $1) ORDER BY created_at, id"
@@ -387,7 +390,7 @@ async fn create(
     let name = body.name.clone().unwrap_or_default();
     let db = &state.db;
     let name_taken: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nexus_tasks WHERE name = $1)")
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM nexus_tasks WHERE name = $1)")
             .bind(&name)
             .fetch_one(db)
             .await
@@ -400,7 +403,7 @@ async fn create(
     }
     let frequency = v.schedule.to_value();
     let properties = Value::Object(v.properties);
-    let duplicate: bool = sqlx::query_scalar(
+    let duplicate: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM nexus_tasks WHERE type = $1 AND properties = $2 \
          AND frequency = $3 AND last_run IS NULL)",
     )
@@ -420,7 +423,7 @@ async fn create(
         ));
     }
     let now = Utc::now();
-    let row = sqlx::query_as::<_, TaskRow>(concat!(
+    let row = arsenal_store::query_as::<_, TaskRow>(concat!(
         "INSERT INTO nexus_tasks (id, type, name, enabled, alert_email, notification_condition, \
          properties, frequency, next_run, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
@@ -456,7 +459,7 @@ async fn update(
     let kind = task_catalog::lookup(&task.kind);
     let schedule = Schedule::parse(body.frequency.as_ref().unwrap_or(&FrequencyIn::default()))?;
     let properties = check_properties(&kind, body.properties.as_ref())?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_tasks SET name = $2, enabled = $3, alert_email = $4, \
          notification_condition = $5, properties = $6, frequency = $7, next_run = $8, \
          updated_at = NOW() WHERE id = $1",
@@ -480,7 +483,7 @@ async fn delete(State(state): State<SharedState>, Path(id): Path<String>) -> Nex
         .await?
         .ok_or_else(|| task_not_found(&id))?;
     cancel(task.id);
-    sqlx::query("DELETE FROM nexus_tasks WHERE id = $1")
+    arsenal_store::query("DELETE FROM nexus_tasks WHERE id = $1")
         .bind(task.id)
         .execute(&state.db)
         .await
@@ -495,7 +498,7 @@ async fn run(State(state): State<SharedState>, Path(id): Path<String>) -> NexusR
     if !task.enabled {
         return Err(NexusError::siesta(StatusCode::METHOD_NOT_ALLOWED));
     }
-    let claimed = sqlx::query_as::<_, TaskRow>(concat!(
+    let claimed = arsenal_store::query_as::<_, TaskRow>(concat!(
         "UPDATE nexus_tasks SET state = 'RUNNING', updated_at = NOW() \
          WHERE id = $1 AND enabled AND state <> 'RUNNING' RETURNING ",
         columns!()
@@ -551,7 +554,7 @@ fn cancel(id: Uuid) -> bool {
 type Outcome = (&'static str, Option<String>);
 
 /// What a run of `task` does.
-async fn execute(db: &PgPool, task: &TaskRow) -> Outcome {
+async fn execute(db: &StorePool, task: &TaskRow) -> Outcome {
     match task.kind.as_str() {
         "blobstore.compact" => {
             let store = task.property("blobstoreName").unwrap_or("default");
@@ -576,7 +579,7 @@ async fn execute(db: &PgPool, task: &TaskRow) -> Outcome {
 }
 
 /// Runs a task that is already marked `RUNNING`, in the background.
-fn start(db: PgPool, task: TaskRow) {
+fn start(db: StorePool, task: TaskRow) {
     let token = CancellationToken::new();
     if let Ok(mut r) = running().lock() {
         r.insert(task.id, token.clone());
@@ -591,7 +594,7 @@ fn start(db: PgPool, task: TaskRow) {
             r.remove(&task.id);
         }
         let next = Schedule::from_value(&task.frequency).next_run(Utc::now());
-        let done = sqlx::query(
+        let done = arsenal_store::query(
             "UPDATE nexus_tasks SET state = 'WAITING', last_run = $2, last_result = $3, \
              message = $4, next_run = $5, updated_at = NOW() WHERE id = $1",
         )
@@ -609,9 +612,9 @@ fn start(db: PgPool, task: TaskRow) {
 }
 
 /// Claims the due tasks (one replica each) and starts them.
-async fn tick(db: &PgPool) -> Result<(), sqlx::Error> {
+async fn tick(db: &StorePool) -> Result<(), arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    let due = sqlx::query_as::<_, TaskRow>(concat!(
+    let due = arsenal_store::query_as::<_, TaskRow>(concat!(
         "SELECT ",
         columns!(),
         " FROM nexus_tasks WHERE enabled AND next_run <= NOW() \
@@ -620,10 +623,12 @@ async fn tick(db: &PgPool) -> Result<(), sqlx::Error> {
     .fetch_all(&mut *tx)
     .await?;
     for task in &due {
-        sqlx::query("UPDATE nexus_tasks SET state = 'RUNNING', updated_at = NOW() WHERE id = $1")
-            .bind(task.id)
-            .execute(&mut *tx)
-            .await?;
+        arsenal_store::query(
+            "UPDATE nexus_tasks SET state = 'RUNNING', updated_at = NOW() WHERE id = $1",
+        )
+        .bind(task.id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     for task in due {
@@ -633,7 +638,7 @@ async fn tick(db: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// The scheduler loop for scheduled (non-manual) tasks.
-pub fn spawn_scheduler(db: PgPool, shutdown: CancellationToken) {
+pub fn spawn_scheduler(db: StorePool, shutdown: CancellationToken) {
     tokio::spawn(async move {
         loop {
             if let Err(e) = tick(&db).await {

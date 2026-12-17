@@ -15,7 +15,7 @@ use crate::api::dto::Pagination;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
-use crate::models::user::{AuthProvider, User};
+use crate::models::user::User;
 use crate::services::audit_export::details as audit_details;
 use crate::services::audit_service::{
     api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget,
@@ -274,7 +274,7 @@ pub async fn list_users(
         .as_ref()
         .map(|s| format!("%{}%", crate::api::handlers::escape_like_literal(s)));
 
-    let users = sqlx::query_as!(
+    let users = arsenal_store::query_as!(
         User,
         r#"
         SELECT
@@ -310,7 +310,7 @@ pub async fn list_users(
     // and the listing grows a phantom trailing page. The WHERE clauses are kept
     // byte-identical (same predicates, same bind order) so
     // `list_users_page_and_count_queries_filter_identically` can compare them.
-    let total = sqlx::query_scalar!(
+    let total = arsenal_store::query_scalar!(
         r#"
         SELECT COUNT(*) as "count!"
         FROM users
@@ -382,7 +382,7 @@ pub async fn create_user(
     // Hash password
     let password_hash = AuthService::hash_password(&password).await?;
 
-    let user = sqlx::query_as!(
+    let user = arsenal_store::query_as!(
         User,
         r#"
         INSERT INTO users (username, email, password_hash, display_name, auth_provider, is_admin, is_service_account, must_change_password)
@@ -474,7 +474,7 @@ pub async fn get_user(
 /// the `/:id` wrapper enforces `require_self_or_admin`, while the `/me` alias
 /// resolves the subject to `auth.user_id` so it is intrinsically self-only.
 async fn get_user_inner(state: &SharedState, id: Uuid) -> Result<Json<AdminUserResponse>> {
-    let user = sqlx::query_as!(
+    let user = arsenal_store::query_as!(
         User,
         r#"
         SELECT
@@ -505,18 +505,19 @@ async fn get_user_inner(state: &SharedState, id: Uuid) -> Result<Json<AdminUserR
 /// do not bump the `privileges_changed_at` watermark and keep the user logged
 /// in. A missing user also returns `false` (the UPDATE will 404 afterwards).
 async fn is_admin_change_requested(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     id: Uuid,
     requested: Option<bool>,
 ) -> Result<bool> {
     let Some(requested) = requested else {
         return Ok(false);
     };
-    let current: Option<bool> = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-        .bind(id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let current: Option<bool> =
+        arsenal_store::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(current.is_some_and(|was_admin| was_admin != requested))
 }
 
@@ -587,7 +588,7 @@ pub async fn update_user(
         invalidate_user_tokens(id);
     }
 
-    let user = sqlx::query_as!(
+    let user = arsenal_store::query_as!(
         User,
         r#"
         UPDATE users
@@ -691,7 +692,7 @@ pub(crate) fn user_delete_blocked_message(table: Option<&str>, constraint: Optio
 }
 
 /// Map the `DELETE FROM users` failure onto a status the caller can act on.
-fn map_user_delete_error(e: sqlx::Error) -> AppError {
+fn map_user_delete_error(e: arsenal_store::Error) -> AppError {
     if let Some(db_err) = e.as_database_error() {
         if is_foreign_key_violation(db_err.code().as_deref()) {
             return AppError::Conflict(user_delete_blocked_message(
@@ -750,7 +751,7 @@ pub async fn delete_user(
         tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on delete");
     }
 
-    let result = sqlx::query!("DELETE FROM users WHERE id = $1", id)
+    let result = arsenal_store::query!("DELETE FROM users WHERE id = $1", id)
         .execute(&state.db)
         .await
         .map_err(map_user_delete_error)?;
@@ -825,7 +826,7 @@ pub async fn get_user_roles(
 ) -> Result<Json<RoleListResponse>> {
     // Defense-in-depth admin gate. See #1257.
     auth.require_admin()?;
-    let roles = sqlx::query!(
+    let roles = arsenal_store::query!(
         r#"
         SELECT r.id, r.name, r.description, r.permissions
         FROM roles r
@@ -948,7 +949,7 @@ pub async fn assign_role(
 ) -> Result<([(HeaderName, HeaderValue); 2], ())> {
     // Defense-in-depth admin gate. See #1257.
     auth.require_admin()?;
-    sqlx::query!(
+    arsenal_store::query!(
         r#"
         INSERT INTO user_roles (user_id, role_id)
         VALUES ($1, $2)
@@ -1004,7 +1005,7 @@ pub async fn revoke_role(
 ) -> Result<()> {
     // Defense-in-depth admin gate. See #1257.
     auth.require_admin()?;
-    let result = sqlx::query!(
+    let result = arsenal_store::query!(
         "DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2",
         user_id,
         role_id
@@ -1109,7 +1110,7 @@ async fn list_user_tokens_inner(
     state: &SharedState,
     id: Uuid,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
+    let tokens = arsenal_store::query!(
         r#"
         SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
         FROM api_tokens
@@ -1340,7 +1341,7 @@ pub(crate) async fn change_password_inner(
     validate_password_with_policy(&payload.new_password, &policy)?;
 
     // Fetch user row once: password_hash + must_change_password
-    let user_row = sqlx::query_as::<_, (Option<String>, bool)>(
+    let user_row = arsenal_store::query_as::<_, (Option<String>, bool)>(
         "SELECT password_hash, must_change_password FROM users WHERE id = $1",
     )
     .bind(id)
@@ -1393,7 +1394,7 @@ pub(crate) async fn change_password_inner(
     }
 
     // Update password and clear must_change_password flag
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         "UPDATE users SET password_hash = $2, must_change_password = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
     )
     .bind(id)
@@ -1536,7 +1537,7 @@ pub async fn reset_password(
     }
 
     // Check that user exists and is a local user (reuse existing query pattern)
-    let user = sqlx::query!("SELECT password_hash FROM users WHERE id = $1", id)
+    let user = arsenal_store::query!("SELECT password_hash FROM users WHERE id = $1", id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -1566,7 +1567,7 @@ pub async fn reset_password(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Update password and set must_change_password=true
-    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
+    arsenal_store::query("UPDATE users SET password_hash = $1, must_change_password = true, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
         .bind(&password_hash)
         .bind(id)
         .execute(&mut *tx)
@@ -1639,9 +1640,9 @@ async fn check_password_history<'e, E>(
     current_hash: Option<&str>,
 ) -> Result<()>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    E: arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
 {
-    let rows = sqlx::query_scalar::<_, String>(
+    let rows = arsenal_store::query_scalar::<_, String>(
         "SELECT password_hash FROM password_history \
          WHERE user_id = $1 \
          ORDER BY created_at DESC \
@@ -1685,12 +1686,12 @@ where
 /// Accepts any SQLx executor (pool or transaction) so callers can include
 /// this operation inside an existing transaction.
 async fn record_password_history(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     user_id: Uuid,
     old_hash: &str,
     history_count: u32,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO password_history (user_id, password_hash) VALUES ($1, $2)")
         .bind(user_id)
         .bind(old_hash)
         .execute(&mut *conn)
@@ -1698,7 +1699,7 @@ async fn record_password_history(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Trim old entries beyond the retention window
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM password_history \
          WHERE user_id = $1 \
            AND id NOT IN ( \
@@ -1754,7 +1755,7 @@ pub async fn force_password_change(
     }
 
     // Verify user exists and is a local user
-    let user = sqlx::query!("SELECT password_hash FROM users WHERE id = $1", id)
+    let user = arsenal_store::query!("SELECT password_hash FROM users WHERE id = $1", id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -1766,11 +1767,13 @@ pub async fn force_password_change(
         ));
     }
 
-    sqlx::query("UPDATE users SET must_change_password = true, updated_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    arsenal_store::query(
+        "UPDATE users SET must_change_password = true, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Invalidate existing sessions so the user must re-authenticate.
     // See change_password for the cache-invalidation rationale (#1023/#1027).
@@ -1811,7 +1814,7 @@ pub async fn force_password_change(
 // Each handler resolves the subject as `auth.user_id` (never a path id) and
 // delegates to the same `*_inner` fn as the corresponding `/users/:id/*`
 // self-or-admin route, so all existing invariants are preserved with no SQL
-// duplication and no new `sqlx::query!` macro.
+// duplication and no new `arsenal_store::query!` macro.
 
 /// Get the authenticated caller's own user record.
 #[utoipa::path(
@@ -1992,155 +1995,16 @@ mod tests {
     // remediation list honest and make the residual failure legible.
     // -----------------------------------------------------------------------
 
-    fn migrations_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")
-    }
-
-    fn read_migrations() -> Vec<(String, String)> {
-        let mut files: Vec<_> = std::fs::read_dir(migrations_dir())
-            .expect("backend/migrations must be readable")
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                if path.extension()?.to_str()? != "sql" {
-                    return None;
-                }
-                let name = path.file_name()?.to_str()?.to_string();
-                Some((name, std::fs::read_to_string(&path).ok()?))
-            })
-            .collect();
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        files
-    }
-
-    /// `(table, column)` for every inline column definition declared as
-    /// `<col> UUID [NOT NULL] REFERENCES users(id)` with no ON DELETE action.
-    fn bare_users_fk_columns(sql: &str) -> Vec<(String, String)> {
-        let mut found = Vec::new();
-        let mut current_table: Option<String> = None;
-        for raw in sql.lines() {
-            let line = raw.trim();
-            if let Some(rest) = line.strip_prefix("CREATE TABLE ") {
-                let rest = rest.strip_prefix("IF NOT EXISTS ").unwrap_or(rest);
-                let name = rest
-                    .split(|c: char| c.is_whitespace() || c == '(')
-                    .next()
-                    .unwrap_or("");
-                if !name.is_empty() {
-                    current_table = Some(name.to_string());
-                }
-            }
-            if !line.contains("REFERENCES users(id)") || line.contains("ON DELETE") {
-                continue;
-            }
-            let mut tokens = line.split_whitespace();
-            let (Some(column), Some(ty)) = (tokens.next(), tokens.next()) else {
-                continue;
-            };
-            // Only inline column definitions -- skips the multi-line
-            // `ALTER TABLE ... ADD CONSTRAINT` shape used by remediations.
-            if !ty.eq_ignore_ascii_case("UUID") {
-                continue;
-            }
-            if let Some(table) = current_table.as_ref() {
-                found.push((table.clone(), column.to_string()));
-            }
-        }
-        found
-    }
-
-    /// Filename of the migration that carries the #2878 remediation. Matched
-    /// by NAME rather than by number: migration numbers get reassigned when two
-    /// in-flight PRs collide on one (as #3401 and this change did on 198), and a
-    /// number-based lookup would then silently bind to an unrelated migration
-    /// and pass vacuously.
-    const REMEDIATION_MIGRATION: &str = "_users_fk_on_delete_actions.sql";
-
-    /// `(table, column)` pairs the remediation migration gives an explicit
-    /// ON DELETE action, parsed from its VALUES list.
-    fn remediated_pairs(sql: &str) -> Vec<(String, String)> {
-        sql.lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let rest = line.strip_prefix("('")?;
-                let (table, rest) = rest.split_once("',")?;
-                let rest = rest.trim_start().strip_prefix('\'')?;
-                let (column, _) = rest.split_once('\'')?;
-                Some((table.to_string(), column.to_string()))
-            })
-            .collect()
-    }
-
     #[test]
-    fn every_users_foreign_key_has_an_explicit_on_delete_action() {
-        let migrations = read_migrations();
-        let remediation = migrations
-            .iter()
-            .find(|(name, _)| name.ends_with(REMEDIATION_MIGRATION))
-            .map(|(_, sql)| remediated_pairs(sql))
-            .expect("the users-FK ON DELETE remediation migration must exist");
-
-        // Remediated before #2878 by 083_download_tickets_cascade.sql.
-        let mut covered = remediation.clone();
-        covered.push(("download_tickets".to_string(), "user_id".to_string()));
-
-        let mut offenders: Vec<(String, String, String)> = Vec::new();
-        for (name, sql) in &migrations {
-            for (table, column) in bare_users_fk_columns(sql) {
-                if !covered.contains(&(table.clone(), column.clone())) {
-                    offenders.push((name.clone(), table, column));
-                }
-            }
-        }
-
-        assert!(
-            offenders.is_empty(),
-            "these columns REFERENCE users(id) with no ON DELETE action and are \
-             not remediated by migration 200; a user owning any such row cannot \
-             be deleted (#2878): {offenders:?}"
-        );
-
-        // Guard against the scan going vacuously green: the columns from the
-        // original report must still be discovered as bare declarations AND be
-        // present in the remediation list.
-        for pair in [
-            ("migration_jobs", "created_by"),
-            ("signing_keys", "created_by"),
-        ] {
-            let pair = (pair.0.to_string(), pair.1.to_string());
-            assert!(
-                migrations
-                    .iter()
-                    .any(|(_, sql)| bare_users_fk_columns(sql).contains(&pair)),
-                "{pair:?} should still be declared inline without ON DELETE; \
-                 update this test if the original CREATE TABLE changed"
-            );
-            assert!(
-                remediation.contains(&pair),
-                "{pair:?} must be remediated by migration 200 (#2878)"
-            );
-        }
-    }
-
-    #[test]
-    fn remediation_list_gives_every_column_a_deliberate_disposition() {
-        let migrations = read_migrations();
-        let (_, sql) = migrations
-            .iter()
-            .find(|(name, _)| name.ends_with(REMEDIATION_MIGRATION))
-            .expect("the users-FK ON DELETE remediation migration must exist");
-        // Provenance columns keep their row and lose the pointer; NOT NULL
-        // transient upload-session rows cascade. Nothing else is allowed.
-        assert!(sql.contains("'SET NULL'"), "SET NULL disposition missing");
-        assert!(sql.contains("'CASCADE'"), "CASCADE disposition missing");
-        assert!(
-            !sql.contains("'RESTRICT'") && !sql.contains("'NO ACTION'"),
-            "re-declaring a users FK as RESTRICT/NO ACTION reintroduces #2878"
-        );
-        for (table, column) in remediated_pairs(sql) {
-            assert!(
-                !table.is_empty() && !column.is_empty(),
-                "malformed remediation entry"
-            );
+    fn user_references_have_explicit_delete_actions() {
+        let schema = include_str!("../../../store/src/schema.sql");
+        let refs = schema
+            .lines()
+            .filter(|l| l.contains("REFERENCES users(id)"))
+            .collect::<Vec<_>>();
+        assert!(!refs.is_empty());
+        for reference in refs {
+            assert!(reference.contains("ON DELETE "), "{reference}");
         }
     }
 
@@ -2223,7 +2087,7 @@ mod tests {
             username: "testuser".to_string(),
             email: "test@example.com".to_string(),
             password_hash: Some("hashed".to_string()),
-            auth_provider: AuthProvider::Local,
+            auth_provider: crate::models::user::AuthProvider::Local,
             external_id: None,
             display_name: Some("Test User".to_string()),
             is_active: true,
@@ -2291,7 +2155,7 @@ mod tests {
     #[test]
     fn test_user_to_response_auth_provider_ldap() {
         let mut user = make_test_user();
-        user.auth_provider = AuthProvider::Ldap;
+        user.auth_provider = crate::models::user::AuthProvider::Ldap;
         let resp = user_to_response(user);
         assert_eq!(resp.auth_provider, "ldap");
     }
@@ -2299,7 +2163,7 @@ mod tests {
     #[test]
     fn test_user_to_response_auth_provider_saml() {
         let mut user = make_test_user();
-        user.auth_provider = AuthProvider::Saml;
+        user.auth_provider = crate::models::user::AuthProvider::Saml;
         let resp = user_to_response(user);
         assert_eq!(resp.auth_provider, "saml");
     }
@@ -2307,7 +2171,7 @@ mod tests {
     #[test]
     fn test_user_to_response_auth_provider_oidc() {
         let mut user = make_test_user();
-        user.auth_provider = AuthProvider::Oidc;
+        user.auth_provider = crate::models::user::AuthProvider::Oidc;
         let resp = user_to_response(user);
         assert_eq!(resp.auth_provider, "oidc");
     }
@@ -2535,8 +2399,8 @@ mod tests {
             rest[start..start + end].trim_end().to_string()
         }
 
-        let page = where_clause(src, "let users = sqlx::query_as!(", "ORDER BY");
-        let count = where_clause(src, "let total = sqlx::query_scalar!(", "\"#");
+        let page = where_clause(src, "let users = arsenal_store::query_as!(", "ORDER BY");
+        let count = where_clause(src, "let total = arsenal_store::query_scalar!(", "\"#");
 
         assert_eq!(
             page, count,
@@ -3134,7 +2998,7 @@ mod router_split_tests {
     //!     the outer `admin_middleware` is not in the chain (defense in
     //!     depth — see the `if !auth.is_admin` guards added in this PR).
     //!
-    //! All tests skip cleanly when `DATABASE_URL` is unset (`try_pool`
+    //! All tests skip cleanly when `INDENTIADB_URL` is unset (`try_pool`
     //! returns `None`), matching the rest of the DB-backed test suite.
     //! `Extension::<AuthExtension>(auth)` is injected directly (not via
     //! `tdh::router_with_auth`, which wraps it in `Option`) because the
@@ -3184,21 +3048,21 @@ mod router_split_tests {
     }
 
     /// Skip-friendly fixture: returns (pool, state, non_admin_user) or
-    /// `None` when DATABASE_URL is unset. The temp-storage path is unused
+    /// `None` when INDENTIADB_URL is unset. The temp-storage path is unused
     /// by the routes under test but `build_state` requires one.
-    async fn setup() -> Option<(sqlx::PgPool, SharedState, Uuid, String)> {
+    async fn setup() -> Option<(arsenal_store::StorePool, SharedState, Uuid, String)> {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
         Some((pool, state, user_id, username))
     }
 
-    async fn delete_user_row(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    async fn delete_user_row(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -3213,10 +3077,11 @@ mod router_split_tests {
             return;
         };
         let app = build_admin_app(state, tdh::admin_auth(user_id, &username));
-        let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name = 'developer'")
-            .fetch_one(&pool)
-            .await
-            .expect("built-in developer role");
+        let role_id: Uuid =
+            arsenal_store::query_scalar("SELECT id FROM roles WHERE name = 'developer'")
+                .fetch_one(&pool)
+                .await
+                .expect("built-in developer role");
         let req = Request::builder()
             .method(Method::POST)
             .uri(format!("/{user_id}/roles"))
@@ -3224,7 +3089,7 @@ mod router_split_tests {
             .body(Body::from(json!({ "role_id": role_id }).to_string()))
             .unwrap();
         let (status, body, headers) = tdh::send_with_headers(app, req).await;
-        let assigned: bool = sqlx::query_scalar(
+        let assigned: bool = arsenal_store::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id = $1 AND role_id = $2)",
         )
         .bind(user_id)
@@ -3232,7 +3097,7 @@ mod router_split_tests {
         .fetch_one(&pool)
         .await
         .expect("read user_roles");
-        let _ = sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM user_roles WHERE user_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -3482,7 +3347,7 @@ mod router_split_tests {
             .unwrap();
         let (status, body) = tdh::send(app, req).await;
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
                 .bind(target_id)
                 .fetch_one(&pool)
                 .await
@@ -3552,12 +3417,12 @@ mod router_split_tests {
     /// only its `id` — and use a placeholder for `token_hash` to avoid the
     /// CPU-bound bcrypt step on every test run.
     ///
-    /// Uses the runtime `sqlx::query` (not the `query!` macro) so this
+    /// Uses the runtime `arsenal_store::query` (not the `query!` macro) so this
     /// helper doesn't need a `.sqlx/` offline cache entry of its own;
     /// CI builds with `SQLX_OFFLINE=true` and we don't want to add a
     /// cached query for a test-only INSERT shape.
-    async fn seed_api_token(pool: &sqlx::PgPool, user_id: Uuid, prefix: &str) -> Uuid {
-        let row: (Uuid,) = sqlx::query_as(
+    async fn seed_api_token(pool: &arsenal_store::StorePool, user_id: Uuid, prefix: &str) -> Uuid {
+        let row: (Uuid,) = arsenal_store::query_as(
             "INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at) \
              VALUES ($1, $2, $3, $4, $5, NULL) \
              RETURNING id",
@@ -3947,8 +3812,11 @@ mod router_split_tests {
         }
     }
 
-    async fn privileges_changed_at(pool: &sqlx::PgPool, id: Uuid) -> chrono::DateTime<chrono::Utc> {
-        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+    async fn privileges_changed_at(
+        pool: &arsenal_store::StorePool,
+        id: Uuid,
+    ) -> chrono::DateTime<chrono::Utc> {
+        arsenal_store::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
             "SELECT privileges_changed_at FROM users WHERE id = $1",
         )
         .bind(id)
@@ -3957,8 +3825,8 @@ mod router_split_tests {
         .expect("read privileges_changed_at")
     }
 
-    async fn set_admin(pool: &sqlx::PgPool, id: Uuid, is_admin: bool) {
-        sqlx::query("UPDATE users SET is_admin = $2 WHERE id = $1")
+    async fn set_admin(pool: &arsenal_store::StorePool, id: Uuid, is_admin: bool) {
+        arsenal_store::query("UPDATE users SET is_admin = $2 WHERE id = $1")
             .bind(id)
             .bind(is_admin)
             .execute(pool)
@@ -3977,7 +3845,7 @@ mod router_split_tests {
         let (target_id, _) = tdh::create_user(&pool).await;
         set_admin(&pool, target_id, true).await;
         // Backdate so a NOW() bump is unambiguously newer at second resolution.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET privileges_changed_at = NOW() - INTERVAL '120 seconds' WHERE id = $1",
         )
         .bind(target_id)
@@ -4147,20 +4015,20 @@ mod admin_scope_policy_tests {
     }
 
     /// Compact fixture: pool + state + non-admin user_id + username. Skips
-    /// cleanly without `DATABASE_URL` via `tdh::try_pool`.
-    async fn setup() -> Option<(sqlx::PgPool, SharedState, Uuid, String)> {
+    /// cleanly without `INDENTIADB_URL` via `tdh::try_pool`.
+    async fn setup() -> Option<(arsenal_store::StorePool, SharedState, Uuid, String)> {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
         Some((pool, state, user_id, username))
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    async fn cleanup(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -4362,7 +4230,7 @@ mod admin_scope_policy_tests {
 /// Phase 1): a self-service password change and an admin password reset must
 /// emit `PASSWORD_CHANGED` (plus `SESSIONS_INVALIDATED` for the self change),
 /// with `details.by_admin` reflecting who performed it. Each test no-ops when
-/// `DATABASE_URL` is unset (`tdh::try_pool`).
+/// `INDENTIADB_URL` is unset (`tdh::try_pool`).
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod password_audit_tests {
@@ -4371,8 +4239,8 @@ mod password_audit_tests {
 
     /// Read `details.by_admin` off the single PASSWORD_CHANGED audit row for a
     /// subject, if present.
-    async fn by_admin_flag(pool: &sqlx::PgPool, subject: Uuid) -> Option<bool> {
-        sqlx::query_scalar::<_, bool>(
+    async fn by_admin_flag(pool: &arsenal_store::StorePool, subject: Uuid) -> Option<bool> {
+        arsenal_store::query_scalar::<_, bool>(
             "SELECT (details->>'by_admin')::bool FROM audit_log \
              WHERE resource_id = $1 AND action = 'PASSWORD_CHANGED' LIMIT 1",
         )
@@ -4390,7 +4258,7 @@ mod password_audit_tests {
         let (user_id, username) = tdh::create_user(&pool).await;
         let current = "OldPass!2026";
         let hash = bcrypt::hash(current, 4).expect("hash password");
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET password_hash = $1 WHERE id = $2")
             .bind(&hash)
             .bind(user_id)
             .execute(&pool)

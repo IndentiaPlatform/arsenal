@@ -1,10 +1,10 @@
 //! Integration tests for the same-artifact dedup short-circuit added by #1373.
 //!
-//! These tests require a PostgreSQL database with migrations applied.
-//! Set DATABASE_URL and run:
+//! These tests require an isolated IndentiaDB tenant.
+//! Set INDENTIADB_URL and run:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test scan_dedup_short_circuit_tests -- --ignored
 //! ```
 //!
@@ -39,7 +39,7 @@
 //! * Returns None when the scan is older than the TTL.
 //! * Returns None when only a `running` row exists (status must be completed).
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::scan_result_service::ScanResultService;
@@ -48,11 +48,11 @@ use arsenal_backend::services::scan_result_service::ScanResultService;
 // Fixtures
 // ---------------------------------------------------------------------------
 
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-dedup-short-circuit-{}", id);
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
@@ -66,10 +66,10 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
     id
 }
 
-async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str, checksum: &str) -> Uuid {
+async fn insert_artifact(pool: &StorePool, repo_id: Uuid, name: &str, checksum: &str) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -92,7 +92,7 @@ async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str, checksum: &st
 /// status. `completed_at_offset_days` shifts the completed_at backwards by
 /// that many days so the TTL-boundary case can be exercised.
 async fn insert_scan(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     checksum: &str,
@@ -118,7 +118,7 @@ async fn insert_scan(
         "#,
         completed_at,
     );
-    sqlx::query(sqlx::AssertSqlSafe(&*query))
+    arsenal_store::query(arsenal_store::AssertSqlSafe(&*query))
         .bind(scan_id)
         .bind(artifact_id)
         .bind(repo_id)
@@ -131,8 +131,8 @@ async fn insert_scan(
     scan_id
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query(
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query(
         "DELETE FROM scan_findings WHERE scan_result_id IN \
          (SELECT id FROM scan_results WHERE repository_id = $1)",
     )
@@ -140,17 +140,17 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
     .execute(pool)
     .await
     .ok();
-    sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -167,7 +167,7 @@ const CHECKSUM_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_existing_returns_some_for_matching_artifact_and_checksum() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -212,7 +212,7 @@ async fn test_find_existing_returns_none_for_different_artifact_same_checksum() 
     // `find_existing_scan_for_artifact` scopes by artifact_id, so artifact A's
     // completed scan must NOT be returned when querying for artifact B. That
     // cross-artifact dedup is `find_reusable_scan`'s job.
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -250,7 +250,7 @@ async fn test_find_existing_returns_none_for_different_artifact_same_checksum() 
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_existing_returns_none_when_checksum_differs() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -287,7 +287,7 @@ async fn test_find_existing_returns_none_when_checksum_differs() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_existing_returns_none_when_scan_type_differs() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -327,7 +327,7 @@ async fn test_find_existing_returns_none_for_running_scan() {
     // A `running` row must not satisfy the "already scanned" check. Otherwise
     // a stuck or in-flight scan would short-circuit a retry, and the artifact
     // would never get a real completed scan.
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -364,7 +364,7 @@ async fn test_find_existing_returns_none_for_running_scan() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_existing_returns_none_when_scan_is_older_than_ttl() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -403,7 +403,7 @@ async fn test_find_existing_returns_none_when_scan_is_older_than_ttl() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_existing_returns_most_recent_when_multiple_completed_exist() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -461,15 +461,15 @@ async fn test_find_existing_returns_most_recent_when_multiple_completed_exist() 
 // insert under a per-(artifact_id, scan_type) advisory lock, so the loser of
 // the race reuses the winner's in-flight row.
 //
-// DB-backed: runtime-skips (does NOT fail) when DATABASE_URL is absent.
+// DB-backed: runtime-skips (does NOT fail) when INDENTIADB_URL is absent.
 
 #[tokio::test]
 async fn test_concurrent_prepare_creates_single_placeholder() {
-    let Ok(database_url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL not set; skipping DB-backed concurrency test");
+    let Ok(database_url) = std::env::var("INDENTIADB_URL") else {
+        eprintln!("INDENTIADB_URL not set; skipping DB-backed concurrency test");
         return;
     };
-    let pool = PgPool::connect(&database_url)
+    let pool = StorePool::connect(&database_url)
         .await
         .expect("failed to connect to database");
 
@@ -515,7 +515,7 @@ async fn test_concurrent_prepare_creates_single_placeholder() {
     );
 
     // And the database holds exactly one row for this artifact + scan_type.
-    let row_count: i64 = sqlx::query_scalar(
+    let row_count: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1 AND scan_type = 'dependency'",
     )
     .bind(artifact_id)

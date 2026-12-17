@@ -13,9 +13,9 @@
 //! evidence (selector [`EVIDENCE_SELECTOR`]). `GET $RB/signatures/<n>/<v>`
 //! answers it.
 
+use arsenal_store::StorePool;
 use base64::Engine as _;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use super::create::ManifestEntry;
 use crate::error::{AppError, Result};
@@ -84,8 +84,8 @@ pub fn envelope(
 const KEY_QUERY: &str = "SELECT * FROM signing_keys WHERE repository_id IS NULL AND name = $1 \
                          AND is_active = true ORDER BY created_at, id LIMIT 1";
 
-async fn find_key(db: &PgPool, name: &str) -> Result<Option<SigningKey>> {
-    sqlx::query_as::<_, SigningKey>(KEY_QUERY)
+async fn find_key(db: &StorePool, name: &str) -> Result<Option<SigningKey>> {
+    arsenal_store::query_as::<_, SigningKey>(KEY_QUERY)
         .bind(name)
         .fetch_optional(db)
         .await
@@ -95,7 +95,7 @@ async fn find_key(db: &PgPool, name: &str) -> Result<Option<SigningKey>> {
 /// The active repository-less key `name`, created (RSA 2048) on first use.
 /// Of two keys created by a concurrent first use, both callers settle on the
 /// older one.
-pub async fn ensure_key(svc: &SigningService, db: &PgPool, name: &str) -> Result<SigningKey> {
+pub async fn ensure_key(svc: &SigningService, db: &StorePool, name: &str) -> Result<SigningKey> {
     if let Some(key) = find_key(db, name).await? {
         return Ok(key);
     }
@@ -117,7 +117,7 @@ pub async fn ensure_key(svc: &SigningService, db: &PgPool, name: &str) -> Result
 /// Sign the statement over `files` with the default key; answers the DSSE
 /// envelope.
 pub async fn sign_version(
-    db: &PgPool,
+    db: &StorePool,
     secret: &str,
     files: &[ManifestEntry],
     predicate: &Value,
@@ -127,7 +127,7 @@ pub async fn sign_version(
 
 /// Sign any in-toto `statement` with the default key; answers the DSSE
 /// envelope (also used for system evidence, task 5.2).
-pub async fn sign_statement(db: &PgPool, secret: &str, statement: &Value) -> Result<Value> {
+pub async fn sign_statement(db: &StorePool, secret: &str, statement: &Value) -> Result<Value> {
     let svc = SigningService::new(db.clone(), secret);
     let key = ensure_key(&svc, db, DEFAULT_KEY).await?;
     let payload = serde_json::to_vec(statement).map_err(|e| AppError::Internal(e.to_string()))?;
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(a.id, b.id);
         let env = envelope(b"{}", &name, |d| svc.sign_with_key(&a, d)).unwrap();
         assert!(!env["signatures"][0]["sig"].as_str().unwrap().is_empty());
-        sqlx::query("DELETE FROM signing_keys WHERE id = $1")
+        arsenal_store::query("DELETE FROM signing_keys WHERE id = $1")
             .bind(a.id)
             .execute(&db)
             .await

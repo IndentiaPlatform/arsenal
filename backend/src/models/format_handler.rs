@@ -1,16 +1,16 @@
 //! Format handler model for tracking all format handlers (core and WASM).
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Format handler type enum.
 ///
 /// Indicates whether the handler is compiled-in (core) or loaded from WASM.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
-#[sqlx(type_name = "format_handler_type", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type, ToSchema)]
+#[store(type_name = "format_handler_type", rename_all = "lowercase")]
 pub enum FormatHandlerType {
     /// Compiled-in Rust handler
     Core,

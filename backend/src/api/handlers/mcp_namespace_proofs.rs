@@ -32,7 +32,7 @@ pub fn router() -> Router<SharedState> {
 pub struct McpNamespaceProofsApiDoc;
 
 /// One proof as stored.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ProofRow {
     id: Uuid,
     namespace: String,
@@ -85,12 +85,12 @@ pub fn validate_create(req: &CreateProof) -> Result<(String, String)> {
     Ok((req.namespace.trim().to_ascii_lowercase(), domain))
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
 async fn fetch(state: &SharedState, id: Uuid) -> Result<ProofRow> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM mcp_namespace_proofs WHERE id = $1"
     )))
     .bind(id)
@@ -117,7 +117,7 @@ async fn list(
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<serde_json::Value>> {
     auth.require_admin()?;
-    let rows: Vec<ProofRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<ProofRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM mcp_namespace_proofs ORDER BY namespace, created_at DESC LIMIT 1000"
     )))
     .fetch_all(&state.db)
@@ -172,7 +172,7 @@ async fn create(
 ) -> Result<Json<serde_json::Value>> {
     auth.require_admin()?;
     let (namespace, domain) = validate_create(&req)?;
-    let row: ProofRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let row: ProofRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
         "INSERT INTO mcp_namespace_proofs (namespace, domain, method, token, created_by) \
          VALUES ($1, $2, $3, $4, $5) RETURNING {COLUMNS}"
     )))
@@ -207,7 +207,7 @@ async fn remove(
     Path(id): Path<Uuid>,
 ) -> Result<()> {
     auth.require_admin()?;
-    let done = sqlx::query("DELETE FROM mcp_namespace_proofs WHERE id = $1")
+    let done = arsenal_store::query("DELETE FROM mcp_namespace_proofs WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -261,7 +261,7 @@ async fn record_outcome(
             AuditAction::McpNamespaceProofFailed,
         ),
     };
-    let row: ProofRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let row: ProofRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
         "UPDATE mcp_namespace_proofs SET status = $2, last_error = $3, last_checked_at = NOW(), \
          verified_at = CASE WHEN $2 = 'verified' THEN NOW() ELSE NULL END \
          WHERE id = $1 RETURNING {COLUMNS}"
@@ -385,11 +385,11 @@ mod tests {
             call(admin(), "DELETE", format!("/{id}"), None).await.0,
             StatusCode::NOT_FOUND
         );
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user)
             .execute(&pool)
             .await;

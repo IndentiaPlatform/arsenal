@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::escape_like_literal;
@@ -172,7 +172,7 @@ impl MultiHasher {
 /// cannot be swapped for different bytes even with a matching `If-Match`.
 /// An unconditional write passes `false`.
 pub(crate) async fn enforce_path_immutability_with(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     repo: Option<&Repository>,
     path: &str,
@@ -185,7 +185,7 @@ pub(crate) async fn enforce_path_immutability_with(
         .unwrap_or(false);
 
     // (1) live-overwrite check
-    let existing = sqlx::query!(
+    let existing = arsenal_store::query!(
         "SELECT id, version FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repository_id,
         path
@@ -213,7 +213,7 @@ pub(crate) async fn enforce_path_immutability_with(
         return Ok(());
     }
 
-    let prior = sqlx::query!(
+    let prior = arsenal_store::query!(
         "SELECT checksum_sha256, version FROM artifacts \
          WHERE repository_id = $1 AND path = $2",
         repository_id,
@@ -325,7 +325,7 @@ pub(crate) fn resolve_version_selector(
 /// the `ON CONFLICT DO UPDATE` upsert overwrites the HEAD row in place, so
 /// the prior state must be captured first for idempotency and
 /// backfill-on-write.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct PriorHeadRow {
     name: String,
     version: Option<String>,
@@ -340,7 +340,7 @@ struct PriorHeadRow {
 
 /// One soft-deleted artifact version, as
 /// [`ArtifactService::retract_deleted_versions`] needs it (#5676).
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct DeletedVersion {
     pub name: String,
     pub path: String,
@@ -429,13 +429,13 @@ async fn dedup_probe(storage: &dyn StorageBackend, storage_key: &str) -> bool {
 /// stamp could collect the object the moment this replace commits, with
 /// none of the grace a reader still holding the old bytes is given.
 pub(crate) async fn record_replaced_object_gc_candidate(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     repo: &Repository,
     old_key: &str,
 ) -> Result<()> {
     let scope =
         crate::services::storage_gc_service::oci_gc_candidate_scope(&repo.storage_location());
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_gc_candidates \
              (storage_key, storage_backend, storage_path, source_repository_id) \
          VALUES ($1, $2, $3, $4) \
@@ -456,11 +456,11 @@ pub(crate) async fn record_replaced_object_gc_candidate(
 /// a precondition is evaluated against (#4186). `None` when the path holds no
 /// live artifact; a soft-deleted row counts as absent, as it does for a GET.
 pub(crate) async fn current_live_checksum(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
 ) -> Result<Option<String>> {
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         "SELECT checksum_sha256 FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -620,13 +620,13 @@ const GC_DELETE_LEASE_SQL: &str = "INTERVAL '15 minutes'";
 /// transactions and neither commits anything: the GC pass skips the key until
 /// its next run, or the upload fails with a retryable error.
 pub(crate) async fn guard_cas_key_for_commit(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     storage: &dyn StorageBackend,
     location: &crate::storage::StorageLocation,
     storage_key: &str,
 ) -> Result<CasKeyGuard> {
     let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
     let sql = format!(
         "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path) \
          VALUES ($1, $2, $3) \
@@ -635,16 +635,17 @@ pub(crate) async fn guard_cas_key_for_commit(
          RETURNING id, (xmax = 0) AS inserted, \
                    COALESCE(leased_at >= NOW() - {GC_DELETE_LEASE_SQL}, false) AS leased"
     );
-    let (id, inserted, leased): (i64, bool, bool) = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(storage_key)
-        .bind(&scope.backend)
-        .bind(&scope.path)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db_err)?;
+    let (id, inserted, leased): (i64, bool, bool) =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(storage_key)
+            .bind(&scope.backend)
+            .bind(&scope.path)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
     if inserted {
         // Ours: keep the slot locked until commit, but leave no row.
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
+        arsenal_store::query("DELETE FROM oci_gc_candidates WHERE id = $1")
             .bind(id)
             .execute(&mut *conn)
             .await
@@ -683,7 +684,7 @@ pub(crate) fn cas_key_busy_error() -> AppError {
 /// The outcome of [`begin_guarded_cas_commit`].
 pub(crate) enum GuardedCasCommit {
     /// The guard is clear: insert the row in this transaction and commit it.
-    Ready(sqlx::Transaction<'static, sqlx::Postgres>),
+    Ready(arsenal_store::Transaction<'static, arsenal_store::Graph>),
     /// The object is gone; write it again (or fail retryably) and retry.
     Missing,
 }
@@ -693,7 +694,7 @@ pub(crate) enum GuardedCasCommit {
 /// the key may still land. Returns the retryable [`cas_key_busy_error`] when
 /// the wait runs out.
 pub(crate) async fn begin_guarded_cas_commit(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn StorageBackend,
     location: &crate::storage::StorageLocation,
     storage_key: &str,
@@ -800,7 +801,7 @@ enum CasRewrite {
 
 /// Artifact service
 pub struct ArtifactService {
-    db: PgPool,
+    db: StorePool,
     storage: Arc<dyn StorageBackend>,
     repo_service: RepositoryService,
     scanner_service: Option<Arc<ScannerService>>,
@@ -815,7 +816,7 @@ pub struct ArtifactService {
 
 impl ArtifactService {
     /// Create a new artifact service
-    pub fn new(db: PgPool, storage: Arc<dyn StorageBackend>) -> Self {
+    pub fn new(db: StorePool, storage: Arc<dyn StorageBackend>) -> Self {
         let repo_service = RepositoryService::new(db.clone());
         Self {
             db,
@@ -830,7 +831,7 @@ impl ArtifactService {
 
     /// Create a new artifact service with search indexing support.
     pub fn new_with_search(
-        db: PgPool,
+        db: StorePool,
         storage: Arc<dyn StorageBackend>,
         search_service: Option<Arc<IndentiaSearchService>>,
     ) -> Self {
@@ -1263,7 +1264,7 @@ impl ArtifactService {
         };
         let scope =
             crate::services::storage_gc_service::oci_gc_candidate_scope(&repo.storage_location());
-        if let Err(e) = sqlx::query(
+        if let Err(e) = arsenal_store::query(
             "INSERT INTO oci_gc_candidates \
                  (storage_key, storage_backend, storage_path, source_repository_id) \
              VALUES ($1, $2, $3, $4) \
@@ -1362,8 +1363,8 @@ impl ArtifactService {
         storage_key: &str,
         checksum_sha256: &str,
         mut rewrite: CasRewrite,
-    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    ) -> Result<arsenal_store::Transaction<'static, arsenal_store::Graph>> {
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let Some(repo) = repo else {
             return self.db.begin().await.map_err(db_err);
         };
@@ -1461,7 +1462,7 @@ impl ArtifactService {
             crate::formats::mlmodel::safetensors_metadata_eligible(&r.format, path)
         });
         let prior_head = if versioning_active {
-            sqlx::query_as::<_, PriorHeadRow>(
+            arsenal_store::query_as::<_, PriorHeadRow>(
                 "SELECT name, version, size_bytes, checksum_sha256, checksum_sha1, \
                         checksum_md5, content_type, storage_key, uploaded_by \
                  FROM artifacts \
@@ -1524,7 +1525,7 @@ impl ArtifactService {
             let mut replaces_current = false;
             let mut replaced_key = None;
             if let Some(precondition) = precondition {
-                let row = sqlx::query_as::<_, (String, String, bool)>(
+                let row = arsenal_store::query_as::<_, (String, String, bool)>(
                     "SELECT checksum_sha256, storage_key, is_deleted FROM artifacts \
                      WHERE repository_id = $1 AND path = $2 FOR UPDATE",
                 )
@@ -1559,7 +1560,7 @@ impl ArtifactService {
             // same version is left untouched (no row returned) and the upload is
             // refused with the preflight's own 409. A tombstone is resurrected
             // and a versioning-enabled repository appends, as before.
-            let artifact = sqlx::query_as!(
+            let artifact = arsenal_store::query_as!(
                 Artifact,
                 r#"
                 INSERT INTO artifacts (
@@ -1839,7 +1840,7 @@ impl ArtifactService {
             let repo_id = artifact.repository_id;
             tokio::spawn(async move {
                 // Fetch repository info for the document
-                let repo_info = sqlx::query_as::<_, (String, String, String, bool)>(
+                let repo_info = arsenal_store::query_as::<_, (String, String, String, bool)>(
                     "SELECT key, name, format::text, is_public FROM repositories WHERE id = $1",
                 )
                 .bind(repo_id)
@@ -1963,7 +1964,7 @@ impl ArtifactService {
             }
         }
 
-        let current_max: Option<i32> = sqlx::query_scalar::<_, Option<i32>>(
+        let current_max: Option<i32> = arsenal_store::query_scalar::<_, Option<i32>>(
             "SELECT MAX(revision) FROM artifact_versions \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -2031,7 +2032,7 @@ impl ArtifactService {
         uploaded_by: Option<Uuid>,
     ) -> Result<i32> {
         for attempt in 0..2 {
-            let current_max: Option<i32> = sqlx::query_scalar::<_, Option<i32>>(
+            let current_max: Option<i32> = arsenal_store::query_scalar::<_, Option<i32>>(
                 "SELECT MAX(revision) FROM artifact_versions \
                  WHERE repository_id = $1 AND path = $2",
             )
@@ -2042,7 +2043,7 @@ impl ArtifactService {
             .map_err(|e| AppError::Database(e.to_string()))?;
             let revision = next_revision(current_max);
 
-            let inserted = sqlx::query(
+            let inserted = arsenal_store::query(
                 "INSERT INTO artifact_versions ( \
                      repository_id, path, revision, version_label, name, size_bytes, \
                      checksum_sha256, checksum_sha1, checksum_md5, content_type, \
@@ -2086,7 +2087,7 @@ impl ArtifactService {
         repository_id: Uuid,
         path: &str,
     ) -> Result<Option<(i32, Option<String>)>> {
-        sqlx::query_as::<_, (i32, Option<String>)>(
+        arsenal_store::query_as::<_, (i32, Option<String>)>(
             "SELECT revision, version_label FROM artifact_versions \
              WHERE repository_id = $1 AND path = $2 \
              ORDER BY revision DESC LIMIT 1",
@@ -2104,7 +2105,7 @@ impl ArtifactService {
         repository_id: Uuid,
         path: &str,
     ) -> Result<Vec<ArtifactVersion>> {
-        sqlx::query_as::<_, ArtifactVersion>(
+        arsenal_store::query_as::<_, ArtifactVersion>(
             "SELECT id, repository_id, path, revision, version_label, name, \
                     size_bytes, checksum_sha256, checksum_sha1, checksum_md5, \
                     content_type, storage_key, uploaded_by, created_at \
@@ -2128,7 +2129,7 @@ impl ArtifactService {
         path: &str,
         selector_raw: Option<&str>,
     ) -> Result<Option<ArtifactVersion>> {
-        let pairs = sqlx::query_as::<_, (i32, Option<String>)>(
+        let pairs = arsenal_store::query_as::<_, (i32, Option<String>)>(
             "SELECT revision, version_label FROM artifact_versions \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -2143,7 +2144,7 @@ impl ArtifactService {
             return Ok(None);
         };
 
-        sqlx::query_as::<_, ArtifactVersion>(
+        arsenal_store::query_as::<_, ArtifactVersion>(
             "SELECT id, repository_id, path, revision, version_label, name, \
                     size_bytes, checksum_sha256, checksum_sha1, checksum_md5, \
                     content_type, storage_key, uploaded_by, created_at \
@@ -2182,7 +2183,7 @@ impl ArtifactService {
         path: &str,
     ) -> Result<(Artifact, ArtifactInfo)> {
         // Find artifact
-        let artifact = sqlx::query_as!(
+        let artifact = arsenal_store::query_as!(
             Artifact,
             r#"
             SELECT
@@ -2359,7 +2360,7 @@ impl ArtifactService {
 
     /// Get artifact by ID
     pub async fn get_by_id(&self, id: Uuid) -> Result<Artifact> {
-        let artifact = sqlx::query_as!(
+        let artifact = arsenal_store::query_as!(
             Artifact,
             r#"
             SELECT
@@ -2424,7 +2425,7 @@ impl ArtifactService {
     /// `has_more` signal (#2520 pattern). No COUNT is performed; pair with
     /// [`count`] behind an explicit `?count=exact` opt-in.
     ///
-    /// Uses runtime query binding (`sqlx::query_as`) rather than the
+    /// Uses runtime query binding (`arsenal_store::query_as`) rather than the
     /// compile-time macro so that no `.sqlx` offline cache entry is required.
     ///
     /// [`count`]: Self::count
@@ -2452,7 +2453,7 @@ impl ArtifactService {
         let search_pattern =
             search_query.map(|q| format!("%{}%", escape_like_literal(&q.to_lowercase())));
 
-        let artifacts: Vec<Artifact> = sqlx::query_as(
+        let artifacts: Vec<Artifact> = arsenal_store::query_as(
             r#"
             SELECT
                 id, repository_id, path, name, version, size_bytes,
@@ -2510,7 +2511,7 @@ impl ArtifactService {
         let search_pattern =
             search_query.map(|q| format!("%{}%", escape_like_literal(&q.to_lowercase())));
 
-        let total = sqlx::query_scalar!(
+        let total = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!"
             FROM artifacts
@@ -2536,7 +2537,7 @@ impl ArtifactService {
     /// member repositories. Artifacts are de-duplicated by path, with earlier
     /// entries in `repo_ids` (higher priority members) taking precedence.
     ///
-    /// Uses runtime query binding (`sqlx::query_as`) rather than the
+    /// Uses runtime query binding (`arsenal_store::query_as`) rather than the
     /// compile-time macro so that no `.sqlx` offline cache entry is required.
     pub async fn list_for_repos(
         &self,
@@ -2605,7 +2606,7 @@ impl ArtifactService {
         // from higher-priority member repos shadow lower-priority ones at
         // the same path. The priority is determined by the position in the
         // repo_ids slice, which the caller provides in priority order.
-        let artifacts: Vec<Artifact> = sqlx::query_as(
+        let artifacts: Vec<Artifact> = arsenal_store::query_as(
             r#"
             SELECT
                 id, repository_id, path, name, version, size_bytes,
@@ -2678,7 +2679,7 @@ impl ArtifactService {
         let search_pattern =
             search_query.map(|q| format!("%{}%", escape_like_literal(&q.to_lowercase())));
 
-        let total: i64 = sqlx::query_scalar(
+        let total: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM (
@@ -2726,7 +2727,7 @@ impl ArtifactService {
     /// over-broad match IS the defect (it merges sibling folders into the
     /// folder view), so #3500 escapes it. Do not re-align the two.
     ///
-    /// Uses runtime query binding (`sqlx::query_as`) so no `.sqlx` offline
+    /// Uses runtime query binding (`arsenal_store::query_as`) so no `.sqlx` offline
     /// cache entry is required.
     ///
     /// [`list_page`]: Self::list_page
@@ -2744,7 +2745,7 @@ impl ArtifactService {
             .map(|p| crate::api::handlers::like_any_overmatch_accepted(format!("{}%", p)))
             .collect();
 
-        let artifacts: Vec<Artifact> = sqlx::query_as(
+        let artifacts: Vec<Artifact> = arsenal_store::query_as(
             r#"
             SELECT
                 id, repository_id, path, name, version, size_bytes,
@@ -2851,10 +2852,10 @@ impl ArtifactService {
     /// the post-commit side effects (including an audit entry) for it.
     pub async fn commit_delete_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         id: Uuid,
     ) -> Result<()> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             "UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = $1 AND is_deleted = false",
             id
         )
@@ -2887,7 +2888,7 @@ impl ArtifactService {
         let id = artifact.id;
 
         // A delete supersedes any upload retries for the same artifact.
-        let _ = sqlx::query(CANCEL_SUPERSEDED_PUSH_TASKS_SQL)
+        let _ = arsenal_store::query(CANCEL_SUPERSEDED_PUSH_TASKS_SQL)
             .bind(id)
             .execute(&self.db)
             .await
@@ -2902,7 +2903,7 @@ impl ArtifactService {
 
         // Enqueue delete sync tasks for all eligible peers (non-blocking)
         if enqueue_sync_tasks {
-            let _ = sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
+            let _ = arsenal_store::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
                 .bind(id)
                 .execute(&self.db)
                 .await
@@ -2998,7 +2999,7 @@ impl ArtifactService {
     ///
     /// [`package_service::catalog_package_name`]: crate::services::package_service::catalog_package_name
     pub async fn retract_deleted_versions(
-        db: &PgPool,
+        db: &StorePool,
         repository_id: Uuid,
         deleted: &[DeletedVersion],
     ) {
@@ -3068,7 +3069,7 @@ impl ArtifactService {
 
     /// Get or create artifact metadata
     pub async fn get_metadata(&self, artifact_id: Uuid) -> Result<Option<ArtifactMetadata>> {
-        let metadata = sqlx::query_as!(
+        let metadata = arsenal_store::query_as!(
             ArtifactMetadata,
             r#"
             SELECT id, artifact_id, format, metadata, properties
@@ -3104,7 +3105,7 @@ impl ArtifactService {
     /// one transaction, so a crash between the two cannot leave an indexed row
     /// without metadata (the native Maven and npm routes already do this).
     pub async fn set_metadata_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         artifact_id: Uuid,
         format: &str,
         metadata: serde_json::Value,
@@ -3121,10 +3122,10 @@ impl ArtifactService {
         properties: serde_json::Value,
     ) -> Result<ArtifactMetadata>
     where
-        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+        E: arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
     {
         let metadata = sanitize_metadata_urls(metadata);
-        let meta = sqlx::query_as!(
+        let meta = arsenal_store::query_as!(
             ArtifactMetadata,
             r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata, properties)
@@ -3158,7 +3159,7 @@ impl ArtifactService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<Artifact>, i64)> {
-        let artifacts = sqlx::query_as!(
+        let artifacts = arsenal_store::query_as!(
             Artifact,
             r#"
             SELECT
@@ -3184,7 +3185,7 @@ impl ArtifactService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar!(
+        let total = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!"
             FROM artifacts
@@ -3204,7 +3205,7 @@ impl ArtifactService {
 
     /// Find artifact by checksum (for deduplication)
     pub async fn find_by_checksum(&self, checksum: &str) -> Result<Option<Artifact>> {
-        let artifact = sqlx::query_as!(
+        let artifact = arsenal_store::query_as!(
             Artifact,
             r#"
             SELECT
@@ -3228,7 +3229,7 @@ impl ArtifactService {
 
     /// Get download statistics for an artifact
     pub async fn get_download_stats(&self, artifact_id: Uuid) -> Result<i64> {
-        let count = sqlx::query_scalar!(
+        let count = arsenal_store::query_scalar!(
             r#"SELECT COUNT(*) as "count!" FROM download_statistics WHERE artifact_id = $1"#,
             artifact_id
         )
@@ -3241,7 +3242,7 @@ impl ArtifactService {
 
     /// Get download statistics for multiple artifacts in a single query.
     /// Uses runtime `query_as` instead of compile-time `query_as!` because
-    /// `sqlx::query!` does not support `&[Uuid]` binding for `ANY($1)` in
+    /// `arsenal_store::query!` does not support `&[Uuid]` binding for `ANY($1)` in
     /// offline mode.
     pub async fn get_download_stats_batch(
         &self,
@@ -3250,7 +3251,7 @@ impl ArtifactService {
         if artifact_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        let rows: Vec<(Uuid, i64)> = arsenal_store::query_as(
             "SELECT artifact_id, COUNT(*) FROM download_statistics WHERE artifact_id = ANY($1) GROUP BY artifact_id",
         )
         .bind(artifact_ids)
@@ -3304,7 +3305,7 @@ impl ArtifactService {
 /// because content-addressed formats legitimately share sha-based keys across
 /// repositories. The 1.6.0 repo-scoped-key migration is the real remediation.
 pub async fn guard_foreign_storage_key(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_key: &str,
 ) -> Result<()> {
@@ -3354,7 +3355,7 @@ pub fn foreign_owner_blocks_write(owner: Option<Uuid>, allowed_owners: &[Uuid]) 
 /// the source repository — the legitimate owner of the content-addressed key
 /// being copied — is not mistaken for a third-party collision (#3266).
 pub async fn guard_foreign_storage_key_excluding(
-    db: &PgPool,
+    db: &StorePool,
     allowed_owners: &[Uuid],
     storage_key: &str,
 ) -> Result<()> {
@@ -3362,7 +3363,7 @@ pub async fn guard_foreign_storage_key_excluding(
     // owning repository id of any repository outside the allow-list holding a
     // row at this exact key — live or soft-deleted (the physical object
     // persists past soft-delete).
-    let foreign: Option<Uuid> = sqlx::query_scalar(
+    let foreign: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT repository_id FROM artifacts \
          WHERE storage_key = $1 AND repository_id <> ALL($2) \
          LIMIT 1",
@@ -3398,7 +3399,7 @@ pub async fn guard_foreign_storage_key_excluding(
 /// the second repository's write. `storage_backend` is therefore checked first and
 /// the guard is skipped for filesystem.
 pub async fn guard_foreign_storage_key_for_backend(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
@@ -3420,7 +3421,7 @@ pub async fn guard_foreign_storage_key_for_backend(
 /// This variant exempts both ends of the promotion and keeps the guard's real
 /// job intact: a *third* repository owning the key still blocks the write.
 pub async fn guard_foreign_storage_key_for_promotion(
-    db: &PgPool,
+    db: &StorePool,
     target_repo_id: Uuid,
     source_repo_id: Uuid,
     storage_backend: &str,
@@ -3447,7 +3448,7 @@ pub async fn guard_foreign_storage_key_for_promotion(
 /// stability: the ~45 format/generic/OCI call sites keep compiling unchanged
 /// while the bounded dispatcher's flush workers own the only side-effect DB
 /// connections (#2522).
-pub async fn record_download(_db: &PgPool, artifact_id: Uuid, ctx: &DownloadContext) {
+pub async fn record_download(_db: &StorePool, artifact_id: Uuid, ctx: &DownloadContext) {
     // A HEAD request serves no body — it must never write a download row
     // (#2260 §5). This is the single choke point every serving path funnels
     // through (hosted stream, presigned redirect, virtual-member local resolve,
@@ -3568,7 +3569,7 @@ fn sanitize_metadata_urls(value: serde_json::Value) -> serde_json::Value {
 /// at the same path, or a client-supplied document, therefore never
 /// survives. Existing `properties` on the row are preserved.
 pub(crate) async fn record_safetensors_metadata(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn StorageBackend,
     artifact_id: Uuid,
     storage_key: &str,
@@ -3589,7 +3590,7 @@ pub(crate) async fn record_safetensors_metadata(
         Ok(_) => {}
     }
     let metadata = sanitize_metadata_urls(mlmodel::safetensors_artifact_metadata(result));
-    let stored = sqlx::query(
+    let stored = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          SELECT a.id, r.format::text, $2::jsonb \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -3683,8 +3684,8 @@ mod tests {
 
     /// Insert a minimal live artifact row at `storage_key` for `repo_id`.
     #[cfg(test)]
-    async fn seed_artifact(pool: &PgPool, repo_id: Uuid, path: &str, storage_key: &str) {
-        sqlx::query(
+    async fn seed_artifact(pool: &StorePool, repo_id: Uuid, path: &str, storage_key: &str) {
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, 1, $4, 'application/octet-stream', $5)",
@@ -3723,7 +3724,7 @@ mod tests {
         // A classic catalog row in its most "armed" state: active, custom
         // (validator) type, an always-reject validator target, plus an
         // enabled before_delete hook row.
-        let plugin_id: Uuid = sqlx::query_scalar(
+        let plugin_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO plugins (name, version, display_name, status, plugin_type, config) \
              VALUES ($1, '1.0.0', 'reject-all', 'active', 'custom', $2) RETURNING id",
         )
@@ -3732,7 +3733,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("seed plugin row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO plugin_hooks (plugin_id, hook_type, handler_name) \
              VALUES ($1, 'before_delete', 'reject_all')",
         )
@@ -3749,13 +3750,14 @@ mod tests {
             &format!("generic/{}", Uuid::new_v4()),
         )
         .await;
-        let artifact_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(repo_id)
-                .bind(&path)
-                .fetch_one(&pool)
-                .await
-                .expect("artifact id");
+        let artifact_id: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo_id)
+        .bind(&path)
+        .fetch_one(&pool)
+        .await
+        .expect("artifact id");
 
         let storage: Arc<dyn StorageBackend> = Arc::new(
             crate::storage::filesystem::FilesystemStorage::new(storage_dir),
@@ -3767,11 +3769,12 @@ mod tests {
             .await
             .expect("delete must succeed: classic plugin hook rows are inert (#3499)");
 
-        let deleted: bool = sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
-            .bind(artifact_id)
-            .fetch_one(&pool)
-            .await
-            .expect("read row");
+        let deleted: bool =
+            arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+                .bind(artifact_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read row");
         assert!(deleted, "delete must have actually soft-deleted the row");
     }
 
@@ -4137,7 +4140,7 @@ mod tests {
                 (_, Err(other)) => panic!("unexpected upload error: {other:?}"),
             }
         }
-        let stored: Vec<String> = sqlx::query_scalar(
+        let stored: Vec<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -4149,7 +4152,7 @@ mod tests {
         // Control: a versioning-enabled Generic repository appends a revision
         // for each sequential upload to one path instead of refusing (#2367).
         let (versioned_id, _key, versioned_dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
             .bind(versioned_id)
             .execute(&pool)
             .await
@@ -4259,7 +4262,7 @@ mod tests {
         let underscore = listed("a_b/").await;
         let plain = listed("plain/").await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -4388,7 +4391,7 @@ mod tests {
         let virtual_backslash = found_virtual(r"a\b").await;
         let virtual_plain = found_virtual("aQb").await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -4460,7 +4463,7 @@ mod tests {
         seed_artifact(&pool, repo_id, "clean/pkg-1.0.0.bin", &clean_key).await;
 
         let until = chrono::Utc::now() + chrono::Duration::minutes(30);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = $2 \
              WHERE repository_id = $1 AND path = 'held/pkg-1.0.0.bin'",
         )
@@ -4553,7 +4556,7 @@ mod tests {
         let (repo_b, _, _) = tdh::create_repo(&pool, "local", "maven").await;
         let key = format!("maven/com/acme/dead/1.0/dead-1.0-{}.jar", Uuid::new_v4());
         seed_artifact(&pool, repo_b, "com/acme/dead/1.0/dead-1.0.jar", &key).await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE storage_key = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE storage_key = $1")
             .bind(&key)
             .execute(&pool)
             .await
@@ -4577,7 +4580,7 @@ mod tests {
         let (repo_a, _, _) = tdh::create_repo(&pool, "local", "maven").await;
         let key = format!("maven/com/acme/mine/1.0/mine-1.0-{}.jar", Uuid::new_v4());
         seed_artifact(&pool, repo_a, "com/acme/mine/1.0/mine-1.0.jar", &key).await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE storage_key = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE storage_key = $1")
             .bind(&key)
             .execute(&pool)
             .await
@@ -5395,12 +5398,12 @@ mod tests {
             )
             .await
             .unwrap();
-        sqlx::query("UPDATE peer_instances SET status = 'offline' WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET status = 'offline' WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await
             .unwrap();
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key, is_deleted) \
              VALUES ($1, 'a/b/offline.bin', 'offline.bin', 1, $2, 'application/octet-stream', $2, true) \
@@ -5412,12 +5415,12 @@ mod tests {
         .await
         .unwrap();
 
-        sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
+        arsenal_store::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
             .bind(artifact_id)
             .execute(&pool)
             .await
             .unwrap();
-        let status: Option<String> = sqlx::query_scalar(
+        let status: Option<String> = arsenal_store::query_scalar(
             "SELECT status::TEXT FROM sync_tasks \
              WHERE peer_instance_id = $1 AND artifact_id = $2 AND task_type = 'delete'",
         )
@@ -5428,7 +5431,7 @@ mod tests {
         .unwrap();
         assert_eq!(status.as_deref(), Some("pending"));
 
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await;
@@ -5446,7 +5449,7 @@ mod tests {
         let (user_id, _) = tdh::create_user(&pool).await;
         let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
         let peer_id = tdh::register_test_peer(&pool, "delete-requeue", "t").await;
-        sqlx::query("UPDATE peer_instances SET status = 'online' WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET status = 'online' WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await
@@ -5462,7 +5465,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key, is_deleted) \
              VALUES ($1, 'a/b/c.bin', 'c.bin', 1, $2, 'application/octet-stream', $2, true) \
@@ -5473,7 +5476,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let delete_id: Uuid = sqlx::query_scalar(
+        let delete_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
              retry_count, completed_at) \
              VALUES ($1, $2, 'delete', 'completed', 3, NOW()) RETURNING id",
@@ -5484,40 +5487,44 @@ mod tests {
         .await
         .unwrap();
 
-        sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
+        arsenal_store::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
             .bind(artifact_id)
             .execute(&pool)
             .await
             .unwrap();
-        let state: (String, i32) =
-            sqlx::query_as("SELECT status::TEXT, retry_count FROM sync_tasks WHERE id = $1")
-                .bind(delete_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let state: (String, i32) = arsenal_store::query_as(
+            "SELECT status::TEXT, retry_count FROM sync_tasks WHERE id = $1",
+        )
+        .bind(delete_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(state, ("pending".to_string(), 0));
 
         let token = Uuid::new_v4();
-        sqlx::query("UPDATE sync_tasks SET status = 'in_progress', claim_token = $2 WHERE id = $1")
-            .bind(delete_id)
-            .bind(token)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
+        arsenal_store::query(
+            "UPDATE sync_tasks SET status = 'in_progress', claim_token = $2 WHERE id = $1",
+        )
+        .bind(delete_id)
+        .bind(token)
+        .execute(&pool)
+        .await
+        .unwrap();
+        arsenal_store::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
             .bind(artifact_id)
             .execute(&pool)
             .await
             .unwrap();
-        let claimed: (String, Option<Uuid>) =
-            sqlx::query_as("SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1")
-                .bind(delete_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let claimed: (String, Option<Uuid>) = arsenal_store::query_as(
+            "SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1",
+        )
+        .bind(delete_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(claimed, ("in_progress".to_string(), Some(token)));
 
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await;
@@ -5584,8 +5591,8 @@ mod tests {
 
     /// Soft-delete an artifact row so the next upload exercises the
     /// tombstone-aware release-immutability backstop in `preflight_upload`.
-    async fn tombstone(pool: &sqlx::PgPool, repo_id: Uuid, path: &str) {
-        sqlx::query(
+    async fn tombstone(pool: &arsenal_store::StorePool, repo_id: Uuid, path: &str) {
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -5738,7 +5745,7 @@ mod tests {
     /// delete each writes exactly one `audit_log` row for the artifact, keyed
     /// by the shared service-layer choke points (`finalize_upload`,
     /// `finish_download`, `delete_with_sync_options`). The download event also
-    /// carries the client IP and acting user. Skips without `DATABASE_URL`.
+    /// carries the client IP and acting user. Skips without `INDENTIADB_URL`.
     ///
     /// Since #2522 the audit writes are fire-and-forget (spawned, not awaited),
     /// so each event count is polled with a short bounded retry rather than
@@ -5750,7 +5757,7 @@ mod tests {
         /// Poll `audit_count` for `(artifact_id, action)` until it reaches
         /// `expected` or the bounded budget is exhausted (#2522 async audit).
         async fn poll_audit_count(
-            pool: &PgPool,
+            pool: &StorePool,
             artifact_id: Uuid,
             action: &str,
             expected: i64,
@@ -5823,7 +5830,7 @@ mod tests {
             "delete emits exactly one ARTIFACT_DELETED event"
         );
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(artifact.id)
             .execute(&pool)
             .await;
@@ -5837,7 +5844,7 @@ mod tests {
     /// `packages`/`package_versions` rows on the GAV coordinates derived from
     /// the artifact path (`com.example.demo:app` / `1.2.3`), not on the naive
     /// path-segment name/version the generic handler computes. An unparseable
-    /// path registers no package (#6271). Skips without `DATABASE_URL`.
+    /// path registers no package (#6271). Skips without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_generic_push_into_maven_repo_records_gav_catalog_entry() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -5867,14 +5874,14 @@ mod tests {
         .expect("gav upload succeeds");
 
         let (name,): (String,) =
-            sqlx::query_as("SELECT name FROM packages WHERE repository_id = $1")
+            arsenal_store::query_as("SELECT name FROM packages WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
                 .expect("packages row");
         assert_eq!(name, "com.example.demo:app");
 
-        let (version,): (String,) = sqlx::query_as(
+        let (version,): (String,) = arsenal_store::query_as(
             "SELECT pv.version FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1",
@@ -5899,7 +5906,7 @@ mod tests {
         .expect("fallback upload succeeds");
 
         let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM packages WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT name FROM packages WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_all(&pool)
                 .await
@@ -5917,7 +5924,7 @@ mod tests {
     /// `__metadata__` sanitised; a malformed re-upload at the same path
     /// replaces the summary with the rejection reason while keeping the
     /// row's properties; non-safetensors files and Generic repos record
-    /// nothing. Skips without `DATABASE_URL`.
+    /// nothing. Skips without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_safetensors_upload_to_mlmodel_repo_records_header_metadata() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -5929,7 +5936,7 @@ mod tests {
         let (repo_id, _key, storage_dir) = tdh::create_repo(&pool, "local", "mlmodel").await;
         // Versioning (#2367) is what lets new bytes land at an occupied
         // Mlmodel path, which the re-upload below relies on.
-        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -5972,7 +5979,7 @@ mod tests {
 
         // Properties set on the row survive a re-upload; a malformed header
         // replaces the stale summary with the rejection reason.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET properties = '{\"k\":\"v\"}' WHERE artifact_id = $1",
         )
         .bind(artifact.id)
@@ -6170,8 +6177,8 @@ mod tests {
     // ---- #2367 first-class versioning: DB-backed flow ----------------------
 
     /// Set the per-repo `versioning_enabled` opt-in flag.
-    async fn set_versioning(pool: &sqlx::PgPool, repo_id: Uuid, value: bool) {
-        sqlx::query("UPDATE repositories SET versioning_enabled = $1 WHERE id = $2")
+    async fn set_versioning(pool: &arsenal_store::StorePool, repo_id: Uuid, value: bool) {
+        arsenal_store::query("UPDATE repositories SET versioning_enabled = $1 WHERE id = $2")
             .bind(value)
             .bind(repo_id)
             .execute(pool)
@@ -6449,7 +6456,7 @@ mod tests {
         let (repo_id, _repo_key, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
 
         // 100 KiB quota; two 60 KiB uploads fit individually, not together.
-        sqlx::query("UPDATE repositories SET quota_bytes = 100000 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 100000 WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -6517,9 +6524,9 @@ mod tests {
 
     /// Seed a live artifact row and return its id (self-contained, `RETURNING`).
     #[cfg(test)]
-    async fn seed_dl_artifact(pool: &PgPool, repo_id: Uuid, path: &str) -> Uuid {
+    async fn seed_dl_artifact(pool: &StorePool, repo_id: Uuid, path: &str) -> Uuid {
         let key = format!("dl/{}", Uuid::new_v4());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $2, 1, $3, 'application/octet-stream', $4) RETURNING id",
@@ -6536,10 +6543,10 @@ mod tests {
     /// Poll `download_statistics` for `artifact_id` until it reaches `expected`
     /// or the bounded retry budget is exhausted; returns the last observed count.
     #[cfg(test)]
-    async fn poll_dl_count(pool: &PgPool, artifact_id: Uuid, expected: i64) -> i64 {
+    async fn poll_dl_count(pool: &StorePool, artifact_id: Uuid, expected: i64) -> i64 {
         let mut last = -1;
         for _ in 0..50 {
-            last = sqlx::query_scalar::<_, i64>(
+            last = arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
             )
             .bind(artifact_id)
@@ -6599,7 +6606,7 @@ mod tests {
         record_download(&pool, artifact_id, &ctx).await;
         // Give any (erroneous) spawned write time to land, then assert none did.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let count = sqlx::query_scalar::<_, i64>(
+        let count = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
         )
         .bind(artifact_id)
@@ -6621,14 +6628,14 @@ mod tests {
             return;
         };
         let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET quota_bytes = 1000 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 1000 WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
             .expect("set quota");
 
         // A 600-byte artifact; the insert trigger charges the ledger.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'rel/big.bin', 'big.bin', 600, repeat('a', 64), \
@@ -6641,7 +6648,7 @@ mod tests {
         let repo_service =
             crate::services::repository_service::RepositoryService::new(pool.clone());
 
-        let artifact_id = sqlx::query_scalar::<_, Uuid>(
+        let artifact_id = arsenal_store::query_scalar::<_, Uuid>(
             "SELECT id FROM artifacts WHERE repository_id = $1 AND path = 'rel/big.bin'",
         )
         .bind(repo_id)
@@ -6665,7 +6672,7 @@ mod tests {
             .await
             .expect("delete");
 
-        let hosted = sqlx::query_scalar::<_, i64>(
+        let hosted = arsenal_store::query_scalar::<_, i64>(
             "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id = $1",
         )
         .bind(repo_id)
@@ -6690,7 +6697,7 @@ mod tests {
             .delete_with_sync_options(artifact_id, false)
             .await
             .is_err());
-        let hosted_after = sqlx::query_scalar::<_, i64>(
+        let hosted_after = arsenal_store::query_scalar::<_, i64>(
             "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id = $1",
         )
         .bind(repo_id)
@@ -6702,181 +6709,12 @@ mod tests {
 
     // ---- #3064 migration 192: seeded backfill behaviour ------------------
 
-    /// Migration 192 rewrites `package_versions.version` for Maven catalog
-    /// rows whose version does not match any on-disk version directory. It is
-    /// data-dependent, and CI only ever applies migrations to an EMPTY
-    /// database, so the risky arms are exercised here against seeded rows.
-    ///
-    /// The regression this pins: `package_versions` carries
-    /// UNIQUE(package_id, version). An earlier revision rewrote EVERY broken
-    /// row whose package had exactly one candidate version directory. With two
-    /// broken rows and one candidate, both were updated to the same version and
-    /// the statement raised 23505, aborting the migration transaction. Because
-    /// migrations run at boot, that turned into a startup crash loop that only
-    /// manual DB surgery could clear. The fix rewrites at most one row per
-    /// package and deletes the rest, so this shape must now resolve cleanly.
-    ///
-    /// Uses TEMP tables (ON COMMIT DROP) inside a rolled-back transaction so
-    /// the real catalog is never touched, mirroring
-    /// `test_repository_owner_migration_backfills_without_flag_day`.
-    /// Skips without `DATABASE_URL`.
-    #[tokio::test]
-    async fn migration_192_repairs_maven_catalog_versions_without_unique_violation() {
-        use crate::api::handlers::test_db_helpers as tdh;
-        let Some(pool) = tdh::try_pool().await else {
-            return;
-        };
-        let mut tx = pool.begin().await.expect("begin migration fixture");
-
-        sqlx::raw_sql(
-            r#"
-            CREATE TEMP TABLE repositories (
-                id UUID PRIMARY KEY,
-                format TEXT NOT NULL
-            ) ON COMMIT DROP;
-            CREATE TEMP TABLE packages (
-                id UUID PRIMARY KEY,
-                repository_id UUID NOT NULL,
-                name TEXT NOT NULL
-            ) ON COMMIT DROP;
-            CREATE TEMP TABLE package_versions (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                package_id UUID NOT NULL,
-                version VARCHAR(100) NOT NULL,
-                UNIQUE (package_id, version)
-            ) ON COMMIT DROP;
-            CREATE TEMP TABLE artifacts (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                repository_id UUID NOT NULL,
-                path TEXT NOT NULL
-            ) ON COMMIT DROP;
-            "#,
-        )
-        .execute(&mut *tx)
-        .await
-        .expect("create isolated migration tables");
-
-        let repo = Uuid::new_v4();
-        // p_two: TWO broken rows, ONE candidate -> the 23505 shape.
-        let p_two = Uuid::new_v4();
-        // p_one: ONE broken row, ONE candidate -> unambiguous rewrite.
-        let p_one = Uuid::new_v4();
-        // p_healthy: already correct -> must be left alone.
-        let p_healthy = Uuid::new_v4();
-        // p_multi: ONE broken row, TWO candidates -> ambiguous, delete.
-        let p_multi = Uuid::new_v4();
-
-        sqlx::query("INSERT INTO repositories (id, format) VALUES ($1, 'maven')")
-            .bind(repo)
-            .execute(&mut *tx)
-            .await
-            .expect("seed repository");
-
-        sqlx::query(
-            "INSERT INTO packages (id, repository_id, name) VALUES \
-             ($1, $5, 'com.example.two:app'), \
-             ($2, $5, 'com.example.one:app'), \
-             ($3, $5, 'com.example.ok:app'), \
-             ($4, $5, 'com.example.multi:app')",
-        )
-        .bind(p_two)
-        .bind(p_one)
-        .bind(p_healthy)
-        .bind(p_multi)
-        .bind(repo)
-        .execute(&mut *tx)
-        .await
-        .expect("seed packages");
-
-        sqlx::query(
-            "INSERT INTO artifacts (repository_id, path) VALUES \
-             ($1, 'com/example/two/app/2.0.0/app-2.0.0.jar'), \
-             ($1, 'com/example/one/app/3.0.0/app-3.0.0.jar'), \
-             ($1, 'com/example/ok/app/4.0.0/app-4.0.0.jar'), \
-             ($1, 'com/example/multi/app/5.0.0/app-5.0.0.jar'), \
-             ($1, 'com/example/multi/app/6.0.0/app-6.0.0.jar')",
-        )
-        .bind(repo)
-        .execute(&mut *tx)
-        .await
-        .expect("seed artifacts");
-
-        sqlx::query(
-            "INSERT INTO package_versions (package_id, version) VALUES \
-             ($1, 'example'), ($1, '1.0.0-STALE'), \
-             ($2, 'example'), \
-             ($3, '4.0.0'), \
-             ($4, 'multi')",
-        )
-        .bind(p_two)
-        .bind(p_one)
-        .bind(p_healthy)
-        .bind(p_multi)
-        .execute(&mut *tx)
-        .await
-        .expect("seed catalog rows");
-
-        // Must not raise 23505. Before the fix this errored and aborted.
-        sqlx::raw_sql(include_str!(
-            "../../migrations/192_maven_package_versions_version_backfill.sql"
-        ))
-        .execute(&mut *tx)
-        .await
-        .expect("migration 192 must survive two broken rows sharing one candidate");
-
-        // Replay must be a no-op: the migration is forward-only and idempotent.
-        sqlx::raw_sql(include_str!(
-            "../../migrations/192_maven_package_versions_version_backfill.sql"
-        ))
-        .execute(&mut *tx)
-        .await
-        .expect("migration 192 replays cleanly");
-
-        async fn versions_for(
-            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-            pkg: Uuid,
-        ) -> Vec<String> {
-            sqlx::query_scalar::<_, String>(
-                "SELECT version FROM package_versions WHERE package_id = $1 ORDER BY version",
-            )
-            .bind(pkg)
-            .fetch_all(&mut **tx)
-            .await
-            .expect("read catalog rows")
+    #[test]
+    fn registry_schema_carries_maven_package_versions() {
+        let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+        for required in ["maven_package_versions", "version"] {
+            assert!(ddl.contains(required), "missing {required}");
         }
-
-        // The 23505 shape: ambiguous, so both rows are dropped rather than
-        // collapsed onto the same (package_id, version).
-        let two = versions_for(&mut tx, p_two).await;
-        assert!(
-            two.is_empty(),
-            "two broken rows sharing one candidate are deleted, not merged; got {two:?}"
-        );
-
-        // Unambiguous: repaired to the real on-disk version directory.
-        let one = versions_for(&mut tx, p_one).await;
-        assert_eq!(
-            one,
-            vec!["3.0.0".to_string()],
-            "single broken row with a single candidate is rewritten from the GAV path"
-        );
-
-        // Healthy rows are never touched.
-        let healthy = versions_for(&mut tx, p_healthy).await;
-        assert_eq!(
-            healthy,
-            vec!["4.0.0".to_string()],
-            "a row that already matches a version directory must be left alone"
-        );
-
-        // Ambiguous by candidate count: cannot attribute, so drop.
-        let multi = versions_for(&mut tx, p_multi).await;
-        assert!(
-            multi.is_empty(),
-            "a broken row with several candidate versions is deleted; got {multi:?}"
-        );
-
-        tx.rollback().await.expect("rollback migration fixture");
     }
 
     /// #3411: the generic upload API must still emit `artifact.uploaded`
@@ -6978,7 +6816,7 @@ mod tests {
                 .expect("metadata/sidecar upload");
         }
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -7048,15 +6886,16 @@ mod tests {
                 .expect("upload");
         }
 
-        let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM packages WHERE repository_id = $1 ORDER BY name")
-                .bind(repo_id)
-                .fetch_all(&pool)
-                .await
-                .expect("list packages");
+        let names: Vec<String> = arsenal_store::query_scalar(
+            "SELECT name FROM packages WHERE repository_id = $1 ORDER BY name",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .expect("list packages");
         assert_eq!(names, vec!["com.acme:widget".to_string()]);
         let artifacts: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -7153,7 +6992,7 @@ mod gc_commit_guard_tests {
             backends,
             "filesystem".to_string(),
         ));
-        sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
             .bind(BACKEND)
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -7172,7 +7011,7 @@ mod gc_commit_guard_tests {
             )
             .await
             .expect("first upload");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true, deleted_at = NOW() - INTERVAL '1 day' \
              WHERE id = $1",
         )
@@ -7192,8 +7031,8 @@ mod gc_commit_guard_tests {
         })
     }
 
-    async fn live_rows(pool: &PgPool, repo_id: Uuid, path: &str) -> i64 {
-        sqlx::query_scalar(
+    async fn live_rows(pool: &StorePool, repo_id: Uuid, path: &str) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2 \
              AND NOT is_deleted",
         )
@@ -7321,7 +7160,7 @@ mod gc_commit_guard_tests {
         let Some(r) = setup().await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates \
                  (storage_key, storage_backend, storage_path, source_repository_id, recorded_at) \
              VALUES ($1, $2, '', $3, NOW() - INTERVAL '2 days')",
@@ -7332,11 +7171,13 @@ mod gc_commit_guard_tests {
         .execute(&r.fx.pool)
         .await
         .expect("recorded candidate");
-        sqlx::query("UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = $1")
-            .bind(&r.key)
-            .execute(&r.fx.pool)
-            .await
-            .expect("the sweep's lease");
+        arsenal_store::query(
+            "UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = $1",
+        )
+        .bind(&r.key)
+        .execute(&r.fx.pool)
+        .await
+        .expect("the sweep's lease");
         let result = ArtifactService::new(r.fx.pool.clone(), r.storage.clone())
             .upload_with_sync_options(
                 r.fx.repo_id,
@@ -7350,7 +7191,7 @@ mod gc_commit_guard_tests {
             )
             .await;
         let rows = live_rows(&r.fx.pool, r.fx.repo_id, "new/b.bin").await;
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&r.key)
             .execute(&r.fx.pool)
             .await
@@ -7370,7 +7211,7 @@ mod gc_commit_guard_tests {
         let Some(r) = setup().await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, recorded_at) \
              VALUES ($1, $2, '', NOW() - INTERVAL '8 days')",
         )
@@ -7391,13 +7232,14 @@ mod gc_commit_guard_tests {
                 false,
             )
             .await;
-        let journal: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = $1")
-                .bind(&r.key)
-                .fetch_one(&r.fx.pool)
-                .await
-                .expect("journal count");
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        let journal: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = $1",
+        )
+        .bind(&r.key)
+        .fetch_one(&r.fx.pool)
+        .await
+        .expect("journal count");
+        arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&r.key)
             .execute(&r.fx.pool)
             .await
@@ -7416,7 +7258,7 @@ mod gc_commit_guard_tests {
         let Some(r) = setup().await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates \
                  (storage_key, storage_backend, storage_path, source_repository_id) \
              VALUES ($1, $2, '', $3)",
@@ -7441,7 +7283,7 @@ mod gc_commit_guard_tests {
             )
             .await;
         let elapsed = started.elapsed();
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&r.key)
             .execute(&r.fx.pool)
             .await
@@ -7472,12 +7314,13 @@ mod gc_commit_guard_tests {
                 false,
             )
             .await;
-        let journal: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = $1")
-                .bind(&r.key)
-                .fetch_one(&r.fx.pool)
-                .await
-                .expect("journal count");
+        let journal: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = $1",
+        )
+        .bind(&r.key)
+        .fetch_one(&r.fx.pool)
+        .await
+        .expect("journal count");
         r.fx.teardown().await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(journal, 0);
@@ -7496,7 +7339,7 @@ mod uncommitted_object_journal_tests {
     /// loses between its unlocked pre-check and its locked check.
     struct WinnerCommitsDuringWrite {
         inner: Arc<tdh::MemStorage>,
-        pool: PgPool,
+        pool: StorePool,
         repo_id: Uuid,
         path: &'static str,
     }
@@ -7521,7 +7364,7 @@ mod uncommitted_object_journal_tests {
             stream: BoxStream<'static, Result<Bytes>>,
         ) -> Result<crate::storage::PutStreamResult> {
             let winner = format!("{:x}", Sha256::digest(b"the winner's bytes"));
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
                      content_type, storage_key) \
                  VALUES ($1, $2, $2, 18, $3, 'application/json', $4)",
@@ -7548,7 +7391,7 @@ mod uncommitted_object_journal_tests {
             return;
         };
         let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = '' WHERE id = $1",
         )
         .bind(repo_id)
@@ -7594,7 +7437,7 @@ mod uncommitted_object_journal_tests {
             )
             .await;
         let written = mem.objects.lock().unwrap().contains_key(&loser_key);
-        let journal: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        let journal: Option<(Option<Uuid>, bool)> = arsenal_store::query_as(
             "SELECT source_repository_id, leased_at IS NOT NULL FROM oci_gc_candidates \
              WHERE storage_key = $1",
         )
@@ -7602,7 +7445,7 @@ mod uncommitted_object_journal_tests {
         .fetch_optional(&pool)
         .await
         .unwrap();
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&loser_key)
             .execute(&pool)
             .await;

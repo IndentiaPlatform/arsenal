@@ -36,8 +36,8 @@
 //! [`crate::services::cluster_lock`]; leases here are durable and survive the
 //! claiming process, which is what queue-like retryable work needs.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::OnceLock;
@@ -264,13 +264,13 @@ where
 /// predicate). Returns whether the claim is still held; `Ok(false)` means the
 /// row was reclaimed elsewhere and the caller must stop side effects.
 pub async fn renew_row_claim(
-    db: &PgPool,
+    db: &StorePool,
     sql: &str,
     row_id: Uuid,
     claim_token: Uuid,
     ttl_secs: f64,
 ) -> Result<bool> {
-    let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let result = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
         .bind(row_id)
         .bind(claim_token)
         .bind(ttl_secs)
@@ -284,7 +284,7 @@ pub async fn renew_row_claim(
 /// claim on `row_id` (held under `claim_token`) alive with the per-table
 /// extension statement `sql`, and cancel the returned token when it is lost.
 pub fn spawn_row_claim_renewal(
-    db: PgPool,
+    db: StorePool,
     label: impl Into<String>,
     sql: &'static str,
     row_id: Uuid,
@@ -335,7 +335,7 @@ impl SchedulerLease {
     /// cancellation; prefer [`Self::spawn_renewal_with_cancellation`] and
     /// document at the call site why ignoring the token is acceptable
     /// (#3502).
-    pub fn spawn_renewal(&self, db: PgPool, ttl_secs: f64) -> RenewalGuard {
+    pub fn spawn_renewal(&self, db: StorePool, ttl_secs: f64) -> RenewalGuard {
         self.spawn_renewal_with_cancellation(db, ttl_secs).0
     }
 
@@ -348,7 +348,7 @@ impl SchedulerLease {
     /// rather than finish a cycle a second owner is redoing (#3084, #3502).
     pub fn spawn_renewal_with_cancellation(
         &self,
-        db: PgPool,
+        db: StorePool,
         ttl_secs: f64,
     ) -> (RenewalGuard, CancellationToken) {
         let job_name = self.job_name.clone();
@@ -372,7 +372,7 @@ impl SchedulerLease {
     /// Extend the lease by `ttl_secs` from now. Returns `false` (and stops
     /// being the holder) if the lease was lost — expired and re-claimed by
     /// another replica — in which case the caller should stop side effects.
-    pub async fn renew(&mut self, db: &PgPool, ttl_secs: f64) -> Result<bool> {
+    pub async fn renew(&mut self, db: &StorePool, ttl_secs: f64) -> Result<bool> {
         let renewed =
             renew_scheduler_lease_by_token(db, &self.job_name, self.claim_token, ttl_secs).await?;
 
@@ -388,8 +388,8 @@ impl SchedulerLease {
     /// Release the lease early so another replica can claim the job without
     /// waiting out the TTL. Token-guarded: releasing a lease that was already
     /// lost is a no-op.
-    pub async fn release(self, db: &PgPool) {
-        let result = sqlx::query(
+    pub async fn release(self, db: &StorePool) {
+        let result = arsenal_store::query(
             r#"
             UPDATE scheduler_leases
             SET lease_expires_at = NOW(), updated_at = NOW()
@@ -409,12 +409,12 @@ impl SchedulerLease {
 }
 
 async fn renew_scheduler_lease_by_token(
-    db: &PgPool,
+    db: &StorePool,
     job_name: &str,
     claim_token: Uuid,
     ttl_secs: f64,
 ) -> Result<Option<DateTime<Utc>>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         r#"
         UPDATE scheduler_leases
         SET lease_expires_at = NOW() + make_interval(secs => $3),
@@ -440,12 +440,12 @@ async fn renew_scheduler_lease_by_token(
 /// `Ok(None)` when another live owner holds it; the caller should skip the
 /// tick, not error.
 pub async fn try_acquire_scheduler_lease(
-    db: &PgPool,
+    db: &StorePool,
     job_name: &str,
     owner_id: &str,
     ttl_secs: f64,
 ) -> Result<Option<SchedulerLease>> {
-    let row: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+    let row: Option<(Uuid, DateTime<Utc>)> = arsenal_store::query_as(
         r#"
         INSERT INTO scheduler_leases (job_name, owner_id, claim_token, lease_expires_at)
         VALUES ($1, $2, gen_random_uuid(), NOW() + make_interval(secs => $3))
@@ -477,7 +477,7 @@ pub async fn try_acquire_scheduler_lease(
 /// to "not the holder" with a warning. Periodic jobs should degrade to
 /// skipping a tick when the lease table is unreachable, not crash the loop.
 pub async fn try_acquire_scheduler_lease_quiet(
-    db: &PgPool,
+    db: &StorePool,
     job_name: &str,
     ttl_secs: f64,
 ) -> Option<SchedulerLease> {
@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(claimed.into_row(), 7);
     }
 
-    /// Tier-2 (needs DATABASE_URL): full lease lifecycle — claim, contend,
+    /// Tier-2 (needs INDENTIADB_URL): full lease lifecycle — claim, contend,
     /// self-renew, token-guarded renew-after-loss, release, reclaim.
     #[tokio::test]
     async fn scheduler_lease_lifecycle() {
@@ -699,7 +699,7 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(&job)
             .execute(&pool)
             .await;
@@ -728,7 +728,7 @@ mod tests {
             "expired lease must be reclaimable by a new owner"
         );
 
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(&job)
             .execute(&pool)
             .await;
@@ -768,7 +768,7 @@ mod tests {
 
         // Another replica takes the job: overwrite the claim token, exactly
         // what an expired-and-reclaimed row looks like to the old holder.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scheduler_leases SET claim_token = gen_random_uuid() WHERE job_name = $1",
         )
         .bind(&job)
@@ -788,7 +788,7 @@ mod tests {
         );
         drop(guard);
 
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(&job)
             .execute(&pool)
             .await;

@@ -1,0 +1,489 @@
+//! Exercise writes, not just statement preparation.
+use super::*;
+use view::View;
+
+fn repository(v: &mut View, format: &str) -> String {
+    v.run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('Packages','pkg','local',$1,'/data','private') RETURNING id", vec![format.encode()]).unwrap().rows[0].get(0)
+}
+
+fn package(v: &mut View, repo: &str, path: &str) -> Result<String> {
+    let digest = "a".repeat(64);
+    Ok(v.run("INSERT INTO artifacts (repository_id,path,name,size_bytes,checksum_sha256,storage_key,content_type) VALUES($1,$2,'test',100,$3,$4,'application/octet-stream') RETURNING id", vec![repo.encode(),path.encode(),digest.clone().encode(),format!("aa/aa/{digest}").encode()])?.rows[0].get(0))
+}
+
+#[test]
+fn repository_visibility_is_normalized_before_notification() {
+    let mut v = View::new().unwrap();
+    repository(&mut v, "generic");
+    v.invalidations.lock().unwrap().clear();
+    v.run("UPDATE repositories SET updated_at=NOW()", vec![])
+        .unwrap();
+    assert!(v.invalidations.lock().unwrap().is_empty());
+    for (change, visibility) in [
+        ("is_public=true", "public"),
+        ("is_public=false", "private"),
+        ("visibility='internal'", "internal"),
+        ("visibility='public'", "public"),
+    ] {
+        v.run(&format!("UPDATE repositories SET {change}"), vec![])
+            .unwrap();
+        v.verify_visibility().unwrap();
+        let row = v
+            .run("SELECT visibility FROM repositories", vec![])
+            .unwrap();
+        assert_eq!(row.rows[0].get::<String, _>(0), visibility);
+        let mut events = v.invalidations.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].1.contains("repository_changed"));
+        events.clear();
+    }
+}
+
+#[test]
+fn version_metadata_preserves_boolean_and_structured_values() {
+    let mut v = View::new().unwrap();
+    for flag in [true, false] {
+        let result = v
+            .run(
+                "SELECT jsonb_set(metadata, '{registry,isLatest}', to_jsonb($2::boolean)),
+                    jsonb_set(metadata, '{registry}', $3),
+                    jsonb_set(metadata, '{packages}', '[]')
+               FROM (SELECT $1 AS metadata)",
+                vec![
+                    serde_json::json!({"registry":{}}).encode(),
+                    flag.encode(),
+                    serde_json::json!({"status":"active"}).encode(),
+                ],
+            )
+            .unwrap();
+        let row = &result.rows[0];
+        assert_eq!(
+            row.get::<serde_json::Value, _>(0)["registry"]["isLatest"],
+            flag
+        );
+        assert_eq!(
+            row.get::<serde_json::Value, _>(1)["registry"]["status"],
+            "active"
+        );
+        assert_eq!(
+            row.get::<serde_json::Value, _>(2)["packages"],
+            serde_json::json!([])
+        );
+    }
+}
+
+#[test]
+fn retry_deadline_and_scan_reuse_are_time_comparisons() {
+    let mut v = View::new().unwrap();
+    let sql = "SELECT unixepoch(NOW() + ($1 || ' seconds')::interval) - unixepoch('now'),
+                      unixepoch('now') - unixepoch(NOW() - (CASE WHEN findings_count = 0
+                        THEN $2 ELSE $3 END || ' days')::interval)
+                 FROM (SELECT 0 AS findings_count UNION ALL SELECT 1)";
+    let response = v
+        .run(sql, vec![30.encode(), "1".encode(), "7".encode()])
+        .unwrap();
+    for (row, days) in response.rows.iter().zip([1, 7]) {
+        assert_eq!(row.get::<i64, _>(0), 30);
+        assert_eq!(row.get::<i64, _>(1), days * 86_400);
+    }
+    assert_eq!(response.rows.len(), 2);
+}
+
+#[test]
+fn nested_metadata_types_keys_and_storage_keys() {
+    let mut v = View::new().unwrap();
+    let result = v
+        .run(
+            "SELECT jsonb_typeof(metadata -> 'name') = 'string',
+                jsonb_typeof(metadata -> 'repodata') = 'object',
+                jsonb_typeof(metadata -> 'nothing') = 'null',
+                jsonb_typeof(metadata -> 'absent') IS NULL,
+                (metadata -> 'repodata') ? 'retry_after',
+                NOT ((metadata -> 'repodata') ? 'unparseable'),
+                SUBSTRING($2 FROM LENGTH('oci-manifests/') + 1) = 'sha256:abc'
+         FROM (SELECT $1 AS metadata)",
+            vec![
+                r#"{"name":"pkg","nothing":null,"repodata":{"retry_after":42}}"#.encode(),
+                "oci-manifests/sha256:abc".encode(),
+            ],
+        )
+        .unwrap();
+    for column in 0..7 {
+        assert!(
+            result.rows[0].get::<bool, _>(column),
+            "metadata check {column}"
+        );
+    }
+}
+
+#[test]
+fn permissions_are_limited_to_the_allowed_networks() {
+    let mut v = View::new().unwrap();
+    let sql = "SELECT NOT (p.conditions ? 'allowed_cidrs') OR EXISTS (
+        SELECT 1 FROM json_each(p.conditions->'allowed_cidrs') AS ak_ip_cidr
+        WHERE registry_cidr_contains(ak_ip_cidr.value, $2::text))
+        FROM (SELECT $1 AS conditions) p";
+    for (conditions, address, admitted) in [
+        ("{}", None, true),
+        (r#"{"allowed_cidrs":[]}"#, Some("10.0.0.1"), false),
+        (
+            r#"{"allowed_cidrs":["10.0.0.0/8"]}"#,
+            Some("10.1.1.1"),
+            true,
+        ),
+        (r#"{"allowed_cidrs":["10.0.0.0/8"]}"#, None, false),
+        (
+            r#"{"allowed_cidrs":["10.0.0.0/8"]}"#,
+            Some("11.0.0.1"),
+            false,
+        ),
+        (r#"{"allowed_cidrs":["::1/128"]}"#, Some("::1"), true),
+        (r#"{"allowed_cidrs":["invalid"]}"#, Some("127.0.0.1"), false),
+    ] {
+        let r = v
+            .run(sql, vec![conditions.encode(), address.encode()])
+            .unwrap();
+        assert_eq!(
+            r.rows[0].get::<bool, _>(0),
+            admitted,
+            "{conditions} {address:?}"
+        );
+    }
+}
+
+#[test]
+fn rpm_dirty_roots_and_layout_guards() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "rpm");
+    let set =
+        "INSERT INTO repository_config (repository_id,key,value) VALUES ($1,'repodata_depth',$2)";
+    assert!(v.run(set, vec![repo.encode(), "1024".encode()]).is_err());
+    v.run(set, vec![repo.encode(), "1".encode()]).unwrap();
+    for path in [
+        "test.rpm",
+        "a/../test.rpm",
+        "repodata/test.rpm",
+        "a%2fb/test.rpm",
+    ] {
+        assert!(package(&mut v, &repo, path).is_err(), "{path}");
+    }
+    package(&mut v, &repo, "linux/test.rpm").unwrap();
+    package(&mut v, &repo, "linux/package.rpm").unwrap();
+    let dirty = v
+        .run("SELECT root FROM rpm_repodata_dirty", vec![])
+        .unwrap();
+    assert_eq!(dirty.rows.len(), 1);
+    assert_eq!(dirty.rows[0].get::<String, _>(0), "linux");
+    assert!(v
+        .run(
+            "UPDATE repository_config SET value='0' WHERE repository_id=$1",
+            vec![repo.encode()]
+        )
+        .is_err());
+    assert!(v
+        .run(
+            "DELETE FROM repository_config WHERE repository_id=$1",
+            vec![repo.encode()]
+        )
+        .is_err());
+    let source = include_str!("../../src/services/rpm_repodata_builder.rs");
+    let moved = source
+        .split_once("const MOVED_SQL: &str = \"")
+        .unwrap()
+        .1
+        .split_once("\";")
+        .unwrap()
+        .0
+        .replace("\\\n", " ");
+    v.run(
+        &format!("UPDATE rpm_repodata_roots AS rr SET dirty_since=clock_time() WHERE {moved}"),
+        vec![],
+    )
+    .unwrap();
+}
+
+#[test]
+fn origin_is_normalized_and_immutable_and_usage_tracks_deletion() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    v.run("UPDATE repositories SET repo_type='remote',upstream_url='HTTPS://u:p@EXAMPLE.INVALID/Path/' WHERE id=$1",vec![repo.encode()]).unwrap();
+    let id = package(&mut v, &repo, "a/test").unwrap();
+    let r = v
+        .run(
+            "SELECT origin FROM artifacts WHERE id=$1",
+            vec![id.encode()],
+        )
+        .unwrap();
+    let origin: serde_json::Value = r.rows[0].get(0);
+    assert_eq!(origin["kind"], "proxy");
+    assert_eq!(origin["upstream_url"], "https://example.invalid/Path");
+    assert!(v
+        .run(
+            "UPDATE artifacts SET origin='{}' WHERE id=$1",
+            vec![id.encode()]
+        )
+        .is_err());
+    let usage = "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id=$1";
+    assert_eq!(
+        v.run(usage, vec![repo.encode()]).unwrap().rows[0].get::<i64, _>(0),
+        100
+    );
+    v.run(
+        "UPDATE artifacts SET is_deleted=true WHERE id=$1",
+        vec![id.encode()],
+    )
+    .unwrap();
+    assert_eq!(
+        v.run(usage, vec![repo.encode()]).unwrap().rows[0].get::<i64, _>(0),
+        0
+    );
+    assert!(v
+        .run(
+            "SELECT deleted_at IS NOT NULL FROM artifacts WHERE id=$1",
+            vec![id.encode()]
+        )
+        .unwrap()
+        .rows[0]
+        .get::<bool, _>(0));
+}
+
+#[test]
+fn conda_shard_marks_follow_metadata_and_removal() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "conda");
+    let id = package(&mut v, &repo, "linux-64/test.conda").unwrap();
+    v.run(r#"INSERT INTO artifact_metadata (artifact_id,format,metadata) VALUES($1,'conda','{"name":"new","subdir":"noarch"}')"#,vec![id.encode()]).unwrap();
+    let sql = "SELECT count(*) FROM conda_shard_dirty WHERE package_name='new' AND subdir='noarch'";
+    let before: i64 = v.run(sql, vec![]).unwrap().rows[0].get(0);
+    assert!(before > 0);
+    v.run("DELETE FROM artifacts WHERE id=$1", vec![id.encode()])
+        .unwrap();
+    assert!(v.run(sql, vec![]).unwrap().rows[0].get::<i64, _>(0) > before);
+}
+
+/// Produce an archive entirely in memory. All source rows here are fixtures.
+/// The export format deliberately contains no executable statements.
+fn snapshot(v: &mut View) -> (String, usize) {
+    use serde_json::{json, Value};
+    use std::fmt::Write;
+    let mut output = String::from("{\"arsenal\":1}\n");
+    let mut total = 0;
+    for table in archive::tables().filter(|t| *t != "migration_sync_history") {
+        let sql = format!(
+            "SELECT {} FROM \"{table}\" t",
+            archive::project(table).unwrap()
+        );
+        let rows = v.run(&sql, vec![]).unwrap().rows;
+        for row in &rows {
+            let mut fields = row.get::<Value, _>(0);
+            if matches!(table, "users" | "groups") {
+                fields.as_object_mut().unwrap().remove("migration_metadata");
+            }
+            writeln!(output, "{}", json!({"table":table,"row":fields})).unwrap();
+        }
+        total += rows.len();
+        writeln!(output, "{}", json!({"table":table,"count":rows.len()})).unwrap();
+    }
+    output.push_str("{\"end\":true}\n");
+    (output, total)
+}
+
+/// Exercise the release importer and the HTTP API without a legacy server.
+/// The fixture uses the complete source layout, including zero-count tables.
+#[test]
+#[ignore = "requires arsenal, arsenal-import and the IndentiaDB executable"]
+fn full_import_e2e() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut source = View::new().unwrap();
+    let secret = format!("Fixture7!{}", uuid::Uuid::new_v4());
+    let hash = bcrypt::hash(&secret, 4).unwrap();
+    source.run(
+        "INSERT INTO users (username,email,password_hash) VALUES ('migrated','migrated@example.invalid',$1)",
+        vec![hash.encode()],
+    ).unwrap();
+    let repo: String = source
+        .run(
+            "INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility)
+         VALUES ('Carried over','oldpkg','local','generic','oldpkg','private') RETURNING id",
+            vec![],
+        )
+        .unwrap()
+        .rows[0]
+        .get(0);
+    source.run(
+        "INSERT INTO permissions(principal_type,principal_id,target_type,target_id,actions,conditions)
+         SELECT 'user',id,'repository',$1,$2,$3 FROM users WHERE username='migrated'",
+        vec![repo.encode(), serde_json::json!(["read"]).encode(),
+             serde_json::json!({"allowed_cidrs":["127.0.0.0/8"]}).encode()],
+    ).unwrap();
+    let blob = b"existing artifact";
+    source.run(
+        "INSERT INTO artifacts (repository_id,path,name,size_bytes,checksum_sha256,storage_key,content_type)
+         VALUES ($1,'example/former-library.jar','former-library.jar',$2,$3,'existing/object','application/octet-stream')",
+        vec![repo.encode(), (blob.len() as i64).encode(), graph::hash(blob).encode()],
+    ).unwrap();
+    source.run(
+        "INSERT INTO scan_queue (kind,repository_id,cache_path,digest) VALUES ('proxy_file',$1,'existing/object',$2)",
+        vec![repo.encode(), graph::hash(blob).encode()],
+    ).unwrap();
+    let (data, _) = snapshot(&mut source);
+    for mode in ["--import", "--import-index"] {
+        let mut child = Command::new("node")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["scripts/indentiadb/registry-e2e.mjs", mode])
+            .env("ARSENAL_TEST_FIXTURE_PASSWORD", &secret)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(data.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "failed {mode}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a running IndentiaDB tenant"]
+async fn durable_registry_import_preserves_accounts_permissions_and_pending_jobs() {
+    use crate::graph::Remote;
+    let url = std::env::var("INDENTIADB_URL").unwrap();
+    let tenant = std::env::var("ARSENAL_TENANT").unwrap();
+    let scope = uuid::Uuid::new_v4().to_string();
+    let remote = Remote::new(&url, &tenant, Some(&scope)).unwrap();
+    let mut source = View::new().unwrap();
+    let repo = repository(&mut source, "generic");
+    let artifact = package(&mut source, &repo, "lib/example.jar").unwrap();
+    source
+        .run(
+            "INSERT INTO users (username,email) VALUES ('old-reader','old-reader@example.invalid')",
+            vec![],
+        )
+        .unwrap();
+    source
+        .run("INSERT INTO groups (name) VALUES ('readers')", vec![])
+        .unwrap();
+    source.run("INSERT INTO user_group_members(user_id,group_id) SELECT u.id,g.id FROM users u,groups g WHERE u.username='old-reader' AND g.name='readers'",vec![]).unwrap();
+    source.run("INSERT INTO permissions(principal_type,principal_id,target_type,target_id,actions) SELECT 'group',id,'repository',$1,$2 FROM groups WHERE name='readers'",vec![repo.encode(),serde_json::json!(["read"]).encode()]).unwrap();
+    source.run("INSERT INTO scan_queue (kind,repository_id,cache_path,digest) VALUES ('proxy_file',$1,'old-cache-key','old-digest')",vec![repo.encode()]).unwrap();
+    let (data, n) = snapshot(&mut source);
+    for corrupt in [
+        data.lines().take(6).collect::<Vec<_>>().join("\n"),
+        data.replace("\"size_bytes\":100", "\"size_bytes\":\"100\""),
+        data.replace("\"visibility\":\"private\"", "\"visibility\":\"public\""),
+        data.replace("\"actions\":[\"read\"]", "\"actions\":[7]"),
+        data.replace(
+            "\"username\":\"old-reader\"",
+            "\"unexpected\":\"old-reader\"",
+        ),
+        data.replacen(&repo, &uuid::Uuid::new_v4().to_string(), 1),
+    ] {
+        assert_ne!(corrupt, data);
+        assert!(view::restore(&remote, corrupt.as_bytes()).await.is_err());
+        assert_eq!(remote.head().await.unwrap(), "");
+    }
+    assert_eq!(view::restore(&remote, data.as_bytes()).await.unwrap(), n);
+    let before = remote.head().await.unwrap();
+    assert!(view::restore(&remote, data.as_bytes()).await.is_err());
+    assert_eq!(remote.head().await.unwrap(), before);
+    let db = PoolOptions::new()
+        .isolated(&scope)
+        .connect(&url)
+        .await
+        .unwrap();
+    let actual: (String, String, serde_json::Value) = query_as(
+        "SELECT a.id,q.cache_path,p.actions FROM users u
+          JOIN user_group_members gm ON gm.user_id=u.id
+          JOIN permissions p ON p.principal_id=gm.group_id AND p.principal_type='group'
+          JOIN artifacts a ON a.repository_id=p.target_id
+          JOIN scan_queue q ON q.repository_id=a.repository_id
+         WHERE u.username='old-reader' AND a.path='lib/example.jar'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        actual,
+        (
+            artifact,
+            "old-cache-key".into(),
+            serde_json::json!(["read"])
+        )
+    );
+    // Both clients start at the same imported head. A losing writer has to
+    // refresh the view before selecting work again.
+    let reopen = || PoolOptions::new().isolated(&scope);
+    let other = reopen().connect(&url).await.unwrap();
+    let (a, b) = tokio::join!(
+        contract::claim("worker-a").fetch_all(&db),
+        contract::claim("worker-b").fetch_all(&other)
+    );
+    let claims = [a.unwrap(), b.unwrap()].concat();
+    assert_eq!(claims.len(), 1);
+    let claim = &claims[0];
+    assert_eq!(claim.get::<String, _>("cache_path"), "old-cache-key");
+    let id = claim.get::<uuid::Uuid, _>("id");
+    let token = claim.get::<uuid::Uuid, _>("claim_token");
+    drop((db, other));
+    let restarted = reopen().connect(&url).await.unwrap();
+    assert!(contract::claim("late")
+        .fetch_all(&restarted)
+        .await
+        .unwrap()
+        .is_empty());
+    let finish = |claim_token: uuid::Uuid| {
+        query("DELETE FROM scan_queue WHERE id = $1 AND state = 'running' AND claim_token = $2 AND NOT requeue")
+            .bind(id).bind(claim_token)
+    };
+    for (candidate, expected) in [(uuid::Uuid::new_v4(), 0), (token, 1), (token, 0)] {
+        assert_eq!(
+            finish(candidate)
+                .execute(&restarted)
+                .await
+                .unwrap()
+                .rows_affected(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn lifecycle_selectors_and_exclusions_protect_the_same_versions() {
+    let mut v = View::new().unwrap();
+    let sql = "SELECT a.name !~ $1 AND ($2::TEXT IS NULL OR COALESCE(a.version,'') ~ $2::TEXT)
+       AND NOT (coalesce(a.version,'') ~ ANY($3::TEXT[]))
+       FROM (SELECT 'pkg' AS name, $4 AS version) a";
+    for (version, expected) in [
+        ("v1-stable", false),
+        ("v1-rc", false),
+        ("v1-stabled", true),
+        ("other", false),
+    ] {
+        let r = v
+            .run(
+                sql,
+                vec![
+                    "^internal".encode(),
+                    "^v1".encode(),
+                    serde_json::json!([r"\ystable\y", r"\mrc\M"]).encode(),
+                    version.encode(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(r.rows[0].get::<bool, _>(0), expected, "{version}");
+    }
+    assert!(registry_pattern(r"\\y").unwrap().is_match(r"\y"));
+    for rejected in [
+        r"^v\d+\z",
+        r"\pL",
+        r"(?P<n>sha)",
+        r"^sha-(?i)abc",
+        "[unclosed",
+        "(((",
+    ] {
+        assert!(registry_pattern(rejected).is_err());
+    }
+}

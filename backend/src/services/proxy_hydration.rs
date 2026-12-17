@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::stream::{BoxStream, StreamExt};
-use sqlx::PgPool;
 use tokio::sync::{broadcast, watch, Notify};
 
 use crate::services::cluster_lock::{
-    lease_object_id, ClusterLease, ClusterLock, PgAdvisoryLock, PROXY_HYDRATION_LOCK_CLASS,
+    lease_object_id, ClusterLease, ClusterLock, RegistryLock, PROXY_HYDRATION_LOCK_CLASS,
 };
 
 pub const DEFAULT_PROXY_HYDRATION_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
@@ -124,7 +124,7 @@ fn acquire_local_hydration(key: &str) -> LocalHydrationRole {
 /// * **Layer 3 — cross-replica advisory-lock decorator (#1609).** The
 ///   leader-election decision (currently [`acquire_local_hydration`], driven
 ///   inside [`Self::coordinate`]) must be wrappable so a decorator can gate it
-///   behind `pg_try_advisory_xact_lock(hash(repo_id‖path))`. Because election
+///   behind `registry_try_tx_lease(hash(repo_id‖path))`. Because election
 ///   is factored behind this trait, a decorator can implement `Coordinator` by
 ///   wrapping an inner `Coordinator`, taking the advisory lock around the inner
 ///   leader-election step, then delegating. No change to [`Self::coordinate`]'s
@@ -1505,7 +1505,7 @@ impl HydrationCoordinator {
     /// deployments with `PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED=true` — so a
     /// single-replica install (and the test suite) keeps the unchanged
     /// per-process path by default.
-    pub fn from_env(pool: PgPool) -> Self {
+    pub fn from_env(pool: StorePool) -> Self {
         let enabled = matches!(
             std::env::var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED")
                 .unwrap_or_default()
@@ -1542,7 +1542,7 @@ impl HydrationCoordinator {
             .unwrap_or(max_lock_waiters.saturating_add(1));
         HydrationCoordinator::Advisory(
             AdvisoryLockCoordinator::new(
-                Arc::new(PgAdvisoryLock::with_max_connections(pool, max_connections)),
+                Arc::new(RegistryLock::with_max_connections(pool, max_connections)),
                 poll_interval,
                 wait_timeout,
             )
@@ -3136,15 +3136,15 @@ mod tests {
     #[tokio::test]
     async fn pg_cross_replica_waiter_serves_from_cache_after_leader_publish() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::services::cluster_lock::PgAdvisoryLock;
+        use crate::services::cluster_lock::RegistryLock;
         let Some(pool_a) = tdh::try_pool().await else {
             return;
         };
         let Some(pool_b) = tdh::try_pool().await else {
             return;
         };
-        let replica_a: Arc<dyn ClusterLock> = Arc::new(PgAdvisoryLock::new(pool_a));
-        let replica_b: Arc<dyn ClusterLock> = Arc::new(PgAdvisoryLock::new(pool_b));
+        let replica_a: Arc<dyn ClusterLock> = Arc::new(RegistryLock::new(pool_a));
+        let replica_b: Arc<dyn ClusterLock> = Arc::new(RegistryLock::new(pool_b));
         let key = format!("proxy-stream:pg-xreplica-{}", uuid::Uuid::new_v4());
         let cache: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let opens = Arc::new(AtomicUsize::new(0));
@@ -3220,7 +3220,7 @@ mod tests {
     #[tokio::test]
     async fn pg_waiting_replica_reelects_when_the_leader_session_dies() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::services::cluster_lock::PgAdvisoryLock;
+        use crate::services::cluster_lock::RegistryLock;
         let Some(pool_a) = tdh::try_pool().await else {
             return;
         };
@@ -3228,8 +3228,8 @@ mod tests {
             return;
         };
         let admin = pool_a.clone();
-        let replica_a = PgAdvisoryLock::new(pool_a);
-        let replica_b: Arc<dyn ClusterLock> = Arc::new(PgAdvisoryLock::new(pool_b));
+        let replica_a = RegistryLock::new(pool_a);
+        let replica_b: Arc<dyn ClusterLock> = Arc::new(RegistryLock::new(pool_b));
         let key = format!("proxy-stream:pg-dead-leader-{}", uuid::Uuid::new_v4());
 
         // Replica A leads and never publishes (it is about to die).
@@ -3264,7 +3264,7 @@ mod tests {
         assert!(!waiting.is_finished(), "B waits while A's session is alive");
 
         let started = std::time::Instant::now();
-        let terminated: i64 = sqlx::query_scalar(
+        let terminated: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_locks \
              WHERE locktype = 'advisory' AND classid::bigint = $1 \
                AND objid::bigint = $2 AND granted) t",
@@ -3311,15 +3311,15 @@ mod tests {
     #[tokio::test]
     async fn pg_cross_replica_waiter_fetches_itself_after_lock_timeout() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::services::cluster_lock::PgAdvisoryLock;
+        use crate::services::cluster_lock::RegistryLock;
         let Some(pool_a) = tdh::try_pool().await else {
             return;
         };
         let Some(pool_b) = tdh::try_pool().await else {
             return;
         };
-        let replica_a = PgAdvisoryLock::new(pool_a);
-        let replica_b = PgAdvisoryLock::new(pool_b);
+        let replica_a = RegistryLock::new(pool_a);
+        let replica_b = RegistryLock::new(pool_b);
         let key = format!("proxy-stream:pg-timeout-{}", uuid::Uuid::new_v4());
         let held = replica_a
             .try_acquire(PROXY_HYDRATION_LOCK_CLASS, lease_object_id(&key))
@@ -3425,7 +3425,7 @@ mod tests {
     async fn from_env_defaults_to_per_process_buffered() {
         // Unset (the default) selects the unchanged per-process coordinator, so a
         // single-replica install and the test suite are never on the lock path.
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         assert!(matches!(
             HydrationCoordinator::from_env(pool),

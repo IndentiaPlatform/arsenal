@@ -70,7 +70,7 @@ pub async fn serve(
     let repo = urlencoding::decode(key)
         .map(|k| k.into_owned())
         .unwrap_or_else(|_| key.to_string());
-    let row: Option<(uuid::Uuid, RepositoryVisibility, Option<String>)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, RepositoryVisibility, Option<String>)> = arsenal_store::query_as(
         "SELECT r.id, r.visibility, c.package_type FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id WHERE r.key = $1",
     )

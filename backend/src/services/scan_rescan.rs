@@ -14,8 +14,8 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -30,7 +30,7 @@ const BATCH_MAX: i64 = 500;
 /// Ledger rows older than this are dropped; they only bound one update's pass.
 const LEDGER_RETENTION_DAYS: f64 = 30.0;
 
-/// `pg_try_advisory_xact_lock` key, so one replica selects at a time and the
+/// `registry_try_tx_lease` key, so one replica selects at a time and the
 /// daily cap holds across a fleet.
 const TICK_LOCK_KEY: i64 = 0x5947_5ca9;
 
@@ -44,8 +44,8 @@ pub type Build = (String, DateTime<Utc>);
 
 /// Database builds recent scans recorded, per scan type. Covers scanners that
 /// report their database only alongside a scan. Live-API feeds are excluded.
-pub async fn observed_builds(db: &PgPool) -> Result<Vec<Build>> {
-    sqlx::query_as(
+pub async fn observed_builds(db: &StorePool) -> Result<Vec<Build>> {
+    arsenal_store::query_as(
         r#"
         SELECT scan_type, MAX(vuln_db_published_at)
         FROM scan_results
@@ -84,11 +84,11 @@ pub fn merge_builds(a: Vec<Build>, b: Vec<Build>) -> Vec<Build> {
 /// Record `seen` in `scan_vuln_db_builds` (never moving a build backwards)
 /// and return every scan type's last-known build. A scanner seen once stays
 /// compared after a quiet spell with no scans, instead of dropping out.
-pub async fn refresh_builds(db: &PgPool, seen: &[Build]) -> Result<Vec<Build>> {
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+pub async fn refresh_builds(db: &StorePool, seen: &[Build]) -> Result<Vec<Build>> {
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
     if !seen.is_empty() {
         let (types, ats): (Vec<String>, Vec<DateTime<Utc>>) = seen.iter().cloned().unzip();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_vuln_db_builds (scan_type, built_at)
             SELECT * FROM unnest($1::text[], $2::timestamptz[])
@@ -103,15 +103,17 @@ pub async fn refresh_builds(db: &PgPool, seen: &[Build]) -> Result<Vec<Build>> {
         .await
         .map_err(db_err)?;
     }
-    sqlx::query_as("SELECT scan_type, built_at FROM scan_vuln_db_builds ORDER BY scan_type")
-        .fetch_all(db)
-        .await
-        .map_err(db_err)
+    arsenal_store::query_as(
+        "SELECT scan_type, built_at FROM scan_vuln_db_builds ORDER BY scan_type",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)
 }
 
 /// Scan types with a known database build: the scanners a rescan runs.
-pub async fn rescan_scan_types(db: &PgPool) -> Result<Vec<String>> {
-    sqlx::query_scalar("SELECT scan_type FROM scan_vuln_db_builds ORDER BY scan_type")
+pub async fn rescan_scan_types(db: &StorePool) -> Result<Vec<String>> {
+    arsenal_store::query_scalar("SELECT scan_type FROM scan_vuln_db_builds ORDER BY scan_type")
         .fetch_all(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
@@ -142,14 +144,14 @@ const STALE_DIGESTS_SQL: &str = r#"
         FROM artifacts a
         JOIN scan_configs c ON c.repository_id = a.repository_id AND c.scan_enabled = true
         CROSS JOIN builds b
-        CROSS JOIN LATERAL (
-            SELECT sr.vuln_db_published_at
+        JOIN scan_results l ON l.id = (
+            SELECT sr.id
             FROM scan_results sr
             WHERE sr.artifact_id = a.id AND sr.scan_type = b.scan_type
               AND sr.status = 'completed'
             ORDER BY sr.completed_at DESC NULLS LAST, sr.created_at DESC
             LIMIT 1
-        ) l
+        )
         WHERE a.is_deleted = false
           AND ($5::uuid[] IS NULL OR a.repository_id = ANY($5))
           AND (l.vuln_db_published_at IS NULL OR l.vuln_db_published_at < b.built_at)
@@ -170,11 +172,6 @@ const STALE_DIGESTS_SQL: &str = r#"
                              AND a2.is_deleted = false)))
            ) AS held
     FROM stale s
-    LEFT JOIN LATERAL (
-        SELECT MAX(d.downloaded_at) AS at
-        FROM download_statistics d
-        WHERE d.artifact_id = s.id
-    ) dl ON true
     WHERE NOT EXISTS (
         SELECT 1 FROM scan_rescan_ledger r
         WHERE r.digest = s.digest AND r.builds_key = $3
@@ -191,7 +188,8 @@ const STALE_DIGESTS_SQL: &str = r#"
     GROUP BY s.digest
     -- Held-back digests last: they only tell the caller not to call this
     -- key exhausted yet.
-    ORDER BY held, MAX(dl.at) DESC NULLS LAST, s.digest
+    ORDER BY held, MAX((SELECT MAX(d.downloaded_at) FROM download_statistics d
+                        WHERE d.artifact_id = s.id)) DESC NULLS LAST, s.digest
     LIMIT $4
 "#;
 
@@ -217,7 +215,7 @@ const EXHAUSTION_BLOCKED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM scan_queue \
 /// Queue the rescans a set of database builds calls for, within what is left
 /// of `max_per_day`. Returns how many digests were queued. `0` with
 /// `max_per_day == 0`, which is the default: nothing is selected at all.
-pub async fn enqueue_rescans(db: &PgPool, builds: &[Build], max_per_day: u64) -> Result<u64> {
+pub async fn enqueue_rescans(db: &StorePool, builds: &[Build], max_per_day: u64) -> Result<u64> {
     enqueue_rescans_in(db, builds, max_per_day, None).await
 }
 
@@ -226,7 +224,7 @@ pub async fn enqueue_rescans(db: &PgPool, builds: &[Build], max_per_day: u64) ->
 /// same time in the same database, are not selected. A scoped pass neither
 /// reads nor records the instance-wide "nothing stale for this key" memo.
 async fn enqueue_rescans_in(
-    db: &PgPool,
+    db: &StorePool,
     builds: &[Build],
     max_per_day: u64,
     repositories: Option<&[Uuid]>,
@@ -234,11 +232,11 @@ async fn enqueue_rescans_in(
     if max_per_day == 0 || builds.is_empty() {
         return Ok(0);
     }
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
     let key = builds_key(builds);
     let mut tx = db.begin().await.map_err(db_err)?;
 
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+    let locked: bool = arsenal_store::query_scalar("SELECT registry_try_tx_lease($1)")
         .bind(TICK_LOCK_KEY)
         .fetch_one(&mut *tx)
         .await
@@ -248,7 +246,7 @@ async fn enqueue_rescans_in(
     }
 
     let exhausted: Option<String> =
-        sqlx::query_scalar("SELECT exhausted_key FROM scan_rescan_state WHERE id")
+        arsenal_store::query_scalar("SELECT exhausted_key FROM scan_rescan_state WHERE id")
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?
@@ -257,7 +255,7 @@ async fn enqueue_rescans_in(
         return Ok(0);
     }
 
-    let used: i64 = sqlx::query_scalar(
+    let used: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM scan_rescan_ledger WHERE enqueued_at > NOW() - INTERVAL '1 day'",
     )
     .fetch_one(&mut *tx)
@@ -272,7 +270,7 @@ async fn enqueue_rescans_in(
     let limit = budget.min(BATCH_MAX);
 
     let (types, ats): (Vec<String>, Vec<DateTime<Utc>>) = builds.iter().cloned().unzip();
-    let page: Vec<(String, bool)> = sqlx::query_as(STALE_DIGESTS_SQL)
+    let page: Vec<(String, bool)> = arsenal_store::query_as(STALE_DIGESTS_SQL)
         .bind(&types)
         .bind(&ats)
         .bind(&key)
@@ -290,7 +288,7 @@ async fn enqueue_rescans_in(
 
     let mut queued: Vec<String> = Vec::new();
     if !digests.is_empty() {
-        queued = sqlx::query_scalar(
+        queued = arsenal_store::query_scalar(
             r#"
             INSERT INTO scan_queue (kind, priority, digest)
             SELECT 'rescan', $1, d FROM unnest($2::text[]) AS d
@@ -307,7 +305,7 @@ async fn enqueue_rescans_in(
         .await
         .map_err(db_err)?;
         // Only what was actually queued counts against the cap.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_rescan_ledger (digest, builds_key) \
              SELECT d, $2 FROM unnest($1::text[]) AS d ON CONFLICT DO NOTHING",
         )
@@ -324,7 +322,7 @@ async fn enqueue_rescans_in(
     // or a stale digest was held back by a queued hosted scan: that scan
     // grades only its own row, and the digest's other rows must still be
     // found.
-    let active: bool = sqlx::query_scalar(EXHAUSTION_BLOCKED_SQL)
+    let active: bool = arsenal_store::query_scalar(EXHAUSTION_BLOCKED_SQL)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -334,7 +332,7 @@ async fn enqueue_rescans_in(
         && !held_back
         && !active
     {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_rescan_state (id, exhausted_key, updated_at) VALUES (true, $1, NOW()) \
              ON CONFLICT (id) DO UPDATE SET exhausted_key = EXCLUDED.exhausted_key, \
              updated_at = NOW()",
@@ -345,7 +343,7 @@ async fn enqueue_rescans_in(
         .map_err(db_err)?;
     }
 
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM scan_rescan_ledger \
          WHERE enqueued_at < NOW() - make_interval(days => $1::int)",
     )
@@ -370,8 +368,8 @@ pub const MAX_ROWS_PER_DIGEST: i64 = 1000;
 /// Live artifact rows in this instance whose bytes are `digest`, at most
 /// [`MAX_ROWS_PER_DIGEST`], oldest first so the fresh scan lands on a stable
 /// row and the rest reuse it.
-pub async fn artifacts_with_digest(db: &PgPool, digest: &str) -> Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+pub async fn artifacts_with_digest(db: &StorePool, digest: &str) -> Result<Vec<Uuid>> {
+    arsenal_store::query_scalar(
         "SELECT id FROM (SELECT id, created_at FROM artifacts \
              WHERE checksum_sha256 = $1 AND is_deleted = false \
              ORDER BY created_at DESC, id DESC LIMIT $2) newest \
@@ -386,8 +384,8 @@ pub async fn artifacts_with_digest(db: &PgPool, digest: &str) -> Result<Vec<Uuid
 
 /// The database clock, which stamps `completed_at`, so "graded since" is
 /// compared on one clock.
-pub async fn db_now(db: &PgPool) -> Result<DateTime<Utc>> {
-    sqlx::query_scalar("SELECT NOW()")
+pub async fn db_now(db: &StorePool) -> Result<DateTime<Utc>> {
+    arsenal_store::query_scalar("SELECT NOW()")
         .fetch_one(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
@@ -444,24 +442,24 @@ mod tests {
     // repositories (`enqueue_rescans_in`) is what keeps OTHER, non-serial DB
     // tests' artifacts out of it; the group is what keeps these apart.
 
-    async fn try_pool() -> Option<PgPool> {
+    async fn try_pool() -> Option<StorePool> {
         crate::testing::try_pool_with(3).await
     }
 
-    async fn reset(pool: &PgPool) {
+    async fn reset(pool: &StorePool) {
         for sql in [
             "DELETE FROM scan_queue",
             "DELETE FROM scan_rescan_ledger",
             "DELETE FROM scan_rescan_state",
             "DELETE FROM scan_vuln_db_builds",
         ] {
-            sqlx::query(sql).execute(pool).await.expect(sql);
+            arsenal_store::query(sql).execute(pool).await.expect(sql);
         }
     }
 
-    async fn repo(pool: &PgPool) -> Uuid {
+    async fn repo(pool: &StorePool) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'generic')",
         )
@@ -471,7 +469,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("repository");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold) \
              VALUES ($1, true, false, false, false, 'high')",
@@ -484,9 +482,9 @@ mod tests {
     }
 
     /// An artifact with a completed `malware` scan graded against `db_at`.
-    async fn scanned(pool: &PgPool, repo: Uuid, digest: &str, db_at: &str) -> Uuid {
+    async fn scanned(pool: &StorePool, repo: Uuid, digest: &str, db_at: &str) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, $3, 1, $4, 'application/octet-stream', $3)",
@@ -498,7 +496,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("artifact");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              checksum_sha256, completed_at, vuln_db_version, vuln_db_published_at) \
              VALUES ($1, $2, 'malware', 'completed', $3, NOW(), 'probe-db', $4)",
@@ -513,8 +511,8 @@ mod tests {
         id
     }
 
-    async fn rescan_digests(pool: &PgPool) -> Vec<(String, i16)> {
-        sqlx::query_as(
+    async fn rescan_digests(pool: &StorePool) -> Vec<(String, i16)> {
+        arsenal_store::query_as(
             "SELECT digest, priority FROM scan_queue WHERE kind = 'rescan' ORDER BY digest",
         )
         .fetch_all(pool)
@@ -561,7 +559,7 @@ mod tests {
         );
 
         // The jobs completed (deleted); the ledger still remembers the build.
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();
@@ -582,7 +580,7 @@ mod tests {
         );
 
         for r in [r1, r2] {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(r)
                 .execute(&pool)
                 .await
@@ -637,7 +635,7 @@ mod tests {
             return;
         };
         reset(&fx.pool).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold) \
              VALUES ($1, true, false, false, false, 'high')",
@@ -670,7 +668,7 @@ mod tests {
                 &digest,
             )
             .await;
-            let old: Uuid = sqlx::query_scalar(
+            let old: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                  checksum_sha256, completed_at, vuln_db_version, vuln_db_published_at) \
                  VALUES ($1, $2, 'malware', 'completed', $3, NOW() - INTERVAL '1 hour', \
@@ -707,11 +705,11 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_queue")
+            let left: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_queue")
                 .fetch_one(&fx.pool)
                 .await
                 .unwrap();
-            let fresh: i64 = sqlx::query_scalar(
+            let fresh: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM scan_results WHERE repository_id = $1 \
                  AND status = 'completed' AND vuln_db_published_at = $2",
             )
@@ -735,14 +733,15 @@ mod tests {
 
         let (first, first_old) = rows[0];
         let (second, second_old) = rows[1];
-        let first_new: Uuid =
-            sqlx::query_scalar("SELECT id FROM scan_results WHERE artifact_id = $1 AND id <> $2")
-                .bind(first)
-                .bind(first_old)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("first row's new result");
-        let (reused, source): (bool, Option<Uuid>) = sqlx::query_as(
+        let first_new: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM scan_results WHERE artifact_id = $1 AND id <> $2",
+        )
+        .bind(first)
+        .bind(first_old)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("first row's new result");
+        let (reused, source): (bool, Option<Uuid>) = arsenal_store::query_as(
             "SELECT is_reused, source_scan_id FROM scan_results \
              WHERE artifact_id = $1 AND id <> $2",
         )
@@ -756,7 +755,7 @@ mod tests {
 
         // History: the earlier results are still there, untouched.
         for old in [first_old, second_old] {
-            let (status, db_at): (String, Option<DateTime<Utc>>) = sqlx::query_as(
+            let (status, db_at): (String, Option<DateTime<Utc>>) = arsenal_store::query_as(
                 "SELECT status, vuln_db_published_at FROM scan_results WHERE id = $1",
             )
             .bind(old)
@@ -804,7 +803,7 @@ mod tests {
             0,
             "all three are still queued"
         );
-        let charged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_rescan_ledger")
+        let charged: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_rescan_ledger")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -824,7 +823,7 @@ mod tests {
         );
         assert_eq!(rescan_digests(&pool).await.len(), 4);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(r)
             .execute(&pool)
             .await
@@ -876,7 +875,7 @@ mod tests {
         let id = scanned(&pool, r, &d, "2026-11-01T00:00:00Z").await;
         // Make the seeded (stale) row the older one, then add a newer row
         // graded on the current build.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_results SET completed_at = NOW() - INTERVAL '2 hours' \
              WHERE artifact_id = $1",
         )
@@ -884,7 +883,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              checksum_sha256, completed_at, vuln_db_version, vuln_db_published_at) \
              VALUES ($1, $2, 'malware', 'completed', $3, NOW() - INTERVAL '1 hour', \
@@ -908,7 +907,7 @@ mod tests {
         );
         assert!(rescan_digests(&pool).await.is_empty());
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(r)
             .execute(&pool)
             .await
@@ -939,7 +938,7 @@ mod tests {
             async move {
                 let id = Uuid::new_v4();
                 let d = digest('t');
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
                      checksum_sha256, content_type, storage_key) \
                      VALUES ($1, $2, $3, $3, 1, $4, 'application/octet-stream', $3)",
@@ -951,7 +950,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("artifact");
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                      checksum_sha256, completed_at, created_at, vuln_db_version, \
                      vuln_db_published_at) \
@@ -998,7 +997,7 @@ mod tests {
             "{builds:?}"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(r)
             .execute(&pool)
             .await
@@ -1037,7 +1036,7 @@ mod tests {
             0
         );
 
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();
@@ -1049,7 +1048,7 @@ mod tests {
             "with the jobs gone both are stale and selected"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(r)
             .execute(&pool)
             .await
@@ -1068,7 +1067,7 @@ mod tests {
         reset(&pool).await;
         let r = repo(&pool).await;
         let blocked = || async {
-            sqlx::query_scalar::<_, bool>(EXHAUSTION_BLOCKED_SQL)
+            arsenal_store::query_scalar::<_, bool>(EXHAUSTION_BLOCKED_SQL)
                 .fetch_one(&pool)
                 .await
                 .expect("blocked query")
@@ -1076,7 +1075,7 @@ mod tests {
         let set_state = |state: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query("UPDATE scan_queue SET state = $1")
+                arsenal_store::query("UPDATE scan_queue SET state = $1")
                     .bind(state)
                     .execute(&pool)
                     .await
@@ -1099,12 +1098,12 @@ mod tests {
             blocked().await,
             "a running hosted scan may be on an older build"
         );
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_queue (kind, priority, digest) VALUES ('rescan', 5, 'memo01')",
         )
         .execute(&pool)
@@ -1114,7 +1113,7 @@ mod tests {
         set_state("running").await;
         assert!(blocked().await, "a running rescan blocks it");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(r)
             .execute(&pool)
             .await
@@ -1141,7 +1140,7 @@ mod tests {
             0
         );
         assert!(rescan_digests(&pool).await.is_empty(), "off queues nothing");
-        let ledger: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_rescan_ledger")
+        let ledger: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_rescan_ledger")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -1162,7 +1161,7 @@ mod tests {
         );
         assert_eq!(rescan_digests(&pool).await.len(), 1);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(r)
             .execute(&pool)
             .await

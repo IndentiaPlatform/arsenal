@@ -59,9 +59,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -113,11 +113,11 @@ pub trait AdvisoryDeltaSink: Send + Sync {
 
 /// Persists detected deltas for the leased scheduler tick to drain.
 pub struct DbAdvisoryDeltaSink {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl DbAdvisoryDeltaSink {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 }
@@ -129,7 +129,7 @@ impl AdvisoryDeltaSink for DbAdvisoryDeltaSink {
     /// reset), so the queue holds at most one pending delta per package no
     /// matter how many versions' cache entries refreshed.
     async fn record(&self, delta: AdvisoryDelta) {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "INSERT INTO advisory_deltas (ecosystem, name, advisory_ids) \
              VALUES ($1, $2, $3) \
              ON CONFLICT (ecosystem, name) DO UPDATE \
@@ -246,13 +246,13 @@ pub struct TransitionFilter {
 }
 
 pub struct EnvironmentReevalService {
-    db: PgPool,
+    db: StorePool,
     advisory: Option<Arc<AdvisoryClient>>,
     events: Arc<EventBus>,
 }
 
 impl EnvironmentReevalService {
-    pub fn new(db: PgPool, advisory: Arc<AdvisoryClient>, events: Arc<EventBus>) -> Self {
+    pub fn new(db: StorePool, advisory: Arc<AdvisoryClient>, events: Arc<EventBus>) -> Self {
         Self {
             db,
             advisory: Some(advisory),
@@ -262,7 +262,7 @@ impl EnvironmentReevalService {
 
     /// The read paths (transitions listing, current state) need no feed
     /// client; the API constructs this form.
-    pub fn read_only(db: PgPool, events: Arc<EventBus>) -> Self {
+    pub fn read_only(db: StorePool, events: Arc<EventBus>) -> Self {
         Self {
             db,
             advisory: None,
@@ -301,7 +301,7 @@ impl EnvironmentReevalService {
         // this ONE package's stored versions across every environment. A
         // delta for a package in no environment returns zero rows and the
         // rest of the method is a no-op.
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
             "SELECT DISTINCT environment_id, version FROM environment_packages \
              WHERE ecosystem = $1 AND name = $2 AND version IS NOT NULL",
         )
@@ -378,7 +378,7 @@ impl EnvironmentReevalService {
             }
         }
 
-        let state_rows: Vec<StateRow> = sqlx::query_as(
+        let state_rows: Vec<StateRow> = arsenal_store::query_as(
             "SELECT environment_id, advisory_id, version, summary, severity, \
                     fixed_version, source_url \
              FROM environment_advisory_state WHERE ecosystem = $1 AND name = $2",
@@ -404,7 +404,7 @@ impl EnvironmentReevalService {
             // Steady state. Refresh the evaluation timestamp so a reader can
             // tell "still affected, checked recently" from "not looked at
             // since March", and record nothing else.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE environment_advisory_state SET last_evaluated_at = now() \
                  WHERE ecosystem = $1 AND name = $2",
             )
@@ -438,7 +438,7 @@ impl EnvironmentReevalService {
                 .iter()
                 .find(|m| m.id == *advisory_id)
                 .expect("a new-affected id came from this version's answer");
-            let state_written = sqlx::query(
+            let state_written = arsenal_store::query(
                 "INSERT INTO environment_advisory_state \
                  (environment_id, advisory_id, ecosystem, name, version, \
                   summary, severity, fixed_version, source_url) \
@@ -462,7 +462,7 @@ impl EnvironmentReevalService {
             if state_written == 0 {
                 continue;
             }
-            new_affected += sqlx::query(
+            new_affected += arsenal_store::query(
                 "INSERT INTO environment_advisory_transitions \
                  (environment_id, advisory_id, ecosystem, name, version, kind, \
                   summary, severity, fixed_version, source_url) \
@@ -495,7 +495,7 @@ impl EnvironmentReevalService {
                         && r.advisory_id == *advisory_id
                 })
                 .expect("a gone id came from the stored state");
-            let state_removed = sqlx::query(
+            let state_removed = arsenal_store::query(
                 "DELETE FROM environment_advisory_state \
                  WHERE environment_id = $1 AND advisory_id = $2 AND ecosystem = $3 \
                    AND name = $4 AND version = $5",
@@ -512,7 +512,7 @@ impl EnvironmentReevalService {
             if state_removed == 0 {
                 continue;
             }
-            no_longer_affected += sqlx::query(
+            no_longer_affected += arsenal_store::query(
                 "INSERT INTO environment_advisory_transitions \
                  (environment_id, advisory_id, ecosystem, name, version, kind, \
                   summary, severity, fixed_version, source_url) \
@@ -537,7 +537,7 @@ impl EnvironmentReevalService {
 
         // Still-affected rows: the fact is unchanged, only its freshness
         // moves.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE environment_advisory_state SET last_evaluated_at = now() \
              WHERE ecosystem = $1 AND name = $2",
         )
@@ -561,12 +561,13 @@ impl EnvironmentReevalService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let repo_rows: Vec<(Uuid, Uuid)> =
-            sqlx::query_as("SELECT id, repository_id FROM environments WHERE id = ANY($1)")
-                .bind(&environment_ids)
-                .fetch_all(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let repo_rows: Vec<(Uuid, Uuid)> = arsenal_store::query_as(
+            "SELECT id, repository_id FROM environments WHERE id = ANY($1)",
+        )
+        .bind(&environment_ids)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
         let repo_of: std::collections::HashMap<Uuid, Uuid> = repo_rows.into_iter().collect();
         for (environment_id, _, _) in &new {
             if let Some(repository_id) = repo_of.get(environment_id) {
@@ -604,7 +605,7 @@ impl EnvironmentReevalService {
     /// [`MAX_DELTA_ATTEMPTS`]); every other outcome marks the delta
     /// processed. Returns how many deltas were marked processed.
     pub async fn process_pending_deltas(&self, limit: i64) -> Result<usize> {
-        let pending: Vec<(i64, String, String, Vec<String>)> = sqlx::query_as(
+        let pending: Vec<(i64, String, String, Vec<String>)> = arsenal_store::query_as(
             "SELECT id, ecosystem, name, advisory_ids FROM advisory_deltas \
              WHERE processed_at IS NULL ORDER BY id LIMIT $1",
         )
@@ -623,7 +624,7 @@ impl EnvironmentReevalService {
                 })
                 .await?;
             if outcome.degraded {
-                let attempts: i32 = sqlx::query_scalar(
+                let attempts: i32 = arsenal_store::query_scalar(
                     "UPDATE advisory_deltas SET attempts = attempts + 1 \
                      WHERE id = $1 RETURNING attempts",
                 )
@@ -636,16 +637,18 @@ impl EnvironmentReevalService {
                         "advisory delta {id}: feed still degraded after {attempts} \
                          attempts; giving up on this detection"
                     );
-                    sqlx::query("UPDATE advisory_deltas SET processed_at = now() WHERE id = $1")
-                        .bind(id)
-                        .execute(&self.db)
-                        .await
-                        .map_err(|e| AppError::Database(e.to_string()))?;
+                    arsenal_store::query(
+                        "UPDATE advisory_deltas SET processed_at = now() WHERE id = $1",
+                    )
+                    .bind(id)
+                    .execute(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
                     processed += 1;
                 }
                 continue;
             }
-            sqlx::query("UPDATE advisory_deltas SET processed_at = now() WHERE id = $1")
+            arsenal_store::query("UPDATE advisory_deltas SET processed_at = now() WHERE id = $1")
                 .bind(id)
                 .execute(&self.db)
                 .await
@@ -692,7 +695,7 @@ impl EnvironmentReevalService {
         // AssertSqlSafe: the only interpolated value is `clause`, rendered by
         // build_member_visibility_clause from fixed SQL fragments — every
         // caller-controlled value travels as a bind parameter ($1..$8).
-        let rows: Vec<TransitionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        let rows: Vec<TransitionRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
             .bind(Option::<Uuid>::None) // $1 unused; the clause starts at $2
             .bind(user_bind)
             .bind(scope_bind)
@@ -712,7 +715,7 @@ impl EnvironmentReevalService {
         &self,
         environment_id: Uuid,
     ) -> Result<Vec<AffectednessRecord>> {
-        let rows: Vec<AffectednessRow> = sqlx::query_as(
+        let rows: Vec<AffectednessRow> = arsenal_store::query_as(
             "SELECT environment_id, advisory_id, ecosystem, name, version, \
                     summary, severity, fixed_version, source_url, \
                     affected_since, last_evaluated_at \
@@ -728,7 +731,7 @@ impl EnvironmentReevalService {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct StateRow {
     environment_id: Uuid,
     advisory_id: String,
@@ -739,7 +742,7 @@ struct StateRow {
     source_url: Option<String>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct AffectednessRow {
     environment_id: Uuid,
     advisory_id: String,
@@ -772,7 +775,7 @@ impl AffectednessRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct TransitionRow {
     id: i64,
     environment_id: Uuid,
@@ -909,7 +912,7 @@ package:
             .await;
     }
 
-    fn test_service(pool: PgPool, osv_url: &str) -> EnvironmentReevalService {
+    fn test_service(pool: StorePool, osv_url: &str) -> EnvironmentReevalService {
         // A 1ms cache TTL keeps every evaluation honest: each process_delta
         // re-asks the (mock) feed rather than replaying the previous phase's
         // cached answer, which is exactly what a withdrawal test needs.
@@ -920,7 +923,7 @@ package:
         EnvironmentReevalService::new(pool, advisory, Arc::new(EventBus::new(16)))
     }
 
-    async fn ingest_requests(pool: &PgPool, repo_id: Uuid, pkg: &str) -> Uuid {
+    async fn ingest_requests(pool: &StorePool, repo_id: Uuid, pkg: &str) -> Uuid {
         let env = crate::services::environment_lock::parse_named_lockfile(
             "conda-lock.yml",
             env_lockfile(pkg).as_bytes(),
@@ -933,8 +936,8 @@ package:
             .id
     }
 
-    async fn transition_kinds(pool: &PgPool, environment_id: Uuid) -> Vec<String> {
-        sqlx::query_scalar(
+    async fn transition_kinds(pool: &StorePool, environment_id: Uuid) -> Vec<String> {
+        arsenal_store::query_scalar(
             "SELECT kind FROM environment_advisory_transitions \
              WHERE environment_id = $1 ORDER BY id",
         )
@@ -955,7 +958,7 @@ package:
         let pkg = "req4055-new";
         let env_id = ingest_requests(&fx.pool, fx.repo_id, pkg).await;
         let env_before: (DateTime<Utc>,) =
-            sqlx::query_as("SELECT updated_at FROM environments WHERE id = $1")
+            arsenal_store::query_as("SELECT updated_at FROM environments WHERE id = $1")
                 .bind(env_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -1020,7 +1023,7 @@ package:
         // The environment itself was not touched: re-evaluation is a match
         // against the stored component set, not a write to the environment.
         let env_after: (DateTime<Utc>,) =
-            sqlx::query_as("SELECT updated_at FROM environments WHERE id = $1")
+            arsenal_store::query_as("SELECT updated_at FROM environments WHERE id = $1")
                 .bind(env_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -1149,7 +1152,7 @@ package:
         ingest_requests(&fx.pool, fx.repo_id, pkg).await;
         // Deterministic drain counts: a crashed earlier run may have left
         // this package's delta row behind.
-        sqlx::query("DELETE FROM advisory_deltas WHERE ecosystem = 'PyPI' AND name = $1")
+        arsenal_store::query("DELETE FROM advisory_deltas WHERE ecosystem = 'PyPI' AND name = $1")
             .bind(pkg)
             .execute(&fx.pool)
             .await
@@ -1169,7 +1172,7 @@ package:
         let svc = test_service(fx.pool.clone(), &server.uri());
         let processed = svc.process_pending_deltas(10).await.expect("drain");
         assert_eq!(processed, 0);
-        let (attempts, processed_at): (i32, Option<DateTime<Utc>>) = sqlx::query_as(
+        let (attempts, processed_at): (i32, Option<DateTime<Utc>>) = arsenal_store::query_as(
             "SELECT attempts, processed_at FROM advisory_deltas \
              WHERE ecosystem = 'PyPI' AND name = $1",
         )
@@ -1181,7 +1184,7 @@ package:
         assert!(processed_at.is_none(), "degraded stays pending");
 
         // Exhaust the retry budget: the delta is given up on, not wedged.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE advisory_deltas SET attempts = $1 WHERE ecosystem = 'PyPI' AND name = $2",
         )
         .bind(MAX_DELTA_ATTEMPTS - 1)
@@ -1190,7 +1193,7 @@ package:
         .await
         .expect("seed attempts");
         svc.process_pending_deltas(10).await.expect("drain");
-        let processed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        let processed_at: Option<DateTime<Utc>> = arsenal_store::query_scalar(
             "SELECT processed_at FROM advisory_deltas WHERE ecosystem = 'PyPI' AND name = $1",
         )
         .bind(pkg)
@@ -1249,11 +1252,11 @@ package:
         };
         ingest_requests(&fx.pool, fx.repo_id, "req4055-explain").await;
         let mut tx = fx.pool.begin().await.expect("tx");
-        sqlx::query("SET LOCAL enable_seqscan = off")
+        arsenal_store::query("SET LOCAL enable_seqscan = off")
             .execute(&mut *tx)
             .await
             .expect("seqscan off");
-        let plans: Vec<String> = sqlx::query_scalar(
+        let plans: Vec<String> = arsenal_store::query_scalar(
             "EXPLAIN SELECT DISTINCT environment_id, version FROM environment_packages \
              WHERE ecosystem = 'pypi' AND name = 'requests' AND version IS NOT NULL",
         )

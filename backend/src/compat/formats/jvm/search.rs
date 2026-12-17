@@ -82,7 +82,7 @@ async fn repos(
     user: &crate::api::middleware::auth::AuthExtension,
     keys: Option<Vec<String>>,
 ) -> ApiResult<Vec<Repo>> {
-    let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, Option<String>)> = arsenal_store::query_as(
         "SELECT r.id, COALESCE(c.package_type, r.format::text), c.config->>'repoLayoutRef' \
          FROM repositories r LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.repo_type::text = 'local' AND r.key NOT LIKE '~deleting~%' \
@@ -126,7 +126,7 @@ pub async fn latest_by_layout(
     });
     let mut best: Option<String> = None;
     for repo in repos(state, user, keys).await? {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              AND starts_with(path, $2) LIMIT $3",
         )

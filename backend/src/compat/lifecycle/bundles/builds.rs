@@ -11,6 +11,7 @@
 //!
 //! `internal/build/keys/<n>/<v>` is in [`super::ui`].
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::Uri,
@@ -20,7 +21,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use super::sources::{candidates, pick_location};
 use super::store;
@@ -158,13 +158,17 @@ pub fn module_refs(module: &Value, kind: &str) -> Vec<ArtifactRef> {
 // ---------------------------------------------------------------------------
 // Handlers
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
 /// The names of the live versions of `repo_key` holding a file of `build`.
-async fn bundle_names(db: &PgPool, repo_key: &str, build: &str) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
+async fn bundle_names(
+    db: &StorePool,
+    repo_key: &str,
+    build: &str,
+) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT DISTINCT b.name FROM compat_lc_bundles b \
          WHERE b.deleted_at IS NULL AND b.repository_key = $1 AND EXISTS ( \
            SELECT 1 FROM compat_lc_bundle_artifacts a WHERE a.bundle_id = b.id \
@@ -207,7 +211,7 @@ async fn locate(
     else {
         return Ok(None);
     };
-    let properties: Vec<(String, String)> = sqlx::query_as(
+    let properties: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT key, value FROM compat_properties WHERE repository_id = $1 AND path = $2 \
          ORDER BY key, created_at, value",
     )
@@ -248,7 +252,7 @@ async fn build(
     Path((name, number, started)): Path<(String, String, String)>,
 ) -> Response {
     let answer = async {
-        let row: Option<(DateTime<Utc>, Value)> = sqlx::query_as(
+        let row: Option<(DateTime<Utc>, Value)> = arsenal_store::query_as(
             "SELECT started, body FROM compat_build_info WHERE name = $1 AND number = $2",
         )
         .bind(&name)

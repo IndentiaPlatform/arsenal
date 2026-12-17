@@ -1,8 +1,8 @@
 //! Quality gate models: check results, issues, health scores, gates, and evaluations.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// A single quality check execution record for an artifact.

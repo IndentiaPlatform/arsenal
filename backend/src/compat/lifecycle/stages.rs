@@ -11,6 +11,7 @@
 //! name it (REQ-LIFECYCLE-027) and the projects whose lifecycle uses it
 //! (REQ-LIFECYCLE-026).
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -21,7 +22,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::{CompatAdmin, CompatUser};
@@ -88,7 +88,7 @@ async fn rename(
     let mut row = found(&state.db, &name, &q).await?;
     let new_name = check_rename(&row, parse(&body)?)?;
     if !new_name.eq_ignore_ascii_case(&row.name) {
-        let taken: bool = sqlx::query_scalar(
+        let taken: bool = arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM compat_lc_stages \
              WHERE lower(name) = lower($1) AND project_key IS NOT DISTINCT FROM $2)",
         )
@@ -104,7 +104,7 @@ async fn rename(
             ));
         }
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_lc_stages SET name = $3, updated_at = now() \
          WHERE name = $1 AND project_key IS NOT DISTINCT FROM $2",
     )
@@ -119,7 +119,7 @@ async fn rename(
 }
 
 /// A stored stage.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct StageRow {
     pub name: String,
     pub project_key: Option<String>,
@@ -159,7 +159,7 @@ pub(crate) fn bad(message: impl Into<String>) -> AccessError {
     AccessError::new(StatusCode::BAD_REQUEST, message)
 }
 
-pub(crate) fn db_err(e: sqlx::Error) -> AccessError {
+pub(crate) fn db_err(e: arsenal_store::Error) -> AccessError {
     tracing::error!("compat stages: {e}");
     AccessError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
@@ -254,11 +254,11 @@ pub fn stage_json(row: &StageRow, repositories: &[String], used_in: &[String]) -
 /// The stage `name` as seen from `project_key`: the project's own stage, else
 /// the global one (case-insensitive).
 pub async fn resolve(
-    db: &PgPool,
+    db: &StorePool,
     name: &str,
     project_key: Option<&str>,
 ) -> Result<Option<StageRow>, AccessError> {
-    sqlx::query_as::<_, StageRow>(
+    arsenal_store::query_as::<_, StageRow>(
         "SELECT name, project_key, category FROM compat_lc_stages \
          WHERE lower(name) = lower($1) AND (project_key IS NULL OR project_key = $2) \
          ORDER BY project_key NULLS LAST LIMIT 1",
@@ -271,8 +271,8 @@ pub async fn resolve(
 }
 
 /// Keys of the repositories whose `environments` name the stage.
-async fn repositories_of(db: &PgPool, name: &str) -> Result<Vec<String>, AccessError> {
-    sqlx::query_scalar::<_, String>(
+async fn repositories_of(db: &StorePool, name: &str) -> Result<Vec<String>, AccessError> {
+    arsenal_store::query_scalar::<_, String>(
         "SELECT r.key FROM repositories r JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE c.config->'environments' ? $1 ORDER BY r.key",
     )
@@ -283,8 +283,11 @@ async fn repositories_of(db: &PgPool, name: &str) -> Result<Vec<String>, AccessE
 }
 
 /// Project keys whose stored lifecycle has the stage among its promote stages.
-pub async fn used_in_lifecycles(db: &PgPool, row: &StageRow) -> Result<Vec<String>, AccessError> {
-    sqlx::query_scalar::<_, String>(
+pub async fn used_in_lifecycles(
+    db: &StorePool,
+    row: &StageRow,
+) -> Result<Vec<String>, AccessError> {
+    arsenal_store::query_scalar::<_, String>(
         "SELECT project_key FROM compat_lc_lifecycles \
          WHERE project_key <> '' AND lower($1) = ANY (SELECT lower(s) FROM unnest(promote_stages) s) \
            AND ($2::text IS NULL OR project_key = $2) \
@@ -297,14 +300,14 @@ pub async fn used_in_lifecycles(db: &PgPool, row: &StageRow) -> Result<Vec<Strin
     .map_err(db_err)
 }
 
-async fn render(db: &PgPool, row: &StageRow) -> Result<Value, AccessError> {
+async fn render(db: &StorePool, row: &StageRow) -> Result<Value, AccessError> {
     let repos = repositories_of(db, &row.name).await?;
     let used = used_in_lifecycles(db, row).await?;
     Ok(stage_json(row, &repos, &used))
 }
 
 /// `404` unless the project exists.
-pub async fn require_project(db: &PgPool, key: &str) -> Result<(), AccessError> {
+pub async fn require_project(db: &StorePool, key: &str) -> Result<(), AccessError> {
     match super::projects::load(db, key).await? {
         Some(_) => Ok(()),
         None => Err(AccessError::new(
@@ -315,8 +318,8 @@ pub async fn require_project(db: &PgPool, key: &str) -> Result<(), AccessError> 
 }
 
 /// Insert a stage; `409` when the name exists (ignoring case) in its scope.
-pub async fn insert(db: &PgPool, row: &StageRow) -> Result<(), AccessError> {
-    let inserted = sqlx::query(
+pub async fn insert(db: &StorePool, row: &StageRow) -> Result<(), AccessError> {
+    let inserted = arsenal_store::query(
         "INSERT INTO compat_lc_stages (name, project_key, category) VALUES ($1, $2, $3) \
          ON CONFLICT DO NOTHING",
     )
@@ -348,7 +351,7 @@ async fn list(
     if let Some(k) = q.key() {
         require_project(&state.db, k).await?;
     }
-    let rows = sqlx::query_as::<_, StageRow>(
+    let rows = arsenal_store::query_as::<_, StageRow>(
         "SELECT name, project_key, category FROM compat_lc_stages \
          WHERE project_key IS NULL OR project_key = $1 \
          ORDER BY project_key NULLS FIRST, created_at, name",
@@ -377,7 +380,7 @@ async fn create(
     Ok((StatusCode::CREATED, Json(render(&state.db, &row).await?)).into_response())
 }
 
-async fn found(db: &PgPool, name: &str, q: &StageQuery) -> Result<StageRow, AccessError> {
+async fn found(db: &StorePool, name: &str, q: &StageQuery) -> Result<StageRow, AccessError> {
     resolve(db, name, q.key())
         .await?
         .ok_or_else(|| stage_not_found(name))
@@ -433,7 +436,7 @@ async fn update(
     if let Some(category) = doc.category {
         let in_use = !used_in_lifecycles(&state.db, &row).await?.is_empty();
         check_patch(&row, &category, in_use)?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE compat_lc_stages SET category = $3, updated_at = now() \
              WHERE name = $1 AND project_key IS NOT DISTINCT FROM $2",
         )
@@ -477,7 +480,7 @@ async fn remove(
 ) -> Result<Response, AccessError> {
     let row = found(&state.db, &name, &q).await?;
     check_delete(&row, &used_in_lifecycles(&state.db, &row).await?)?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_lc_stages WHERE name = $1 AND project_key IS NOT DISTINCT FROM $2",
     )
     .bind(&row.name)
@@ -695,7 +698,7 @@ mod tests {
         let dev = resolve(&db, "dev", Some(&key)).await.unwrap().unwrap();
         assert_eq!((dev.name.as_str(), dev.scope()), ("DEV", "global"));
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_lifecycles (project_key, promote_stages) VALUES ($1, $2)",
         )
         .bind(&key)
@@ -707,12 +710,12 @@ mod tests {
             used_in_lifecycles(&db, &row).await.unwrap(),
             vec![key.clone()]
         );
-        sqlx::query("DELETE FROM compat_lc_lifecycles WHERE project_key = $1")
+        arsenal_store::query("DELETE FROM compat_lc_lifecycles WHERE project_key = $1")
             .bind(&key)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM compat_lc_stages WHERE project_key = $1")
+        arsenal_store::query("DELETE FROM compat_lc_stages WHERE project_key = $1")
             .bind(&key)
             .execute(&db)
             .await

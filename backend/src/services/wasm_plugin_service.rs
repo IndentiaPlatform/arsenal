@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -132,7 +132,7 @@ fn signature_gate(
 
 /// WASM plugin service for managing format handler plugins.
 pub struct WasmPluginService {
-    db: PgPool,
+    db: StorePool,
     registry: Arc<PluginRegistry>,
     plugins_dir: PathBuf,
     /// When true, every install/reload ingress path requires a valid detached
@@ -145,7 +145,7 @@ pub struct WasmPluginService {
 impl WasmPluginService {
     /// Create a new WASM plugin service.
     pub fn new(
-        db: PgPool,
+        db: StorePool,
         registry: Arc<PluginRegistry>,
         plugins_dir: PathBuf,
         require_signed: bool,
@@ -230,7 +230,7 @@ impl WasmPluginService {
                 100
             };
 
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 r#"
                 INSERT INTO format_handlers
                     (format_key, handler_type, display_name, description, extensions, is_enabled, priority)
@@ -271,7 +271,7 @@ impl WasmPluginService {
     ) -> Result<Vec<FormatHandlerResponse>> {
         let handlers = match (handler_type, enabled_only) {
             (Some(ht), Some(true)) => {
-                sqlx::query_as!(
+                arsenal_store::query_as!(
                     FormatHandlerRecord,
                     r#"
                     SELECT id, format_key, plugin_id,
@@ -288,7 +288,7 @@ impl WasmPluginService {
                 .await
             }
             (Some(ht), _) => {
-                sqlx::query_as!(
+                arsenal_store::query_as!(
                     FormatHandlerRecord,
                     r#"
                     SELECT id, format_key, plugin_id,
@@ -305,7 +305,7 @@ impl WasmPluginService {
                 .await
             }
             (_, Some(true)) => {
-                sqlx::query_as!(
+                arsenal_store::query_as!(
                     FormatHandlerRecord,
                     r#"
                     SELECT id, format_key, plugin_id,
@@ -321,7 +321,7 @@ impl WasmPluginService {
                 .await
             }
             _ => {
-                sqlx::query_as!(
+                arsenal_store::query_as!(
                     FormatHandlerRecord,
                     r#"
                     SELECT id, format_key, plugin_id,
@@ -346,7 +346,7 @@ impl WasmPluginService {
 
     /// Get a format handler by format key.
     pub async fn get_format_handler(&self, format_key: &str) -> Result<FormatHandlerResponse> {
-        let handler = sqlx::query_as!(
+        let handler = arsenal_store::query_as!(
             FormatHandlerRecord,
             r#"
             SELECT id, format_key, plugin_id,
@@ -366,7 +366,7 @@ impl WasmPluginService {
         let mut response = FormatHandlerResponse::from(handler);
 
         // Add repository count
-        let count: Option<i64> = sqlx::query_scalar(
+        let count: Option<i64> = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM repositories WHERE format = $1::repository_format",
         )
         .bind(format_key)
@@ -386,7 +386,7 @@ impl WasmPluginService {
     ) -> Result<FormatHandlerResponse> {
         let priority = request.priority.unwrap_or(50);
 
-        let handler = sqlx::query_as!(
+        let handler = arsenal_store::query_as!(
             FormatHandlerRecord,
             r#"
             INSERT INTO format_handlers (format_key, plugin_id, handler_type, display_name, description, extensions, priority)
@@ -441,7 +441,7 @@ impl WasmPluginService {
         let current = self.get_format_handler(format_key).await?;
 
         // Build update query dynamically
-        let handler = sqlx::query_as!(
+        let handler = arsenal_store::query_as!(
             FormatHandlerRecord,
             r#"
             UPDATE format_handlers
@@ -485,7 +485,7 @@ impl WasmPluginService {
 
     /// Enable a format handler.
     pub async fn enable_format_handler(&self, format_key: &str) -> Result<FormatHandlerResponse> {
-        let handler = sqlx::query_as!(
+        let handler = arsenal_store::query_as!(
             FormatHandlerRecord,
             r#"
             UPDATE format_handlers
@@ -519,16 +519,17 @@ impl WasmPluginService {
     /// Disable a format handler.
     pub async fn disable_format_handler(&self, format_key: &str) -> Result<FormatHandlerResponse> {
         // Check if this is the last enabled handler
-        let enabled_count: i64 =
-            sqlx::query_scalar!("SELECT COUNT(*) FROM format_handlers WHERE is_enabled = true")
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .unwrap_or(0);
+        let enabled_count: i64 = arsenal_store::query_scalar!(
+            "SELECT COUNT(*) FROM format_handlers WHERE is_enabled = true"
+        )
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .unwrap_or(0);
 
         if enabled_count == 1 {
             // Check if the one to disable is the last enabled one
-            let is_enabled: bool = sqlx::query_scalar!(
+            let is_enabled: bool = arsenal_store::query_scalar!(
                 "SELECT is_enabled FROM format_handlers WHERE format_key = $1",
                 format_key
             )
@@ -543,7 +544,7 @@ impl WasmPluginService {
             }
         }
 
-        let handler = sqlx::query_as!(
+        let handler = arsenal_store::query_as!(
             FormatHandlerRecord,
             r#"
             UPDATE format_handlers
@@ -586,7 +587,7 @@ impl WasmPluginService {
         }
 
         // Check for repositories using this format
-        let repo_count: i64 = sqlx::query_scalar(
+        let repo_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM repositories WHERE format = $1::repository_format",
         )
         .bind(format_key)
@@ -602,7 +603,7 @@ impl WasmPluginService {
             )));
         }
 
-        sqlx::query!(
+        arsenal_store::query!(
             "DELETE FROM format_handlers WHERE format_key = $1",
             format_key
         )
@@ -657,7 +658,7 @@ impl WasmPluginService {
         format_key: &str,
         plugin_id: Option<Uuid>,
     ) -> Result<()> {
-        let existing = sqlx::query_scalar!(
+        let existing = arsenal_store::query_scalar!(
             "SELECT plugin_id FROM format_handlers WHERE format_key = $1",
             format_key
         )
@@ -672,7 +673,7 @@ impl WasmPluginService {
             }
 
             // Check if it's a core handler
-            let handler_type: Option<FormatHandlerType> = sqlx::query_scalar!(
+            let handler_type: Option<FormatHandlerType> = arsenal_store::query_scalar!(
                 r#"SELECT handler_type as "handler_type: FormatHandlerType" FROM format_handlers WHERE format_key = $1"#,
                 format_key
             )
@@ -717,7 +718,7 @@ impl WasmPluginService {
             return;
         };
 
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             r#"
             INSERT INTO plugin_events (plugin_id, event_type, severity, message, details)
             VALUES ($1, $2, $3, $4, $5)
@@ -744,7 +745,7 @@ impl WasmPluginService {
     ) -> Result<Vec<serde_json::Value>> {
         let limit = limit.unwrap_or(100);
 
-        let events = sqlx::query!(
+        let events = arsenal_store::query!(
             r#"
             SELECT id, plugin_id, event_type, severity, message, details, created_at
             FROM plugin_events
@@ -1154,11 +1155,13 @@ impl WasmPluginService {
 
     /// Check if a plugin name already exists.
     async fn check_plugin_name_conflict(&self, name: &str) -> Result<()> {
-        let exists =
-            sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM plugins WHERE name = $1)", name)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let exists = arsenal_store::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM plugins WHERE name = $1)",
+            name
+        )
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         if exists == Some(true) {
             return Err(AppError::Conflict(format!(
@@ -1193,7 +1196,7 @@ impl WasmPluginService {
         // with the new WASM fields. Using raw query to handle all fields.
         let plugin_id = Uuid::new_v4();
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO plugins (
                 id, name, version, display_name, description, author, homepage, license,
@@ -1235,7 +1238,7 @@ impl WasmPluginService {
 
     /// Get a WASM plugin by ID.
     pub async fn get_wasm_plugin(&self, plugin_id: Uuid) -> Result<Plugin> {
-        let plugin = sqlx::query_as::<_, Plugin>(
+        let plugin = arsenal_store::query_as::<_, Plugin>(
             r#"
             SELECT
                 id, name, version, display_name, description, author, homepage, license,
@@ -1257,7 +1260,7 @@ impl WasmPluginService {
 
     /// List all WASM plugins.
     pub async fn list_wasm_plugins(&self) -> Result<Vec<Plugin>> {
-        let plugins = sqlx::query_as::<_, Plugin>(
+        let plugins = arsenal_store::query_as::<_, Plugin>(
             r#"
             SELECT
                 id, name, version, display_name, description, author, homepage, license,
@@ -1355,7 +1358,7 @@ impl WasmPluginService {
         }
 
         // Update status in database
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE plugins SET status = 'active', enabled_at = NOW(), updated_at = NOW() WHERE id = $1",
             plugin_id
         )
@@ -1391,7 +1394,7 @@ impl WasmPluginService {
         let _ = self.registry.unregister(plugin_id).await;
 
         // Update status in database
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE plugins SET status = 'disabled', updated_at = NOW() WHERE id = $1",
             plugin_id
         )
@@ -1696,7 +1699,7 @@ impl WasmPluginService {
         let resource_limits = serde_json::to_value(new_manifest.to_resource_limits())
             .map_err(|e| AppError::Internal(format!("Failed to serialize limits: {}", e)))?;
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE plugins
             SET version = $2, manifest = $3, capabilities = $4, resource_limits = $5, updated_at = NOW()
@@ -1795,7 +1798,7 @@ impl WasmPluginService {
 
         // Check for dependent repositories
         if let Some(ref fk) = format_key {
-            let repo_count: i64 = sqlx::query_scalar(
+            let repo_count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM repositories WHERE format = $1::repository_format",
             )
             .bind(fk.as_str())
@@ -1828,28 +1831,28 @@ impl WasmPluginService {
 
         // Delete format handler record
         if let Some(ref fk) = format_key {
-            let _ = sqlx::query!("DELETE FROM format_handlers WHERE format_key = $1", fk)
+            let _ = arsenal_store::query!("DELETE FROM format_handlers WHERE format_key = $1", fk)
                 .execute(&self.db)
                 .await;
         }
 
         // Delete plugin events
-        let _ = sqlx::query!("DELETE FROM plugin_events WHERE plugin_id = $1", plugin_id)
+        let _ = arsenal_store::query!("DELETE FROM plugin_events WHERE plugin_id = $1", plugin_id)
             .execute(&self.db)
             .await;
 
         // Delete plugin hooks
-        let _ = sqlx::query!("DELETE FROM plugin_hooks WHERE plugin_id = $1", plugin_id)
+        let _ = arsenal_store::query!("DELETE FROM plugin_hooks WHERE plugin_id = $1", plugin_id)
             .execute(&self.db)
             .await;
 
         // Delete plugin config
-        let _ = sqlx::query!("DELETE FROM plugin_config WHERE plugin_id = $1", plugin_id)
+        let _ = arsenal_store::query!("DELETE FROM plugin_config WHERE plugin_id = $1", plugin_id)
             .execute(&self.db)
             .await;
 
         // Delete plugin record
-        sqlx::query!("DELETE FROM plugins WHERE id = $1", plugin_id)
+        arsenal_store::query!("DELETE FROM plugins WHERE id = $1", plugin_id)
             .execute(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3003,16 +3006,16 @@ timeout_secs = 30
     // registry into the table at startup.
     // -----------------------------------------------------------------------
 
-    /// Connect to the test database when `DATABASE_URL` is set; otherwise
+    /// Connect to the test database when `INDENTIADB_URL` is set; otherwise
     /// return `None` so the test skips cleanly. A connect failure under
     /// `AK_TESTS_REQUIRE_DB` panics rather than fiction-greening (#2924).
-    async fn try_pool() -> Option<PgPool> {
+    async fn try_pool() -> Option<StorePool> {
         crate::testing::try_pool_with(3).await
     }
 
     /// Build a service bound to `pool`. The plugin registry is real but no
     /// WASM plugin is loaded, which is exactly the shape a fresh install has.
-    fn format_sync_service(pool: PgPool) -> WasmPluginService {
+    fn format_sync_service(pool: StorePool) -> WasmPluginService {
         let registry = Arc::new(PluginRegistry::new().expect("plugin registry"));
         WasmPluginService::new(
             pool,
@@ -3035,9 +3038,9 @@ timeout_secs = 30
 
     /// Restore the pre-fix state for `keys`: delete the core rows so the table
     /// holds only what migration 014 seeded.
-    async fn delete_core_rows(pool: &PgPool, keys: &[&str]) {
+    async fn delete_core_rows(pool: &StorePool, keys: &[&str]) {
         for key in keys {
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM format_handlers WHERE format_key = $1 AND handler_type = 'core'",
             )
             .bind(key)
@@ -3053,20 +3056,24 @@ timeout_secs = 30
             return;
         };
 
-        // Independent oracle: the `repository_format` labels are created by
-        // the migrations, a source maintained separately from the Rust enum.
-        // If a format is added to one and not the other, this fails — which is
-        // the drift that produced #3157 in the first place.
-        let db_labels: Vec<String> = sqlx::query_scalar(
-            "SELECT e.enumlabel::text FROM pg_enum e \
-             JOIN pg_type t ON t.oid = e.enumtypid \
-             WHERE t.typname = 'repository_format'",
+        // The working schema constrains repository formats with a CHECK.
+        // Compare its actual labels with the independently maintained Rust enum.
+        let schema: String = arsenal_store::query_scalar(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='repositories'",
         )
-        .fetch_all(&pool)
+        .fetch_one(&pool)
         .await
-        .expect("read repository_format enum labels");
-
-        let db: std::collections::HashSet<String> = db_labels.into_iter().collect();
+        .expect("read repository schema");
+        let (_, labels) = schema
+            .split_once("CHECK (\"format\" IN (")
+            .expect("format constraint");
+        let db: std::collections::HashSet<String> = labels
+            .split_once(')')
+            .unwrap()
+            .0
+            .split(',')
+            .map(|label| label.trim().trim_matches('\'').to_owned())
+            .collect();
         let rust: std::collections::HashSet<String> = RepositoryFormat::ALL
             .iter()
             .map(|f| f.as_key().to_string())
@@ -3188,7 +3195,7 @@ timeout_secs = 30
         // A WASM plugin that claimed a key must keep its own metadata: the
         // sync only owns rows it created.
         delete_core_rows(&pool, &["hex"]).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO format_handlers (format_key, handler_type, display_name, description, extensions, is_enabled, priority) \
              VALUES ('hex', 'wasm', 'Plugin Hex', 'installed by a plugin', ARRAY[]::TEXT[], true, 10) \
              ON CONFLICT (format_key) DO NOTHING",
@@ -3209,7 +3216,7 @@ timeout_secs = 30
         assert_eq!(row.handler_type, FormatHandlerType::Wasm);
 
         // Restore the core row for the rest of the suite.
-        sqlx::query("DELETE FROM format_handlers WHERE format_key = 'hex'")
+        arsenal_store::query("DELETE FROM format_handlers WHERE format_key = 'hex'")
             .execute(&pool)
             .await
             .expect("drop test row");
@@ -3227,9 +3234,9 @@ timeout_secs = 30
     // -----------------------------------------------------------------------
 
     /// Insert a WASM git plugin row whose stored source is `source_url`.
-    async fn insert_git_plugin(pool: &PgPool, name: &str, source_url: &str) -> Uuid {
+    async fn insert_git_plugin(pool: &StorePool, name: &str, source_url: &str) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO plugins (id, name, version, display_name, status, plugin_type, \
              source_type, source_url) \
              VALUES ($1, $2, '1.0.0', $2, 'active', 'format_handler', 'wasm_git', $3)",
@@ -3258,7 +3265,7 @@ timeout_secs = 30
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(5), svc.reload_plugin(id)).await;
 
-        sqlx::query("DELETE FROM plugins WHERE id = $1")
+        arsenal_store::query("DELETE FROM plugins WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await
@@ -3309,8 +3316,8 @@ timeout_secs = 30
 
     /// A service whose pool is never used (clone touches no table).
     fn clone_only_service() -> WasmPluginService {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+        let pool = arsenal_store::driver::PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool");
         WasmPluginService::new(
             pool,

@@ -774,14 +774,14 @@ mod tests {
     /// glob, then read it back and confirm the glob survives via the
     /// `filter` field (folded into and extracted from artifact_filter).
     ///
-    /// Requires a migrated PostgreSQL at `DATABASE_URL`. Run with:
-    ///   DATABASE_URL=postgres://... cargo test --lib \
+    /// Requires a migrated PostgreSQL at `INDENTIADB_URL`. Run with:
+    ///   INDENTIADB_URL=http://127.0.0.1:1 cargo test --lib \
     ///     api::handlers::sync_policies::tests::filter_round_trip -- --ignored
     #[tokio::test]
     #[ignore]
     async fn filter_round_trip_through_service() {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        let url = std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set");
+        let db = arsenal_store::StorePool::connect(&url).await.unwrap();
         let svc = SyncPolicyService::new(db);
 
         // Mirror the handler's create path: fold the shorthand into artifact_filter.
@@ -1270,7 +1270,7 @@ mod tests {
         let created_row = tdh::audit_row_eventually(&pool, id, "SYNC_POLICY_CREATED").await;
         let deleted_row = tdh::audit_row_eventually(&pool, id, "SYNC_POLICY_DELETED").await;
         tdh::audit_count_eventually(&pool, id, "SYNC_POLICY_UPDATED", 2).await;
-        let mut changes: Vec<serde_json::Value> = sqlx::query_scalar(
+        let mut changes: Vec<serde_json::Value> = arsenal_store::query_scalar(
             "SELECT details->'changed_fields' FROM audit_log \
              WHERE resource_id = $1 AND action = 'SYNC_POLICY_UPDATED'",
         )
@@ -1279,7 +1279,7 @@ mod tests {
         .await
         .expect("update rows");
         changes.sort_by_key(|c| c.to_string());
-        let _ = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await;

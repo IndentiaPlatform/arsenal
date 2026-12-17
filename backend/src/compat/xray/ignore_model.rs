@@ -285,7 +285,7 @@ pub fn not_found(id: &str) -> XrayError {
 }
 
 /// One stored rule.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct StoredRule {
     pub id: Uuid,
     pub author: String,

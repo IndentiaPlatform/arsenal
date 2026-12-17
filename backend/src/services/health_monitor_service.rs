@@ -3,10 +3,10 @@
 //! Monitors service health, tracks state transitions, fires webhook alerts,
 //! and manages alert suppression to prevent spam during extended outages.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use std::time::Duration;
 use utoipa::ToSchema;
 
@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::error::{AppError, Result};
 
 /// A health check result for a single service.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct ServiceHealthEntry {
     pub service_name: String,
     pub status: String,
@@ -25,7 +25,7 @@ pub struct ServiceHealthEntry {
 }
 
 /// Alert state for a service.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct AlertState {
     pub service_name: String,
     pub current_status: String,
@@ -80,7 +80,7 @@ pub enum HealthEvent {
 }
 
 pub struct HealthMonitorService {
-    db: PgPool,
+    db: StorePool,
     config: MonitorConfig,
     http_client: Client,
 }
@@ -156,7 +156,7 @@ pub(crate) async fn probe_http_endpoint(
 }
 
 impl HealthMonitorService {
-    pub fn new(db: PgPool, config: MonitorConfig) -> Self {
+    pub fn new(db: StorePool, config: MonitorConfig) -> Self {
         let http_client = crate::services::http_client::internal_service_client_builder()
             .timeout(Duration::from_secs(config.check_timeout_secs))
             .build()
@@ -190,7 +190,7 @@ impl HealthMonitorService {
         let response_time_ms = start.elapsed().as_millis() as i32;
 
         // Get previous status
-        let previous = sqlx::query_scalar::<_, String>(
+        let previous = arsenal_store::query_scalar::<_, String>(
             r#"SELECT current_status FROM alert_state WHERE service_name = $1"#,
         )
         .bind(service_name)
@@ -208,7 +208,7 @@ impl HealthMonitorService {
         };
 
         // Log the health check
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO service_health_log (service_name, status, previous_status, message, response_time_ms)
             VALUES ($1, $2, $3, $4, $5)
@@ -233,7 +233,7 @@ impl HealthMonitorService {
     pub async fn check_database(&self) -> Result<ServiceHealthEntry> {
         let start = std::time::Instant::now();
 
-        let (status, message) = match sqlx::query("SELECT 1").fetch_one(&self.db).await {
+        let (status, message) = match arsenal_store::query("SELECT 1").fetch_one(&self.db).await {
             Ok(_) => ("healthy".to_string(), None),
             Err(e) => (
                 "unavailable".to_string(),
@@ -243,7 +243,7 @@ impl HealthMonitorService {
 
         let response_time_ms = start.elapsed().as_millis() as i32;
 
-        let previous = sqlx::query_scalar::<_, String>(
+        let previous = arsenal_store::query_scalar::<_, String>(
             r#"SELECT current_status FROM alert_state WHERE service_name = 'database'"#,
         )
         .fetch_optional(&self.db)
@@ -262,7 +262,7 @@ impl HealthMonitorService {
 
         // Log if DB was reachable (skip logging if DB is down since we can't write)
         if entry.status == "healthy" {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO service_health_log (service_name, status, previous_status, message, response_time_ms)
                 VALUES ($1, $2, $3, $4, $5)
@@ -343,7 +343,7 @@ impl HealthMonitorService {
         let is_healthy = entry.status == "healthy";
 
         // Upsert alert state
-        let alert_state = sqlx::query_as::<_, AlertState>(
+        let alert_state = arsenal_store::query_as::<_, AlertState>(
             r#"
             INSERT INTO alert_state (service_name, current_status, consecutive_failures)
             VALUES ($1, $2, $3)
@@ -401,7 +401,7 @@ impl HealthMonitorService {
             }
 
             // Fire alert and update last_alert_sent_at
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE alert_state SET last_alert_sent_at = NOW() WHERE service_name = $1",
             )
             .bind(&entry.service_name)
@@ -427,7 +427,7 @@ impl HealthMonitorService {
         service_name: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ServiceHealthEntry>> {
-        let entries = sqlx::query_as::<_, ServiceHealthEntry>(
+        let entries = arsenal_store::query_as::<_, ServiceHealthEntry>(
             r#"
             SELECT
                 service_name,
@@ -453,7 +453,7 @@ impl HealthMonitorService {
 
     /// Get current alert states for all services.
     pub async fn get_alert_states(&self) -> Result<Vec<AlertState>> {
-        let states = sqlx::query_as::<_, AlertState>(
+        let states = arsenal_store::query_as::<_, AlertState>(
             r#"
             SELECT
                 service_name,
@@ -475,19 +475,21 @@ impl HealthMonitorService {
 
     /// Suppress alerts for a service until a given time.
     pub async fn suppress_alerts(&self, service_name: &str, until: DateTime<Utc>) -> Result<()> {
-        sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
-            .bind(service_name)
-            .bind(until)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        arsenal_store::query(
+            "UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1",
+        )
+        .bind(service_name)
+        .bind(until)
+        .execute(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(())
     }
 
     /// Cleanup old health log entries.
     pub async fn cleanup_health_log(&self, keep_days: i32) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM service_health_log WHERE checked_at < NOW() - make_interval(days => $1)",
         )
         .bind(keep_days)

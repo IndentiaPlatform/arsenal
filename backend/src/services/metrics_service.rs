@@ -793,7 +793,7 @@ pub fn set_user_gauge(total_users: i64) {
 }
 
 /// Update database connection pool gauge metrics.
-pub fn set_db_pool_gauges(pool: &sqlx::PgPool) {
+pub fn set_db_pool_gauges(pool: &arsenal_store::StorePool) {
     let size = pool.size() as f64;
     let idle = pool.num_idle() as f64;
     gauge!("ak_db_pool_connections_active").set(size - idle);

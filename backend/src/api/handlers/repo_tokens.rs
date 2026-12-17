@@ -272,7 +272,7 @@ async fn authorize_repo_for_tokens(
 // ---------------------------------------------------------------------------
 
 /// Row returned when listing tokens for a repository.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct TokenRow {
     id: Uuid,
     name: String,
@@ -316,7 +316,7 @@ pub async fn list_repo_tokens(
 ) -> Result<Json<RepoTokenListResponse>> {
     let (auth, repo) = authorize_repo_for_tokens(&state, auth, &key).await?;
 
-    let rows: Vec<TokenRow> = sqlx::query_as(
+    let rows: Vec<TokenRow> = arsenal_store::query_as(
         r#"
         SELECT
             t.id,
@@ -460,12 +460,12 @@ pub async fn create_repo_token(
     // backfill cannot recover. Marked-but-unpinned resolves to deny-all
     // instead. The `AFTER INSERT` trigger still stamps the marker for any
     // other writer of the join table.
-    sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
         .bind(token_id)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
         .bind(token_id)
         .bind(repo.id)
         .execute(&state.db)
@@ -473,13 +473,15 @@ pub async fn create_repo_token(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Store created_by and description
-    sqlx::query("UPDATE api_tokens SET created_by_user_id = $1, description = $2 WHERE id = $3")
-        .bind(auth.user_id)
-        .bind(payload.description.as_deref())
-        .bind(token_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    arsenal_store::query(
+        "UPDATE api_tokens SET created_by_user_id = $1, description = $2 WHERE id = $3",
+    )
+    .bind(auth.user_id)
+    .bind(payload.description.as_deref())
+    .bind(token_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     audit_fire_and_forget(
         state.db.clone(),
@@ -529,7 +531,7 @@ pub async fn get_repo_token(
 ) -> Result<Json<RepoTokenResponse>> {
     let (auth, repo) = authorize_repo_for_tokens(&state, auth, &key).await?;
 
-    let row: TokenRow = sqlx::query_as(
+    let row: TokenRow = arsenal_store::query_as(
         r#"
         SELECT
             t.id,
@@ -610,7 +612,7 @@ pub async fn revoke_repo_token(
     let (auth, repo) = authorize_repo_for_tokens(&state, auth, &key).await?;
 
     // Verify the token belongs to this repository
-    let exists: Option<(Uuid,)> = sqlx::query_as(
+    let exists: Option<(Uuid,)> = arsenal_store::query_as(
         "SELECT token_id FROM api_token_repositories WHERE token_id = $1 AND repo_id = $2",
     )
     .bind(token_id)
@@ -630,7 +632,7 @@ pub async fn revoke_repo_token(
     // token's auth principal; `created_by_user_id` is the creator that owns
     // management of the token.
     let owner: (Uuid, Option<Uuid>) =
-        sqlx::query_as("SELECT user_id, created_by_user_id FROM api_tokens WHERE id = $1")
+        arsenal_store::query_as("SELECT user_id, created_by_user_id FROM api_tokens WHERE id = $1")
             .bind(token_id)
             .fetch_optional(&state.db)
             .await
@@ -1080,7 +1082,7 @@ mod admin_scope_policy_tests {
             .layer(AxumExtension::<Option<AuthExtension>>(Some(auth)))
     }
 
-    async fn setup() -> Option<(sqlx::PgPool, SharedState, Uuid, String, String)> {
+    async fn setup() -> Option<(arsenal_store::StorePool, SharedState, Uuid, String, String)> {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let (_repo_id, repo_key, _storage_dir) = tdh::create_repo(&pool, "local", "maven").await;
@@ -1088,7 +1090,7 @@ mod admin_scope_policy_tests {
         // #1783 private-repo check returns 404 before that gate for a private,
         // rule-less repo, so make the setup repo public to reach the scope gate.
         // The dedicated private-repo test flips this back to private itself.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE key = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await
@@ -1097,16 +1099,16 @@ mod admin_scope_policy_tests {
         Some((pool, state, user_id, username, repo_key))
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, user_id: Uuid, repo_key: &str) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    async fn cleanup(pool: &arsenal_store::StorePool, user_id: Uuid, repo_key: &str) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = $1")
             .bind(repo_key)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -1178,7 +1180,7 @@ mod admin_scope_policy_tests {
             return;
         };
         // Make the repo private; the user from setup() has no role on it.
-        sqlx::query("UPDATE repositories SET is_public = false WHERE key = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = false WHERE key = $1")
             .bind(&repo_key)
             .execute(&pool)
             .await
@@ -1272,11 +1274,12 @@ mod admin_scope_policy_tests {
         let Some((pool, state, user_id, username, repo_key)) = setup().await else {
             return;
         };
-        let repo_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
-            .bind(&repo_key)
-            .fetch_one(&pool)
-            .await
-            .expect("resolve repo id");
+        let repo_id: Uuid =
+            arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
+                .bind(&repo_key)
+                .fetch_one(&pool)
+                .await
+                .expect("resolve repo id");
 
         let mut auth = tdh::make_auth(user_id, &username);
         auth.is_api_token = true;
@@ -1332,7 +1335,7 @@ mod admin_scope_policy_tests {
             String::from_utf8_lossy(&allow_body),
         );
 
-        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -1575,9 +1578,9 @@ mod ownership_gate_tests {
             .unwrap()
     }
 
-    async fn revoked_at(pool: &sqlx::PgPool, token_id: Uuid) -> Option<DateTime<Utc>> {
+    async fn revoked_at(pool: &arsenal_store::StorePool, token_id: Uuid) -> Option<DateTime<Utc>> {
         let row: (Option<DateTime<Utc>>,) =
-            sqlx::query_as("SELECT revoked_at FROM api_tokens WHERE id = $1")
+            arsenal_store::query_as("SELECT revoked_at FROM api_tokens WHERE id = $1")
                 .bind(token_id)
                 .fetch_one(pool)
                 .await
@@ -1590,7 +1593,7 @@ mod ownership_gate_tests {
     /// private-repo gate is satisfied and the gate under test is purely
     /// per-token, not visibility.
     struct Fixture {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         repo_key: String,
         repo_id: Uuid,
@@ -1602,7 +1605,7 @@ mod ownership_gate_tests {
     async fn fixture() -> Option<Fixture> {
         let pool = tdh::try_pool().await?;
         let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1623,20 +1626,20 @@ mod ownership_gate_tests {
     }
 
     async fn teardown(f: &Fixture) {
-        let _ = sqlx::query("DELETE FROM api_token_repositories WHERE repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_token_repositories WHERE repo_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE created_by_user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE created_by_user_id = $1")
             .bind(f.victor)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
         for u in [f.victor, f.sam] {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(u)
                 .execute(&f.pool)
                 .await;

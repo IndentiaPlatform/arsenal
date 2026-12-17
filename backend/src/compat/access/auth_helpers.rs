@@ -54,12 +54,13 @@ async fn status_of(
     CompatAdmin(_): CompatAdmin,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, AccessError> {
-    let row: Option<(String, bool)> =
-        sqlx::query_as("SELECT auth_provider::text, is_active FROM users WHERE username = $1")
-            .bind(&name)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(AccessError::internal)?;
+    let row: Option<(String, bool)> = arsenal_store::query_as(
+        "SELECT auth_provider::text, is_active FROM users WHERE username = $1",
+    )
+    .bind(&name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(AccessError::internal)?;
     let (provider, active) = row.ok_or_else(|| {
         AccessError::new(StatusCode::NOT_FOUND, format!("User not found: {name}"))
     })?;

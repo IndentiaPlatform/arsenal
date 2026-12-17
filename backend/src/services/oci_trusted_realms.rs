@@ -39,7 +39,7 @@
 
 use std::collections::BTreeSet;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::api::validation::validate_outbound_url;
@@ -170,8 +170,8 @@ pub fn parse_stored(value: &str) -> Vec<String> {
 }
 
 /// Load a repository's trusted realm origins (empty when unset).
-pub async fn load_trusted_realms(db: &PgPool, repo_id: Uuid) -> Result<Vec<String>> {
-    let value: Option<String> = sqlx::query_scalar(
+pub async fn load_trusted_realms(db: &StorePool, repo_id: Uuid) -> Result<Vec<String>> {
+    let value: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)
@@ -184,9 +184,13 @@ pub async fn load_trusted_realms(db: &PgPool, repo_id: Uuid) -> Result<Vec<Strin
 
 /// Persist an already-normalized allowlist. An empty list removes the row,
 /// restoring the strict same-origin default.
-pub async fn save_trusted_realms(db: &PgPool, repo_id: Uuid, normalized: &[String]) -> Result<()> {
+pub async fn save_trusted_realms(
+    db: &StorePool,
+    repo_id: Uuid,
+    normalized: &[String],
+) -> Result<()> {
     if normalized.is_empty() {
-        sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
+        arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
             .bind(repo_id)
             .bind(OCI_TRUSTED_BEARER_REALMS_KEY)
             .execute(db)
@@ -197,7 +201,7 @@ pub async fn save_trusted_realms(db: &PgPool, repo_id: Uuid, normalized: &[Strin
     let value = serde_json::to_string(normalized).map_err(|e| {
         AppError::Internal(format!("serialize {OCI_TRUSTED_BEARER_REALMS_KEY}: {e}"))
     })?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $3, updated_at = NOW()",

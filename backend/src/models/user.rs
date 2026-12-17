@@ -1,13 +1,13 @@
 //! User model.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// Auth provider enum
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "auth_provider", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "auth_provider", rename_all = "lowercase")]
 pub enum AuthProvider {
     Local,
     Ldap,

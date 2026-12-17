@@ -124,7 +124,7 @@ pub async fn skips_native_index(state: &SharedState, repo: &Repository, path: &s
     if repo.format != RepositoryFormat::Npm || canonical_tarball_path(path) {
         return false;
     }
-    let enforce: Option<bool> = sqlx::query_scalar(
+    let enforce: Option<bool> = arsenal_store::query_scalar(
         "SELECT (config->>'enforceLayout')::boolean FROM compat_repo_config WHERE repository_id = $1",
     )
     .bind(repo.id)
@@ -150,7 +150,7 @@ fn job_body(job_id: &str, status: &str) -> Response {
 
 /// The npm local `key`, or the error answer.
 async fn npm_local(state: &SharedState, key: &str) -> Result<Uuid, Response> {
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String, String)> = arsenal_store::query_as(
         "SELECT id, format::text, repo_type::text FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
@@ -172,11 +172,13 @@ async fn npm_local(state: &SharedState, key: &str) -> Result<Uuid, Response> {
 }
 
 async fn current_job(state: &SharedState, id: Uuid) -> Result<Option<(String, String)>, Response> {
-    sqlx::query_as("SELECT job_id, status FROM compat_lt_npm_migrations WHERE repository_id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    arsenal_store::query_as(
+        "SELECT job_id, status FROM compat_lt_npm_migrations WHERE repository_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// Run the job of repository `id` to completion in the background. The
@@ -186,7 +188,7 @@ fn complete_later(state: &SharedState, id: Uuid) {
     let db = state.db.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "UPDATE compat_lt_npm_migrations SET status = $2, updated_at = now() \
              WHERE repository_id = $1 AND status = $3",
         )
@@ -199,7 +201,7 @@ fn complete_later(state: &SharedState, id: Uuid) {
 }
 
 async fn start(state: &SharedState, id: Uuid, job_id: &str) -> Result<&'static str, Response> {
-    let has_content: bool = sqlx::query_scalar(
+    let has_content: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 AND is_deleted = false)",
     )
     .bind(id)
@@ -207,7 +209,7 @@ async fn start(state: &SharedState, id: Uuid, job_id: &str) -> Result<&'static s
     .await
     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let status = initial_status(has_content);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_lt_npm_migrations (repository_id, job_id, status) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id) DO UPDATE SET job_id = $2, status = $3, updated_at = now()",
     )

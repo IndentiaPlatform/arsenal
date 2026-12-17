@@ -498,7 +498,7 @@ pub fn extract_bearer_credentials(headers: &HeaderMap) -> Option<(String, String
 pub async fn require_auth_with_bearer_fallback(
     auth: Option<AuthExtension>,
     headers: &HeaderMap,
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     config: &crate::config::Config,
     realm: &str,
 ) -> std::result::Result<uuid::Uuid, Response> {
@@ -890,8 +890,8 @@ fn must_change_password_response() -> Response {
 /// already authenticated, and a transient DB hiccup must not convert a normal
 /// request into a forced-rotation lockout. Uses runtime `query_scalar` (not
 /// the compile-time macro) so it needs no offline SQLx cache.
-async fn principal_must_change_password(db: &sqlx::PgPool, user_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
+async fn principal_must_change_password(db: &arsenal_store::StorePool, user_id: Uuid) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT must_change_password FROM users WHERE id = $1 AND is_active = true",
     )
     .bind(user_id)
@@ -2005,7 +2005,7 @@ fn ticket_path_allowed(bound_path: Option<&str>, request_path: &str) -> bool {
 /// owning user is loaded so the resulting extension carries the same identity
 /// downstream handlers see for any other auth method.
 async fn try_resolve_ticket_auth(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     ticket: &str,
     method: &Method,
     request_path: &str,
@@ -2056,12 +2056,13 @@ async fn try_resolve_ticket_auth(
     // password-change columns), so every decode failed and no ticket ever
     // authenticated (GHSA-2mfv-xg68-gq4p). `query_as::<_, User>` rather than
     // the `query_as!` macro keeps this out of the offline SQLx query cache.
-    let user: User =
-        sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1 AND is_active = true")
-            .bind(redeemed.user_id)
-            .fetch_optional(db)
-            .await
-            .ok()??;
+    let user: User = arsenal_store::query_as::<_, User>(
+        "SELECT * FROM users WHERE id = $1 AND is_active = true",
+    )
+    .bind(redeemed.user_id)
+    .fetch_optional(db)
+    .await
+    .ok()??;
 
     let mut ext = AuthExtension::from(user);
     // Tickets are read-only. Drop admin elevation so a ticket minted by an
@@ -2134,7 +2135,7 @@ fn extract_ticket_request_parts(request: &Request) -> Option<TicketRequestParts>
 /// is consumed (single-use) on the validation attempt regardless of whether
 /// the request is ultimately allowed.
 async fn try_resolve_ticket_for_parts(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     parts: &TicketRequestParts,
 ) -> Option<AuthExtension> {
     try_resolve_ticket_auth(db, &parts.ticket, &parts.method, &parts.path).await
@@ -2361,7 +2362,10 @@ pub async fn repository_download_auth_middleware(
 /// private case so the resulting 401 is not an existence oracle (#1808).
 /// `None` means the database could not answer: a retryable 503, not a 401
 /// that Bazel and cargo treat as fatal.
-async fn download_anonymously_readable(db: &sqlx::PgPool, repo_key: &str) -> Option<bool> {
+async fn download_anonymously_readable(
+    db: &arsenal_store::StorePool,
+    repo_key: &str,
+) -> Option<bool> {
     let repo_service = crate::services::repository_service::RepositoryService::new(db.clone());
     let repo = match repo_service.get_by_key(repo_key).await {
         Ok(repo) => repo,
@@ -2480,7 +2484,7 @@ pub async fn admin_middleware(
 #[derive(Clone)]
 pub struct RepoVisibilityState {
     pub auth_service: Arc<AuthService>,
-    pub db: sqlx::PgPool,
+    pub db: arsenal_store::StorePool,
     /// Shared with `AppState::repo_cache` so format-handler resolvers can
     /// reuse the repo metadata fetched here without a second DB round-trip.
     pub repo_cache: RepoCache,
@@ -3221,7 +3225,7 @@ async fn read_rules_exist(
 /// exists, and the refusal says why. A lookup error fails closed with a
 /// retryable 503, never a 403 that would re-open the oracle.
 async fn write_denial(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     ext: &AuthExtension,
     repo_id: Uuid,
     visibility: RepositoryVisibility,
@@ -3434,10 +3438,10 @@ pub async fn repo_visibility_middleware(
         None => {
             // Cache miss: fetch full repo metadata in one query so we can
             // populate the cache for both this middleware and downstream
-            // handlers.  Uses sqlx::query() (not the macro) so no new entry
+            // handlers.  Uses arsenal_store::query() (not the macro) so no new entry
             // in the sqlx offline-query cache is required.
-            use sqlx::Row;
-            let row = sqlx::query(
+            use arsenal_store::Row;
+            let row = arsenal_store::query(
                 "SELECT id, format::text as format, repo_type::text as repo_type, \
                  upstream_url, storage_backend, storage_path, visibility, \
                  promotion_only, age_gate_enabled, age_gate_min_age_days, age_gate_mode, \
@@ -4046,11 +4050,11 @@ pub async fn repo_visibility_middleware(
                     // denied the same caller (404) — a cross-tenant
                     // private-artifact leak (red-team round 2).
                     //
-                    // Uses sqlx::query_scalar (not the macro) so no new entry in
+                    // Uses arsenal_store::query_scalar (not the macro) so no new entry in
                     // the sqlx offline-query cache is required, matching the rest
                     // of this middleware. Same predicate as
                     // RepositoryService::user_can_access_repo.
-                    let granted = sqlx::query_scalar::<_, bool>(
+                    let granted = arsenal_store::query_scalar::<_, bool>(
                         "SELECT EXISTS ( \
                              SELECT 1 FROM role_assignments ra \
                              WHERE ra.user_id = $1 \
@@ -7376,23 +7380,17 @@ mod tests {
     // which together form the bulk of the consumer middleware's logic.
     // -----------------------------------------------------------------------
 
-    fn lazy_pool() -> sqlx::PgPool {
+    fn lazy_pool() -> arsenal_store::StorePool {
         // `connect_lazy_with` defers the actual TCP/handshake attempt until
         // the first query. The 1-second acquire timeout keeps tests fast: if
         // a path we did not intend to exercise reaches the pool, it errors
         // out in a second instead of stalling on the default 30s timeout.
-        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-        PgPoolOptions::new()
+        use arsenal_store::driver::PoolOptions;
+        PoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy_with(
-                PgConnectOptions::new()
-                    .host("127.0.0.1")
-                    .port(1)
-                    .username("invalid")
-                    .password("invalid")
-                    .database("invalid"),
-            )
+            .connect_lazy("http://127.0.0.1:1")
+            .unwrap()
     }
 
     #[tokio::test]
@@ -7546,7 +7544,7 @@ mod tests {
         let resolved =
             try_resolve_auth_outcome(&auth_service, ExtractedToken::Basic(&basic), false).await;
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -7568,7 +7566,7 @@ mod tests {
     // These DB-backed tests wire `auth_middleware` to a real pool-backed
     // `AuthService` (NOT `make_test_auth_service`, whose lazy pool surfaces a
     // transient overload on the token-validation path) so the token fallback
-    // is exercised deterministically. Each returns early when `DATABASE_URL`
+    // is exercised deterministically. Each returns early when `INDENTIADB_URL`
     // is unset, matching the rest of the DB-backed suite.
     // -----------------------------------------------------------------------
 
@@ -7604,10 +7602,10 @@ mod tests {
 
     /// Insert an OIDC-provisioned service account with NO local password and
     /// return its id + username. Mirrors how OIDC provisioning creates SAs.
-    async fn insert_oidc_service_account(pool: &sqlx::PgPool) -> (Uuid, String) {
+    async fn insert_oidc_service_account(pool: &arsenal_store::StorePool) -> (Uuid, String) {
         let id = Uuid::new_v4();
         let username = format!("ph-oidc-sa-{}", id);
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO users
                (id, username, email, password_hash, auth_provider,
                 is_admin, is_active, is_service_account)
@@ -7646,7 +7644,7 @@ mod tests {
             run_auth_middleware_with_service(auth_service, basic_get(&username, &token)).await;
         let status = resp.status();
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -7685,7 +7683,7 @@ mod tests {
         .await;
         let status = resp.status();
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -7714,17 +7712,19 @@ mod tests {
             .await
             .expect("generate api token");
         // Force the token to be expired.
-        sqlx::query("UPDATE api_tokens SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
-            .bind(token_id)
-            .execute(&pool)
-            .await
-            .expect("expire token");
+        arsenal_store::query(
+            "UPDATE api_tokens SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(token_id)
+        .execute(&pool)
+        .await
+        .expect("expire token");
 
         let resp =
             run_auth_middleware_with_service(auth_service, basic_get(&username, &token)).await;
         let status = resp.status();
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -7814,7 +7814,7 @@ mod tests {
         let hash = AuthService::hash_password("right-password")
             .await
             .expect("hash password");
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO users
                (id, username, email, password_hash, auth_provider,
                 is_admin, is_active, is_service_account)
@@ -7841,7 +7841,7 @@ mod tests {
         }
         let (db, name) = (&pool, username.as_str());
         let fetch = || async move {
-            sqlx::query_as::<_, (serde_json::Value,)>(
+            arsenal_store::query_as::<_, (serde_json::Value,)>(
                 "SELECT details FROM audit_log \
                   WHERE action = 'LOGIN_FAILED' AND details->>'username' = $1",
             )
@@ -7858,11 +7858,11 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let rows = fetch().await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE details->>'username' = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE details->>'username' = $1")
             .bind(&username)
             .execute(&pool)
             .await;
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -7899,7 +7899,7 @@ mod tests {
         let hash = AuthService::hash_password(password)
             .await
             .expect("hash password");
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO users
                (id, username, email, password_hash, auth_provider,
                 is_admin, is_active, is_service_account)
@@ -7921,7 +7921,7 @@ mod tests {
             run_auth_middleware_with_service(auth_service, basic_get(&username, password)).await;
         let status = resp.status();
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -7956,7 +7956,7 @@ mod tests {
         let outcome =
             try_resolve_auth_outcome(&auth_service, ExtractedToken::Basic(&basic), true).await;
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -8008,7 +8008,7 @@ mod tests {
         let bad_outcome = resolve(&auth_service, "Token not-a-valid-credential").await;
         let outcome = resolve(&auth_service, &format!("Token {token}")).await;
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -8069,7 +8069,7 @@ mod tests {
     // handler's job (`require_visible`) and is not under test here.
     // -----------------------------------------------------------------------
 
-    fn download_probe_router(pool: &sqlx::PgPool) -> axum::Router {
+    fn download_probe_router(pool: &arsenal_store::StorePool) -> axum::Router {
         use axum::{middleware, routing::get, Extension, Router};
         let auth_service = Arc::new(AuthService::new(
             pool.clone(),
@@ -8142,14 +8142,18 @@ mod tests {
         ("authorization", format!("Basic {encoded}"))
     }
 
-    async fn cleanup_download_fixture(pool: &sqlx::PgPool, repo_id: Uuid, user_id: Option<Uuid>) {
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+    async fn cleanup_download_fixture(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        user_id: Option<Uuid>,
+    ) {
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await
             .ok();
         if let Some(uid) = user_id {
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(uid)
                 .execute(pool)
                 .await
@@ -8217,7 +8221,7 @@ mod tests {
             return;
         };
         let (repo_id, key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET visibility = 'public', is_public = true WHERE id = $1",
         )
         .bind(repo_id)
@@ -8314,7 +8318,7 @@ mod tests {
             .await
             .unwrap();
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -8364,7 +8368,7 @@ mod tests {
             return;
         };
         let (repo_id, key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET visibility = 'public', is_public = true WHERE id = $1",
         )
         .bind(repo_id)
@@ -8440,7 +8444,7 @@ mod tests {
         let outcome =
             try_resolve_auth_outcome(&auth_service, ExtractedToken::Basic(&basic), false).await;
 
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -8900,7 +8904,7 @@ mod tests {
         // #4750: an unreachable or failing database is infrastructure.
         for err in [
             AppError::Database("connection refused".to_string()),
-            AppError::Sqlx(sqlx::Error::PoolClosed),
+            AppError::Store(arsenal_store::Error::PoolClosed),
             AppError::Database(
                 "error returned from database: canceling statement due to lock timeout".to_string(),
             ),
@@ -8921,12 +8925,12 @@ mod tests {
         // variant and the stringified form the auth layer actually produces
         // (`map_err(|e| AppError::Database(e.to_string()))`) must be covered.
         assert_eq!(
-            classify_token_validation_err(AppError::Sqlx(sqlx::Error::PoolTimedOut)),
+            classify_token_validation_err(AppError::Store(arsenal_store::Error::PoolTimedOut)),
             TokenAuthError::Overloaded
         );
         assert_eq!(
             classify_token_validation_err(AppError::Database(
-                sqlx::Error::PoolTimedOut.to_string()
+                arsenal_store::Error::PoolTimedOut.to_string()
             )),
             TokenAuthError::Overloaded
         );
@@ -9001,7 +9005,7 @@ mod tests {
             let auth_service = Arc::new(AuthService::new(pool.clone(), Arc::new(cfg)));
             let (user_id, username) = tdh::create_user(&pool).await;
             let hash = AuthService::hash_password("right-password").await.unwrap();
-            sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE users SET password_hash = $2 WHERE id = $1")
                 .bind(user_id)
                 .bind(&hash)
                 .execute(&pool)
@@ -9057,7 +9061,7 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await
@@ -9488,12 +9492,13 @@ mod tests {
             fx.state.db.clone(),
             std::sync::Arc::new(fx.state.config.clone()),
         );
-        let user =
-            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
-                .bind(fx.user_id)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("load user");
+        let user = arsenal_store::query_as::<_, crate::models::user::User>(
+            "SELECT * FROM users WHERE id = $1",
+        )
+        .bind(fx.user_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("load user");
         let bearer_with = |scopes: Option<Vec<String>>, repos: Option<Vec<Uuid>>| {
             let pair = auth_service
                 .generate_tokens_with_scope(&user, scopes, repos)
@@ -9537,7 +9542,7 @@ mod tests {
         let (write_only_mint, _) =
             mint_ticket_via_router(&fx.state, &write_only, &allowed_path).await;
 
-        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM download_tickets WHERE user_id = $1")
             .bind(fx.user_id)
             .execute(&fx.pool)
             .await;
@@ -9611,7 +9616,7 @@ mod tests {
         let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -9655,12 +9660,13 @@ mod tests {
             fx.state.db.clone(),
             std::sync::Arc::new(fx.state.config.clone()),
         );
-        let user =
-            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
-                .bind(outsider)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("load outsider");
+        let user = arsenal_store::query_as::<_, crate::models::user::User>(
+            "SELECT * FROM users WHERE id = $1",
+        )
+        .bind(outsider)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("load outsider");
         let scoped = auth_service
             .generate_tokens_with_repo_scope(&user, Some(vec![other_repo_id]))
             .expect("mint repo-scoped token");
@@ -9794,7 +9800,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET curation_enabled = true, \
              curation_default_action = 'review', promotion_only = true, \
              age_gate_enabled = true, age_gate_min_age_days = 14, \
@@ -10588,14 +10594,20 @@ mod tests {
     /// database is needed for the users row the JWT validator re-reads and for
     /// the `permissions` rows the write gate consults.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
     /// (set by both the unit-test and coverage CI jobs) turns an unreachable
     /// database into a hard failure rather than a silent skip.
     async fn api_alias_scoped_token_fixture(
         decoy_key: &str,
         victim_key: &str,
         actions: &[&str],
-    ) -> Option<(sqlx::PgPool, RepoVisibilityState, String, Uuid, Uuid)> {
+    ) -> Option<(
+        arsenal_store::StorePool,
+        RepoVisibilityState,
+        String,
+        Uuid,
+        Uuid,
+    )> {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::permission_service::PermissionService;
         use std::sync::Arc;
@@ -10645,12 +10657,16 @@ mod tests {
 
     /// Delete the fixture rows created against ids that have no `repositories`
     /// row, which `tdh::cleanup` cannot reach.
-    async fn api_alias_scoped_token_cleanup(pool: &sqlx::PgPool, user_id: Uuid, decoy_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+    async fn api_alias_scoped_token_cleanup(
+        pool: &arsenal_store::StorePool,
+        user_id: Uuid,
+        decoy_id: Uuid,
+    ) {
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(decoy_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -10797,7 +10813,7 @@ mod tests {
         let (pypi_id, pypi_key, pypi_dir) = tdh::create_repo(&pool, "local", "pypi").await;
         let (npm_id, npm_key, npm_dir) = tdh::create_repo(&pool, "local", "npm").await;
         let (int_id, int_key, int_dir) = tdh::create_repo(&pool, "local", "npm").await;
-        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
             .bind(int_id)
             .execute(&pool)
             .await
@@ -11226,7 +11242,7 @@ mod tests {
     /// match the REST `require_visible` model (existence-hiding 404), not
     /// default-allow to any authenticated principal.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset; runs for real in the CI
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset; runs for real in the CI
     /// coverage job (which seeds Postgres before `cargo llvm-cov --lib`).
     #[tokio::test]
     async fn test_private_repo_without_rules_denies_unassigned_nonadmin() {
@@ -11282,7 +11298,7 @@ mod tests {
         // the DB repo lookup, with the private repo's real id so the
         // role_assignments query resolves against it.
         async fn mk_state(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             auth: Arc<AuthService>,
             repo_key: &str,
             repo_id: Uuid,
@@ -11375,7 +11391,7 @@ mod tests {
     /// authenticated non-admin WITHOUT a grant -> existence-hiding 404 (same
     /// as the REST `require_visible` model), a granted member -> pass.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset; runs for real in the
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset; runs for real in the
     /// CI coverage job (which seeds Postgres before `cargo llvm-cov --lib`).
     #[tokio::test]
     async fn test_ext_wasm_proxy_route_enforces_repo_visibility() {
@@ -11431,7 +11447,7 @@ mod tests {
         // skips the DB repo lookup, with the private repo's real id so the
         // role_assignments query resolves against it.
         async fn mk_state(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             auth: Arc<AuthService>,
             repo_key: &str,
             repo_id: Uuid,
@@ -11551,7 +11567,7 @@ mod tests {
     /// key the handler resolves, and a valid credential whose (decoded) key
     /// matches no row gets the existence-hiding 404 instead of a fall-through.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset; runs for real in the
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset; runs for real in the
     /// CI coverage job (which seeds Postgres before `cargo llvm-cov --lib`).
     #[tokio::test]
     async fn test_percent_encoded_repo_key_cannot_bypass_repo_visibility() {
@@ -11735,7 +11751,7 @@ mod tests {
     /// tripping the duplication gate.
     #[cfg(test)]
     async fn mint_bearer_for_flagged_user(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         auth_service: &AuthService,
         must_change_password: bool,
     ) -> (Uuid, String) {
@@ -11752,7 +11768,7 @@ mod tests {
                                                                 // and the async validator in `auth_middleware` intermittently 401s the
                                                                 // request with "Token invalidated by credential change" under parallel
                                                                 // test load. Aging the watermark 60s removes the race deterministically.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET must_change_password = $1, \
              password_changed_at = NOW() - INTERVAL '60 seconds', \
              privileges_changed_at = NOW() - INTERVAL '60 seconds' \
@@ -11799,7 +11815,7 @@ mod tests {
     /// Regression for #1818: a principal flagged `must_change_password` is
     /// refused (428) on every normal route but may still reach the self
     /// password-change route and logout to recover. An UNFLAGGED principal is
-    /// unaffected. DB-backed: no-ops when `DATABASE_URL` is unset.
+    /// unaffected. DB-backed: no-ops when `INDENTIADB_URL` is unset.
     #[tokio::test]
     async fn test_must_change_password_gates_normal_routes_but_allows_recovery() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -12027,11 +12043,11 @@ mod tests {
     /// for anyone — moved every read on it onto a gate that consults the
     /// `permissions` table alone.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
     /// (set by the unit-test and coverage CI jobs) turns an unreachable
     /// database into a hard failure rather than a silent skip.
     struct RoleGateFixture {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: RepoVisibilityState,
         repo_id: Uuid,
         /// `developer` role assignment, no fine-grained rule.
@@ -12069,7 +12085,7 @@ mod tests {
         // the ONE built-in role for which "an applicable rule wins" is true, so
         // a fixture built only from it cannot see the carve-out below.
         let (owner_user, _n5) = tdh::create_user(&pool).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) \
              SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'repository-owner' \
              ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -12352,7 +12368,7 @@ mod tests {
         // Give the otherwise-ungranted principal the `developer` role through
         // the only public role API's table. `GET /api/v1/users/{id}/roles`
         // would now report `developer` with `["read","write"]` for this user.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO user_roles (user_id, role_id) \
              SELECT $1, r.id FROM roles r WHERE r.name = 'developer' \
              ON CONFLICT DO NOTHING",
@@ -12705,7 +12721,7 @@ mod tests {
     /// the bypass to every method still passed every write assertion: the
     /// request merely fell through to the ACL arm and was refused there instead.
     ///
-    /// DB-backed: no-ops when `DATABASE_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
+    /// DB-backed: no-ops when `INDENTIADB_URL` is unset, and `AK_TESTS_REQUIRE_DB=1`
     /// (set by the unit-test and coverage CI jobs) turns an unreachable database
     /// into a hard failure rather than a silent skip.
     #[tokio::test]
@@ -12751,12 +12767,14 @@ mod tests {
             )
             .await
             .expect("mint API token");
-        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
-            .bind(token_id)
-            .bind(repo_a)
-            .execute(&pool)
-            .await
-            .expect("pin token to repo A");
+        arsenal_store::query(
+            "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+        )
+        .bind(token_id)
+        .bind(repo_a)
+        .execute(&pool)
+        .await
+        .expect("pin token to repo A");
 
         // Empty cache: the middleware resolves each repository (and its real
         // `is_public`) from the database, exactly as it does in production on a
@@ -12885,11 +12903,11 @@ mod tests {
         // && action == "read"`, and only the first half is method-derived.
         let vscode_private = probe_uri(&state, Method::POST, vscode(&key_c), Some(&bearer)).await;
 
-        let _ = sqlx::query("DELETE FROM api_token_repositories WHERE token_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_token_repositories WHERE token_id = $1")
             .bind(token_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE id = $1")
             .bind(token_id)
             .execute(&pool)
             .await;
@@ -13092,12 +13110,14 @@ mod tests {
             )
             .await
             .expect("mint API token");
-        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
-            .bind(token_id)
-            .bind(repo_a)
-            .execute(&pool)
-            .await
-            .expect("pin token to repo A");
+        arsenal_store::query(
+            "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+        )
+        .bind(token_id)
+        .bind(repo_a)
+        .execute(&pool)
+        .await
+        .expect("pin token to repo A");
 
         let state = RepoVisibilityState {
             auth_service,
@@ -13170,11 +13190,11 @@ mod tests {
         let conan_private = probe_uri(&state, Method::POST, conan(&key_c), &bearer).await;
         let conan_missing = probe_uri(&state, Method::POST, conan(&key_missing), &bearer).await;
 
-        let _ = sqlx::query("DELETE FROM api_token_repositories WHERE token_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_token_repositories WHERE token_id = $1")
             .bind(token_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE id = $1")
             .bind(token_id)
             .execute(&pool)
             .await;
@@ -13372,12 +13392,13 @@ mod tests {
             Arc::new(state.config.clone()),
         ));
         let (user_id, _username) = tdh::create_user(&pool).await;
-        let user =
-            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_one(&pool)
-                .await
-                .expect("fetch user");
+        let user = arsenal_store::query_as::<_, crate::models::user::User>(
+            "SELECT * FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch user");
         let mut sessions = Vec::new();
         for _ in 0..2 {
             let pair = auth_service.generate_tokens(&user).expect("mint pair");
@@ -13478,11 +13499,11 @@ mod tests {
 
         /// A local account with a real (cost-4) password hash. Hashed with
         /// `bcrypt::hash` directly so seeding takes no permit and no count.
-        async fn local_user(pool: &sqlx::PgPool) -> (Uuid, String) {
+        async fn local_user(pool: &arsenal_store::StorePool) -> (Uuid, String) {
             let id = Uuid::new_v4();
             let username = format!("ph-5640-{id}");
             let hash = bcrypt::hash(PASSWORD, 4).expect("hash password");
-            sqlx::query(
+            arsenal_store::query(
                 r#"INSERT INTO users
                    (id, username, email, password_hash, auth_provider,
                     is_admin, is_active, is_service_account)
@@ -13500,8 +13521,11 @@ mod tests {
 
         /// `(failed_login_attempts, last_failed_login_at IS NOT NULL,
         /// locked_until IS NOT NULL)`.
-        async fn lockout_state(pool: &sqlx::PgPool, user_id: Uuid) -> (i32, bool, bool) {
-            sqlx::query_as(
+        async fn lockout_state(
+            pool: &arsenal_store::StorePool,
+            user_id: Uuid,
+        ) -> (i32, bool, bool) {
+            arsenal_store::query_as(
                 "SELECT failed_login_attempts, last_failed_login_at IS NOT NULL, \
                  locked_until IS NOT NULL FROM users WHERE id = $1",
             )
@@ -13511,15 +13535,15 @@ mod tests {
             .expect("read lockout state")
         }
 
-        async fn drop_user(pool: &sqlx::PgPool, user_id: Uuid) {
-            sqlx::query("DELETE FROM users WHERE id = $1")
+        async fn drop_user(pool: &arsenal_store::StorePool, user_id: Uuid) {
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await
                 .ok();
         }
 
-        fn service(pool: &sqlx::PgPool) -> AuthService {
+        fn service(pool: &arsenal_store::StorePool) -> AuthService {
             AuthService::new(pool.clone(), Arc::new(crate::config::Config::default()))
         }
 
@@ -13590,12 +13614,12 @@ mod tests {
                 .generate_api_token(user_id, "expired", vec!["read:artifacts".into()], None)
                 .await
                 .expect("mint token");
-            sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+            arsenal_store::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
                 .bind(revoked_id)
                 .execute(&pool)
                 .await
                 .expect("revoke");
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE api_tokens SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
             )
             .bind(expired_id)
@@ -13765,7 +13789,7 @@ mod tests {
                 .generate_api_token(user_id, "expired", vec!["read:artifacts".into()], None)
                 .await
                 .expect("mint token");
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE api_tokens SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
             )
             .bind(expired_id)
@@ -13877,11 +13901,11 @@ mod tests {
             });
         }
 
-        async fn local_user(pool: &sqlx::PgPool) -> (Uuid, String) {
+        async fn local_user(pool: &arsenal_store::StorePool) -> (Uuid, String) {
             let id = Uuid::new_v4();
             let username = format!("bb-5485-{id}");
             let hash = bcrypt::hash(PASSWORD, 4).expect("hash password");
-            sqlx::query(
+            arsenal_store::query(
                 r#"INSERT INTO users
                    (id, username, email, password_hash, auth_provider,
                     is_admin, is_active, is_service_account)
@@ -13897,8 +13921,8 @@ mod tests {
             (id, username)
         }
 
-        async fn drop_user(pool: &sqlx::PgPool, user_id: Uuid) {
-            sqlx::query("DELETE FROM users WHERE id = $1")
+        async fn drop_user(pool: &arsenal_store::StorePool, user_id: Uuid) {
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await
@@ -13928,7 +13952,7 @@ mod tests {
             (outcome, verifies() - before)
         }
 
-        fn service(pool: &sqlx::PgPool) -> AuthService {
+        fn service(pool: &arsenal_store::StorePool) -> AuthService {
             AuthService::new(pool.clone(), Arc::new(crate::config::Config::default()))
         }
 
@@ -14075,11 +14099,11 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(format!("{username}:{secret}"))
         }
 
-        async fn local_user(pool: &sqlx::PgPool) -> (Uuid, String) {
+        async fn local_user(pool: &arsenal_store::StorePool) -> (Uuid, String) {
             let id = Uuid::new_v4();
             let username = format!("bb-5683-{id}");
             let hash = bcrypt::hash(PASSWORD, 4).expect("hash password");
-            sqlx::query(
+            arsenal_store::query(
                 r#"INSERT INTO users
                    (id, username, email, password_hash, auth_provider,
                     is_admin, is_active, is_service_account)
@@ -14095,8 +14119,8 @@ mod tests {
             (id, username)
         }
 
-        async fn failed_logins(pool: &sqlx::PgPool, user_id: Uuid) -> i32 {
-            sqlx::query_scalar("SELECT failed_login_attempts FROM users WHERE id = $1")
+        async fn failed_logins(pool: &arsenal_store::StorePool, user_id: Uuid) -> i32 {
+            arsenal_store::query_scalar("SELECT failed_login_attempts FROM users WHERE id = $1")
                 .bind(user_id)
                 .fetch_one(pool)
                 .await
@@ -14125,7 +14149,7 @@ mod tests {
                 } else {
                     "UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1"
                 };
-                sqlx::query(sql)
+                arsenal_store::query(sql)
                     .bind(id)
                     .execute(&pool)
                     .await
@@ -14153,7 +14177,7 @@ mod tests {
             }
             let ran = verifies() - before;
             let failed = failed_logins(&pool, user_id).await;
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await
@@ -14207,7 +14231,7 @@ mod tests {
             let wrong_outcome =
                 try_resolve_auth_outcome(&svc, ExtractedToken::Bearer(&wrong), true).await;
             let wrong_cost = verifies() - before;
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await
@@ -14240,22 +14264,22 @@ mod tests {
     // -----------------------------------------------------------------------
     mod password_only_5484 {
         use crate::api::handlers::test_db_helpers as tdh;
+        use arsenal_store::StorePool;
         use axum::http::{Method, StatusCode};
         use base64::Engine as _;
-        use sqlx::PgPool;
         use uuid::Uuid;
 
         const PASSWORD: &str = "Victim-Pa55word!";
 
         /// A local account with `PASSWORD`, optionally admin and/or with TOTP
         /// enrolled.
-        async fn seed_local_user(pool: &PgPool, is_admin: bool, totp: bool) -> (Uuid, String) {
+        async fn seed_local_user(pool: &StorePool, is_admin: bool, totp: bool) -> (Uuid, String) {
             let id = Uuid::new_v4();
             let username = format!("ph-5484-{}", id.simple());
             let hash = crate::services::auth_service::AuthService::hash_password(PASSWORD)
                 .await
                 .unwrap();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, \
                  is_admin, is_active, must_change_password, totp_enabled, totp_secret) \
                  VALUES ($1, $2, $3, $4, 'local', $5, true, false, $6, $7)",
@@ -14273,19 +14297,19 @@ mod tests {
             (id, username)
         }
 
-        async fn cleanup(pool: &PgPool, id: Uuid) {
-            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+        async fn cleanup(pool: &StorePool, id: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
         }
 
-        async fn tokens_of(pool: &PgPool, id: Uuid) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+        async fn tokens_of(pool: &StorePool, id: Uuid) -> i64 {
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -14317,7 +14341,7 @@ mod tests {
         }
 
         fn state(
-            pool: &PgPool,
+            pool: &StorePool,
             mutate: impl FnOnce(&mut crate::config::Config),
         ) -> crate::api::SharedState {
             let dir = std::env::temp_dir().join(format!("ph-5484-{}", Uuid::new_v4()));
@@ -14419,7 +14443,7 @@ mod tests {
             let _token = tdh::token_policy_serial_lock().await;
             let state = state(&pool, |_| {});
             let provider = format!("ph-5484-ldap-{}", Uuid::new_v4().simple());
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
                  VALUES ($1, 'ldap://test.invalid', 'dc=test', true)",
             )
@@ -14435,7 +14459,7 @@ mod tests {
             let break_glass = mint_with_password(&state, &admin_name).await;
             cleanup(&pool, user).await;
             cleanup(&pool, admin).await;
-            let _ = sqlx::query("DELETE FROM ldap_configs WHERE name = $1")
+            let _ = arsenal_store::query("DELETE FROM ldap_configs WHERE name = $1")
                 .bind(&provider)
                 .execute(&pool)
                 .await;

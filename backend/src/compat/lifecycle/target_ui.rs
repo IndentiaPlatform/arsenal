@@ -9,6 +9,7 @@
 //!   "Unsupported Media Type", checked before authorization) and is reserved
 //!   to the distributing service, so a user's call, admin or not, is `403`.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::State,
     http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
@@ -17,7 +18,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatUser;
@@ -55,11 +55,14 @@ pub fn repo_keys(body: &[u8]) -> Result<Vec<String>, ArtifactoryError> {
 }
 
 /// Every live bundle name in `repo_keys`, sorted and distinct.
-async fn bundle_names(db: &PgPool, repo_keys: &[String]) -> Result<Vec<String>, sqlx::Error> {
+async fn bundle_names(
+    db: &StorePool,
+    repo_keys: &[String],
+) -> Result<Vec<String>, arsenal_store::Error> {
     if repo_keys.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT DISTINCT name FROM compat_lc_bundles \
          WHERE repository_key = ANY($1) AND deleted_at IS NULL ORDER BY name",
     )

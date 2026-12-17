@@ -21,6 +21,7 @@
 //! `skipTrashcan`, in which case the run purges the row and its stored object
 //! right away (REQ-AF-CLEANUP-006).
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{OriginalUri, Path, State},
     http::StatusCode,
@@ -30,7 +31,6 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::crud::{not_found, store};
@@ -182,12 +182,12 @@ pub fn final_status(stopped: bool, failed: bool) -> &'static str {
     }
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::error!("compat cleanup runs: {e}");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
 
-async fn plan_packages(db: &PgPool, doc: &Value) -> Result<Vec<Planned>, ArtifactoryError> {
+async fn plan_packages(db: &StorePool, doc: &Value) -> Result<Vec<Planned>, ArtifactoryError> {
     Ok(select::matching(db, doc)
         .await?
         .into_iter()
@@ -203,8 +203,8 @@ async fn plan_packages(db: &PgPool, doc: &Value) -> Result<Vec<Planned>, Artifac
         .collect())
 }
 
-async fn plan_builds(db: &PgPool, doc: &Value) -> Result<Vec<Planned>, ArtifactoryError> {
-    let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+async fn plan_builds(db: &StorePool, doc: &Value) -> Result<Vec<Planned>, ArtifactoryError> {
+    let rows: Vec<(String, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT name, number, started FROM compat_build_info ORDER BY name, started",
     )
     .fetch_all(db)
@@ -235,8 +235,8 @@ type BundleRow = (
     Vec<String>,
 );
 
-async fn plan_bundles(db: &PgPool, doc: &Value) -> Result<Vec<Planned>, ArtifactoryError> {
-    let rows: Vec<BundleRow> = sqlx::query_as(
+async fn plan_bundles(db: &StorePool, doc: &Value) -> Result<Vec<Planned>, ArtifactoryError> {
+    let rows: Vec<BundleRow> = arsenal_store::query_as(
         "SELECT b.id, b.name, b.version, b.project_key, b.created_at, \
                 COALESCE(ARRAY(SELECT DISTINCT p.environment FROM compat_lc_promotions p \
                                WHERE p.bundle_id = b.id), '{}') \
@@ -265,7 +265,7 @@ async fn plan_bundles(db: &PgPool, doc: &Value) -> Result<Vec<Planned>, Artifact
 }
 
 async fn plan(
-    db: &PgPool,
+    db: &StorePool,
     kind: PolicyKind,
     doc: &Value,
 ) -> Result<Vec<Planned>, ArtifactoryError> {
@@ -324,7 +324,7 @@ async fn delete_package(
         }
     }
     for path in &c.delete_paths {
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
             "SELECT id, path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              AND (path = $2 OR starts_with(path, $2 || '/'))",
         )
@@ -347,7 +347,7 @@ async fn delete_package(
                 trash::on_delete(state, &c.repo_key, "local", &file, None).await;
             }
         }
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM compat_properties WHERE repository_id = $1 \
              AND (path = $2 OR starts_with(path, $2 || '/'))",
         )
@@ -358,13 +358,15 @@ async fn delete_package(
         .map_err(|e| e.to_string())?;
     }
     if repo.format.handler_key() == "oci" {
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND name = $2 AND tag = $3")
-            .bind(repo.id)
-            .bind(&c.package)
-            .bind(&c.version)
-            .execute(&state.db)
-            .await
-            .map_err(|e| e.to_string())?;
+        arsenal_store::query(
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND name = $2 AND tag = $3",
+        )
+        .bind(repo.id)
+        .bind(&c.package)
+        .bind(&c.version)
+        .execute(&state.db)
+        .await
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -388,7 +390,7 @@ async fn delete_item(state: &SharedState, action: &Action, skip_trash: bool) -> 
     match action {
         Action::Package(c) => delete_package(state, c, skip_trash).await,
         Action::Build { name, number } => {
-            sqlx::query("DELETE FROM compat_build_info WHERE name = $1 AND number = $2")
+            arsenal_store::query("DELETE FROM compat_build_info WHERE name = $1 AND number = $2")
                 .bind(name)
                 .bind(number)
                 .execute(&state.db)
@@ -411,8 +413,8 @@ async fn delete_item(state: &SharedState, action: &Action, skip_trash: bool) -> 
     }
 }
 
-async fn stop_requested(db: &PgPool, id: i64) -> bool {
-    sqlx::query_scalar("SELECT stop_requested FROM compat_cu_runs WHERE trigger_id = $1")
+async fn stop_requested(db: &StorePool, id: i64) -> bool {
+    arsenal_store::query_scalar("SELECT stop_requested FROM compat_cu_runs WHERE trigger_id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
@@ -421,8 +423,8 @@ async fn stop_requested(db: &PgPool, id: i64) -> bool {
         .unwrap_or(false)
 }
 
-async fn finish(db: &PgPool, id: i64, status: &str) {
-    if let Err(e) = sqlx::query(
+async fn finish(db: &StorePool, id: i64, status: &str) {
+    if let Err(e) = arsenal_store::query(
         "UPDATE compat_cu_runs SET status = $2, finished_at = now() WHERE trigger_id = $1",
     )
     .bind(id)
@@ -448,7 +450,7 @@ async fn work(state: SharedState, id: i64, key: String, kind: PolicyKind, doc: V
         }
     };
     let items: Vec<&Item> = planned.iter().map(|p| &p.item).collect();
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE compat_cu_runs SET total_items = $2, candidates = $3 WHERE trigger_id = $1",
     )
     .bind(id)
@@ -475,7 +477,7 @@ async fn work(state: SharedState, id: i64, key: String, kind: PolicyKind, doc: V
                     (0, 1, 0)
                 }
             };
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE compat_cu_runs SET cleaned_items = cleaned_items + $2, \
                  failed_items = failed_items + $3, bytes_processed = bytes_processed + $4 \
                  WHERE trigger_id = $1",
@@ -495,13 +497,13 @@ async fn work(state: SharedState, id: i64, key: String, kind: PolicyKind, doc: V
 
 /// Insert a `RUNNING` run row; its `trigger_id`.
 async fn start(
-    db: &PgPool,
+    db: &StorePool,
     key: &str,
     kind: PolicyKind,
     dry: bool,
     manual: bool,
 ) -> Result<i64, ArtifactoryError> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "INSERT INTO compat_cu_runs (policy_key, item_type, dry_run, manual) \
          VALUES ($1, $2, $3, $4) RETURNING trigger_id",
     )
@@ -563,7 +565,7 @@ pub async fn stop(
         )));
     };
     let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM compat_cu_runs WHERE trigger_id = $1")
+        arsenal_store::query_scalar("SELECT status FROM compat_cu_runs WHERE trigger_id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await
@@ -571,7 +573,7 @@ pub async fn stop(
     if let Some(refusal) = stop_refusal(id, status.as_deref()) {
         return Err(refusal);
     }
-    sqlx::query("UPDATE compat_cu_runs SET stop_requested = true WHERE trigger_id = $1")
+    arsenal_store::query("UPDATE compat_cu_runs SET stop_requested = true WHERE trigger_id = $1")
         .bind(id)
         .execute(&state.db)
         .await

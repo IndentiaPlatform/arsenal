@@ -239,14 +239,14 @@ pub async fn readable_repos_named(
                              AND j.status IN ('pending', 'running')) \
          ORDER BY key"
     );
-    let query = sqlx::query_as::<
+    let query = arsenal_store::query_as::<
         _,
         (
             uuid::Uuid,
             String,
             crate::models::repository::RepositoryVisibility,
         ),
-    >(sqlx::AssertSqlSafe(sql))
+    >(arsenal_store::AssertSqlSafe(sql))
     .bind(keys);
     let query = match bind {
         VisibilityBind::User(id) => query.bind(id),

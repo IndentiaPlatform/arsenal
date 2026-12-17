@@ -44,10 +44,10 @@
 #![allow(clippy::disallowed_methods)] // streaming-invariant: test file exempt — buffering response bodies in test assertions is not an artifact path (#1608)
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::{middleware, Router};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -70,7 +70,7 @@ fn make_test_config() -> Config {
     Config::from_env().expect("Config::from_env")
 }
 
-fn build_state(pool: PgPool, cfg: Config) -> SharedState {
+fn build_state(pool: StorePool, cfg: Config) -> SharedState {
     let storage: Arc<dyn StorageBackend> = Arc::new(FilesystemStorage::new(&cfg.storage_path));
     let registry = Arc::new(StorageRegistry::new(
         std::collections::HashMap::new(),
@@ -148,13 +148,13 @@ fn mint_user_jwt(auth_service: &AuthService, user_id: Uuid, is_admin: bool) -> S
         .access_token
 }
 
-async fn insert_user(pool: &PgPool, username_prefix: &str) -> Uuid {
+async fn insert_user(pool: &StorePool, username_prefix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("{}-{}", username_prefix, &id.to_string()[..8]);
     let pw_hash = AuthService::hash_password("OldPass_AAA123!")
         .await
         .expect("hash");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider,
                            is_admin, is_active, failed_login_attempts,
@@ -173,8 +173,8 @@ async fn insert_user(pool: &PgPool, username_prefix: &str) -> Uuid {
     id
 }
 
-async fn cleanup(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+async fn cleanup(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
@@ -193,11 +193,11 @@ async fn body_text(resp: axum::http::Response<Body>) -> (StatusCode, String) {
 #[tokio::test]
 #[ignore]
 async fn non_admin_can_change_own_password_routes_through_auth_middleware() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -258,11 +258,11 @@ async fn non_admin_can_change_own_password_routes_through_auth_middleware() {
 #[tokio::test]
 #[ignore]
 async fn non_admin_cannot_change_other_users_password() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -318,11 +318,11 @@ async fn non_admin_cannot_change_other_users_password() {
 #[tokio::test]
 #[ignore]
 async fn non_admin_cannot_reach_password_reset_endpoint() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };

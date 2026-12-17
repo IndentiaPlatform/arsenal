@@ -78,7 +78,7 @@ pub async fn environments(
     State(state): State<SharedState>,
     CompatUser(_user): CompatUser,
 ) -> Response {
-    let rows = sqlx::query_scalar::<_, String>(
+    let rows = arsenal_store::query_scalar::<_, String>(
         "SELECT name FROM compat_lc_stages WHERE project_key IS NULL ORDER BY created_at, name",
     )
     .fetch_all(&state.db)

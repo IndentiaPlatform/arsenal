@@ -6,7 +6,7 @@
 //! in-process with a 30-second TTL to avoid repeated database round-trips
 //! on hot paths such as artifact downloads.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -168,10 +168,8 @@ fn cidr_condition_expr(alias: &str, ip_ref: &str) -> String {
              NOT ({alias}.conditions ? 'allowed_cidrs') \
              OR EXISTS ( \
                  SELECT 1 \
-                 FROM jsonb_array_elements_text(\
-                     {alias}.conditions->'allowed_cidrs'\
-                 ) AS ak_ip_cidr(cidr) \
-                 WHERE {ip_ref}::inet <<= ak_ip_cidr.cidr::inet \
+                 FROM json_each({alias}.conditions->'allowed_cidrs') AS ak_ip_cidr \
+                 WHERE registry_cidr_contains(ak_ip_cidr.value, {ip_ref}) \
              )\
          )"
     )
@@ -390,13 +388,13 @@ fn principal_existence_query(principal_type: &str) -> Option<&'static str> {
 /// single SQL query, then caches the resulting action list per
 /// (user, target_type, target_id) tuple for 30 seconds.
 pub struct PermissionService {
-    db: PgPool,
+    db: StorePool,
     cache: RwLock<HashMap<CacheKey, CacheEntry>>,
     rules_cache: RwLock<HashMap<RulesCacheKey, RulesCacheEntry>>,
 }
 
 impl PermissionService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             db,
             cache: RwLock::new(HashMap::new()),
@@ -566,7 +564,7 @@ impl PermissionService {
             tally = CONDITION_TALLY_SQL,
         );
         let (allowed, conditioned, matched): (bool, i64, i64) =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*query))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
                 .bind(user_id)
                 .bind(repository_id)
                 .bind(action)
@@ -638,7 +636,7 @@ impl PermissionService {
             tally = CONDITION_TALLY_SQL,
         );
         let (allowed, conditioned, matched): (bool, i64, i64) =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*query))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
                 .bind(repository_id)
                 .bind(action)
                 .bind(client_ip.map(|ip| ip.to_string()))
@@ -703,7 +701,7 @@ impl PermissionService {
         // subquery result never matches (`target_id = NULL` is not true).
         // #5253: a namespace-conditioned MCP rule grants nothing outside the
         // MCP namespace gate, so it does not engage the generic ACL either.
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = arsenal_store::query_scalar(
             r#"SELECT EXISTS(
                  SELECT 1 FROM permissions
                  WHERE ((target_type = $1 AND target_id = $2)
@@ -803,7 +801,7 @@ impl PermissionService {
                  service_account, group, {ANONYMOUS_PRINCIPAL_TYPE}"
             ))
         })?;
-        let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        let exists: bool = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(query))
             .bind(principal_id)
             .fetch_one(&self.db)
             .await
@@ -938,16 +936,16 @@ impl PermissionService {
             )
             )
             SELECT
-                ARRAY(
-                    SELECT DISTINCT unnest(actions) FROM candidate_rules WHERE ip_ok
-                ) AS actions,
+                (SELECT json_group_array(DISTINCT j.value)
+                   FROM candidate_rules AS c CROSS JOIN json_each(c.actions) AS j
+                  WHERE c.ip_ok) AS actions,
                 {tally}
             "#,
             condition_columns = condition_columns("p", "$4"),
             tally = CONDITION_TALLY_SQL,
         );
         let (actions, conditioned, matched): (Vec<String>, i64, i64) =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*query))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
                 .bind(user_id)
                 .bind(target_type)
                 .bind(target_id)
@@ -1184,7 +1182,7 @@ mod tests {
         // check_permission with is_admin=true. Since admin bypasses the
         // DB query entirely, this works without a live database.
         //
-        // We cannot construct PermissionService without a real PgPool, so
+        // We cannot construct PermissionService without a real StorePool, so
         // we test the logic inline:
         let is_admin = true;
         let result: std::result::Result<bool, AppError> =
@@ -1482,7 +1480,7 @@ mod tests {
         let (user_id, _uname) = tdh::create_user(&pool).await;
         let sa_id = Uuid::new_v4();
         let sa_name = format!("ph-perm-sa-{sa_id}");
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO users
                  (id, username, email, password_hash, auth_provider,
                   is_admin, is_active, is_service_account)
@@ -1495,7 +1493,7 @@ mod tests {
         .await
         .expect("seed service account");
         let group_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
             .bind(group_id)
             .bind(format!("ph-perm-grp-{group_id}"))
             .execute(&pool)
@@ -1527,11 +1525,11 @@ mod tests {
             .await
             .is_err());
 
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id IN ($1, $2)")
             .bind(user_id)
             .bind(sa_id)
             .execute(&pool)
@@ -1676,16 +1674,16 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Helper: build a PermissionService with a lazy (non-connecting) PgPool
+    // Helper: build a PermissionService with a lazy (non-connecting) StorePool
     // -----------------------------------------------------------------------
 
     fn lazy_service() -> PermissionService {
         // Fake-DB pool: every acquire is doomed, so fail it in 1s instead of
         // sqlx's default 30s — the cache fall-through tests otherwise each
         // stall a full 30s (60s when two queries fail) under coverage runs.
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy("postgres://fake:fake@localhost/fake")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool");
         PermissionService::new(pool)
     }
@@ -2146,10 +2144,10 @@ mod tests {
     mod repository_actions_db {
         use super::*;
         use crate::api::handlers::test_db_helpers as tdh;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
 
-        async fn assign_repo_role(pool: &PgPool, user_id: Uuid, repo_id: Uuid, role: &str) {
-            sqlx::query(
+        async fn assign_repo_role(pool: &StorePool, user_id: Uuid, repo_id: Uuid, role: &str) {
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id, repository_id) \
                  SELECT $1, id, $2 FROM roles WHERE name = $3 \
                  ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -2163,27 +2161,27 @@ mod tests {
         }
 
         async fn cleanup_action_fixture(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             user_ids: &[Uuid],
             storage_dir: &std::path::Path,
         ) {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM permissions \
                  WHERE target_type = 'repository' AND target_id = $1",
             )
             .bind(repo_id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = ANY($1)")
                 .bind(user_ids)
                 .execute(pool)
                 .await;
@@ -2203,14 +2201,15 @@ mod tests {
             let (other_id, _) = tdh::create_user(&pool).await;
             let user_ids = [owner_id, developer_id, reader_id, other_id];
 
-            let project_id: Uuid =
-                sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $2) RETURNING id")
-                    .bind(format!("owner-model-{}", Uuid::new_v4()))
-                    .bind("Repository owner model test")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("create project");
-            sqlx::query("UPDATE repositories SET project_id = $1 WHERE id = $2")
+            let project_id: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO projects (key, name) VALUES ($1, $2) RETURNING id",
+            )
+            .bind(format!("owner-model-{}", Uuid::new_v4()))
+            .bind("Repository owner model test")
+            .fetch_one(&pool)
+            .await
+            .expect("create project");
+            arsenal_store::query("UPDATE repositories SET project_id = $1 WHERE id = $2")
                 .bind(project_id)
                 .bind(repo_id)
                 .execute(&pool)
@@ -2218,17 +2217,19 @@ mod tests {
                 .expect("assign repository project");
 
             let group_id: Uuid =
-                sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
+                arsenal_store::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
                     .bind(format!("owner-model-{}", Uuid::new_v4()))
                     .fetch_one(&pool)
                     .await
                     .expect("create permission group");
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(reader_id)
-                .bind(group_id)
-                .execute(&pool)
-                .await
-                .expect("assign permission group");
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(reader_id)
+            .bind(group_id)
+            .execute(&pool)
+            .await
+            .expect("assign permission group");
 
             assign_repo_role(&pool, owner_id, repo_id, "repository-owner").await;
             assign_repo_role(&pool, developer_id, repo_id, "developer").await;
@@ -2270,7 +2271,7 @@ mod tests {
             // Project rules and group membership participate in the same
             // principal-scoped decision. Once applicable, the rule replaces
             // this reader's legacy role fallback.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('group', $1, 'project', $2, ARRAY['write'])",
@@ -2291,7 +2292,7 @@ mod tests {
 
             // A rule for somebody else must not disable the developer's role
             // fallback. This is the first-rule-falls-closed regression.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
@@ -2308,7 +2309,7 @@ mod tests {
 
             // A rule that does apply to the developer is authoritative for
             // that principal and may narrow the legacy role to read-only.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
@@ -2325,7 +2326,7 @@ mod tests {
 
             // Owner/admin is durable and cannot be accidentally stripped by
             // an ordinary fine-grained rule on the same principal.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
@@ -2340,166 +2341,32 @@ mod tests {
                 .await
                 .expect("durable owner decision"));
 
-            sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
-                .bind(project_id)
-                .execute(&pool)
-                .await
-                .expect("delete project permissions");
+            arsenal_store::query(
+                "DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1",
+            )
+            .bind(project_id)
+            .execute(&pool)
+            .await
+            .expect("delete project permissions");
             cleanup_action_fixture(&pool, repo_id, &user_ids, &storage_dir).await;
-            sqlx::query("DELETE FROM groups WHERE id = $1")
+            arsenal_store::query("DELETE FROM groups WHERE id = $1")
                 .bind(group_id)
                 .execute(&pool)
                 .await
                 .expect("delete permission group");
-            sqlx::query("DELETE FROM projects WHERE id = $1")
+            arsenal_store::query("DELETE FROM projects WHERE id = $1")
                 .bind(project_id)
                 .execute(&pool)
                 .await
                 .expect("delete project");
         }
 
-        #[tokio::test]
-        async fn test_repository_owner_migration_backfills_without_flag_day() {
-            let Some(pool) = tdh::try_pool().await else {
-                return;
-            };
-            let mut tx = pool.begin().await.expect("begin migration fixture");
-
-            // Shadow only the tables touched by migration 172. Executing the
-            // exact migration file against temporary tables tests upgrade
-            // behavior without mutating the shared CI database.
-            sqlx::raw_sql(
-                r#"
-                CREATE TEMP TABLE roles (
-                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                    name TEXT UNIQUE NOT NULL,
-                    description TEXT,
-                    permissions TEXT[] NOT NULL DEFAULT '{}',
-                    is_system BOOLEAN NOT NULL DEFAULT false,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                ) ON COMMIT DROP;
-                CREATE TEMP TABLE repositories (
-                    id UUID PRIMARY KEY,
-                    created_by UUID,
-                    project_id UUID
-                ) ON COMMIT DROP;
-                CREATE TEMP TABLE role_assignments (
-                    user_id UUID NOT NULL,
-                    role_id UUID NOT NULL,
-                    repository_id UUID,
-                    UNIQUE (user_id, role_id, repository_id)
-                ) ON COMMIT DROP;
-                CREATE TEMP TABLE permissions (
-                    target_type TEXT NOT NULL,
-                    target_id UUID NOT NULL
-                ) ON COMMIT DROP;
-                "#,
-            )
-            .execute(&mut *tx)
-            .await
-            .expect("create isolated migration tables");
-
-            sqlx::query(
-                "INSERT INTO roles (name, description) VALUES \
-                 ('admin', 'admin'), ('developer', 'developer'), ('reader', 'reader')",
-            )
-            .execute(&mut *tx)
-            .await
-            .expect("seed legacy roles");
-
-            let known_repo = Uuid::new_v4();
-            let known_owner = Uuid::new_v4();
-            let legacy_repo = Uuid::new_v4();
-            let legacy_developer = Uuid::new_v4();
-            let ruled_repo = Uuid::new_v4();
-            let ruled_developer = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO repositories (id, created_by) VALUES \
-                 ($1, $2), ($3, NULL), ($4, NULL)",
-            )
-            .bind(known_repo)
-            .bind(known_owner)
-            .bind(legacy_repo)
-            .bind(ruled_repo)
-            .execute(&mut *tx)
-            .await
-            .expect("seed legacy repositories");
-            sqlx::query(
-                "INSERT INTO role_assignments (user_id, role_id, repository_id) \
-                 SELECT $1, id, $2 FROM roles WHERE name = 'developer' \
-                 UNION ALL \
-                 SELECT $3, id, $4 FROM roles WHERE name = 'developer'",
-            )
-            .bind(legacy_developer)
-            .bind(legacy_repo)
-            .bind(ruled_developer)
-            .bind(ruled_repo)
-            .execute(&mut *tx)
-            .await
-            .expect("seed legacy developer assignments");
-            sqlx::query(
-                "INSERT INTO permissions (target_type, target_id) \
-                 VALUES ('repository', $1)",
-            )
-            .bind(ruled_repo)
-            .execute(&mut *tx)
-            .await
-            .expect("seed authoritative rule");
-
-            sqlx::raw_sql(include_str!(
-                "../../migrations/172_repository_owner_capability.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .expect("run repository owner migration");
-
-            // The SQL is intentionally safe to replay while an operator
-            // repairs or validates a staged upgrade.
-            sqlx::raw_sql(include_str!(
-                "../../migrations/172_repository_owner_capability.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .expect("re-run repository owner migration");
-
-            let developer_actions: Vec<String> =
-                sqlx::query_scalar("SELECT permissions FROM roles WHERE name = 'developer'")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .expect("read developer actions");
-            let reader_actions: Vec<String> =
-                sqlx::query_scalar("SELECT permissions FROM roles WHERE name = 'reader'")
-                    .fetch_one(&mut *tx)
-                    .await
-                    .expect("read reader actions");
-            assert_eq!(developer_actions, vec!["read", "write"]);
-            assert_eq!(reader_actions, vec!["read"]);
-
-            for (user_id, repo_id, expected) in [
-                (known_owner, known_repo, true),
-                (legacy_developer, legacy_repo, true),
-                (ruled_developer, ruled_repo, false),
-            ] {
-                let has_owner: bool = sqlx::query_scalar(
-                    "SELECT EXISTS ( \
-                         SELECT 1 FROM role_assignments ra \
-                         JOIN roles r ON r.id = ra.role_id \
-                         WHERE ra.user_id = $1 AND ra.repository_id = $2 \
-                           AND r.name = 'repository-owner' \
-                     )",
-                )
-                .bind(user_id)
-                .bind(repo_id)
-                .fetch_one(&mut *tx)
-                .await
-                .expect("read owner backfill");
-                assert_eq!(
-                    has_owner, expected,
-                    "unexpected owner backfill for {repo_id}"
-                );
+        #[test]
+        fn registry_schema_carries_role_assignments() {
+            let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+            for required in ["role_assignments", "repository_id", "roles"] {
+                assert!(ddl.contains(required), "missing {required}");
             }
-
-            tx.rollback().await.expect("rollback migration fixture");
         }
 
         // -------------------------------------------------------------------
@@ -2527,7 +2394,7 @@ mod tests {
                 let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
                 let (user_id, _) = tdh::create_user(&pool).await;
                 let (control_id, _) = tdh::create_user(&pool).await;
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO permissions \
                        (principal_type, principal_id, target_type, target_id, actions, conditions) \
                      VALUES ('user', $1, 'repository', $2, ARRAY['read'], $3)",
@@ -2538,7 +2405,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("insert conditioned rule");
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO permissions \
                        (principal_type, principal_id, target_type, target_id, actions) \
                      VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
@@ -2618,7 +2485,7 @@ mod tests {
             let (control_id, _) = tdh::create_user(&pool).await;
 
             // The conditioned grant: read for `user_id`, only from 10.20.0.0/16.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions, conditions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'], $3)",
@@ -2631,7 +2498,7 @@ mod tests {
             .expect("insert conditioned rule");
             // Control: an UNconditioned grant to another principal, proving the
             // predicate narrows only rules that carry it.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
@@ -2719,7 +2586,7 @@ mod tests {
             let (user_id, _) = tdh::create_user(&pool).await;
 
             // Conditioned anonymous read grant (the CI use case).
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions, conditions) \
                  VALUES ('anonymous', $1, 'repository', $2, ARRAY['read'], $3)",
@@ -2731,7 +2598,7 @@ mod tests {
             .await
             .expect("insert conditioned anonymous rule");
             // Unconditioned anonymous read grant on the second repository.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('anonymous', $1, 'repository', $2, ARRAY['read'])",
@@ -2792,11 +2659,11 @@ mod tests {
             );
 
             cleanup_action_fixture(&pool, repo_id, &[user_id], &storage_dir).await;
-            let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
                 .bind(open_repo_id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(open_repo_id)
                 .execute(&pool)
                 .await;
@@ -2823,7 +2690,7 @@ mod tests {
             let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
             let (user_id, _) = tdh::create_user(&pool).await;
 
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions, conditions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'], $3)",
@@ -2878,7 +2745,7 @@ mod tests {
             let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
             let (user_id, _) = tdh::create_user(&pool).await;
 
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions, conditions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'], $3)",
@@ -2919,7 +2786,7 @@ mod tests {
             let (repo_id, _, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
             let (user_id, _) = tdh::create_user(&pool).await;
 
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                    (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
@@ -3016,16 +2883,16 @@ mod tests {
 
         // Scope teardown to this fixture's own rows only (#3129: no
         // cluster-wide deletes on a shared database).
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id IN ($1, $2)")
             .bind(granted_user)
             .bind(other_user)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -3173,8 +3040,11 @@ mod tests {
             sql.contains("NOT (p.conditions ? 'allowed_cidrs')"),
             "{sql}"
         );
-        assert!(sql.contains("jsonb_array_elements_text"), "{sql}");
-        assert!(sql.contains("$4::inet <<="), "{sql}");
+        assert!(sql.contains("json_each"), "{sql}");
+        assert!(
+            sql.contains("registry_cidr_contains(ak_ip_cidr.value, $4)"),
+            "{sql}"
+        );
     }
 
     #[tokio::test]

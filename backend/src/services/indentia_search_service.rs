@@ -1,10 +1,10 @@
 //! IndentiaDB search via its Elasticsearch-compatible HTTP listener.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -52,7 +52,7 @@ pub struct ArtifactDocument {
 /// mapping and force a full reindex on upgrade -- the most expensive and most
 /// failure-prone step available -- for no behavioural gain, because the
 /// authenticated path never consults this field. An authenticated caller's
-/// repository set is computed in PostgreSQL by
+/// repository set is computed in the registry catalog by
 /// `RepositoryService::build_visibility_clause_for` and reaches the query as
 /// `accessible_repo_ids`, which already accounts for `internal`.
 ///
@@ -149,7 +149,7 @@ pub(crate) fn validate_index_prefix(prefix: &str) -> Result<()> {
 /// document — not the artifact documents belonging to it — so a repository
 /// flipped from public to private leaves its artifact documents carrying
 /// `is_public: true` until the next full reindex. The caller's scope is
-/// resolved from PostgreSQL per request and is the only authoritative source.
+/// resolved from the registry catalog per request and is the only authoritative source.
 pub(crate) fn visibility_filter_clause(scope: &AccessScope) -> Option<Value> {
     match scope {
         AccessScope::Admin => None,
@@ -419,7 +419,7 @@ impl IndentiaSearchService {
     /// IndentiaDB sort clauses via [`translate_sort`].
     /// Search the artifacts index, restricted to what `scope` permits.
     ///
-    /// `scope` is authoritative and comes from PostgreSQL for the current
+    /// `scope` is authoritative and comes from the registry catalog for the current
     /// request; the indexed `is_public` flag is never consulted, because it can
     /// be stale (see [`visibility_filter_clause`]). An
     /// [`AccessScope::Restricted`] allowlist that is **empty** returns no
@@ -611,7 +611,7 @@ impl IndentiaSearchService {
     /// see [`Self::full_reindex`]. Manual admin reindexes pass `None`.
     pub async fn full_reindex_artifacts(
         &self,
-        db: &PgPool,
+        db: &StorePool,
         abort: Option<&CancellationToken>,
     ) -> Result<usize> {
         tracing::info!("Starting full artifact reindex");
@@ -637,7 +637,7 @@ impl IndentiaSearchService {
                 )));
             }
 
-            let rows = sqlx::query_as::<_, ArtifactRow>(
+            let rows = arsenal_store::query_as::<_, ArtifactRow>(
                 r#"
                 SELECT
                     a.id,
@@ -677,7 +677,7 @@ impl IndentiaSearchService {
 
             let artifact_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
             let download_counts: HashMap<Uuid, i64> =
-                sqlx::query_as::<_, ArtifactDownloadCountRow>(
+                arsenal_store::query_as::<_, ArtifactDownloadCountRow>(
                     r#"
                 SELECT artifact_id, COUNT(*)::BIGINT AS download_count
                 FROM download_statistics
@@ -690,9 +690,9 @@ impl IndentiaSearchService {
                 .await
                 .map_err(|e| {
                     AppError::Database(format!(
-                        "Failed to fetch artifact download counts for reindex (after {} documents): {}",
-                        total, e
-                    ))
+                    "Failed to fetch artifact download counts for reindex (after {} documents): {}",
+                    total, e
+                ))
                 })?
                 .into_iter()
                 .map(|row| (row.artifact_id, row.download_count))
@@ -737,7 +737,7 @@ impl IndentiaSearchService {
     /// see [`Self::full_reindex`]. Manual admin reindexes pass `None`.
     pub async fn full_reindex_repositories(
         &self,
-        db: &PgPool,
+        db: &StorePool,
         abort: Option<&CancellationToken>,
     ) -> Result<usize> {
         tracing::info!("Starting full repository reindex");
@@ -762,7 +762,7 @@ impl IndentiaSearchService {
                 )));
             }
 
-            let rows = sqlx::query_as::<_, RepositoryRow>(
+            let rows = arsenal_store::query_as::<_, RepositoryRow>(
                 r#"
                 SELECT
                     id,
@@ -837,7 +837,7 @@ impl IndentiaSearchService {
     /// lease-guarded.
     pub async fn full_reindex(
         &self,
-        db: &PgPool,
+        db: &StorePool,
         abort: Option<&CancellationToken>,
     ) -> Result<(usize, usize)> {
         let artifacts = self.full_reindex_artifacts(db, abort).await?;
@@ -1190,7 +1190,7 @@ impl HasId for RepositoryDocument {
 // ---------------------------------------------------------------------------
 
 /// Internal row type for artifact reindex queries.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ArtifactRow {
     id: Uuid,
     name: String,
@@ -1207,7 +1207,7 @@ struct ArtifactRow {
 }
 
 /// Internal row type for repository reindex queries.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct RepositoryRow {
     id: Uuid,
     name: String,
@@ -1220,7 +1220,7 @@ struct RepositoryRow {
 }
 
 /// Internal row type for per-artifact download count aggregation.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ArtifactDownloadCountRow {
     artifact_id: Uuid,
     download_count: i64,

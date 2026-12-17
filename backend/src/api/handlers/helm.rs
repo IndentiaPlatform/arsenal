@@ -21,6 +21,7 @@
 //! filename + `.prov`, and the download route resolves it by the same
 //! suffix lookup the chart itself uses.
 
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::extract::{Multipart, Path, State};
 use axum::http::header::CONTENT_TYPE;
@@ -29,7 +30,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Extension;
 use axum::Router;
-use sqlx::{PgPool, Row};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -77,7 +77,7 @@ pub fn cm_push_router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_helm_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_helm_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["helm"], "a Helm").await
 }
 
@@ -277,11 +277,11 @@ fn upstream_chart_is_advertisable(name: &str, version: &str) -> bool {
 /// the same `name`/`version` as its chart (#2635), so without the filter every
 /// signed chart would render a duplicate `index.yaml` entry.
 async fn query_charts_from_repo(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     out: &mut Vec<(ChartYaml, String, String, String)>,
 ) -> Result<(), Response> {
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT a.id, a.name, a.version, a.path, a.content_type, a.checksum_sha256,
                a.created_at,
@@ -1400,7 +1400,7 @@ async fn delete_chart(
     // .tgz and its .tgz.prov -- under the same name/version. Select them all:
     // the previous `LIMIT 1` had no ORDER BY, so once provenance exists it could
     // just as easily have matched the .prov and left the chart behind.
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT id, path
         FROM artifacts
@@ -1434,14 +1434,16 @@ async fn delete_chart(
     // Soft-delete the chart together with its provenance: leaving an orphaned
     // .prov behind would let a later re-upload serve provenance for a chart it
     // does not describe.
-    sqlx::query("UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)")
-        .bind(&artifact_ids)
-        .execute(&state.db)
-        .await
-        .map_err(crate::api::handlers::db_err)?;
+    arsenal_store::query(
+        "UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)",
+    )
+    .bind(&artifact_ids)
+    .execute(&state.db)
+    .await
+    .map_err(crate::api::handlers::db_err)?;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -2175,7 +2177,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         let (before_status, before_body) =
             tdh::send(f.router_anon(super::router()), tdh::get(uri.clone())).await;
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -2189,7 +2191,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         let (blocked_status, _) =
             tdh::send(f.router_anon(super::router()), tdh::get(uri.clone())).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
@@ -2262,7 +2264,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         // scan policy, which must hold for exactly the members a caller may
         // read (the anonymous-vs-private direction is pinned by
         // `virtual_member_authz_tests`).
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
@@ -2270,7 +2272,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
 
         // A virtual Helm repo whose only member is the fixture's hosted repo.
         let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&f.pool, "virtual", "helm").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -2293,7 +2295,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         // POSITIVE CONTROL: no policy -> the virtual route serves the chart.
         let (before_status, before_body) = tdh::send(app(), tdh::get(virtual_uri.clone())).await;
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -2310,7 +2312,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         // is the comparison the bug is defined by.
         let (direct_blocked, _) = tdh::send(app(), tdh::get(direct_uri)).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await;
@@ -2612,7 +2614,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         let tgz = signed_chart_tgz();
         let together = (tgz.len() + REAL_PROV.len()) as i64;
         let set_quota = |quota: i64| {
-            sqlx::query("UPDATE repositories SET quota_bytes = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET quota_bytes = $2 WHERE id = $1")
                 .bind(f.repo_id)
                 .bind(quota)
                 .execute(&f.pool)
@@ -2622,9 +2624,11 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
             ("prov", "provchart-0.1.0.tgz.prov", REAL_PROV),
         ];
         let rows = || {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM artifacts WHERE repository_id = $1")
-                .bind(f.repo_id)
-                .fetch_one(&f.pool)
+            arsenal_store::query_scalar::<_, i64>(
+                "SELECT count(*) FROM artifacts WHERE repository_id = $1",
+            )
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
         };
 
         set_quota(together - 1).await.unwrap();
@@ -2717,7 +2721,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
 
         // The chart must be indexed into the catalog under its Chart.yaml
         // name + version.
-        let (name, version): (String, String) = sqlx::query_as(
+        let (name, version): (String, String) = arsenal_store::query_as(
             "SELECT name, version FROM packages WHERE repository_id = $1 AND name = $2",
         )
         .bind(f.repo_id)
@@ -2937,7 +2941,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
 
         // THE POINT: nothing is committed. Not the chart, not the prov.
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -3025,7 +3029,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         drop(tx);
 
         // The chart row must have gone with it, leaving the coordinate free.
-        let chart_rows: i64 = sqlx::query_scalar(
+        let chart_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -3817,7 +3821,7 @@ entries:
     /// switched off entirely, so the loopback listener gets the production
     /// policy.
     async fn fetch_index_named_literal(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         internal_host: &str,
     ) -> (StatusCode, usize) {
@@ -4455,8 +4459,8 @@ entries:
     #[tokio::test]
     async fn test_download_chart_via_index_remote_no_upstream_url() {
         let tmp = proxy_tmp_dir();
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
-            .expect("connect_lazy");
+        let pool =
+            arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy");
         let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
         let state = tdh::build_state_with_proxy(pool, tmp.to_str().unwrap(), proxy);
         let ctx = crate::api::middleware::download_telemetry::DownloadContext::default();
@@ -4488,8 +4492,8 @@ entries:
     #[tokio::test]
     async fn test_download_chart_via_index_local_repo_returns_none() {
         let tmp = proxy_tmp_dir();
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
-            .expect("connect_lazy");
+        let pool =
+            arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy");
         let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
         let state = tdh::build_state_with_proxy(pool, tmp.to_str().unwrap(), proxy);
         let ctx = crate::api::middleware::download_telemetry::DownloadContext::default();
@@ -4567,7 +4571,7 @@ mod virtual_member_authz_tests {
     /// `local_fetch_by_path_suffix(member.id, member.storage_location())`
     /// resolves them.
     async fn seed_member_chart(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         member_id: uuid::Uuid,
         member_dir: &std::path::Path,
         name: &str,
@@ -4577,7 +4581,7 @@ mod virtual_member_authz_tests {
     ) -> String {
         let filename = format!("{name}-{version}.tgz");
         let storage_key = format!("charts/{filename}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -4611,7 +4615,7 @@ mod virtual_member_authz_tests {
             tdh::create_repo(&fx.pool, "local", "helm").await;
         let (public_id, _public_key, public_dir) =
             tdh::create_repo(&fx.pool, "local", "helm").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(public_id)
             .execute(&fx.pool)
             .await
@@ -4718,7 +4722,7 @@ mod virtual_member_failure_tests {
     /// A public virtual over one public Remote member per upstream, in
     /// priority order.
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         virtual_id: uuid::Uuid,
         virtual_key: String,
         member_keys: Vec<String>,
@@ -4728,14 +4732,14 @@ mod virtual_member_failure_tests {
     }
 
     impl Rig {
-        async fn new(pool: sqlx::PgPool, upstreams: &[String]) -> Self {
+        async fn new(pool: arsenal_store::StorePool, upstreams: &[String]) -> Self {
             let (virtual_id, virtual_key, _vd) = tdh::create_repo(&pool, "virtual", "helm").await;
             tdh::publish_repo(&pool, virtual_id).await;
             let mut member_keys = Vec::new();
             let mut member_ids = Vec::new();
             for (i, upstream) in upstreams.iter().enumerate() {
                 let (id, key, dir) = tdh::create_repo(&pool, "remote", "helm").await;
-                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                     .bind(upstream)
                     .bind(id)
                     .execute(&pool)
@@ -4767,7 +4771,7 @@ mod virtual_member_failure_tests {
         }
 
         async fn allow_partial(&self) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) \
                  VALUES ($1, 'virtual_metadata_partial', 'true')",
             )
@@ -4781,11 +4785,11 @@ mod virtual_member_failure_tests {
             for (id, dir) in &self.member_ids {
                 tdh::cleanup_member_repo(&self.pool, *id, dir).await;
             }
-            let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
                 .bind(self.virtual_id)
                 .execute(&self.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(self.virtual_id)
                 .execute(&self.pool)
                 .await;

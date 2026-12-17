@@ -5,7 +5,7 @@
 #   ./scripts/e2e-syspkg/test-replication.sh
 #
 # Prerequisites:
-#   docker compose up -d   (backend + postgres must be running on port 30080)
+#   docker compose up -d   (backend + IndentiaDB must be running on port 30080)
 set -euo pipefail
 
 BACKEND_URL="${BACKEND_URL:-http://localhost:30080}"

@@ -2,7 +2,7 @@
 //!
 //! Cross-cutting helpers used by the OIDC (and, in the companion PR, SAML)
 //! end-to-end harnesses that drive the real `api::handlers::sso` axum routes
-//! against a mock identity provider backed by a throwaway Postgres.
+//! against a mock identity provider backed by a throwaway IndentiaDB tenant.
 //!
 //! The load-bearing piece here is [`non_loopback_bind_ip`] +
 //! [`allow_private_sso_ip`]: the OIDC handler performs three server-side
@@ -18,9 +18,9 @@ use std::collections::HashMap;
 use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use bergshamra::keys::loader::load_rsa_private_pem;
 use bergshamra::{sign, DsigContext, KeysManager};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::api::{AppState, SharedState};
@@ -41,9 +41,9 @@ pub fn ensure_sso_encryption_key() {
     }
 }
 
-/// Connect to the throwaway Postgres named by `DATABASE_URL`, or return `None`
+/// Connect to the throwaway IndentiaDB tenant named by `INDENTIADB_URL`, or return `None`
 /// so the caller can skip cleanly (matching the repo `--ignored` convention).
-pub async fn try_pool() -> Option<PgPool> {
+pub async fn try_pool() -> Option<StorePool> {
     // Skip only when no DB is configured/reachable AND not required; a connect
     // failure under AK_TESTS_REQUIRE_DB panics (no fiction-green, #2924).
     arsenal_backend::testing::try_pool_with(3).await
@@ -52,7 +52,7 @@ pub async fn try_pool() -> Option<PgPool> {
 /// Minimal `Config` for building `AppState` in the SSO e2e tests.
 pub fn test_config() -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: std::env::temp_dir()
             .join(format!("ak-sso-e2e-{}", Uuid::new_v4()))
             .to_string_lossy()
@@ -64,12 +64,12 @@ pub fn test_config() -> Config {
 }
 
 /// Build a `SharedState` over the given pool with a filesystem storage backend.
-pub fn build_state(pool: PgPool) -> SharedState {
+pub fn build_state(pool: StorePool) -> SharedState {
     build_state_with_config(pool, test_config())
 }
 
 /// [`build_state`] over a caller-adjusted [`test_config`].
-pub fn build_state_with_config(pool: PgPool, cfg: Config) -> SharedState {
+pub fn build_state_with_config(pool: StorePool, cfg: Config) -> SharedState {
     std::fs::create_dir_all(&cfg.storage_path).expect("create storage dir");
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(&cfg.storage_path));
@@ -140,7 +140,7 @@ where
 /// actually sent; the kernel just selects the primary outbound interface, whose
 /// `local_addr()` is the address we bind the mock server to. Returns `None` when
 /// the only reachable local address is loopback (isolated runner) so the caller
-/// can skip the test the same way it skips when `DATABASE_URL` is unset.
+/// can skip the test the same way it skips when `INDENTIADB_URL` is unset.
 pub fn non_loopback_bind_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;

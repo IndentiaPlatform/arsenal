@@ -497,7 +497,7 @@ The in-flight table above belongs to one backend process: a restart loses what
 it holds, a retry on another replica scans again, and the CVE engine runs on the
 pods that serve requests. `SCAN_QUEUE_ENABLED=true` (default `false`) moves
 proxy file scans, `POST /api/v1/security/scan` and `scan_on_upload` to a
-`scan_queue` table in Postgres instead. A worker claims a job, scans it and records the verdict, and a
+`scan_queue` queue in IndentiaDB instead. A worker claims a job, scans it and records the verdict, and a
 job outlives the pod that queued it. Left off, nothing on this page changes.
 
 A job carries a reference to the proxy-cached object (repository, cache path,

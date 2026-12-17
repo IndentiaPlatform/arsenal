@@ -170,11 +170,12 @@ async fn derived_user(
     authorization: &str,
 ) -> Option<crate::models::user::User> {
     let (user, pass) = derived_basic(authorization)?;
-    let user: crate::models::user::User = sqlx::query_as("SELECT * FROM users WHERE username = $1")
-        .bind(&user)
-        .fetch_optional(&state.db)
-        .await
-        .ok()??;
+    let user: crate::models::user::User =
+        arsenal_store::query_as("SELECT * FROM users WHERE username = $1")
+            .bind(&user)
+            .fetch_optional(&state.db)
+            .await
+            .ok()??;
     let locked = crate::services::auth_service::AuthService::is_account_locked(
         user.locked_until,
         chrono::Utc::now(),
@@ -243,7 +244,7 @@ async fn auth_helper(state: &SharedState, key: &str, headers: &axum::http::Heade
         return ArtifactoryError::unauthorized("Unauthorized").into_response();
     };
     let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT username, password_hash FROM users WHERE id = $1")
+        arsenal_store::query_as("SELECT username, password_hash FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(&state.db)
             .await
@@ -354,7 +355,7 @@ async fn box_files(
     repo_id: uuid::Uuid,
     name: &str,
 ) -> Result<Vec<BoxFile>, String> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, String)> = arsenal_store::query_as(
         "SELECT p.path, p.key, p.value FROM compat_properties p \
          WHERE p.repository_id = $1 AND p.key IN ($3, $4) \
            AND p.path IN (SELECT n.path FROM compat_properties n \

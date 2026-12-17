@@ -45,7 +45,7 @@ const CREATE_PREFIX: &str = "createRepository.arg0";
 /// The message Nexus sends for a name clash.
 pub const NAME_IN_USE: &str = "Name is already used, must be unique (ignoring case)";
 
-fn db_err(e: sqlx::Error) -> NexusError {
+fn db_err(e: arsenal_store::Error) -> NexusError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -411,7 +411,7 @@ async fn write_upstream(
     key: &str,
     url: &str,
 ) -> NexusResult<()> {
-    sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
         .bind(repository_id)
         .bind(url)
         .execute(&state.db)
@@ -908,8 +908,8 @@ pub async fn settings(
 /// Live artifact bytes per repository.
 async fn sizes(
     state: &SharedState,
-) -> Result<std::collections::HashMap<uuid::Uuid, i64>, sqlx::Error> {
-    let rows: Vec<(uuid::Uuid, i64)> = sqlx::query_as(
+) -> Result<std::collections::HashMap<uuid::Uuid, i64>, arsenal_store::Error> {
+    let rows: Vec<(uuid::Uuid, i64)> = arsenal_store::query_as(
         "SELECT repository_id, COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
          WHERE is_deleted = false GROUP BY repository_id",
     )

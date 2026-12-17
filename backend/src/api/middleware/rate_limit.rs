@@ -602,13 +602,13 @@ const LOGIN_AUDIT_MAX_TRACKED: usize = 10_000;
 /// would mint one row per address.
 #[derive(Debug)]
 pub struct LoginRateLimitAudit {
-    db: sqlx::PgPool,
+    db: arsenal_store::StorePool,
     /// `(limiter, source key)` -> when the last audited refusal was written.
     last_recorded: Mutex<HashMap<(LoginLimiter, String), Instant>>,
 }
 
 impl LoginRateLimitAudit {
-    pub fn new(db: sqlx::PgPool) -> Self {
+    pub fn new(db: arsenal_store::StorePool) -> Self {
         Self {
             db,
             last_recorded: Mutex::new(HashMap::new()),
@@ -3807,7 +3807,11 @@ mod tests {
 
     /// The real middleware with an audit memory over `pool`: a per-account
     /// budget of one, so the second and later attempts are refused.
-    fn audited_login_app(pool: sqlx::PgPool, per_key: u32, backstop: u32) -> axum::Router {
+    fn audited_login_app(
+        pool: arsenal_store::StorePool,
+        per_key: u32,
+        backstop: u32,
+    ) -> axum::Router {
         use axum::routing::post;
         let state = LoginRateLimitState {
             inner: RateLimitState {
@@ -3831,13 +3835,13 @@ mod tests {
     /// `LOGIN_RATE_LIMITED` rows whose attempted username is `username`,
     /// polled briefly because the write is detached.
     async fn rate_limited_rows(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         username: &str,
         expected: usize,
     ) -> Vec<(Option<String>, serde_json::Value)> {
         let mut rows = Vec::new();
         for _ in 0..100 {
-            rows = sqlx::query_as::<_, (Option<String>, serde_json::Value)>(
+            rows = arsenal_store::query_as::<_, (Option<String>, serde_json::Value)>(
                 "SELECT ip_address, details FROM audit_log \
                  WHERE action = 'LOGIN_RATE_LIMITED' AND details->>'username' = $1",
             )

@@ -22,14 +22,14 @@
 #
 #   memory.high on a cgroup that holds only the compile makes the kernel
 #   reclaim from the compile first, once it passes the limit: its cold pages
-#   go to swap and it slows down, while the agent, Postgres and dockerd keep
+#   go to swap and it slows down, while the agent, IndentiaDB and dockerd keep
 #   their memory. It is a throttle, not a kill (memory.max is left alone).
 #
 # USAGE
 #   memory-cap.sh [--reserve-mib N] [--] <command> [args...]
 #
 #   memory.high = MemTotal - N MiB (default 2816, i.e. 2.75 GiB left for the
-#   OS, the runner agent, dockerd, Postgres and zram's compressed pages).
+#   OS, the runner agent, dockerd, IndentiaDB and zram's compressed pages).
 #   Exits with the command's status. Best effort: if the cgroup cannot be
 #   set up (no cgroup v2, no memory controller, no passwordless sudo) it
 #   prints a ::warning:: and runs the command uncapped, so it can never turn

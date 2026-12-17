@@ -292,7 +292,7 @@ fn bad_request(text: &str) -> Response {
     NexusError::plain(StatusCode::BAD_REQUEST, text).into_response()
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -391,7 +391,7 @@ async fn put(ctx: &Ctx<'_>, module: Option<&str>, version: &str, request: Reques
 /// Soft-deletes the live rows at the native `paths`.
 async fn drop_stored(ctx: &Ctx<'_>, user: &NexusUser, paths: &[&str]) -> Result<(), Response> {
     let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+    let ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND ltrim(path, '/') = ANY($2)",
     )
@@ -421,12 +421,12 @@ fn translate_native(resp: Response) -> Response {
 
 /// The live versions of `module` (unescaped) with their zip upload time.
 async fn versions(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     module: &str,
-) -> sqlx::Result<Vec<(String, DateTime<Utc>)>> {
+) -> arsenal_store::Result<Vec<(String, DateTime<Utc>)>> {
     let escaped = escape(module);
-    let rows: Vec<(Option<String>, String, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<(Option<String>, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT version, ltrim(path, '/'), created_at FROM artifacts \
          WHERE repository_id = $1 AND name = $2 AND is_deleted = false AND path LIKE '%.zip'",
     )
@@ -548,7 +548,7 @@ async fn native_file(
 
 /// Records that `<escaped>/<file>` has been served: it is an asset now.
 async fn served(ctx: &Ctx<'_>, escaped: &str, file: &str) {
-    let r = sqlx::query(
+    let r = arsenal_store::query(
         "INSERT INTO nexus_go_served (repository_id, module, file) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, module, file) DO UPDATE SET served_at = NOW()",
     )
@@ -616,7 +616,7 @@ fn generated(like: &AssetRow, id: Uuid, path: String, body: &[u8], ct: &str) -> 
 
 /// The go assets of hosted repository `repository_id` in Nexus form.
 pub(crate) async fn asset_rows(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     rows: Vec<AssetRow>,
 ) -> Vec<AssetRow> {
@@ -651,7 +651,7 @@ pub(crate) async fn asset_rows(
         }
         out.push(row);
     }
-    let served: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+    let served: Vec<(String, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT module, file, served_at FROM nexus_go_served WHERE repository_id = $1",
     )
     .bind(repository_id)

@@ -111,8 +111,8 @@ impl MigError {
     }
 }
 
-impl From<sqlx::Error> for MigError {
-    fn from(e: sqlx::Error) -> Self {
+impl From<arsenal_store::Error> for MigError {
+    fn from(e: arsenal_store::Error) -> Self {
         tracing::warn!("migration jobs query failed: {e}");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     }
@@ -201,7 +201,7 @@ pub fn paging(params: &HashMap<String, String>) -> (i64, i64) {
 }
 
 /// One recorded run.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct Job {
     pub job_id: String,
     pub package_type: String,
@@ -417,8 +417,8 @@ async fn latest_job(
     state: &SharedState,
     ptype: &str,
     repo: &str,
-) -> Result<Option<Job>, sqlx::Error> {
-    sqlx::query_as::<_, Job>(job_select!(
+) -> Result<Option<Job>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, Job>(job_select!(
         "\
          WHERE package_type = $1 AND repo_key = $2 ORDER BY created_at DESC LIMIT 1"
     ))
@@ -428,17 +428,20 @@ async fn latest_job(
     .await
 }
 
-async fn job_by_id(state: &SharedState, job: &str) -> Result<Option<Job>, sqlx::Error> {
-    sqlx::query_as::<_, Job>(job_select!("WHERE job_id = $1"))
+async fn job_by_id(state: &SharedState, job: &str) -> Result<Option<Job>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, Job>(job_select!("WHERE job_id = $1"))
         .bind(job)
         .fetch_optional(&state.db)
         .await
 }
 
 /// The repository's type (`local`/`remote`/`virtual`), if it exists.
-async fn repo_type_of(state: &SharedState, repo: &str) -> Result<Option<String>, sqlx::Error> {
+async fn repo_type_of(
+    state: &SharedState,
+    repo: &str,
+) -> Result<Option<String>, arsenal_store::Error> {
     let t: Option<String> =
-        sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE key = $1")
+        arsenal_store::query_scalar("SELECT repo_type::text FROM repositories WHERE key = $1")
             .bind(repo)
             .fetch_optional(&state.db)
             .await?;
@@ -528,7 +531,7 @@ async fn action(
         .ok_or_else(|| unknown_repo(&repo))?;
     let dry_run = action == Action::DryRun;
     let job_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_migration_jobs \
          (job_id, package_type, repo_key, repo_type, migration_type, dry_run, status, finished_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
@@ -650,12 +653,13 @@ async fn list(
     require_admin(&user)?;
     let ptype = package_type(&ptype)?;
     let (limit, offset) = paging(&params);
-    let total: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM compat_migration_jobs WHERE package_type = $1")
-            .bind(&ptype)
-            .fetch_one(&state.db)
-            .await?;
-    let jobs = sqlx::query_as::<_, Job>(job_select!(
+    let total: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM compat_migration_jobs WHERE package_type = $1",
+    )
+    .bind(&ptype)
+    .fetch_one(&state.db)
+    .await?;
+    let jobs = arsenal_store::query_as::<_, Job>(job_select!(
         "WHERE package_type = $1 \
          ORDER BY created_at DESC, job_id LIMIT $2 OFFSET $3"
     ))
@@ -690,7 +694,7 @@ async fn repositories(
                 "Required request parameter 'repoType' is not present",
             )
         })?;
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT r.key, COALESCE((SELECT j.status FROM compat_migration_jobs j \
              WHERE j.package_type = $1 AND j.repo_key = r.key \
              ORDER BY j.created_at DESC LIMIT 1), $3) \

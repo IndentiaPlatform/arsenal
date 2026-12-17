@@ -11,9 +11,9 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -34,7 +34,7 @@ pub const MAX_BULK: usize = 5000;
 /// Names a bulk answer lists.
 pub const BULK_NAMES_SHOWN: usize = 100;
 
-fn db(e: sqlx::Error) -> AppError {
+fn db(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -303,7 +303,7 @@ pub struct CatalogPage {
     pub counts: HashMap<String, i64>,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct NameRow {
     id: Uuid,
     package_name: String,
@@ -411,13 +411,13 @@ type IngestedTuple = (
 
 /// Build the items of `rows`: their version rows and ingested versions.
 async fn items_of(
-    db_pool: &PgPool,
+    db_pool: &StorePool,
     repo_id: Uuid,
     policy: &ServePolicy,
     rows: Vec<NameRow>,
 ) -> Result<Vec<CatalogItem>> {
     let names: Vec<String> = rows.iter().map(|r| r.package_name.clone()).collect();
-    let pins: Vec<VersionTuple> = sqlx::query_as(
+    let pins: Vec<VersionTuple> = arsenal_store::query_as(
         "SELECT package_name, version, id, status, to_jsonb(evaluation_reason), metadata \
          FROM curation_packages WHERE staging_repo_id = $1 AND format = 'mcp' \
            AND version <> '*' AND package_name = ANY($2) ORDER BY package_name, version",
@@ -427,7 +427,7 @@ async fn items_of(
     .fetch_all(db_pool)
     .await
     .map_err(db)?;
-    let ingested: Vec<IngestedTuple> = sqlx::query_as(
+    let ingested: Vec<IngestedTuple> = arsenal_store::query_as(
         "SELECT a.name, a.version, a.id, m.metadata->'registry'->>'status', \
                     m.metadata->'ingest'->'unresolved' \
              FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
@@ -484,7 +484,7 @@ pub fn lint_version(item: &CatalogItem) -> Option<&CatalogVersion> {
 
 /// Fill `summary.lint` of `items` from the newest `mcp_lint` run of each
 /// one's [`lint_version`] (one query for the page).
-async fn with_lint(db_pool: &PgPool, items: &mut [CatalogItem]) -> Result<()> {
+async fn with_lint(db_pool: &StorePool, items: &mut [CatalogItem]) -> Result<()> {
     let ids: Vec<Uuid> = items
         .iter()
         .filter_map(|i| lint_version(i).map(|v| v.artifact_id))
@@ -492,7 +492,7 @@ async fn with_lint(db_pool: &PgPool, items: &mut [CatalogItem]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let counts: Vec<(Uuid, i64, i64, i64)> = sqlx::query_as(
+    let counts: Vec<(Uuid, i64, i64, i64)> = arsenal_store::query_as(
         "SELECT r.artifact_id, \
                 count(*) FILTER (WHERE f.severity = 'critical'), \
                 count(*) FILTER (WHERE f.severity = 'high'), \
@@ -547,7 +547,7 @@ pub fn require_remote_mcp(repo: &RepoInfo) -> Result<()> {
 }
 
 /// One page of the catalog.
-pub async fn list(db_pool: &PgPool, repo: &RepoInfo, f: &CatalogFilter) -> Result<CatalogPage> {
+pub async fn list(db_pool: &StorePool, repo: &RepoInfo, f: &CatalogFilter) -> Result<CatalogPage> {
     let policy = cur::load_serve_policy(db_pool, repo.id)
         .await
         .map_err(policy_err)?;
@@ -565,7 +565,7 @@ pub async fn list(db_pool: &PgPool, repo: &RepoInfo, f: &CatalogFilter) -> Resul
            AND ($7::text IS NULL OR c.package_name > $7) \
          ORDER BY c.package_name LIMIT $8"
     );
-    let mut rows: Vec<NameRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let mut rows: Vec<NameRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(repo.id)
         .bind(&f.like)
         .bind(&f.status)
@@ -583,7 +583,7 @@ pub async fn list(db_pool: &PgPool, repo: &RepoInfo, f: &CatalogFilter) -> Resul
     } else {
         None
     };
-    let counts: Vec<(String, i64)> = sqlx::query_as(
+    let counts: Vec<(String, i64)> = arsenal_store::query_as(
         "SELECT status, count(*) FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND version = '*' GROUP BY status",
     )
@@ -598,8 +598,8 @@ pub async fn list(db_pool: &PgPool, repo: &RepoInfo, f: &CatalogFilter) -> Resul
     })
 }
 
-async fn name_row_by_name(db_pool: &PgPool, repo_id: Uuid, name: &str) -> Result<NameRow> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+async fn name_row_by_name(db_pool: &StorePool, repo_id: Uuid, name: &str) -> Result<NameRow> {
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
         "SELECT {NAME_COLUMNS} FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND version = '*' AND package_name = $2"
     )))
@@ -612,7 +612,7 @@ async fn name_row_by_name(db_pool: &PgPool, repo_id: Uuid, name: &str) -> Result
 }
 
 /// The catalog item of server `name`.
-pub async fn item_by_name(db_pool: &PgPool, repo: &RepoInfo, name: &str) -> Result<CatalogItem> {
+pub async fn item_by_name(db_pool: &StorePool, repo: &RepoInfo, name: &str) -> Result<CatalogItem> {
     let policy = cur::load_serve_policy(db_pool, repo.id)
         .await
         .map_err(policy_err)?;
@@ -623,8 +623,8 @@ pub async fn item_by_name(db_pool: &PgPool, repo: &RepoInfo, name: &str) -> Resu
 }
 
 /// One MCP curation row of `repo` by id (404 for any other row).
-async fn row_by_id(db_pool: &PgPool, repo_id: Uuid, id: Uuid) -> Result<StoredRow> {
-    sqlx::query_as(
+async fn row_by_id(db_pool: &StorePool, repo_id: Uuid, id: Uuid) -> Result<StoredRow> {
+    arsenal_store::query_as(
         "SELECT id, package_name, version, status, metadata FROM curation_packages \
          WHERE id = $1 AND staging_repo_id = $2 AND format = 'mcp'",
     )
@@ -719,7 +719,7 @@ pub async fn after_status_change(
     }
     match mcp_remote::ingest_after_approval(state, repo, name, version).await {
         Ok(_) => {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE curation_packages SET metadata = metadata - 'needsIngest' WHERE id = $1",
             )
             .bind(row_id)
@@ -738,8 +738,8 @@ pub async fn after_status_change(
     }
 }
 
-async fn mark_needs_ingest(db_pool: &PgPool, ids: &[Uuid]) -> Result<()> {
-    sqlx::query(
+async fn mark_needs_ingest(db_pool: &StorePool, ids: &[Uuid]) -> Result<()> {
+    arsenal_store::query(
         "UPDATE curation_packages SET metadata = metadata || '{\"needsIngest\": true}' \
          WHERE id = ANY($1)",
     )
@@ -777,7 +777,7 @@ pub async fn decide(
         Decision::Block => "blocked",
         Decision::Reopen => "reopened for review",
     };
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE curation_packages SET status = $2, evaluation_reason = $3, evaluated_by = $4, \
                 evaluated_at = now() WHERE id = $1",
     )
@@ -838,7 +838,7 @@ pub async fn pin(
     )
     .await
     .map_err(AppError::Database)?;
-    sqlx::query("UPDATE curation_packages SET evaluated_by = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE curation_packages SET evaluated_by = $2 WHERE id = $1")
         .bind(row.id)
         .bind(actor)
         .execute(&state.db)
@@ -979,7 +979,7 @@ pub async fn decide_pattern(
     let policy = cur::load_serve_policy(&state.db, repo.id)
         .await
         .map_err(policy_err)?;
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String)> = arsenal_store::query_as(
         "SELECT id, package_name, status FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND version = '*' \
            AND status IN ('pending', 'review', 'approved') ORDER BY package_name",
@@ -1096,7 +1096,7 @@ pub async fn decide_ids(
     let policy = cur::load_serve_policy(&state.db, repo.id)
         .await
         .map_err(policy_err)?;
-    let rows: Vec<StoredRow> = sqlx::query_as(
+    let rows: Vec<StoredRow> = arsenal_store::query_as(
         "SELECT id, package_name, version, status, metadata FROM curation_packages \
          WHERE id = ANY($1) AND staging_repo_id = $2 AND format = 'mcp'",
     )
@@ -1170,7 +1170,7 @@ pub async fn decide_ids(
 /// decision written since they were selected wins) to `action`'s status; the
 /// ids changed. An approval marks the rows `needsIngest`.
 async fn set_rows(
-    db_pool: &PgPool,
+    db_pool: &StorePool,
     ids: &[Uuid],
     action: BulkAction,
     allowed: &[&str],
@@ -1180,7 +1180,7 @@ async fn set_rows(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "UPDATE curation_packages SET status = $5, evaluation_reason = $2, \
                 evaluated_by = $3, evaluated_at = now(), \
                 metadata = CASE WHEN $5 = 'approved' \
@@ -1200,7 +1200,7 @@ async fn set_rows(
 /// [`set_rows`] (an approval) for tests in other modules.
 #[cfg(test)]
 pub(crate) async fn approve_rows_for_tests(
-    db_pool: &PgPool,
+    db_pool: &StorePool,
     ids: &[Uuid],
     allowed: &[&str],
     actor: Uuid,
@@ -1222,7 +1222,7 @@ pub fn spawn_ingest(state: &SharedState, repo: &RepoInfo, names: Vec<(String, St
         for (name, version) in names {
             match mcp_remote::ingest_after_approval(&state, &repo, &name, &version).await {
                 Ok(_) => {
-                    let _ = sqlx::query(
+                    let _ = arsenal_store::query(
                         "UPDATE curation_packages SET metadata = metadata - 'needsIngest' \
                          WHERE staging_repo_id = $1 AND format = 'mcp' AND package_name = $2 \
                            AND version = $3",
@@ -1244,7 +1244,7 @@ pub fn spawn_ingest(state: &SharedState, repo: &RepoInfo, names: Vec<(String, St
 /// Record a reader's request for approval of a name (the UI's "Request
 /// approval"): counted on the row, which stays in the queue.
 pub async fn request_approval(
-    db_pool: &PgPool,
+    db_pool: &StorePool,
     repo: &RepoInfo,
     id: Uuid,
     user: Uuid,
@@ -1258,7 +1258,7 @@ pub async fn request_approval(
     }
     let note = note.map(|n| n.chars().take(500).collect::<String>());
     let mut tx = db_pool.begin().await.map_err(db)?;
-    let current: Option<serde_json::Value> = sqlx::query_scalar(
+    let current: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT metadata->'approvalRequests' FROM curation_packages WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -1266,7 +1266,7 @@ pub async fn request_approval(
     .await
     .map_err(db)?;
     let next = next_approval_requests(current.as_ref(), user, note.as_deref(), Utc::now());
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE curation_packages SET metadata = jsonb_set(metadata, '{approvalRequests}', $2) \
          WHERE id = $1",
     )
@@ -1333,7 +1333,7 @@ pub async fn after_generic_status(
     let Some(decision) = Decision::of_status(status) else {
         return;
     };
-    let rows: Vec<(Uuid, String, String)> = match sqlx::query_as(
+    let rows: Vec<(Uuid, String, String)> = match arsenal_store::query_as(
         "SELECT id, package_name, version FROM curation_packages          WHERE id = ANY($1) AND format = 'mcp'",
     )
     .bind(ids)
@@ -1382,8 +1382,8 @@ pub async fn after_generic_status(
 
 /// The Remote MCP repository a curation row belongs to, when it is an MCP
 /// row (for the generic `/api/v1/curation/packages` routes).
-pub async fn repo_of_row(db_pool: &PgPool, row_id: Uuid) -> Option<RepoInfo> {
-    let key: Option<String> = sqlx::query_scalar(
+pub async fn repo_of_row(db_pool: &StorePool, row_id: Uuid) -> Option<RepoInfo> {
+    let key: Option<String> = arsenal_store::query_scalar(
         "SELECT r.key FROM curation_packages c JOIN repositories r ON r.id = c.staging_repo_id \
          WHERE c.id = $1 AND c.format = 'mcp' AND r.format = 'mcp' AND r.repo_type = 'remote'",
     )

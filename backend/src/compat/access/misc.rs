@@ -12,6 +12,7 @@
 //!   stores it in `system_settings` ([`DEPENDABOT_KEY`]) and answers it.
 //!   Both are admin only.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
@@ -20,7 +21,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatUser;
@@ -156,12 +156,13 @@ pub fn parse_dependabot(body: &Value) -> Result<bool, AccessError> {
         })
 }
 
-async fn dependabot_flag(db: &PgPool) -> Result<bool, AccessError> {
-    let v = sqlx::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
-        .bind(DEPENDABOT_KEY)
-        .fetch_optional(db)
-        .await
-        .map_err(AccessError::internal)?;
+async fn dependabot_flag(db: &StorePool) -> Result<bool, AccessError> {
+    let v =
+        arsenal_store::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
+            .bind(DEPENDABOT_KEY)
+            .fetch_optional(db)
+            .await
+            .map_err(AccessError::internal)?;
     Ok(v.and_then(|v| v.get("enable").and_then(Value::as_bool))
         .unwrap_or(false))
 }
@@ -184,7 +185,7 @@ async fn put_dependabot(
         .map_err(|_| AccessError::new(StatusCode::BAD_REQUEST, "Malformed JSON body"))?;
     let enable = parse_dependabot(&body)?;
     let doc = json!({ "enable": enable });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO system_settings (key, value, updated_by) VALUES ($1, $2, $3) \
          ON CONFLICT (key) DO UPDATE SET value = $2, updated_by = $3, updated_at = NOW()",
     )

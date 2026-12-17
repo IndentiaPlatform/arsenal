@@ -215,11 +215,11 @@ fn export_sql(table: &ContentTable) -> String {
 /// as `(table, json_bytes)` pairs in restore order, read in the backup's own
 /// snapshot (`conn`).
 pub(super) async fn export_content_tables(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repository_filter: Option<&[Uuid]>,
     since: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Vec<(String, Vec<u8>)>> {
-    let present: Vec<String> = sqlx::query_scalar(
+    let present: Vec<String> = arsenal_store::query_scalar(
         "SELECT table_name::text FROM information_schema.tables \
          WHERE table_schema = current_schema() AND table_name = ANY($1)",
     )
@@ -236,12 +236,13 @@ pub(super) async fn export_content_tables(
             continue;
         }
         let sql = export_sql(table);
-        let rows: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
-            .bind(&repo_ids)
-            .bind(since)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(|e| AppError::Database(format!("export {name}: {e}")))?;
+        let rows: Vec<serde_json::Value> =
+            arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*sql))
+                .bind(&repo_ids)
+                .bind(since)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| AppError::Database(format!("export {name}: {e}")))?;
         out.push((
             name.to_string(),
             serde_json::to_vec_pretty(&serde_json::Value::Array(rows))?,

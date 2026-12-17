@@ -271,7 +271,7 @@ impl Search {
 }
 
 /// One artifact row behind the impact search.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ImpactRow {
     pub repo: String,
     pub path: String,
@@ -340,16 +340,16 @@ pub fn counters_doc(groups: &[(Pkg, i64, bool)]) -> Value {
 /// artifact's root component and scan date.
 macro_rules! impact_select {
     () => {
-        "SELECT r.key AS repo, a.path, root.component_id AS root_id, \
+        "SELECT r.key AS repo, a.path, \
+     (SELECT component_id FROM compat_xr_components \
+       WHERE artifact_id = a.id AND is_root ORDER BY component_id LIMIT 1) AS root_id, \
      c.component_id, COALESCE(ca.findings_at, ca.scanned_at) AS scan_date \
      FROM compat_xr_components c \
      JOIN artifacts a ON a.id = c.artifact_id AND a.is_deleted = false \
      JOIN repositories r ON r.id = a.repository_id \
      JOIN compat_repo_config cfg ON cfg.repository_id = r.id \
       AND COALESCE((cfg.config->>'xrayIndex')::boolean, false) \
-     LEFT JOIN compat_xr_artifacts ca ON ca.artifact_id = a.id \
-     LEFT JOIN LATERAL (SELECT component_id FROM compat_xr_components \
-       WHERE artifact_id = a.id AND is_root ORDER BY component_id LIMIT 1) root ON true "
+     LEFT JOIN compat_xr_artifacts ca ON ca.artifact_id = a.id "
     };
 }
 
@@ -360,10 +360,13 @@ fn like_escape(s: &str) -> String {
         .replace('_', "\\_")
 }
 
-pub async fn impacted(db: &sqlx::PgPool, search: &Search) -> sqlx::Result<Vec<ImpactRow>> {
+pub async fn impacted(
+    db: &arsenal_store::StorePool,
+    search: &Search,
+) -> arsenal_store::Result<Vec<ImpactRow>> {
     let mut rows: Vec<ImpactRow> = match search {
         Search::Vulnerability(id) => {
-            sqlx::query_as(concat!(
+            arsenal_store::query_as(concat!(
                 impact_select!(),
                 " WHERE EXISTS (SELECT 1 FROM compat_xr_findings f \
                    JOIN compat_xr_issues i ON i.issue_id = f.issue_id \
@@ -378,7 +381,7 @@ pub async fn impacted(db: &sqlx::PgPool, search: &Search) -> sqlx::Result<Vec<Im
         Search::Package(f) => {
             // A coarse LIKE on the name, made exact by `PkgFilter::matches`.
             let pattern = format!("%{}%", like_escape(&f.name.to_ascii_lowercase()));
-            let rows: Vec<ImpactRow> = sqlx::query_as(concat!(
+            let rows: Vec<ImpactRow> = arsenal_store::query_as(concat!(
                 impact_select!(),
                 " WHERE lower(c.component_id) LIKE $1 \
                  ORDER BY r.key, a.path, c.component_id"
@@ -432,8 +435,8 @@ fn keep_readable(rows: Vec<ImpactRow>, readable: &HashSet<String>) -> Vec<Impact
 }
 
 /// The keys of the indexed repositories.
-async fn indexed_keys(db: &sqlx::PgPool) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
+async fn indexed_keys(db: &arsenal_store::StorePool) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT r.key FROM repositories r \
          JOIN compat_repo_config cfg ON cfg.repository_id = r.id \
           AND COALESCE((cfg.config->>'xrayIndex')::boolean, false)",
@@ -446,11 +449,11 @@ async fn indexed_keys(db: &sqlx::PgPool) -> sqlx::Result<Vec<String>> {
 /// of scheme `scheme` in a live artifact of an indexed repository among
 /// `keys`.
 async fn pkg_rows(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     scheme: &str,
     keys: &[String],
-) -> sqlx::Result<Vec<(String, i64, bool)>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Vec<(String, i64, bool)>> {
+    arsenal_store::query_as(
         "SELECT c.component_id, count(DISTINCT a.id), \
            bool_or(EXISTS (SELECT 1 FROM compat_xr_findings f \
              WHERE f.artifact_id = a.id AND f.component_id = c.component_id)) \

@@ -4,26 +4,26 @@
 # =============================================================================
 #
 # One-command setup for evaluating Arsenal locally.
-# Detects Docker or Podman, generates secure credentials, downloads the
+# Detects Docker or Podman, uses credentials injected by BWS, downloads the
 # compose file, and starts the full stack.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/IndentiaPlatform/arsenal/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/IndentiaPlatform/arsenal/main/scripts/install.sh | bws run -- bash
 #
 # Options go on the `bash` side of the pipe: `AK_X=1 curl ... | bash` sets
 # the variable for curl only, and the installer never sees it (#4313).
-#   curl -fsSL <url> | AK_HTTP_PORT=8080 AK_ADMIN_PASSWORD='...' bash
+#   curl -fsSL <url> | AK_HTTP_PORT=8080 bws run -- bash
 #
 # Or run directly:
-#   bash scripts/install.sh
+#   bws run -- bash scripts/install.sh
 #
 # Options (environment variables):
 #   INSTALL_DIR       - Where to create the project directory (default: ./arsenal)
 #   AK_VERSION        - Version to install (default: latest)
 #   AK_HTTP_PORT      - HTTP port (default: 30080, the compose file's default)
 #   AK_HTTPS_PORT     - HTTPS port (default: 30443)
-#   AK_ADMIN_PASSWORD - Admin password (default: auto-generated). Used on the
-#                       first start only, when the admin account is created.
+#   INDENTIADB_URL, ARSENAL_TENANT - configured registry destination
+#   INDENTIADB_TOKEN, JWT_SECRET, ADMIN_PASSWORD, AK_WEBHOOK_SECRET_KEY - via BWS
 #   AK_SKIP_START     - Set to 1 to generate files without starting (default: 0)
 #   AK_MINIMAL        - Set to 1 to pull only the core images
 #   AK_DTRACK         - Set to 1 to also run Dependency-Track (the compose
@@ -47,7 +47,7 @@ INSTALL_DIR="${INSTALL_DIR:-./arsenal}"
 AK_VERSION="${AK_VERSION:-latest}"
 AK_HTTP_PORT="${AK_HTTP_PORT:-30080}"
 AK_HTTPS_PORT="${AK_HTTPS_PORT:-30443}"
-AK_ADMIN_PASSWORD="${AK_ADMIN_PASSWORD:-}"
+
 AK_SKIP_START="${AK_SKIP_START:-0}"
 AK_MINIMAL="${AK_MINIMAL:-0}"
 AK_DTRACK="${AK_DTRACK:-0}"
@@ -62,30 +62,6 @@ info()  { printf "\033[1;34m==>\033[0m %s\n" "$*"; }
 ok()    { printf "\033[1;32m==>\033[0m %s\n" "$*"; }
 warn()  { printf "\033[1;33m==>\033[0m %s\n" "$*" >&2; }
 die()   { printf "\033[1;31mError:\033[0m %s\n" "$*" >&2; exit 1; }
-
-generate_password() {
-    # 24-char alphanumeric password, works on Linux and macOS
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -base64 18 | tr -d '/+=' | head -c 24
-    elif [ -f /dev/urandom ]; then
-        LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24
-    else
-        # Last resort: use date + PID as entropy source
-        echo "AK$(date +%s%N | sha256sum | head -c 22)" 2>/dev/null || \
-        echo "AK$(date +%s)$$$(od -An -N8 -tx1 /dev/random 2>/dev/null | tr -d ' ')" | head -c 24
-    fi
-}
-
-generate_webhook_key() {
-    # 32 random bytes, base64 encoded: the only shape AK_WEBHOOK_SECRET_KEY
-    # accepts (#4313). Without it the compose file's placeholder used to stop
-    # the backend from starting.
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -base64 32
-    else
-        head -c 32 /dev/urandom | base64 | tr -d '\n'
-    fi
-}
 
 # ---------------------------------------------------------------------------
 # Pre-flight checks
@@ -148,19 +124,11 @@ for port in "$AK_HTTP_PORT" "$AK_HTTPS_PORT"; do
 done
 
 # ---------------------------------------------------------------------------
-# Generate credentials
-# ---------------------------------------------------------------------------
-
-info "Generating secure credentials..."
-
-JWT_SECRET="$(generate_password)$(generate_password)"
-AK_WEBHOOK_SECRET_KEY="$(generate_webhook_key)"
-
-if [ -z "$AK_ADMIN_PASSWORD" ]; then
-    AK_ADMIN_PASSWORD="$(generate_password)"
-    ADMIN_PW_GENERATED=1
-else
-    ADMIN_PW_GENERATED=0
+# Keep secrets out of the installation directory and logs.
+if [ "$AK_SKIP_START" != "1" ]; then
+    export ADMIN_PASSWORD="${ADMIN_PASSWORD:-${AK_ADMIN_PASSWORD:-}}"
+    : "${INDENTIADB_URL:?Set the IndentiaDB origin}" "${ARSENAL_TENANT:?Set a dedicated tenant}"
+    : "${INDENTIADB_TOKEN:?Supply via BWS}" "${JWT_SECRET:?Supply via BWS}" "${ADMIN_PASSWORD:?Supply via BWS}" "${AK_WEBHOOK_SECRET_KEY:?Supply via BWS}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -193,10 +161,8 @@ curl -fsSL "$REPO_BASE/docker-compose.yml" -o docker-compose.yml
 # Download supporting files
 mkdir -p docker
 curl -fsSL "$REPO_BASE/docker/Caddyfile" -o docker/Caddyfile
-curl -fsSL "$REPO_BASE/docker/init-db.sql" -o docker/init-db.sql
-curl -fsSL "$REPO_BASE/docker/init-pg-ssl.sh" -o docker/init-pg-ssl.sh
 curl -fsSL "$REPO_BASE/docker/init-dtrack.sh" -o docker/init-dtrack.sh
-chmod +x docker/init-pg-ssl.sh docker/init-dtrack.sh
+chmod +x docker/init-dtrack.sh
 
 # ---------------------------------------------------------------------------
 # Write .env file
@@ -211,14 +177,8 @@ cat > .env <<ENVEOF
 # Version (omit the "v" prefix)
 ARTIFACT_KEEPER_VERSION=${AK_VERSION}
 
-# Admin password for the web UI (user: admin). Applied ONLY on the first
-# start, when the admin account is created: editing it later does not change
-# the password (change it in the UI instead).
-ADMIN_PASSWORD=${AK_ADMIN_PASSWORD}
-
-# Security keys (auto-generated, keep these secret)
-JWT_SECRET=${JWT_SECRET}
-AK_WEBHOOK_SECRET_KEY=${AK_WEBHOOK_SECRET_KEY}
+# Supply INDENTIADB_URL and ARSENAL_TENANT in the environment.
+# Inject INDENTIADB_TOKEN, JWT_SECRET, ADMIN_PASSWORD and AK_WEBHOOK_SECRET_KEY via BWS.
 
 # IndentiaDB search listener
 # INDENTIADB_SEARCH_URL=https://search.example.org:9200
@@ -258,9 +218,9 @@ fi
 if [ "$AK_SKIP_START" = "1" ]; then
     ok "Configuration written to $INSTALL_DIR"
     echo ""
-    echo "  To start: cd $INSTALL_DIR && $COMPOSE_CMD up -d"
+    echo "  To start: cd $INSTALL_DIR && bws run -- $COMPOSE_CMD up -d"
     echo "  Then open http://localhost:${AK_HTTP_PORT} and log in as admin with the"
-    echo "  ADMIN_PASSWORD in $INSTALL_DIR/.env (applied on the first start only)."
+    echo "  ADMIN_PASSWORD provided by BWS (applied on the first start only)."
     echo ""
     exit 0
 fi
@@ -269,7 +229,7 @@ info "Pulling container images (this may take a few minutes)..."
 
 if [ "$AK_MINIMAL" = "1" ]; then
     # Skip scanner services
-    $COMPOSE_CMD pull postgres backend web caddy 2>&1 | tail -1
+    $COMPOSE_CMD pull backend web caddy 2>&1 | tail -1
 else
     $COMPOSE_CMD pull 2>&1 | tail -1
 fi
@@ -314,25 +274,14 @@ echo "  API:       http://localhost:${AK_HTTP_PORT}/api/v1"
 echo "  Swagger:   http://localhost:${AK_HTTP_PORT}/swagger-ui (set ENABLE_SWAGGER=true to serve it)"
 echo ""
 echo "  Username:  admin"
-if [ "$ADMIN_PW_GENERATED" = "1" ]; then
-echo "  Password:  ${AK_ADMIN_PASSWORD}"
-echo ""
-echo "  (password saved as ADMIN_PASSWORD in $INSTALL_DIR/.env; it is applied on"
-echo "   the first start only, so change the password in the UI, not in .env)"
-fi
-echo ""
-echo "  Quick start:"
-echo "    # Create a repository"
-echo "    curl -u admin:${AK_ADMIN_PASSWORD} http://localhost:${AK_HTTP_PORT}/api/v1/repositories \\"
-echo "      -H 'Content-Type: application/json' \\"
-echo "      -d '{\"key\":\"my-npm\",\"name\":\"My NPM\",\"format\":\"npm\",\"repo_type\":\"local\"}'"
+echo "  Use the initial ADMIN_PASSWORD from BWS, then change it in the UI."
 echo ""
 echo "  Manage:"
 echo "    cd $INSTALL_DIR"
-echo "    $COMPOSE_CMD ps          # status"
-echo "    $COMPOSE_CMD logs -f     # logs"
-echo "    $COMPOSE_CMD down        # stop"
-echo "    $COMPOSE_CMD up -d       # start"
+echo "    bws run -- $COMPOSE_CMD ps          # status"
+echo "    bws run -- $COMPOSE_CMD logs -f     # logs"
+echo "    bws run -- $COMPOSE_CMD down        # stop"
+echo "    bws run -- $COMPOSE_CMD up -d       # start"
 echo ""
 echo "  Docs: https://github.com/IndentiaPlatform/arsenal/tree/main/docs"
 echo ""

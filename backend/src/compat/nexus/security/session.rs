@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::{
     body::{Body, Bytes},
     extract::State,
@@ -25,7 +26,6 @@ use axum::{
     Router,
 };
 use base64::Engine;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::{
@@ -187,14 +187,16 @@ async fn logout(State(state): State<SessionState>, headers: HeaderMap) -> Respon
 
 /// Store a new session for `user_id` and return its id. Expired sessions are
 /// purged on the way.
-pub async fn create(db: &PgPool, user_id: Uuid) -> sqlx::Result<Uuid> {
-    sqlx::query("DELETE FROM nexus_sessions WHERE last_seen < NOW() - make_interval(secs => $1)")
-        .bind(IDLE_TIMEOUT_SECS as f64)
-        .execute(db)
-        .await?;
+pub async fn create(db: &StorePool, user_id: Uuid) -> arsenal_store::Result<Uuid> {
+    arsenal_store::query(
+        "DELETE FROM nexus_sessions WHERE last_seen < NOW() - make_interval(secs => $1)",
+    )
+    .bind(IDLE_TIMEOUT_SECS as f64)
+    .execute(db)
+    .await?;
     let id = Uuid::new_v4();
     // The row is keyed by a digest of the cookie, never the cookie itself.
-    sqlx::query("INSERT INTO nexus_sessions (id, user_id) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO nexus_sessions (id, user_id) VALUES ($1, $2)")
         .bind(lookup_id(id))
         .bind(user_id)
         .execute(db)
@@ -203,8 +205,8 @@ pub async fn create(db: &PgPool, user_id: Uuid) -> sqlx::Result<Uuid> {
 }
 
 /// Remove session `id`; true when it was live (existed and not expired).
-pub async fn delete(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
-    let live: Option<bool> = sqlx::query_scalar(
+pub async fn delete(db: &StorePool, id: Uuid) -> arsenal_store::Result<bool> {
+    let live: Option<bool> = arsenal_store::query_scalar(
         "DELETE FROM nexus_sessions WHERE id = $1 \
          RETURNING last_seen >= NOW() - make_interval(secs => $2)",
     )
@@ -220,8 +222,8 @@ type SessionRow = (Uuid, String, String, bool, bool, bool);
 /// The principal of live session `id`, refreshing its idle clock. `None`
 /// for an unknown, expired or revoked session (the caller then treats the
 /// request as carrying no credential).
-pub async fn resolve(db: &PgPool, id: Uuid) -> sqlx::Result<Option<AuthExtension>> {
-    let row: Option<SessionRow> = sqlx::query_as(
+pub async fn resolve(db: &StorePool, id: Uuid) -> arsenal_store::Result<Option<AuthExtension>> {
+    let row: Option<SessionRow> = arsenal_store::query_as(
         "SELECT u.id, u.username, u.email, u.is_admin, u.is_service_account, \
                 s.last_seen < NOW() - make_interval(secs => $3) AS stale \
            FROM nexus_sessions s JOIN users u ON u.id = s.user_id \
@@ -239,7 +241,7 @@ pub async fn resolve(db: &PgPool, id: Uuid) -> sqlx::Result<Option<AuthExtension
         return Ok(None);
     };
     if stale {
-        sqlx::query("UPDATE nexus_sessions SET last_seen = NOW() WHERE id = $1")
+        arsenal_store::query("UPDATE nexus_sessions SET last_seen = NOW() WHERE id = $1")
             .bind(lookup_id(id))
             .execute(db)
             .await?;

@@ -14,6 +14,7 @@
 
 use std::io::Write;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{RawQuery, State},
     http::{header, StatusCode},
@@ -23,7 +24,6 @@ use axum::{
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use super::model::CU;
 use super::run::Item;
@@ -156,14 +156,14 @@ pub fn summary(run: &RunRow, policy: Option<&Value>) -> Value {
     })
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::error!("compat cleanup reports: {e}");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
 
-async fn run_items(db: &PgPool, id: i64) -> std::result::Result<Vec<Item>, ArtifactoryError> {
+async fn run_items(db: &StorePool, id: i64) -> std::result::Result<Vec<Item>, ArtifactoryError> {
     let v: Value =
-        sqlx::query_scalar("SELECT candidates FROM compat_cu_runs WHERE trigger_id = $1")
+        arsenal_store::query_scalar("SELECT candidates FROM compat_cu_runs WHERE trigger_id = $1")
             .bind(id)
             .fetch_one(db)
             .await
@@ -192,7 +192,7 @@ pub async fn write_report(state: &SharedState, id: i64, key: &str, items: &[Item
                 None,
             )
             .await?;
-        sqlx::query("UPDATE compat_cu_runs SET report_path = $2 WHERE trigger_id = $1")
+        arsenal_store::query("UPDATE compat_cu_runs SET report_path = $2 WHERE trigger_id = $1")
             .bind(id)
             .bind(format!("{REPORTS_REPO}/{path}"))
             .execute(&state.db)
@@ -226,7 +226,7 @@ fn run_of(
 }
 
 async fn run_or_404(
-    db: &PgPool,
+    db: &StorePool,
     key: &str,
     id: i64,
 ) -> std::result::Result<RunRow, ArtifactoryError> {
@@ -243,7 +243,7 @@ pub async fn summary_report(
 ) -> Answer {
     let (key, id) = run_of(query.as_deref(), "triggerId")?;
     let run = run_or_404(&state.db, &key, id).await?;
-    let policy: Option<Value> = sqlx::query_scalar(
+    let policy: Option<Value> = arsenal_store::query_scalar(
         "SELECT document FROM compat_cu_policies WHERE policy_key = $1 AND item_type = $2",
     )
     .bind(&key)

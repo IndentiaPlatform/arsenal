@@ -347,7 +347,7 @@ fn bad_file(name: &str) -> ArtifactoryError {
     ArtifactoryError::bad_request(format!("Invalid full-sync info file name: '{name}'"))
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -397,8 +397,8 @@ fn file_not_found(file: &str) -> ArtifactoryError {
     ArtifactoryError::not_found(format!("File '{FULL_SYNC_DIR}/{file}' was not found"))
 }
 
-pub async fn save_file(db: &sqlx::PgPool, name: &str, body: &[u8]) -> ApiResult<()> {
-    sqlx::query(
+pub async fn save_file(db: &arsenal_store::StorePool, name: &str, body: &[u8]) -> ApiResult<()> {
+    arsenal_store::query(
         "INSERT INTO compat_federation_files (name, body) VALUES ($1, $2) \
          ON CONFLICT (name) DO UPDATE SET body = EXCLUDED.body, created_at = now()",
     )
@@ -410,16 +410,16 @@ pub async fn save_file(db: &sqlx::PgPool, name: &str, body: &[u8]) -> ApiResult<
     Ok(())
 }
 
-pub async fn load_file(db: &sqlx::PgPool, name: &str) -> ApiResult<Option<Vec<u8>>> {
-    sqlx::query_scalar("SELECT body FROM compat_federation_files WHERE name = $1")
+pub async fn load_file(db: &arsenal_store::StorePool, name: &str) -> ApiResult<Option<Vec<u8>>> {
+    arsenal_store::query_scalar("SELECT body FROM compat_federation_files WHERE name = $1")
         .bind(name)
         .fetch_optional(db)
         .await
         .map_err(db_err)
 }
 
-pub async fn remove_file(db: &sqlx::PgPool, name: &str) -> ApiResult<bool> {
-    let done = sqlx::query("DELETE FROM compat_federation_files WHERE name = $1")
+pub async fn remove_file(db: &arsenal_store::StorePool, name: &str) -> ApiResult<bool> {
+    let done = arsenal_store::query("DELETE FROM compat_federation_files WHERE name = $1")
         .bind(name)
         .execute(db)
         .await

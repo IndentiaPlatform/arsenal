@@ -15,7 +15,7 @@ _ak_test_env="$(dirname "$0")/../lib/test-env.sh"
 [ -r "$_ak_test_env" ] && . "$_ak_test_env"
 ADMIN_PASS="${ADMIN_PASS:-${AK_TEST_ADMIN_PASSWORD:-}}"
 BACKEND_PID=""
-COMPOSE_PROJECT="artifact-keeper-pub-proxy-test"
+
 
 cleanup() {
   echo ""
@@ -25,8 +25,6 @@ cleanup() {
     wait "$BACKEND_PID" 2>/dev/null || true
     echo "  Backend stopped (PID $BACKEND_PID)"
   fi
-  docker compose -p "$COMPOSE_PROJECT" -f "$REPO_ROOT/docker-compose.local-dev.yml" down -v 2>/dev/null || true
-  echo "  Postgres stopped"
 }
 trap cleanup EXIT
 
@@ -35,34 +33,19 @@ echo "Pub Proxy Repo — Full E2E Test"
 echo "=============================================="
 echo ""
 
-# ---- Step 1: Start PostgreSQL ----
-echo "==> [1/3] Starting PostgreSQL..."
-docker compose -p "$COMPOSE_PROJECT" -f "$REPO_ROOT/docker-compose.local-dev.yml" up -d postgres 2>&1 | tail -3
-
-echo "  Waiting for Postgres to be healthy..."
-for i in $(seq 1 30); do
-  if docker compose -p "$COMPOSE_PROJECT" -f "$REPO_ROOT/docker-compose.local-dev.yml" exec -T postgres pg_isready -U registry -d artifact_registry >/dev/null 2>&1; then
-    echo "  Postgres is ready"
-    break
-  fi
-  if [ "$i" -eq 30 ]; then
-    echo "  ❌ Postgres failed to start"
-    exit 1
-  fi
-  sleep 1
-done
+# ---- Step 1: Verify the disposable tenant ----
+: "${INDENTIADB_URL:?Supply an isolated IndentiaDB URL}" "${ARSENAL_TENANT:?Set a disposable tenant}" "${INDENTIADB_TOKEN:?Supply a tenant token}"
+source "$(dirname "${BASH_SOURCE[0]}")/../indentiadb/fixture.sh"
+registry_fixture check
 
 # ---- Step 2: Start backend ----
 echo ""
-echo "==> [2/3] Starting backend (migrations run automatically on startup)..."
+echo "==> [2/3] Starting backend..."
 cd "$REPO_ROOT"
 
-set -a
-source .env.local-dev
-set +a
+export STORAGE_PATH="$REPO_ROOT/target/pub-fixtures/$ARSENAL_TENANT"
 export ADMIN_PASSWORD="${AK_TEST_ADMIN_PASSWORD:-}"
 export HOST="0.0.0.0"
-export SQLX_OFFLINE="true"
 export AK_WEBHOOK_SECRET_KEY="$(openssl rand -base64 32)"
 
 cargo run --bin arsenal &

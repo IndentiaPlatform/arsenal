@@ -21,7 +21,7 @@ git at the version-controlled hooks in `.githooks/`, which require only git and 
 extra tooling to install:
 
 - **pre-commit** runs `cargo fmt --all -- --check` when Rust files are staged (instant).
-- **pre-push** runs `cargo check --workspace --all-targets` with `SQLX_OFFLINE=true`, so
+- **pre-push** runs `cargo check --workspace --all-targets`, so
   compile errors are caught before they reach a red PR. It needs no database, and it does not
   run the tests. CI runs them on every PR.
 
@@ -31,15 +31,13 @@ message if either of these is missing:
 
 - [cargo-nextest](https://nexte.st): `cargo install cargo-nextest --locked`. Many tests rely on
   its one process per test, so plain `cargo test` fails on a clean tree (#3479).
-- A migrated throwaway database in `DATABASE_URL`. The tests create and delete rows across the
-  whole schema, so never point this at a live instance. `./scripts/dev.sh start` needs
-  `sqlx-cli` (`cargo install sqlx-cli --locked`); `./scripts/dev.sh reset` wipes it afterwards:
+- A disposable IndentiaDB tenant. The suites mutate data. Set `IG_BIN` to the server executable and run the test command in the harness to provision a temporary token and an isolated tenant.
 
 ```bash
-./scripts/dev.sh start
-set -a; . ./.env.local-dev; set +a
-AK_PRE_PUSH_TESTS=1 git push
+node scripts/indentiadb/registry-e2e.mjs --with-engine cargo nextest run --workspace --lib --test-threads 8
 ```
+
+When enabling tests in the pre-push hook, provide `INDENTIADB_URL`, `ARSENAL_TENANT` and a scoped `INDENTIADB_TOKEN` through BWS.
 
 The npm scan-on-proxy regression tests in `handlers-1` skip locally when npm
 is unavailable. CI uses Node.js 22 with npm 10.9.9 and sets
@@ -52,23 +50,9 @@ A full test build peaks around 20 GB of rustc memory, which is why this is not t
 The hooks are fast local feedback, not a substitute for CI. Bypass once with
 `git commit --no-verify` / `git push --no-verify` only when you genuinely need to.
 
-## The offline query cache (`.sqlx/`)
+## Registry queries
 
-CI and the git hooks compile with `SQLX_OFFLINE=true` against the committed `.sqlx/` cache.
-After adding or changing a `sqlx::query!` macro, regenerate it against a migrated throwaway
-database and commit the result:
-
-```bash
-export DATABASE_URL=postgresql://registry:registry@localhost:5432/artifact_registry
-sqlx migrate run --source backend/migrations
-cargo sqlx prepare --workspace -- --all-targets
-cargo sqlx prepare --workspace --check -- --all-targets   # the cache is reproducible
-```
-
-Keep the `-- --all-targets`. Without it the inline test modules are not compiled, so prepare
-deletes the entry for every query that only a test uses, and the next offline test build fails
-(#4092). Do not hand-edit `.sqlx/*.json`; a hand-written entry goes stale the next time the
-schema changes and makes `--check` fail for everyone.
+Read [the storage contract](docs/registry-store.md). Keep the projection, archive types and typed macro results in sync. Include a read/write regression test for new query shapes. Run `node scripts/indentiadb/check-plans.cjs` to check literal statements. Exercise dynamic queries through the authenticated API.
 
 ## What CI checks
 
@@ -79,7 +63,7 @@ related workflows) enforces, in order of how fast you can reproduce each locally
 | --- | --- | --- |
 | Formatting | `cargo fmt --all -- --check` | `cargo fmt --all -- --check` (pre-commit hook) |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | same command |
-| Migration slots | migration files must have unique numeric prefixes | `ls backend/migrations/ \| tail` |
+| Registry | Check the dependency tree and runtime manifests | `bash scripts/indentiadb/check-dependencies.sh` |
 | Unit tests | `cargo nextest run --workspace --lib --bins`, split into test shards (one instrumented build per shard, GitHub-hosted matrix; see TESTING.md "Test shards") | `cargo nextest run --workspace --lib --test-threads 8` (see CLAUDE.md); one shard: add `--features test-shard-<name>` |
 | Shell tests | `scripts/ci/test-*.sh`, the CHANGELOG/workflow gates, dtrack-init | `for t in scripts/ci/test-*.sh; do bash "$t"; done` |
 | Coverage floor | 50% of lines, read from the shards' merged `lcov.info` in the hosted `coverage-gates` job (PRs only, advisory) | `cargo llvm-cov --workspace --lib --summary-only` |
@@ -124,20 +108,15 @@ fragment.
 ### Prerequisites
 
 - Rust 1.75+
-- PostgreSQL 16
+- IndentiaDB server and Node.js 22+
 - Docker & Docker Compose (for integration tests)
 
 ### Running Locally
 
 ```bash
-# Start dependencies
-docker compose up -d postgres
-
-# Run the backend
-cargo run
-
-# Run tests
-cargo nextest run --workspace --lib --test-threads 8
+# Start with a disposable IndentiaDB process, then run API checks
+cargo build --locked -p arsenal-backend --bin arsenal
+node scripts/indentiadb/registry-e2e.mjs
 ```
 
 ## What to Contribute

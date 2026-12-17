@@ -1525,7 +1525,7 @@ resolving, unresolvable, or soft-deleted) is treated as missing:
   server.json) and is counted.
 
 - `/api/v1/search/*` excludes those artifacts in the database query:
-  `quick` (IndentiaDB hits are re-checked in PostgreSQL), `advanced` (items,
+  `quick` (index hits are rechecked against current registry grants), `advanced` (items,
   `pagination.total` and the facets), `checksum`, `suggest`, `trending` and
   `recent`. The same listing decision is applied to every MCP registry in
   the caller's scope that it does not hold. Whether the caller holds a

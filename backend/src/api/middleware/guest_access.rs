@@ -455,8 +455,10 @@ pub fn startup_notice(guest_access_enabled: bool, public_repositories: i64) -> O
 }
 
 /// Number of repositories anonymous clients could read right now.
-pub async fn public_repository_count(pool: &sqlx::PgPool) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM repositories WHERE is_public = true")
+pub async fn public_repository_count(
+    pool: &arsenal_store::StorePool,
+) -> arsenal_store::Result<i64> {
+    arsenal_store::query_scalar("SELECT COUNT(*) FROM repositories WHERE is_public = true")
         .fetch_one(pool)
         .await
 }
@@ -846,28 +848,28 @@ mod tests {
     use crate::api::middleware::auth::AuthExtension;
     use crate::config::Config;
     use crate::services::auth_service::AuthService;
+    use arsenal_store::driver::PoolOptions;
     use axum::body::Body;
     use axum::http::header::AUTHORIZATION;
     use axum::http::Request;
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
     use axum::Router;
-    use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
     /// Construct a test pool that points at a non-existent database. The
     /// guard tests below never reach the DB because token validation only
     /// hits Postgres for API tokens, and we exercise the JWT path. Connecting
     /// lazily means construction does not fail when there is no DB available.
-    fn lazy_pool() -> sqlx::PgPool {
-        PgPoolOptions::new()
+    fn lazy_pool() -> arsenal_store::StorePool {
+        PoolOptions::new()
             .max_connections(1)
             // This pool can only ever fail (the DB does not exist); a short
             // acquire deadline makes that failure prompt. sqlx's default 30s
             // otherwise stalls every guard test that touches the API-token
             // path for the full timeout under parallel coverage runs.
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy("postgresql://localhost/__guest_access_unit_test__")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy connect should succeed without contacting the DB")
     }
 
@@ -1246,14 +1248,14 @@ mod tests {
         // which consults the DB credential-change watermark. That means this
         // test needs a real DB connection (the previous lazy pool would error
         // on the first DB query and the token would fall through to the
-        // API-token path and 401). When `DATABASE_URL` is unset we skip the
+        // API-token path and 401). When `INDENTIADB_URL` is unset we skip the
         // assertion so local `cargo test --lib` keeps passing without docker;
         // CI runs the test against the real postgres service.
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -1322,7 +1324,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -1334,14 +1336,14 @@ mod tests {
         // `AuthOutcome::Overloaded` as 503, an *unreachable* pool is
         // (correctly) classified as a transient pool-timeout shed rather
         // than an invalid credential — so this test needs a real DB to
-        // deterministically observe the 401. Skip when `DATABASE_URL` is
+        // deterministically observe the 401. Skip when `INDENTIADB_URL` is
         // unset, mirroring `guard_allows_request_with_valid_jwt_when_disabled`;
         // CI runs it against the real postgres service. The DB-free mapping
         // (`InvalidCredential` -> 401, `Overloaded` -> 503) is pinned by the
         // `guard_short_circuit` unit tests above.
         //
         // Reuse the shared `test_db_helpers::try_pool()` scaffold (same skip
-        // semantics) instead of open-coding the DATABASE_URL/connect dance —
+        // semantics) instead of open-coding the INDENTIADB_URL/connect dance —
         // that copy keeps the guard/DB setup a single source of truth and
         // avoids a jscpd clone of the sibling test's connect block.
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1394,7 +1396,7 @@ mod tests {
     //     no duplicated ~10-line setup/act blocks) ---
 
     /// Build a guard state with guest access disabled, backed by `pool`.
-    fn disabled_state(pool: sqlx::PgPool) -> GuestAccessState {
+    fn disabled_state(pool: arsenal_store::StorePool) -> GuestAccessState {
         let mut config = Config::test_config();
         config.guest_access_enabled = false;
         GuestAccessState {
@@ -1409,22 +1411,22 @@ mod tests {
     /// include `privileges_changed_at` (migration 131, DEFAULT NOW()): it is
     /// folded into the watermark `GREATEST(...)`, so omitting it pins the
     /// watermark to insert time and a token minted microseconds later
-    /// intermittently 401s under parallel test load. Runtime `sqlx::query` (not
+    /// intermittently 401s under parallel test load. Runtime `arsenal_store::query` (not
     /// `query!`) keeps `SQLX_OFFLINE` builds working without regenerated `.sqlx`
     /// metadata for a test-only insert. Returns the new user id.
-    async fn insert_backdated_user(pool: &sqlx::PgPool, username: &str) -> uuid::Uuid {
+    async fn insert_backdated_user(pool: &arsenal_store::StorePool, username: &str) -> uuid::Uuid {
         insert_backdated_user_with_hash(pool, username, "unused").await
     }
 
     /// As [`insert_backdated_user`], but stores `password_hash` so the user can
     /// be authenticated with real Basic credentials (`docker login`).
     async fn insert_backdated_user_with_hash(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         username: &str,
         password_hash: &str,
     ) -> uuid::Uuid {
         let user_id = uuid::Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
                                 is_active, is_admin, password_changed_at, \
                                 privileges_changed_at, failed_login_attempts, \
@@ -1447,7 +1449,9 @@ mod tests {
 
     /// Insert a fresh user and mint a real API token it owns. Returns the guard
     /// state (guest access disabled), the raw token, and the user id for cleanup.
-    async fn setup_api_token(pool: &sqlx::PgPool) -> (GuestAccessState, String, uuid::Uuid) {
+    async fn setup_api_token(
+        pool: &arsenal_store::StorePool,
+    ) -> (GuestAccessState, String, uuid::Uuid) {
         let state = disabled_state(pool.clone());
         let username = format!("guest_chan_{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let user_id = insert_backdated_user(pool, &username).await;
@@ -1461,12 +1465,12 @@ mod tests {
         (state, token, user_id)
     }
 
-    async fn cleanup_user(pool: &sqlx::PgPool, user_id: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    async fn cleanup_user(pool: &arsenal_store::StorePool, user_id: uuid::Uuid) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -1601,7 +1605,7 @@ mod tests {
     // and reaches the handlers on every OCI content path.
     //
     // Verifying bcrypt needs the user row, so this needs a live database; it
-    // skips without `DATABASE_URL` like the sibling JWT test. CI runs it.
+    // skips without `INDENTIADB_URL` like the sibling JWT test. CI runs it.
     #[tokio::test]
     async fn guard_allows_basic_login_on_oci_content_paths_when_disabled() {
         use crate::api::handlers::test_db_helpers as tdh;

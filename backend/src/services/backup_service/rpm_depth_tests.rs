@@ -74,7 +74,7 @@ async fn depth_archive_roundtrip_preserves_content_and_refuses_conflicts_4216() 
     rpm_layout::set_depth(&mut conn, f.repo_id, 1)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO repository_config(repository_id,key,value) VALUES($1,'not-for-backups','secret-test-value')")
+    arsenal_store::query("INSERT INTO repository_config(repository_id,key,value) VALUES($1,'not-for-backups','secret-test-value')")
         .bind(f.repo_id).execute(&mut *conn).await.unwrap();
     for (path, body) in [
         ("a/pkg-1-1.noarch.rpm", "first"),
@@ -116,7 +116,7 @@ async fn depth_archive_roundtrip_preserves_content_and_refuses_conflicts_4216() 
     drop(conn);
     let good = archive(&service, &repositories, &artifacts, &contents).await;
     let mut backups = vec![good];
-    sqlx::query("DELETE FROM repositories WHERE id=$1")
+    arsenal_store::query("DELETE FROM repositories WHERE id=$1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -182,23 +182,24 @@ async fn depth_archive_roundtrip_preserves_content_and_refuses_conflicts_4216() 
     invalid_artifacts[0]["path"] = "pkg.rpm".into();
     let bad = archive(&service, &repositories, &invalid_artifacts, &contents).await;
     backups.push(bad);
-    sqlx::query("DELETE FROM repositories WHERE id=$1")
+    arsenal_store::query("DELETE FROM repositories WHERE id=$1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
         .unwrap();
     assert!(service.restore(bad, options()).await.is_err());
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repositories WHERE id=$1)")
-        .bind(f.repo_id)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
+    let exists: bool =
+        arsenal_store::query_scalar("SELECT EXISTS(SELECT 1 FROM repositories WHERE id=$1)")
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
     assert!(
         !exists,
         "layout failure must roll back the repository and every artifact"
     );
     service.restore(good, options()).await.unwrap();
-    sqlx::query("DELETE FROM backups WHERE id=ANY($1)")
+    arsenal_store::query("DELETE FROM backups WHERE id=ANY($1)")
         .bind(backups)
         .execute(&f.pool)
         .await
@@ -244,17 +245,15 @@ fn archived_depth_values_are_strict_and_legacy_absence_means_zero_4216() {
 
 /// The layout lock an in-flight artifact write holds on `repo_id`.
 async fn hold_shared_layout_lock(
-    pool: &sqlx::PgPool,
+    pool: &arsenal_store::StorePool,
     repo_id: Uuid,
-) -> sqlx::Transaction<'static, sqlx::Postgres> {
+) -> arsenal_store::Transaction<'static, arsenal_store::Graph> {
     let mut tx = pool.begin().await.unwrap();
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock_shared(hashtextextended('rpm-depth:' || $1::text, 0))",
-    )
-    .bind(repo_id)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))")
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     tx
 }
 
@@ -294,7 +293,7 @@ async fn legacy_archive_restores_row_by_row_without_layout_locks_4216() {
     .expect("legacy restore succeeds while an upload is in flight");
     assert!(restored.errors.is_empty(), "{:?}", restored.errors);
     upload.rollback().await.unwrap();
-    sqlx::query("DELETE FROM backups WHERE id=$1")
+    arsenal_store::query("DELETE FROM backups WHERE id=$1")
         .bind(legacy)
         .execute(&f.pool)
         .await
@@ -319,7 +318,7 @@ async fn strict_restore_adds_no_subtransaction_per_row_4216() {
         .find(|row| row["id"] == f.repo_id.to_string())
         .unwrap()
         .clone();
-    // More rows than PostgreSQL's per-backend subtransaction cache (64).
+    // Detect a nested transaction per row even for a multi-batch restore.
     let rows: Vec<serde_json::Value> = (0..80)
         .map(|i| {
             let mut row = template.clone();
@@ -341,23 +340,11 @@ async fn strict_restore_adds_no_subtransaction_per_row_4216() {
     .unwrap();
     assert_eq!(restored.restored, rows.len());
     assert!(restored.failed.is_empty());
-    sqlx::query("SELECT pg_stat_clear_snapshot()")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let (subxacts, overflowed): (i32, bool) = sqlx::query_as(
-        "SELECT s.subxact_count, s.subxact_overflowed \
-         FROM pg_stat_get_backend_idset() b, LATERAL pg_stat_get_backend_subxact(b) s \
-         WHERE pg_stat_get_backend_pid(b) = pg_backend_pid()",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
     assert_eq!(
-        subxacts, 0,
+        tx.savepoints_opened(),
+        0,
         "strict restore must not open a savepoint per row"
     );
-    assert!(!overflowed);
     tx.rollback().await.unwrap();
     f.teardown().await;
 }
@@ -404,7 +391,7 @@ async fn bytes_only_restore_is_not_refused_over_a_layout_it_does_not_install_421
         Err(AppError::Conflict(_))
     ));
     assert_eq!(rpm_layout::depth(&f.pool, f.repo_id).await.unwrap(), 1);
-    sqlx::query("DELETE FROM backups WHERE id=$1")
+    arsenal_store::query("DELETE FROM backups WHERE id=$1")
         .bind(legacy)
         .execute(&f.pool)
         .await

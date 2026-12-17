@@ -229,7 +229,7 @@ async fn priority_versions(
         if !priority {
             continue;
         }
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              AND starts_with(path, $2) LIMIT 10000",
         )

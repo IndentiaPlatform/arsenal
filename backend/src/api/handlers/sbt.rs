@@ -10,6 +10,7 @@
 //!   PUT  /ivy/{repo_key}/*path                                             - Upload artifact
 //!   HEAD /ivy/{repo_key}/*path                                             - Check existence
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -20,7 +21,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::maven;
@@ -52,7 +52,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_sbt_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_sbt_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["sbt"], "an sbt").await
 }
 
@@ -314,7 +314,7 @@ async fn download_by_path(
         maven::reject_ambiguous_proxy_path(artifact_path)?;
     }
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, path, storage_key, size_bytes, content_type
         FROM artifacts
@@ -538,7 +538,7 @@ async fn upload_artifact(
     let computed_sha256 = format!("{:x}", hasher.finalize());
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -611,7 +611,7 @@ async fn upload_artifact(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -645,7 +645,7 @@ async fn upload_artifact(
     )
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'sbt', $2)
@@ -657,7 +657,7 @@ async fn upload_artifact(
     .execute(&state.db)
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -719,7 +719,7 @@ async fn check_exists(
 
     let artifact_path = artifact_path.trim_start_matches('/');
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT size_bytes, content_type
         FROM artifacts
@@ -1657,7 +1657,7 @@ mod scan_on_proxy_tests {
             .expect(0)
             .mount(&fallback)
             .await;
-        sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await

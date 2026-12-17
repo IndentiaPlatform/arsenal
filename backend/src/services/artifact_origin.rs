@@ -120,34 +120,7 @@ impl ArtifactOrigin {
 /// migration worker normalizes source base URLs through here so a URL
 /// recorded in Rust compares equal to one recorded by the trigger; a
 /// DB-backed test pins the two implementations to each other.
-pub fn normalize_upstream_url(url: &str) -> String {
-    let trimmed = url.trim_matches(|c: char| c.is_ascii_whitespace());
-    let (stripped, _) = crate::services::proxy_service::strip_url_userinfo_textual(trimmed);
-    lowercase_scheme_authority(&stripped)
-        .trim_end_matches('/')
-        .to_string()
-}
-
-/// Lowercase `scheme://authority` (the authority running to the first `/`)
-/// when `url` starts with a scheme followed by `://`; anything else is
-/// returned unchanged. The SQL side matches
-/// `^[a-zA-Z][a-zA-Z0-9+.-]*://[^/]*`.
-fn lowercase_scheme_authority(url: &str) -> String {
-    let Some(sep) = url.find("://") else {
-        return url.to_string();
-    };
-    let scheme = &url[..sep];
-    let scheme_ok = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
-    if !scheme_ok {
-        return url.to_string();
-    }
-    let start = sep + 3;
-    let end = url[start..].find('/').map_or(url.len(), |rel| start + rel);
-    format!("{}{}", url[..end].to_ascii_lowercase(), &url[end..])
-}
+pub use arsenal_store::url::normalize_upstream_url;
 
 /// Read the `origin` document recorded on an existing artifact so a copy
 /// path can carry it onto the copy verbatim (#4152).
@@ -165,14 +138,16 @@ fn lowercase_scheme_authority(url: &str) -> String {
 /// behaviour. A live row cannot carry a NULL origin: migration 229
 /// validated the `artifacts_origin_recorded` CHECK.
 pub async fn recorded_origin(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: uuid::Uuid,
-) -> std::result::Result<Option<serde_json::Value>, sqlx::Error> {
-    sqlx::query_scalar::<_, Option<serde_json::Value>>("SELECT origin FROM artifacts WHERE id = $1")
-        .bind(artifact_id)
-        .fetch_optional(db)
-        .await
-        .map(Option::flatten)
+) -> std::result::Result<Option<serde_json::Value>, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT origin FROM artifacts WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+    .map(Option::flatten)
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -281,16 +256,16 @@ mod tests {
     // DB-backed: the trigger stamps origin at ingest, immutability holds,
     // and re-ingest never overwrites it.
     //
-    // Gated on `try_pool` so they skip cleanly without DATABASE_URL.
+    // Gated on `try_pool` so they skip cleanly without INDENTIADB_URL.
     // ------------------------------------------------------------------
 
     /// Insert one artifact row into `repo_id` and return `(id, origin)`.
     async fn insert_and_read_origin(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         path: &str,
     ) -> (uuid::Uuid, Option<serde_json::Value>) {
-        let id: uuid::Uuid = sqlx::query_scalar(
+        let id: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) \
              VALUES ($1, $2, $3, 1, $4, 'application/octet-stream', $5) RETURNING id",
@@ -303,7 +278,7 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("insert artifact");
-        let origin = sqlx::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
+        let origin = arsenal_store::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -383,7 +358,7 @@ mod tests {
         assert!(origin.is_some());
 
         // Any attempt to rewrite OR clear the recorded origin must fail.
-        let rewrite = sqlx::query("UPDATE artifacts SET origin = $2 WHERE id = $1")
+        let rewrite = arsenal_store::query("UPDATE artifacts SET origin = $2 WHERE id = $1")
             .bind(id)
             .bind(serde_json::json!({"v":1,"kind":"proxy","repository_key":"evil"}))
             .execute(&fx.pool)
@@ -393,7 +368,7 @@ mod tests {
             "rewriting a recorded origin must be rejected"
         );
 
-        let cleared = sqlx::query("UPDATE artifacts SET origin = NULL WHERE id = $1")
+        let cleared = arsenal_store::query("UPDATE artifacts SET origin = NULL WHERE id = $1")
             .bind(id)
             .execute(&fx.pool)
             .await;
@@ -404,7 +379,7 @@ mod tests {
 
         // And the stored document is byte-for-byte the one ingest wrote.
         let after: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
                 .bind(id)
                 .fetch_one(&fx.pool)
                 .await
@@ -432,7 +407,7 @@ mod tests {
 
         // The re-serve shape every upsert path uses: refresh mutable
         // columns, never origin. Must succeed and keep the origin.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) \
              VALUES ($1, $2, $3, 2, $4, 'application/octet-stream', $5) \
@@ -450,7 +425,7 @@ mod tests {
         .await
         .expect("re-serve upsert must succeed");
 
-        let after: Option<serde_json::Value> = sqlx::query_scalar(
+        let after: Option<serde_json::Value> = arsenal_store::query_scalar(
             "SELECT origin FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -468,7 +443,7 @@ mod tests {
         // a new origin — the exact "re-serve under the proxy's own
         // identity" rewrite the issue calls out — must be rejected, not
         // silently applied.
-        let hostile = sqlx::query(
+        let hostile = arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key, origin) \
              VALUES ($1, $2, $3, 3, $4, 'application/octet-stream', $5, $6) \
@@ -488,7 +463,7 @@ mod tests {
             "an upsert rewriting origin must be rejected by the immutability trigger"
         );
 
-        let after: Option<serde_json::Value> = sqlx::query_scalar(
+        let after: Option<serde_json::Value> = arsenal_store::query_scalar(
             "SELECT origin FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -517,7 +492,7 @@ mod tests {
         };
 
         let unbackfilled: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE origin IS NULL")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE origin IS NULL")
                 .fetch_one(&pool)
                 .await
                 .expect("count originless artifacts");
@@ -528,7 +503,7 @@ mod tests {
 
         // Shape check on whatever the shared DB holds: every origin names
         // a schema version, a known kind, and its repository key.
-        let malformed: i64 = sqlx::query_scalar(
+        let malformed: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE (origin ->> 'v')::int <> 1 \
                 OR origin ->> 'kind' NOT IN ('hosted', 'proxy', 'virtual', 'migration') \
@@ -671,7 +646,7 @@ mod tests {
         let mut inputs: Vec<String> = normalizer_cases().into_iter().map(|(raw, _)| raw).collect();
         inputs.extend(generated_urls(2000));
 
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, String)> = arsenal_store::query_as(
             "SELECT u, ak_normalize_upstream_url(u), ak_strip_url_userinfo(u) \
                FROM unnest($1::text[]) WITH ORDINALITY AS t(u, n) ORDER BY n",
         )
@@ -700,7 +675,7 @@ mod tests {
             return;
         };
         let upstream = format!("HTTPS://{}@Upstream.Example.TEST/base/", "alice:s3cret");
-        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
             .bind(fx.repo_id)
             .bind(&upstream)
             .execute(&fx.pool)
@@ -721,630 +696,4 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // #4153 / #4463: migrations 270 and 271, re-run against the test DB
-    // ------------------------------------------------------------------
-
-    const MIGRATION_270: &str =
-        include_str!("../../migrations/270_artifacts_origin_migration_restamp.sql");
-
-    /// Session advisory-lock key serializing every test that runs a
-    /// migration file or opens its rewrite window: 270 and 271 each replace
-    /// the immutability trigger function and restore the strict one at the
-    /// end, so two of them interleaving would close each other's window.
-    const MIGRATION_TEST_LOCK: i64 = 41_534_463;
-
-    /// Re-run a migration file the way sqlx applies it (one simple-protocol
-    /// statement on a connection outside any transaction).
-    ///
-    /// Isolation: this runs the WHOLE migration against the shared test DB.
-    /// 270 re-stamps any `hosted` row that some completed `migration_items`
-    /// row matches, and 271 normalizes every stored origin upstream. A DB
-    /// test must therefore not seed completed migration items or non-normal
-    /// origins that it expects to stay as written.
-    async fn rerun_migration(pool: &sqlx::PgPool, sql: &'static str) {
-        let mut conn = pool.acquire().await.expect("acquire migration connection");
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(MIGRATION_TEST_LOCK)
-            .execute(&mut *conn)
-            .await
-            .expect("take migration test lock");
-        let result = sqlx::raw_sql(sql).execute(&mut *conn).await;
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(MIGRATION_TEST_LOCK)
-            .execute(&mut *conn)
-            .await
-            .expect("release migration test lock");
-        result.expect("re-running the migration must succeed");
-    }
-
-    /// The first `ak_artifacts_origin_immutable` definition in a migration
-    /// file: the narrow rewrite window it opens before its batches.
-    fn window_ddl(sql: &'static str) -> &'static str {
-        let start = sql
-            .find("CREATE OR REPLACE FUNCTION ak_artifacts_origin_immutable()")
-            .expect("window definition");
-        let open = start + sql[start..].find("$fn$").expect("body open") + 4;
-        let close = open + sql[open..].find("$fn$;").expect("body close") + 5;
-        &sql[start..close]
-    }
-
-    /// A transaction with `window`'s trigger function installed (rolled back
-    /// on drop) and `ak.origin_rewrite` set: what a session holding the GUC
-    /// can do while that migration runs.
-    async fn open_window<'a>(
-        conn: &'a mut sqlx::PgConnection,
-        window: &'static str,
-    ) -> sqlx::Transaction<'a, sqlx::Postgres> {
-        use sqlx::Connection;
-        let mut tx = conn.begin().await.expect("begin");
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MIGRATION_TEST_LOCK)
-            .execute(&mut *tx)
-            .await
-            .expect("take migration test lock");
-        sqlx::raw_sql(window)
-            .execute(&mut *tx)
-            .await
-            .expect("install window function");
-        sqlx::query("SET LOCAL ak.origin_rewrite = 'on'")
-            .execute(&mut *tx)
-            .await
-            .expect("set guc");
-        tx
-    }
-
-    /// Run `UPDATE artifacts SET origin = <origin> WHERE id = <id>` inside a
-    /// savepoint and report whether the trigger let it through. A refusal
-    /// must be the immutability error, not some unrelated failure.
-    async fn try_rewrite(
-        conn: &mut sqlx::PgConnection,
-        id: uuid::Uuid,
-        origin: serde_json::Value,
-    ) -> bool {
-        use sqlx::Connection;
-        let mut sp = conn.begin().await.expect("savepoint");
-        let result = sqlx::query("UPDATE artifacts SET origin = $2 WHERE id = $1")
-            .bind(id)
-            .bind(origin)
-            .execute(&mut *sp)
-            .await;
-        match result {
-            Ok(_) => {
-                sp.rollback().await.expect("rollback savepoint");
-                true
-            }
-            Err(e) => {
-                assert!(
-                    e.to_string().contains("artifacts.origin is immutable"),
-                    "rewrite failed for the wrong reason: {e}"
-                );
-                false
-            }
-        }
-    }
-
-    /// The strict immutability function from migration 227 is installed: no
-    /// migration left its rewrite window open.
-    async fn assert_window_closed(pool: &sqlx::PgPool) {
-        let mut tx = pool.begin().await.expect("begin");
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(MIGRATION_TEST_LOCK)
-            .execute(&mut *tx)
-            .await
-            .expect("take migration test lock");
-        let body: String = sqlx::query_scalar(
-            "SELECT prosrc FROM pg_proc WHERE proname = 'ak_artifacts_origin_immutable'",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .expect("read trigger function");
-        assert!(
-            !body.contains("origin_rewrite") && body.contains("is immutable once recorded"),
-            "the strict function must be restored: {body}"
-        );
-    }
-
-    /// Insert an artifact row with an explicit origin document (the fill
-    /// trigger keeps an explicit value), created `age_hours` ago.
-    async fn insert_with_origin(
-        pool: &sqlx::PgPool,
-        repo_id: uuid::Uuid,
-        path: &str,
-        checksum: &str,
-        origin: serde_json::Value,
-        age_hours: i32,
-    ) -> uuid::Uuid {
-        sqlx::query_scalar(
-            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
-             content_type, storage_key, origin, created_at) \
-             VALUES ($1, $2, $2, 1, $3, 'application/octet-stream', $2, $4, \
-                     now() - make_interval(hours => $5)) RETURNING id",
-        )
-        .bind(repo_id)
-        .bind(path)
-        .bind(checksum)
-        .bind(origin)
-        .bind(age_hours)
-        .fetch_one(pool)
-        .await
-        .expect("insert artifact with explicit origin")
-    }
-
-    async fn origin_of(pool: &sqlx::PgPool, id: uuid::Uuid) -> serde_json::Value {
-        sqlx::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .expect("read origin")
-    }
-
-    /// A source connection plus one completed job on it.
-    async fn seed_job(
-        pool: &sqlx::PgPool,
-        tag: &str,
-        url: &str,
-        config: serde_json::Value,
-    ) -> (uuid::Uuid, uuid::Uuid) {
-        let conn_id: uuid::Uuid = sqlx::query_scalar(
-            "INSERT INTO source_connections (name, url, auth_type, credentials_enc) \
-             VALUES ($1, $2, 'api_token', '\\x00') RETURNING id",
-        )
-        .bind(format!("4153-{tag}-{}", uuid::Uuid::new_v4()))
-        .bind(url)
-        .fetch_one(pool)
-        .await
-        .expect("insert source connection");
-        let job_id = sqlx::query_scalar(
-            "INSERT INTO migration_jobs (source_connection_id, status, config) \
-             VALUES ($1, 'completed', $2) RETURNING id",
-        )
-        .bind(conn_id)
-        .bind(config)
-        .fetch_one(pool)
-        .await
-        .expect("insert job");
-        (conn_id, job_id)
-    }
-
-    /// A completed artifact item, `<source_key>/<rel>` -> `<target_key>/<rel>`.
-    async fn seed_item(
-        pool: &sqlx::PgPool,
-        job_id: uuid::Uuid,
-        source_key: &str,
-        target_key: &str,
-        rel: &str,
-        checksum: &str,
-    ) {
-        sqlx::query(
-            "INSERT INTO migration_items (job_id, item_type, source_path, target_path, \
-             status, checksum_target, completed_at) \
-             VALUES ($1, 'artifact', $2, $3, 'completed', $4, now() - interval '1 hour')",
-        )
-        .bind(job_id)
-        .bind(format!("{source_key}/{rel}"))
-        .bind(format!("{target_key}/{rel}"))
-        .bind(checksum)
-        .execute(pool)
-        .await
-        .expect("insert migration item");
-    }
-
-    /// #4153: migration 270 re-stamps rows the migration worker imported
-    /// before it stamped its own origin (recorded `hosted` by the 228
-    /// backfill), one rule per row below, and leaves everything it cannot
-    /// attribute unambiguously. A second run changes nothing, and the strict
-    /// immutability function is back afterwards.
-    #[tokio::test]
-    async fn test_migration_270_restamps_migrated_rows_and_keeps_immutability_4153() {
-        use crate::api::handlers::test_db_helpers as tdh;
-        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return;
-        };
-        let (other_repo, other_key, other_dir) =
-            tdh::create_repo(&fx.pool, "local", "generic").await;
-        let pool = &fx.pool;
-        let dest = fx.repo_key.as_str();
-        let src_key = format!("src-{}", fx.repo_id.simple());
-
-        let mut mappings = serde_json::Map::new();
-        mappings.insert(src_key.clone(), dest.into());
-        let arti = "https://arti.example.test/artifactory";
-        let nexus = "https://nexus.example.test";
-        let (conn_a, mapped) = seed_job(
-            pool,
-            "arti",
-            "HTTPS://Arti.Example.TEST/artifactory/",
-            serde_json::json!({"repo_mappings": mappings.clone()}),
-        )
-        .await;
-        let (conn_d, dry) = seed_job(
-            pool,
-            "dry",
-            arti,
-            serde_json::json!({"dry_run": true, "repo_mappings": mappings}),
-        )
-        .await;
-        // A second source system, whose job does not rename: source key ==
-        // target key.
-        let (conn_b, unmapped) = seed_job(pool, "nexus", nexus, serde_json::json!({})).await;
-
-        let hosted = |key: &str| ArtifactOrigin::hosted(key).to_json();
-        let sum = |n: u32| format!("{n:064x}");
-        let repo_id = fx.repo_id;
-        let row = |path: &'static str, n: u32, age: i32| {
-            let (checksum, origin) = (sum(n), hosted(dest));
-            async move { insert_with_origin(pool, repo_id, path, &checksum, origin, age).await }
-        };
-        // Re-stamped:
-        let composed = row("lib/1.0/lib-1.0.tgz", 1, 24).await;
-        let verbatim = row("com/ex/a/1/a-1.jar", 2, 24).await;
-        let oci_tag = row("v2/img/manifests/1.0", 12, 24).await;
-        let oci_digest = row("v2/img/manifests/sha256:abcd", 13, 24).await;
-        let by_unmapped = row("unmapped.bin", 11, 24).await;
-        // Left hosted:
-        let dup_a = row("x/1/dup.bin", 3, 24).await;
-        let dup_b = row("x/2/dup.bin", 3, 24).await;
-        let later = row("late.bin", 4, 0).await;
-        let wrong_sum = row("w.bin", 5, 24).await;
-        let dry_row = row("dry.bin", 6, 24).await;
-        let contested = row("contested.bin", 8, 24).await;
-        let mismatch = row("mismatch.bin", 10, 24).await;
-        let foreign = insert_with_origin(
-            pool,
-            other_repo,
-            "foreign.bin",
-            &sum(7),
-            hosted(&other_key),
-            24,
-        )
-        .await;
-        // The importer's own row, already stamped by the worker, next to an
-        // older same-bytes, same-name upload: the upload is not the item's.
-        let worker_doc = ArtifactOrigin::migration(dest, Some(arti)).to_json();
-        let worker_row = insert_with_origin(
-            pool,
-            fx.repo_id,
-            "pkg/1.0/pkg-1.0.tgz",
-            &sum(9),
-            worker_doc.clone(),
-            24,
-        )
-        .await;
-        let mirror = row("mirror/pkg-1.0.tgz", 9, 48).await;
-
-        for (job, source, rel, n) in [
-            (mapped, src_key.as_str(), "lib/-/lib-1.0.tgz", 1),
-            (mapped, &src_key, "com/ex/a/1/a-1.jar", 2),
-            (mapped, &src_key, "img/1.0/list.manifest.json", 12),
-            (mapped, &src_key, "img/sha256__abcd/manifest.json", 13),
-            (unmapped, dest, "unmapped.bin", 11),
-            (mapped, &src_key, "x/dup.bin", 3),
-            (mapped, &src_key, "late.bin", 4),
-            (mapped, &src_key, "w.bin", 99),
-            (dry, &src_key, "dry.bin", 6),
-            (mapped, &src_key, "contested.bin", 8),
-            (unmapped, dest, "contested.bin", 8),
-            // Not this job's target for that source key: repo_mappings sends
-            // `stray-src` nowhere, so its target must be `stray-src` itself.
-            (mapped, "stray-src", "mismatch.bin", 10),
-            // Matches the foreign row's checksum and path, but targets `dest`.
-            (mapped, &src_key, "foreign.bin", 7),
-            (mapped, &src_key, "pkg/1.0/pkg-1.0.tgz", 9),
-        ] {
-            seed_item(pool, job, source, dest, rel, &sum(n)).await;
-        }
-
-        rerun_migration(pool, MIGRATION_270).await;
-
-        let migrated = |upstream: &str| {
-            serde_json::json!({
-                "v": 1, "kind": "migration", "repository_key": dest, "upstream_url": upstream,
-            })
-        };
-        for (id, want, why) in [
-            (
-                composed,
-                migrated(arti),
-                "composed <name>/<version>/<file> path",
-            ),
-            (verbatim, migrated(arti), "verbatim path"),
-            (
-                oci_tag,
-                migrated(arti),
-                "Artifactory list.manifest.json -> v2 tag path",
-            ),
-            (
-                oci_digest,
-                migrated(arti),
-                "sha256__ folder -> sha256: digest path",
-            ),
-            (
-                by_unmapped,
-                migrated(nexus),
-                "unmapped job, source key == target key",
-            ),
-            (dup_a, hosted(dest), "two rows share the file name"),
-            (dup_b, hosted(dest), "two rows share the file name"),
-            (later, hosted(dest), "created after the item completed"),
-            (wrong_sum, hosted(dest), "checksum differs"),
-            (dry_row, hosted(dest), "dry-run job"),
-            (contested, hosted(dest), "claimed by two source systems"),
-            (mismatch, hosted(dest), "target is not the job's mapping"),
-            (
-                foreign,
-                hosted(&other_key),
-                "same checksum and path, other repository",
-            ),
-            (worker_row, worker_doc.clone(), "already migration"),
-            (
-                mirror,
-                hosted(dest),
-                "the item's exact row exists (any kind)",
-            ),
-        ] {
-            assert_eq!(origin_of(pool, id).await, want, "{why}");
-        }
-
-        // Idempotent: a second run plans nothing and changes nothing.
-        let snapshot = |repo: uuid::Uuid| {
-            sqlx::query_as::<_, (uuid::Uuid, serde_json::Value, String)>(
-                "SELECT id, origin, xmin::text FROM artifacts WHERE repository_id = $1 ORDER BY id",
-            )
-            .bind(repo)
-            .fetch_all(pool)
-        };
-        let before = snapshot(fx.repo_id).await.expect("snapshot");
-        rerun_migration(pool, MIGRATION_270).await;
-        assert_eq!(snapshot(fx.repo_id).await.expect("snapshot"), before);
-
-        // The window is closed: the strict function is back, and without
-        // the GUC nothing passes.
-        assert_window_closed(pool).await;
-        let mut conn = pool.acquire().await.expect("acquire");
-        assert!(!try_rewrite(&mut conn, dup_a, migrated(arti)).await);
-        // Inside 270's window (GUC set), only hosted -> migration of exactly
-        // the migration document's shape passes.
-        let mut tx = open_window(&mut conn, window_ddl(MIGRATION_270)).await;
-        let mut extra = migrated(arti);
-        extra["note"] = "x".into();
-        let mut renamed = migrated(arti);
-        renamed["repository_key"] = "attacker".into();
-        let mut no_upstream = migrated(arti);
-        no_upstream.as_object_mut().unwrap().remove("upstream_url");
-        let mut as_proxy = migrated(arti);
-        as_proxy["kind"] = "proxy".into();
-        assert!(
-            try_rewrite(&mut tx, dup_a, migrated(arti)).await,
-            "the sanctioned rewrite"
-        );
-        for (id, doc, why) in [
-            (dup_a, extra, "extra key"),
-            (dup_a, renamed, "different repository_key"),
-            (dup_a, no_upstream, "no upstream_url"),
-            (dup_a, as_proxy, "hosted -> proxy"),
-            (composed, hosted(dest), "migration -> hosted"),
-            (composed, migrated(nexus), "migration -> another upstream"),
-        ] {
-            assert!(
-                !try_rewrite(&mut tx, id, doc).await,
-                "{why} must be refused"
-            );
-        }
-        drop(tx);
-        drop(conn);
-
-        for conn_id in [conn_a, conn_d, conn_b] {
-            sqlx::query("DELETE FROM migration_jobs WHERE source_connection_id = $1")
-                .bind(conn_id)
-                .execute(pool)
-                .await
-                .expect("delete jobs");
-            sqlx::query("DELETE FROM source_connections WHERE id = $1")
-                .bind(conn_id)
-                .execute(pool)
-                .await
-                .expect("delete connection");
-        }
-        tdh::cleanup(pool, other_repo, fx.user_id).await;
-        let _ = std::fs::remove_dir_all(&other_dir);
-        fx.teardown().await;
-    }
-
-    const MIGRATION_271: &str =
-        include_str!("../../migrations/271_origin_upstream_strip_userinfo.sql");
-
-    /// Seed rows as a pre-271 database held them: with the triggers off for
-    /// this transaction (`session_replication_role = replica`, superuser
-    /// only, which the test role is), so the 271 fill/cache triggers cannot
-    /// normalize them on the way in.
-    async fn seed_legacy_rows(
-        pool: &sqlx::PgPool,
-        repo_id: uuid::Uuid,
-        origins: &[(&str, serde_json::Value)],
-        cache_url: Option<&str>,
-    ) -> Vec<uuid::Uuid> {
-        let mut tx = pool.begin().await.expect("begin");
-        sqlx::query("SET LOCAL session_replication_role = replica")
-            .execute(&mut *tx)
-            .await
-            .expect("replica role");
-        let mut ids = Vec::new();
-        for (path, origin) in origins {
-            ids.push(
-                sqlx::query_scalar(
-                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
-                     checksum_sha256, content_type, storage_key, origin) \
-                     VALUES ($1, $2, $2, 1, $3, 'application/octet-stream', $2, $4) RETURNING id",
-                )
-                .bind(repo_id)
-                .bind(*path)
-                .bind(format!("{:064x}", 4463))
-                .bind(origin)
-                .fetch_one(&mut *tx)
-                .await
-                .expect("insert legacy row"),
-            );
-        }
-        if let Some(url) = cache_url {
-            sqlx::query(
-                "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, \
-                 metadata_key, size_bytes, upstream_url) VALUES ($1, 'f/1/f.bin', 'k', 'm', 1, $2)",
-            )
-            .bind(repo_id)
-            .bind(url)
-            .execute(&mut *tx)
-            .await
-            .expect("insert legacy cache row");
-        }
-        tx.commit().await.expect("commit");
-        ids
-    }
-
-    /// #4463: migration 271 strips userinfo from origins recorded before it
-    /// and from the proxy cache catalogue, normalizes only the
-    /// `upstream_url` facet, leaves already-normal and upstream-less rows
-    /// untouched, and a second run is a no-op. Afterwards the triggers keep
-    /// credentials out on every write path, and the rewrite window is closed.
-    #[tokio::test]
-    async fn test_migration_271_strips_recorded_userinfo_4463() {
-        use crate::api::handlers::test_db_helpers as tdh;
-        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
-            return;
-        };
-        let pool = &fx.pool;
-        let key = fx.repo_key.as_str();
-        let plain = "https://upstream.example.test/base";
-        let credentialed = format!("https://{}@upstream.example.test/base", "alice:s3cret");
-        let proxy = |url: &str| serde_json::json!({"v": 1, "kind": "proxy", "repository_key": key, "upstream_url": url});
-        let ids = seed_legacy_rows(
-            pool,
-            fx.repo_id,
-            &[
-                ("cred.bin", proxy(&credentialed)),
-                ("odd.bin", proxy("HTTPS://Upstream.Example.TEST/base/")),
-                ("normal.bin", proxy(plain)),
-                ("hosted.bin", ArtifactOrigin::hosted(key).to_json()),
-            ],
-            Some(&format!("{credentialed}/f/1/f.bin")),
-        )
-        .await;
-        let (cred, odd, normal, hosted) = (ids[0], ids[1], ids[2], ids[3]);
-        let xmin = |id: uuid::Uuid| {
-            sqlx::query_scalar::<_, String>("SELECT xmin::text FROM artifacts WHERE id = $1")
-                .bind(id)
-                .fetch_one(pool)
-        };
-        let untouched = [
-            (normal, xmin(normal).await.expect("xmin")),
-            (hosted, xmin(hosted).await.expect("xmin")),
-        ];
-
-        for _ in 0..2 {
-            rerun_migration(pool, MIGRATION_271).await;
-            assert_eq!(
-                origin_of(pool, cred).await,
-                proxy(plain),
-                "credentials stripped"
-            );
-            assert_eq!(
-                origin_of(pool, odd).await,
-                proxy(plain),
-                "normalized without a strip"
-            );
-            for (id, before) in &untouched {
-                assert_eq!(&xmin(*id).await.expect("xmin"), before, "row rewritten");
-            }
-            let cached: String = sqlx::query_scalar(
-                "SELECT upstream_url FROM proxy_cache_artifacts WHERE repository_id = $1",
-            )
-            .bind(fx.repo_id)
-            .fetch_one(pool)
-            .await
-            .expect("read cache row");
-            assert_eq!(cached, format!("{plain}/f/1/f.bin"));
-        }
-        assert_eq!(
-            origin_of(pool, hosted).await,
-            ArtifactOrigin::hosted(key).to_json()
-        );
-
-        // Every write path now normalizes: an explicit origin (an old
-        // replica's migration worker, a promotion copy) and a raw cache write.
-        let explicit = insert_with_origin(
-            pool,
-            fx.repo_id,
-            "explicit.bin",
-            &format!("{:064x}", 1),
-            proxy(&credentialed),
-            0,
-        )
-        .await;
-        assert_eq!(origin_of(pool, explicit).await, proxy(plain));
-        sqlx::query("UPDATE proxy_cache_artifacts SET upstream_url = $2 WHERE repository_id = $1")
-            .bind(fx.repo_id)
-            .bind(format!("{credentialed}/g"))
-            .execute(pool)
-            .await
-            .expect("raw cache write");
-        let cached: String = sqlx::query_scalar(
-            "SELECT upstream_url FROM proxy_cache_artifacts WHERE repository_id = $1",
-        )
-        .bind(fx.repo_id)
-        .fetch_one(pool)
-        .await
-        .expect("read cache row");
-        assert_eq!(cached, format!("{plain}/g"));
-
-        // Inside 271's window a GUC holder can only normalize: never repoint
-        // a row at another upstream, add one, or change anything else. A
-        // legacy credentialed row gives the window something to admit.
-        let legacy = seed_legacy_rows(
-            pool,
-            fx.repo_id,
-            &[("legacy.bin", proxy(&credentialed))],
-            None,
-        )
-        .await[0];
-        let mut conn = pool.acquire().await.expect("acquire");
-        let mut tx = open_window(&mut conn, window_ddl(MIGRATION_271)).await;
-        assert!(
-            try_rewrite(&mut tx, legacy, proxy(plain)).await,
-            "the sanctioned rewrite"
-        );
-        let mut as_hosted = proxy(plain);
-        as_hosted["kind"] = "hosted".into();
-        let mut with_upstream = ArtifactOrigin::hosted(key).to_json();
-        with_upstream["upstream_url"] = plain.into();
-        for (id, doc, why) in [
-            (
-                legacy,
-                proxy("https://allowed.example.test"),
-                "repoint a credentialed row",
-            ),
-            (
-                normal,
-                proxy("https://allowed.example.test"),
-                "repoint a normal row",
-            ),
-            (legacy, as_hosted, "proxy -> hosted"),
-            (hosted, with_upstream, "add an upstream to a hosted row"),
-        ] {
-            assert!(
-                !try_rewrite(&mut tx, id, doc).await,
-                "{why} must be refused"
-            );
-        }
-        drop(tx);
-        drop(conn);
-
-        // The window is closed after the migration.
-        assert_window_closed(pool).await;
-
-        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
-            .bind(fx.repo_id)
-            .execute(pool)
-            .await
-            .expect("delete cache rows");
-        fx.teardown().await;
-    }
 }

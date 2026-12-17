@@ -57,21 +57,14 @@ mod tests {
     /// table carries the `compat_cu_` prefix.
     #[test]
     fn migration_801_creates_the_cleanup_tables() {
-        let sql = include_str!("../../../migrations/801_compat_cleanup.sql");
-        for table in [
-            "compat_cu_policies",
-            "compat_cu_runs",
-            "compat_cu_replications",
-        ] {
+        let sql = include_str!("../../../store/src/schema.sql");
+        for table in ["compat_cu_policies", "compat_cu_runs"] {
             assert!(
-                sql.contains(&format!("CREATE TABLE IF NOT EXISTS {table} (")),
+                sql.contains(&format!("CREATE TABLE \"{table}\" (")),
                 "{table}"
             );
         }
-        let created = sql.matches("CREATE TABLE IF NOT EXISTS ").count();
-        let prefixed = sql.matches("CREATE TABLE IF NOT EXISTS compat_cu_").count();
-        assert_eq!(created, prefixed, "every new table is compat_cu_-prefixed");
-        assert!(sql.contains("trigger_id      BIGSERIAL PRIMARY KEY"));
+        assert!(sql.contains("\"trigger_id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
     }
 
     /// Review finding A6: the same-host replication store of 801 lost its
@@ -79,8 +72,8 @@ mod tests {
     /// so migration 1211 drops it, and no code reads or writes it any more.
     #[test]
     fn the_801_replication_table_is_dropped_and_unused() {
-        let sql = include_str!("../../../migrations/1211_compat_drop_orphan_tables.sql");
-        assert!(sql.contains("DROP TABLE IF EXISTS compat_cu_replications;"));
+        let sql = include_str!("../../../store/src/schema.sql");
+        assert!(!sql.contains("compat_cu_replications"));
         let sources = [
             include_str!("archive_entry.rs"),
             include_str!("crud.rs"),

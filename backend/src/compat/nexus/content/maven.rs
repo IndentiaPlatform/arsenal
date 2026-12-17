@@ -15,6 +15,7 @@
 //! - `.index/` files are plain files on a hosted repository (stored through
 //!   the generic write route), are not served by a group.
 
+use arsenal_store::StorePool;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -23,7 +24,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use md5::Digest as _;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -135,7 +135,7 @@ fn ok(bytes: Vec<u8>, content_type: &'static str, etag: bool, head: bool) -> Res
 /// The reads Nexus answers itself on a maven2 repository; the request back
 /// when the native route serves it.
 pub(crate) async fn intercept(
-    db: &PgPool,
+    db: &StorePool,
     native: &axum::Router,
     repo: &Resolved,
     method: &Method,
@@ -318,8 +318,8 @@ pub fn merge(docs: &[Vec<u8>]) -> Option<String> {
 }
 
 /// When the row-less file at `path` was last uploaded through Nexus.
-async fn recorded(db: &PgPool, repository_id: Uuid, path: &str) -> Option<DateTime<Utc>> {
-    sqlx::query_scalar::<_, DateTime<Utc>>(
+async fn recorded(db: &StorePool, repository_id: Uuid, path: &str) -> Option<DateTime<Utc>> {
+    arsenal_store::query_scalar::<_, DateTime<Utc>>(
         "SELECT updated_at FROM nexus_maven_files WHERE repository_id = $1 AND path = $2",
     )
     .bind(repository_id)
@@ -331,12 +331,12 @@ async fn recorded(db: &PgPool, repository_id: Uuid, path: &str) -> Option<DateTi
 }
 
 /// Records the upload of a row-less file (metadata, checksum sidecar).
-async fn record(db: &PgPool, repository_id: Uuid, path: &str) {
+async fn record(db: &StorePool, repository_id: Uuid, path: &str) {
     let bare = path.trim_start_matches('/');
     if !crate::api::handlers::maven::is_rowless_maven_path(bare) {
         return;
     }
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "INSERT INTO nexus_maven_files (repository_id, path) VALUES ($1, $2) \
          ON CONFLICT (repository_id, path) DO UPDATE SET updated_at = NOW()",
     )
@@ -361,7 +361,7 @@ pub fn content_type(path: &str) -> Option<&'static str> {
 /// The Nexus finish of a native maven2 answer: the recorded upload of a
 /// row-less file, the metadata read headers and content types.
 pub(crate) async fn finish(
-    db: &PgPool,
+    db: &StorePool,
     repo: &Resolved,
     method: &Method,
     path: &str,

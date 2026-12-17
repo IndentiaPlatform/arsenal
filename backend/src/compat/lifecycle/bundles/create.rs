@@ -317,11 +317,12 @@ pub async fn resolve(
 
 /// The project of `?project=`, which must exist.
 async fn check_project(state: &SharedState, project: &str) -> Result<(), ArtifactoryError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
-        .bind(project)
-        .fetch_one(&state.db)
-        .await
-        .map_err(internal)?;
+    let exists: bool =
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
+            .bind(project)
+            .fetch_one(&state.db)
+            .await
+            .map_err(internal)?;
     if exists {
         Ok(())
     } else {

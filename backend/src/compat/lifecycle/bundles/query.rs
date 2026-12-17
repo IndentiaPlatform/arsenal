@@ -2,12 +2,12 @@
 //! a bundle, one version with its files, and the per-name groups of a bundle
 //! repository.
 
-use sqlx::{postgres::PgRow, FromRow, PgPool, Row};
+use arsenal_store::{driver::Record, FromRow, Row, StorePool};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -28,8 +28,8 @@ pub struct VersionRow {
     pub created_millis: i64,
 }
 
-impl FromRow<'_, PgRow> for VersionRow {
-    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
+impl FromRow<'_, Record> for VersionRow {
+    fn from_row(row: &Record) -> arsenal_store::Result<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             repository_key: row.try_get("repository_key")?,
@@ -70,8 +70,8 @@ pub struct FileRow {
     pub package_version: Option<String>,
 }
 
-impl FromRow<'_, PgRow> for FileRow {
-    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
+impl FromRow<'_, Record> for FileRow {
+    fn from_row(row: &Record) -> arsenal_store::Result<Self> {
         Ok(Self {
             source_repository_key: row.try_get("source_repository_key")?,
             source_path: row.try_get("source_path")?,
@@ -85,8 +85,8 @@ impl FromRow<'_, PgRow> for FileRow {
 }
 
 /// The live versions of bundle `name` in `repo_key`, newest first.
-pub async fn versions(db: &PgPool, repo_key: &str, name: &str) -> Result<Vec<VersionRow>> {
-    sqlx::query_as(select_versions!(
+pub async fn versions(db: &StorePool, repo_key: &str, name: &str) -> Result<Vec<VersionRow>> {
+    arsenal_store::query_as(select_versions!(
         "WHERE repository_key = $1 AND name = $2 AND deleted_at IS NULL \
          ORDER BY created_millis DESC, version DESC"
     ))
@@ -99,12 +99,12 @@ pub async fn versions(db: &PgPool, repo_key: &str, name: &str) -> Result<Vec<Ver
 
 /// The live version `(repo_key, name, version)`.
 pub async fn version(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     name: &str,
     version: &str,
 ) -> Result<Option<VersionRow>> {
-    sqlx::query_as(select_versions!(
+    arsenal_store::query_as(select_versions!(
         "WHERE repository_key = $1 AND name = $2 AND version = $3 AND deleted_at IS NULL"
     ))
     .bind(repo_key)
@@ -118,12 +118,12 @@ pub async fn version(
 /// The most recently deleted version `(repo_key, name, version)`: what a
 /// restore brings back.
 pub async fn deleted_version(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     name: &str,
     version: &str,
 ) -> Result<Option<VersionRow>> {
-    sqlx::query_as(select_versions!(
+    arsenal_store::query_as(select_versions!(
         "WHERE repository_key = $1 AND name = $2 AND version = $3 AND deleted_at IS NOT NULL \
          ORDER BY deleted_at DESC LIMIT 1"
     ))
@@ -136,8 +136,8 @@ pub async fn deleted_version(
 }
 
 /// The live versions among `ids`.
-pub async fn versions_by_ids(db: &PgPool, ids: &[Uuid]) -> Result<Vec<VersionRow>> {
-    sqlx::query_as(select_versions!(
+pub async fn versions_by_ids(db: &StorePool, ids: &[Uuid]) -> Result<Vec<VersionRow>> {
+    arsenal_store::query_as(select_versions!(
         "WHERE id = ANY($1) AND deleted_at IS NULL"
     ))
     .bind(ids)
@@ -149,12 +149,12 @@ pub async fn versions_by_ids(db: &PgPool, ids: &[Uuid]) -> Result<Vec<VersionRow
 /// The live versions holding a file with `sha256` or at source path
 /// `source_path`, newest first, in `repo_key` when given.
 pub async fn versions_with_file(
-    db: &PgPool,
+    db: &StorePool,
     sha256: Option<&str>,
     source_path: Option<&str>,
     repo_key: Option<&str>,
 ) -> Result<Vec<VersionRow>> {
-    sqlx::query_as(select_versions!(
+    arsenal_store::query_as(select_versions!(
         "WHERE deleted_at IS NULL \
            AND id IN (SELECT bundle_id FROM compat_lc_bundle_artifacts \
                       WHERE sha256 = $1 OR source_path = $2) \
@@ -170,8 +170,8 @@ pub async fn versions_with_file(
 }
 
 /// The files of version `bundle_id` in creation order.
-pub async fn files(db: &PgPool, bundle_id: Uuid) -> Result<Vec<FileRow>> {
-    sqlx::query_as(
+pub async fn files(db: &StorePool, bundle_id: Uuid) -> Result<Vec<FileRow>> {
+    arsenal_store::query_as(
         "SELECT source_repository_key, source_path, sha256, size_bytes, package_type, \
          package_name, package_version FROM compat_lc_bundle_artifacts \
          WHERE bundle_id = $1 ORDER BY position, source_repository_key, source_path",
@@ -184,8 +184,8 @@ pub async fn files(db: &PgPool, bundle_id: Uuid) -> Result<Vec<FileRow>> {
 
 /// Every live version of bundle repository `repo_key`, newest first within a
 /// name: the input of the `names` and `groups` views.
-pub async fn all_versions(db: &PgPool, repo_key: &str) -> Result<Vec<VersionRow>> {
-    sqlx::query_as(select_versions!(
+pub async fn all_versions(db: &StorePool, repo_key: &str) -> Result<Vec<VersionRow>> {
+    arsenal_store::query_as(select_versions!(
         "WHERE repository_key = $1 AND deleted_at IS NULL \
          ORDER BY name, created_millis DESC, version DESC"
     ))
@@ -207,7 +207,7 @@ mod tests {
         let repo = format!("lcq-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let mut ids = Vec::new();
         for (version, millis, deleted) in [("1", 1_i64, false), ("2", 2, false), ("3", 3, true)] {
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO compat_lc_bundles (repository_key, name, version, created_by, \
                  created_millis, deleted_at) \
                  VALUES ($1, 'rb', $2, 'admin', $3, CASE WHEN $4 THEN now() END) RETURNING id",
@@ -221,7 +221,7 @@ mod tests {
             .unwrap();
             ids.push(id);
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_bundle_artifacts (bundle_id, position, source_repository_key, \
              source_path, sha256, size_bytes, storage_key) \
              VALUES ($1, 1, 's', 'b.txt', 'x', 2, 'k'), ($1, 0, 's', 'a.txt', 'y', 1, 'k')",
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(all_versions(&db, &repo).await.unwrap().len(), 2);
         assert!(versions(&db, "lcq-none", "rb").await.unwrap().is_empty());
 
-        sqlx::query("DELETE FROM compat_lc_bundles WHERE repository_key = $1")
+        arsenal_store::query("DELETE FROM compat_lc_bundles WHERE repository_key = $1")
             .bind(&repo)
             .execute(&db)
             .await

@@ -11,10 +11,10 @@
 //! These tests push manifests over the real /v2 wire protocol, then query the
 //! same `list_packages` handler the WebUI uses and assert on the catalog rows.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test oci_packages_index_tests -- --ignored
 //! ```
 
@@ -24,9 +24,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -42,7 +42,7 @@ use arsenal_backend::services::auth_service::AuthService;
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -57,10 +57,10 @@ fn basic_auth_header(username: &str, password: &str) -> String {
     format!("Basic {}", encoded)
 }
 
-async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+async fn create_test_user(pool: &StorePool, username: &str, password: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash(password, 4).expect("bcrypt hash failed");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
         VALUES ($1, $2, $3, $4, 'local', true, true)
@@ -77,12 +77,12 @@ async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid
 }
 
 /// Create a public docker-format local repo. Returns (repo_id, key, storage_path).
-async fn create_docker_repo(pool: &PgPool) -> (Uuid, String, PathBuf) {
+async fn create_docker_repo(pool: &StorePool) -> (Uuid, String, PathBuf) {
     let id = Uuid::new_v4();
     let key = format!("ocipkg-{}", &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("ocipkg-{}", id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
     )
@@ -95,7 +95,7 @@ async fn create_docker_repo(pool: &PgPool) -> (Uuid, String, PathBuf) {
     (id, key, storage_path)
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -117,8 +117,8 @@ fn auth_service(state: &SharedState, storage_path: &str) -> Arc<AuthService> {
     ))
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-    sqlx::query("DELETE FROM package_versions WHERE package_id IN (SELECT id FROM packages WHERE repository_id = $1)")
+async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+    arsenal_store::query("DELETE FROM package_versions WHERE package_id IN (SELECT id FROM packages WHERE repository_id = $1)")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -139,13 +139,13 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
                 repo_id,
             )
         };
-        sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(bind_id)
             .execute(pool)
             .await
             .ok();
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
@@ -181,8 +181,8 @@ async fn put_manifest(
 }
 
 /// Fetch (name, version, size_bytes) for every catalog row in the repo.
-async fn fetch_catalog_rows(pool: &PgPool, repo_id: Uuid) -> Vec<(String, String, i64)> {
-    sqlx::query(
+async fn fetch_catalog_rows(pool: &StorePool, repo_id: Uuid) -> Vec<(String, String, i64)> {
+    arsenal_store::query(
         "SELECT p.name, v.version, v.size_bytes \
          FROM packages p JOIN package_versions v ON v.package_id = p.id \
          WHERE p.repository_id = $1 ORDER BY p.name, v.version",
@@ -215,9 +215,9 @@ const IMAGE_MANIFEST_BODY: &[u8] = br#"{
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_docker_push_appears_in_packages_list() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("ocipkg-u1-{}", &Uuid::new_v4().to_string()[..8]);
@@ -304,9 +304,9 @@ async fn test_docker_push_appears_in_packages_list() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_digest_push_creates_no_catalog_row() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("ocipkg-u2-{}", &Uuid::new_v4().to_string()[..8]);
@@ -346,9 +346,9 @@ async fn test_digest_push_creates_no_catalog_row() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_index_push_folds_child_manifest_sizes() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("ocipkg-u3-{}", &Uuid::new_v4().to_string()[..8]);

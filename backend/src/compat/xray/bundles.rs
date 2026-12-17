@@ -14,6 +14,7 @@
 //! of scanned artifacts of indexed repositories its files name by sha256
 //! (`compat_lc_bundle_artifacts`), so no table is added.
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
@@ -22,7 +23,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -174,8 +174,12 @@ pub fn status_doc(name: &str, version: &str, sca: Status, covered: bool) -> Valu
 
 /// A live bundle version: its id and repository (the default repository
 /// first, then the newest).
-async fn find(db: &PgPool, name: &str, version: &str) -> sqlx::Result<Option<(Uuid, String)>> {
-    sqlx::query_as(
+async fn find(
+    db: &StorePool,
+    name: &str,
+    version: &str,
+) -> arsenal_store::Result<Option<(Uuid, String)>> {
+    arsenal_store::query_as(
         "SELECT id, repository_key FROM compat_lc_bundles \
          WHERE name = $1 AND version = $2 AND deleted_at IS NULL \
          ORDER BY (repository_key = $3) DESC, created_millis DESC LIMIT 1",
@@ -188,8 +192,8 @@ async fn find(db: &PgPool, name: &str, version: &str) -> sqlx::Result<Option<(Uu
 }
 
 /// The distinct lowercased sha256 checksums of a bundle's files, in order.
-async fn checksums(db: &PgPool, bundle: Uuid) -> sqlx::Result<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+async fn checksums(db: &StorePool, bundle: Uuid) -> arsenal_store::Result<Vec<String>> {
+    let rows: Vec<(String,)> = arsenal_store::query_as(
         "SELECT lower(sha256) FROM compat_lc_bundle_artifacts \
          WHERE bundle_id = $1 ORDER BY position, source_path",
     )

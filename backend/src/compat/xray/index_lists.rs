@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -26,7 +27,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -285,8 +285,8 @@ pub fn repo_config_request(body: &Map<String, Value>) -> Result<(String, Value),
 
 // ----------------------------------------------------------------- store ----
 
-async fn load_patterns(db: &PgPool, kind: &str) -> sqlx::Result<Patterns> {
-    let row: Option<(Value, Value)> = sqlx::query_as(
+async fn load_patterns(db: &StorePool, kind: &str) -> arsenal_store::Result<Patterns> {
+    let row: Option<(Value, Value)> = arsenal_store::query_as(
         "SELECT include_patterns, exclude_patterns FROM compat_xr_index_patterns WHERE kind = $1",
     )
     .bind(kind)
@@ -302,14 +302,18 @@ async fn load_patterns(db: &PgPool, kind: &str) -> sqlx::Result<Patterns> {
 }
 
 /// Stores the patterns a request names; absent ones stay as they are.
-async fn save_patterns(db: &PgPool, kind: &str, req: &IndexRequest) -> sqlx::Result<()> {
+async fn save_patterns(
+    db: &StorePool,
+    kind: &str,
+    req: &IndexRequest,
+) -> arsenal_store::Result<()> {
     if req.include.is_none() && req.exclude.is_none() {
         return Ok(());
     }
     let cur = load_patterns(db, kind).await?;
     let include = req.include.clone().unwrap_or(cur.include);
     let exclude = req.exclude.clone().unwrap_or(cur.exclude);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_index_patterns (kind, include_patterns, exclude_patterns) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (kind) DO UPDATE SET include_patterns = EXCLUDED.include_patterns, \
@@ -323,27 +327,31 @@ async fn save_patterns(db: &PgPool, kind: &str, req: &IndexRequest) -> sqlx::Res
     Ok(())
 }
 
-async fn known_builds(db: &PgPool) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT DISTINCT name FROM compat_build_info ORDER BY name")
+async fn known_builds(db: &StorePool) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar("SELECT DISTINCT name FROM compat_build_info ORDER BY name")
         .fetch_all(db)
         .await
 }
 
-async fn listed_builds(db: &PgPool) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar("SELECT name FROM compat_xr_index_builds ORDER BY name")
+async fn listed_builds(db: &StorePool) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar("SELECT name FROM compat_xr_index_builds ORDER BY name")
         .fetch_all(db)
         .await
 }
 
 /// Adds build names, or (with `replace`) makes them the whole list.
-async fn store_builds(db: &PgPool, names: &[String], replace: bool) -> sqlx::Result<()> {
+async fn store_builds(
+    db: &StorePool,
+    names: &[String],
+    replace: bool,
+) -> arsenal_store::Result<()> {
     let mut tx = db.begin().await?;
     if replace {
-        sqlx::query("DELETE FROM compat_xr_index_builds")
+        arsenal_store::query("DELETE FROM compat_xr_index_builds")
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_index_builds (name) SELECT DISTINCT unnest($1::text[]) \
          ON CONFLICT (name) DO NOTHING",
     )
@@ -354,8 +362,8 @@ async fn store_builds(db: &PgPool, names: &[String], replace: bool) -> sqlx::Res
 }
 
 /// The bundles that exist now, as `(repository_key, name)`.
-async fn live_bundles(db: &PgPool) -> sqlx::Result<Vec<(String, String)>> {
-    sqlx::query_as(
+async fn live_bundles(db: &StorePool) -> arsenal_store::Result<Vec<(String, String)>> {
+    arsenal_store::query_as(
         "SELECT DISTINCT repository_key, name FROM compat_lc_bundles \
           WHERE deleted_at IS NULL ORDER BY repository_key, name",
     )
@@ -364,8 +372,8 @@ async fn live_bundles(db: &PgPool) -> sqlx::Result<Vec<(String, String)>> {
 }
 
 /// The listed bundles, after dropping the entries of deleted bundles.
-async fn listed_bundles(db: &PgPool) -> sqlx::Result<HashSet<(String, String)>> {
-    sqlx::query(
+async fn listed_bundles(db: &StorePool) -> arsenal_store::Result<HashSet<(String, String)>> {
+    arsenal_store::query(
         "DELETE FROM compat_xr_index_rbv2 r WHERE NOT EXISTS ( \
              SELECT 1 FROM compat_lc_bundles b WHERE b.deleted_at IS NULL \
                 AND b.repository_key = r.repository_key AND b.name = r.name)",
@@ -373,7 +381,7 @@ async fn listed_bundles(db: &PgPool) -> sqlx::Result<HashSet<(String, String)>> 
     .execute(db)
     .await?;
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT repository_key, name FROM compat_xr_index_rbv2")
+        arsenal_store::query_as("SELECT repository_key, name FROM compat_xr_index_rbv2")
             .fetch_all(db)
             .await?;
     Ok(rows.into_iter().collect())
@@ -381,7 +389,11 @@ async fn listed_bundles(db: &PgPool) -> sqlx::Result<HashSet<(String, String)>> 
 
 /// Adds the bundles the names resolve to, or (with `replace`) makes them
 /// the whole list. Names without a live bundle are not kept.
-async fn store_bundles(db: &PgPool, names: &[String], replace: bool) -> sqlx::Result<()> {
+async fn store_bundles(
+    db: &StorePool,
+    names: &[String],
+    replace: bool,
+) -> arsenal_store::Result<()> {
     let live = live_bundles(db).await?;
     let (repos, keys): (Vec<String>, Vec<String>) = names
         .iter()
@@ -390,11 +402,11 @@ async fn store_bundles(db: &PgPool, names: &[String], replace: bool) -> sqlx::Re
         .unzip();
     let mut tx = db.begin().await?;
     if replace {
-        sqlx::query("DELETE FROM compat_xr_index_rbv2")
+        arsenal_store::query("DELETE FROM compat_xr_index_rbv2")
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_index_rbv2 (repository_key, name) \
          SELECT DISTINCT * FROM unnest($1::text[], $2::text[]) \
          ON CONFLICT (repository_key, name) DO NOTHING",
@@ -408,7 +420,7 @@ async fn store_bundles(db: &PgPool, names: &[String], replace: bool) -> sqlx::Re
 
 /// Whether build `name` is selected for indexing: listed by name, or
 /// selected by the build patterns (plan task 5.4).
-pub async fn build_indexed(db: &PgPool, name: &str) -> sqlx::Result<bool> {
+pub async fn build_indexed(db: &StorePool, name: &str) -> arsenal_store::Result<bool> {
     if listed_builds(db).await?.iter().any(|b| b == name) {
         return Ok(true);
     }
@@ -417,7 +429,7 @@ pub async fn build_indexed(db: &PgPool, name: &str) -> sqlx::Result<bool> {
 
 /// Whether the release bundle v2 `name` of repository `repo` is selected
 /// for indexing: listed, or selected by the bundle patterns (plan task 5.5).
-pub async fn bundle_indexed(db: &PgPool, repo: &str, name: &str) -> sqlx::Result<bool> {
+pub async fn bundle_indexed(db: &StorePool, repo: &str, name: &str) -> arsenal_store::Result<bool> {
     if listed_bundles(db)
         .await?
         .contains(&(repo.to_string(), name.to_string()))
@@ -429,7 +441,7 @@ pub async fn bundle_indexed(db: &PgPool, repo: &str, name: &str) -> sqlx::Result
 
 /// The `indexed_builds` and `indexed_release_bundles_v2` objects of the
 /// binary manager (v2 form).
-pub async fn manager_configs(db: &PgPool) -> sqlx::Result<(Value, Value)> {
+pub async fn manager_configs(db: &StorePool) -> arsenal_store::Result<(Value, Value)> {
     let builds = config_object(
         &listed_builds(db).await?,
         &load_patterns(db, KIND_BUILDS).await?,
@@ -456,7 +468,7 @@ fn respond(r: Result<Response, XrayError>) -> Response {
     r.unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn build_split(db: &PgPool) -> Result<(Vec<String>, Vec<String>), XrayError> {
+async fn build_split(db: &StorePool) -> Result<(Vec<String>, Vec<String>), XrayError> {
     let known = known_builds(db).await.map_err(internal)?;
     let listed = listed_builds(db).await.map_err(internal)?;
     let patterns = load_patterns(db, KIND_BUILDS).await.map_err(internal)?;
@@ -557,7 +569,7 @@ async fn read_build_config(
     )
 }
 
-async fn bundle_doc(db: &PgPool) -> Result<Value, XrayError> {
+async fn bundle_doc(db: &StorePool) -> Result<Value, XrayError> {
     let live = live_bundles(db).await.map_err(internal)?;
     let listed = listed_bundles(db).await.map_err(internal)?;
     let patterns = load_patterns(db, KIND_RBV2).await.map_err(internal)?;
@@ -634,8 +646,8 @@ async fn put_bundles(
     )
 }
 
-async fn repo_id(db: &PgPool, key: &str) -> Result<Uuid, XrayError> {
-    sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+async fn repo_id(db: &StorePool, key: &str) -> Result<Uuid, XrayError> {
+    arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(key)
         .fetch_optional(db)
         .await
@@ -656,7 +668,7 @@ async fn read_repos_config(
     respond(
         async {
             let id = repo_id(&state.db, &repo).await?;
-            let stored: Option<Value> = sqlx::query_scalar(
+            let stored: Option<Value> = arsenal_store::query_scalar(
                 "SELECT config FROM compat_xr_repos_config WHERE repository_id = $1",
             )
             .bind(id)
@@ -682,7 +694,7 @@ async fn put_repos_config(
             let body = parse_object(&body, BodyError::Request)?;
             let (repo, cfg) = repo_config_request(&body)?;
             let id = repo_id(&state.db, &repo).await?;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_xr_repos_config (repository_id, config) VALUES ($1, $2) \
                  ON CONFLICT (repository_id) DO UPDATE SET config = EXCLUDED.config, \
                      updated_at = now()",

@@ -251,13 +251,13 @@
   {
     "id": "browse.trim",
     "name": "Repository: Browse Trim",
-    "about": "<p>Controls automatic trimming of empty browse nodes (folders) in repository browse trees. PostgreSQL databases have trim disabled by default for performance reasons. H2 databases always have trim enabled.</p><p><strong>Configuration Options:</strong></p><ul><li><strong>Enable PostgreSQL Trim:</strong> When enabled, empty browse nodes are automatically removed after component deletion. WARNING: This can cause performance issues on large databases.</li><li><strong>Enable Batch Trim Processing:</strong> Overrides 'nexus.browse.rebuild.noPurgeDelay' property. When enabled, trim operations are batched (every 2 seconds or 100 events) to reduce database contention. Improves performance on databases with frequent deletions. NOTE: Trim operations may be delayed up to 2 seconds.</li></ul>",
+    "about": "<p>Settings for trimming empty folders in repository browse trees. Arsenal accepts the Nexus configuration fields for compatibility.</p>",
     "formFields": [
       {
         "id": "postgresqlTrimEnabled",
         "type": "checkbox",
-        "label": "Enable PostgreSQL trim (PostgreSQL only)",
-        "helpText": "[PostgreSQL only] Enable automatic trimming of empty browse nodes. WARNING: This can cause performance issues on large databases. Recommended to enable unless you have a very large database. NOTE: H2 databases always have trim enabled and are not affected by this setting.",
+        "label": "Enable repository browse trim",
+        "helpText": "Retain the upstream preference for removing empty browse nodes after component deletion.",
         "required": false,
         "disabled": false,
         "readOnly": false,

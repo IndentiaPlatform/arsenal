@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use tokio::sync::Mutex;
 use utoipa::ToSchema;
 
@@ -139,7 +139,7 @@ struct Flushed {
 /// One replica's view of the monthly transfer counter.
 #[derive(Debug)]
 pub struct TransferMeter {
-    db: PgPool,
+    db: StorePool,
     quota_bytes: u64,
     warn_percent: u8,
     grace_percent: u32,
@@ -153,7 +153,7 @@ pub struct TransferMeter {
 }
 
 impl TransferMeter {
-    pub fn new(db: PgPool, settings: &QuotaSettings) -> Arc<Self> {
+    pub fn new(db: StorePool, settings: &QuotaSettings) -> Arc<Self> {
         metrics::gauge!("ak_transfer_quota_bytes").set(settings.transfer_quota_bytes as f64);
         Arc::new(Self {
             db,
@@ -259,13 +259,15 @@ impl TransferMeter {
     async fn add(&self, period: NaiveDate, bytes: u64) -> crate::error::Result<u64> {
         let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
         let total: i64 = if bytes == 0 {
-            sqlx::query_scalar("SELECT bytes FROM transfer_quota_usage WHERE period_start = $1")
-                .bind(period)
-                .fetch_optional(&self.db)
-                .await?
-                .unwrap_or(0)
+            arsenal_store::query_scalar(
+                "SELECT bytes FROM transfer_quota_usage WHERE period_start = $1",
+            )
+            .bind(period)
+            .fetch_optional(&self.db)
+            .await?
+            .unwrap_or(0)
         } else {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "INSERT INTO transfer_quota_usage (period_start, bytes) VALUES ($1, $2) \
                  ON CONFLICT (period_start) DO UPDATE \
                     SET bytes = transfer_quota_usage.bytes + EXCLUDED.bytes, \
@@ -429,9 +431,9 @@ mod tests {
         assert_eq!(state_of(100, 100, 80, 0), TransferState::Refusing);
     }
 
-    fn lazy_pool() -> PgPool {
-        sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/unused")
+    fn lazy_pool() -> StorePool {
+        arsenal_store::driver::PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool")
     }
 
@@ -493,7 +495,7 @@ mod tests {
         let period = period_start(now);
         let next = at(2091, 4, 1, 0, 0, 5);
         let cleanup = || async {
-            sqlx::query("DELETE FROM transfer_quota_usage WHERE period_start >= $1")
+            arsenal_store::query("DELETE FROM transfer_quota_usage WHERE period_start >= $1")
                 .bind(period)
                 .execute(&pool)
                 .await
@@ -533,12 +535,13 @@ mod tests {
         a.record(50);
         assert_eq!(a.flush_at(next).await.unwrap(), 0);
         assert!(a.refusal_at(next).is_none());
-        let old: i64 =
-            sqlx::query_scalar("SELECT bytes FROM transfer_quota_usage WHERE period_start = $1")
-                .bind(period)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let old: i64 = arsenal_store::query_scalar(
+            "SELECT bytes FROM transfer_quota_usage WHERE period_start = $1",
+        )
+        .bind(period)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(old, 1050);
 
         cleanup().await;

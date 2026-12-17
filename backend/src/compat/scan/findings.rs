@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::scan::inventory::archive::{self, Nested};
@@ -279,7 +279,7 @@ pub fn mint(n: i64) -> String {
 // ---------------------------------------------------------------------------
 
 /// One native finding row.
-#[derive(Debug, Clone, Default, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, arsenal_store::FromRow)]
 pub struct Raw {
     pub severity: String,
     pub title: String,
@@ -850,7 +850,7 @@ pub struct Package {
 type PackageRow = (String, Option<String>, Option<String>, Option<String>);
 
 /// The artifact row ingest reads.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ArtifactRow {
     repository_id: Uuid,
     path: String,
@@ -915,8 +915,11 @@ pub fn root_component(
 
 /// The ids of the latest completed native vulnerability scans of an
 /// artifact, one per scanner, with their completeness.
-async fn latest_scans(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Vec<(Uuid, Option<String>)>> {
-    sqlx::query_as(
+async fn latest_scans(
+    db: &StorePool,
+    artifact_id: Uuid,
+) -> arsenal_store::Result<Vec<(Uuid, Option<String>)>> {
+    arsenal_store::query_as(
         "SELECT DISTINCT ON (scan_type) id, scan_completeness::text FROM scan_results \
          WHERE artifact_id = $1 AND status = 'completed' AND scan_type = ANY($2) \
          ORDER BY scan_type, completed_at DESC NULLS LAST, created_at DESC",
@@ -930,12 +933,12 @@ async fn latest_scans(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Vec<(Uuid,
 /// The licences of a Maven artifact's pom (the artifact itself or the pom
 /// beside it).
 async fn maven_pom_licenses(
-    db: &PgPool,
+    db: &StorePool,
     storage: &StorageRegistry,
     a: &ArtifactRow,
 ) -> Vec<String> {
     let dir = a.path.rsplit_once('/').map_or("", |(d, _)| d);
-    let row: Option<(String,)> = sqlx::query_as(
+    let row: Option<(String,)> = arsenal_store::query_as(
         "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND path LIKE $2 AND path LIKE '%.pom' AND size_bytes <= $3 \
          ORDER BY (path = $4) DESC, path LIMIT 1",
@@ -989,12 +992,12 @@ pub(crate) fn advisory_client() -> &'static AdvisoryClient {
 /// Maven pom for its licences; `osv_fallback` allows the OSV query for
 /// artifacts the native scanners do not catalogue.
 pub async fn ingest(
-    db: &PgPool,
+    db: &StorePool,
     storage: Option<&StorageRegistry>,
     artifact_id: Uuid,
     osv_fallback: bool,
-) -> sqlx::Result<()> {
-    let Some(a) = sqlx::query_as::<_, ArtifactRow>(
+) -> arsenal_store::Result<()> {
+    let Some(a) = arsenal_store::query_as::<_, ArtifactRow>(
         "SELECT a.repository_id, a.path, a.name, a.version, a.checksum_sha256::text AS sha256, \
          r.format::text AS format, r.storage_backend AS backend, r.storage_path, \
          a.storage_key, a.size_bytes, m.metadata \
@@ -1042,7 +1045,7 @@ pub async fn ingest(
 
     let scans = latest_scans(db, artifact_id).await?;
     let scan_ids: Vec<Uuid> = scans.iter().map(|(id, _)| *id).collect();
-    let mut raws: Vec<Raw> = sqlx::query_as(
+    let mut raws: Vec<Raw> = arsenal_store::query_as(
         "SELECT severity, title, description, cve_id, affected_component AS component, \
          affected_version AS version, fixed_version, source_url FROM scan_findings \
          WHERE scan_result_id = ANY($1) ORDER BY created_at, id",
@@ -1050,7 +1053,7 @@ pub async fn ingest(
     .bind(&scan_ids)
     .fetch_all(db)
     .await?;
-    let mut pkg_rows: Vec<PackageRow> = sqlx::query_as(
+    let mut pkg_rows: Vec<PackageRow> = arsenal_store::query_as(
         "SELECT DISTINCT name, version, purl, license FROM scan_packages \
          WHERE scan_result_id = ANY($1) ORDER BY name, version",
     )
@@ -1170,7 +1173,7 @@ pub async fn ingest(
 /// The packages inside a generic artifact that is an archive or an SBOM
 /// document (empty for anything else, or when the content cannot be read).
 async fn archive_packages(
-    db: &PgPool,
+    db: &StorePool,
     storage: Option<&StorageRegistry>,
     a: &ArtifactRow,
     root: &ComponentId,
@@ -1226,7 +1229,7 @@ async fn archive_packages(
 /// The OS packages and model files in the layers of a container image
 /// manifest (empty when the manifest or a layer cannot be read).
 async fn image_packages(
-    db: &PgPool,
+    db: &StorePool,
     storage: Option<&StorageRegistry>,
     a: &ArtifactRow,
 ) -> Vec<Nested> {
@@ -1243,7 +1246,7 @@ async fn image_packages(
         return Vec::new();
     };
     let digests = image::layers(&manifest);
-    let blobs: Vec<(String, String, i64)> = sqlx::query_as(
+    let blobs: Vec<(String, String, i64)> = arsenal_store::query_as(
         "SELECT DISTINCT ON (digest) digest, storage_key, size_bytes FROM oci_blobs \
          WHERE repository_id = $1 AND digest = ANY($2) ORDER BY digest, created_at DESC",
     )
@@ -1316,20 +1319,13 @@ pub fn name_version(id: &ComponentId) -> Option<(String, String)> {
 /// and merging aliases, summary and description into an existing row. The
 /// component is remembered as hit by the issue (`compat_xr_component_issues`),
 /// beyond the lifetime of the artifact that carried it.
-pub async fn upsert_issue(conn: &mut sqlx::PgConnection, h: &Hit) -> sqlx::Result<String> {
+pub async fn upsert_issue(
+    conn: &mut arsenal_store::StoreConnection,
+    h: &Hit,
+) -> arsenal_store::Result<String> {
     let aliases: Vec<String> = h.aliases.iter().cloned().collect();
-    let issue_id: String = sqlx::query_scalar(
-        "INSERT INTO compat_xr_issues (issue_key, osv_id, aliases, provider, severity, \
-         summary, description) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         ON CONFLICT (issue_key) DO UPDATE SET \
-           aliases = ARRAY(SELECT DISTINCT unnest(compat_xr_issues.aliases || EXCLUDED.aliases)), \
-           osv_id = COALESCE(compat_xr_issues.osv_id, EXCLUDED.osv_id), \
-           summary = CASE WHEN compat_xr_issues.summary = '' THEN EXCLUDED.summary \
-                          ELSE compat_xr_issues.summary END, \
-           description = CASE WHEN compat_xr_issues.description = '' \
-                              THEN EXCLUDED.description ELSE compat_xr_issues.description END, \
-           updated_at = now() \
-         RETURNING issue_id",
+    let issue_id: String = arsenal_store::query_scalar(
+        r#"INSERT INTO compat_xr_issues (issue_key, osv_id, aliases, provider, severity, summary, description) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (issue_key) DO UPDATE SET aliases = (SELECT json_group_array(value) FROM (SELECT value FROM json_each(compat_xr_issues.aliases) UNION SELECT value FROM json_each(EXCLUDED.aliases))), osv_id = COALESCE(compat_xr_issues.osv_id, EXCLUDED.osv_id), summary = CASE WHEN compat_xr_issues.summary = '' THEN EXCLUDED.summary ELSE compat_xr_issues.summary END, description = CASE WHEN compat_xr_issues.description = '' THEN EXCLUDED.description ELSE compat_xr_issues.description END, updated_at = now() RETURNING issue_id"#,
     )
     .bind(&h.key)
     .bind(&h.osv_id)
@@ -1340,7 +1336,7 @@ pub async fn upsert_issue(conn: &mut sqlx::PgConnection, h: &Hit) -> sqlx::Resul
     .bind(&h.description)
     .fetch_one(&mut *conn)
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_component_issues (component_id, issue_id) VALUES ($1, $2) \
          ON CONFLICT DO NOTHING",
     )
@@ -1353,7 +1349,7 @@ pub async fn upsert_issue(conn: &mut sqlx::PgConnection, h: &Hit) -> sqlx::Resul
 
 #[allow(clippy::too_many_arguments)]
 async fn store(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     repository_id: Uuid,
     format: &str,
@@ -1363,19 +1359,19 @@ async fn store(
     packages: &[Package],
     nested: &[Nested],
     hits: &[Hit],
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM compat_xr_findings WHERE artifact_id = $1")
+    arsenal_store::query("DELETE FROM compat_xr_findings WHERE artifact_id = $1")
         .bind(artifact_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM compat_xr_components WHERE artifact_id = $1")
+    arsenal_store::query("DELETE FROM compat_xr_components WHERE artifact_id = $1")
         .bind(artifact_id)
         .execute(&mut *tx)
         .await?;
     // Packages inside an archive first: they carry their own type and path.
     for n in nested {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_components (artifact_id, component_id, short_id, purl, \
              pkg_type, licenses, is_root, path) VALUES ($1, $2, $3, $4, $5, $6, false, $7) \
              ON CONFLICT (artifact_id, component_id) DO NOTHING",
@@ -1399,7 +1395,7 @@ async fn store(
         }
     }
     for (c, licenses, is_root) in &components {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_components (artifact_id, component_id, short_id, purl, \
              pkg_type, licenses, is_root) VALUES ($1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT (artifact_id, component_id) DO NOTHING",
@@ -1417,7 +1413,7 @@ async fn store(
     for h in hits {
         if h.key.starts_with("custom:") {
             // A custom issue is never minted here: a finding only while it exists.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_xr_findings (artifact_id, issue_id, component_id, severity, \
                  fixed_versions) SELECT $1, issue_id, $3, $4, $5 FROM compat_xr_issues \
                  WHERE issue_key = $2 AND provider = 'Custom' \
@@ -1433,7 +1429,7 @@ async fn store(
             continue;
         }
         let issue_id = upsert_issue(&mut tx, h).await?;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_findings (artifact_id, issue_id, component_id, severity, \
              fixed_versions) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (artifact_id, issue_id, component_id) DO NOTHING",
@@ -1446,7 +1442,7 @@ async fn store(
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_artifacts (artifact_id, repository_id, findings_at, updated_at) \
          VALUES ($1, $2, now(), now()) ON CONFLICT (artifact_id) DO UPDATE SET \
          findings_at = now(), updated_at = now()",
@@ -1461,11 +1457,11 @@ async fn store(
 /// Ingest `artifact_id` unless its findings are newer than its last native
 /// scan (for readers of artifacts scanned before the worker ran).
 pub async fn ensure(
-    db: &PgPool,
+    db: &StorePool,
     storage: Option<&StorageRegistry>,
     artifact_id: Uuid,
-) -> sqlx::Result<()> {
-    let stale: Option<bool> = sqlx::query_scalar(
+) -> arsenal_store::Result<()> {
+    let stale: Option<bool> = arsenal_store::query_scalar(
         "SELECT x.findings_at IS NULL OR x.findings_at < \
            (SELECT max(completed_at) FROM scan_results r WHERE r.artifact_id = $1) \
          FROM (SELECT $1::uuid AS id) a \
@@ -1556,15 +1552,18 @@ const MAX_TRIES: i32 = 5;
 macro_rules! apply_sql {
     ($stamp:ident) => {
         concat!(
-        "UPDATE compat_xr_issues SET \
+            "UPDATE compat_xr_issues SET \
            summary = CASE WHEN $2::text IS NOT NULL AND ($2 <> '') AND source_summary = false \
                           THEN $2 ELSE summary END, \
            source_summary = source_summary OR ($2::text IS NOT NULL AND $2 <> ''), \
            description = CASE WHEN $3::text IS NOT NULL AND (description = '' OR $4 = 'osv') \
                               THEN $3 ELSE description END, \
-           aliases = ARRAY(SELECT DISTINCT unnest(aliases || $5::text[]) EXCEPT SELECT issue_key), \
+           aliases = (SELECT json_group_array(value) FROM ( \
+             SELECT value FROM json_each(aliases) UNION SELECT value FROM json_each($5) \
+             EXCEPT SELECT issue_key)), \
            published = COALESCE(published, $6::timestamptz), \
-           cwe = ARRAY(SELECT DISTINCT unnest(cwe || $7::text[])), \
+           cwe = (SELECT json_group_array(value) FROM ( \
+             SELECT value FROM json_each(cwe) UNION SELECT value FROM json_each($7))), \
            refs = CASE WHEN jsonb_array_length(refs) = 0 THEN $8 ELSE refs END, \
            cvss_v2_vector = COALESCE(cvss_v2_vector, $9), \
            cvss_v2_score = COALESCE(cvss_v2_score, $10), \
@@ -1572,7 +1571,9 @@ macro_rules! apply_sql {
            cvss_v3_score = COALESCE(cvss_v3_score, $12), \
            cvss_v4_vector = COALESCE(cvss_v4_vector, $13), \
            osv_affected = COALESCE($14, osv_affected), \
-           ", stringify!($stamp), " = now(), updated_at = now() \
+           ",
+            stringify!($stamp),
+            " = now(), updated_at = now() \
          WHERE issue_id = $1",
         )
     };
@@ -1580,7 +1581,12 @@ macro_rules! apply_sql {
 
 /// Write what an advisory record adds to `issue_id`; `source` is `osv` or
 /// `nvd` (its timestamp is set).
-async fn apply(db: &PgPool, issue_id: &str, adv: &Advisory, source: &str) -> sqlx::Result<()> {
+async fn apply(
+    db: &StorePool,
+    issue_id: &str,
+    adv: &Advisory,
+    source: &str,
+) -> arsenal_store::Result<()> {
     let v2_score = adv.cvss_v2.as_deref().and_then(cvss::v2_score);
     let v3_score = adv.cvss_v3.as_deref().and_then(cvss::v3_score);
     let sql = if source == "osv" {
@@ -1588,7 +1594,7 @@ async fn apply(db: &PgPool, issue_id: &str, adv: &Advisory, source: &str) -> sql
     } else {
         apply_sql!(nvd_at)
     };
-    sqlx::query(sql)
+    arsenal_store::query(sql)
         .bind(issue_id)
         .bind(&adv.summary)
         .bind(&adv.description)
@@ -1609,7 +1615,12 @@ async fn apply(db: &PgPool, issue_id: &str, adv: &Advisory, source: &str) -> sql
 }
 
 /// Count a failed fetch; the feed gives up after [`MAX_TRIES`].
-async fn failed(db: &PgPool, issue_id: &str, source: &str, gone: bool) -> sqlx::Result<()> {
+async fn failed(
+    db: &StorePool,
+    issue_id: &str,
+    source: &str,
+    gone: bool,
+) -> arsenal_store::Result<()> {
     let sql = if source == "osv" {
         "UPDATE compat_xr_issues SET osv_tries = osv_tries + 1, \
          osv_at = CASE WHEN $2 OR osv_tries + 1 >= $3 THEN now() ELSE osv_at END \
@@ -1619,7 +1630,7 @@ async fn failed(db: &PgPool, issue_id: &str, source: &str, gone: bool) -> sqlx::
          nvd_at = CASE WHEN $2 OR nvd_tries + 1 >= $3 THEN now() ELSE nvd_at END \
          WHERE issue_id = $1"
     };
-    sqlx::query(sql)
+    arsenal_store::query(sql)
         .bind(issue_id)
         .bind(gone)
         .bind(MAX_TRIES)
@@ -1629,7 +1640,12 @@ async fn failed(db: &PgPool, issue_id: &str, source: &str, gone: bool) -> sqlx::
 }
 
 /// Read issue `issue_id` from OSV (`osv_id`, else its key).
-async fn osv_one(db: &PgPool, feeds: &Feeds, issue_id: &str, id: &str) -> sqlx::Result<()> {
+async fn osv_one(
+    db: &StorePool,
+    feeds: &Feeds,
+    issue_id: &str,
+    id: &str,
+) -> arsenal_store::Result<()> {
     let url = format!("{}/v1/vulns/{}", feeds.osv, id);
     match fetch(feeds.http.get(url)).await {
         Fetched::Record(rec) => apply(db, issue_id, &parse_osv(&rec), "osv").await,
@@ -1639,7 +1655,12 @@ async fn osv_one(db: &PgPool, feeds: &Feeds, issue_id: &str, id: &str) -> sqlx::
 }
 
 /// Read CVE `key` of issue `issue_id` from NVD.
-async fn nvd_one(db: &PgPool, feeds: &Feeds, issue_id: &str, key: &str) -> sqlx::Result<()> {
+async fn nvd_one(
+    db: &StorePool,
+    feeds: &Feeds,
+    issue_id: &str,
+    key: &str,
+) -> arsenal_store::Result<()> {
     let mut req = feeds.http.get(&feeds.nvd).query(&[("cveId", key)]);
     if let Some(k) = &feeds.nvd_key {
         req = req.header("apiKey", k);
@@ -1657,14 +1678,14 @@ async fn nvd_one(db: &PgPool, feeds: &Feeds, issue_id: &str, key: &str) -> sqlx:
 /// Enrich issues not read from OSV yet (up to `limit`), and with `nvd` one
 /// CVE from NVD. Returns how many feed requests were made.
 pub async fn enrich_pending(
-    db: &PgPool,
+    db: &StorePool,
     feeds: &Feeds,
     limit: i64,
     nvd: bool,
-) -> sqlx::Result<usize> {
+) -> arsenal_store::Result<usize> {
     let mut calls = 0;
     if !feeds.osv.is_empty() {
-        let pending: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        let pending: Vec<(String, String, Option<String>)> = arsenal_store::query_as(
             "SELECT issue_id, issue_key, osv_id FROM compat_xr_issues \
              WHERE osv_at IS NULL AND provider <> 'Custom' ORDER BY created_at LIMIT $1",
         )
@@ -1677,7 +1698,7 @@ pub async fn enrich_pending(
         }
     }
     if nvd && !feeds.nvd.is_empty() {
-        let next: Option<(String, String)> = sqlx::query_as(
+        let next: Option<(String, String)> = arsenal_store::query_as(
             "SELECT issue_id, issue_key FROM compat_xr_issues WHERE nvd_at IS NULL \
              AND issue_key LIKE 'CVE-%' AND provider <> 'Custom' ORDER BY created_at LIMIT 1",
         )
@@ -1700,15 +1721,15 @@ pub fn shared_feeds() -> &'static Feeds {
 /// Enrich, before a reader shows them, the given issues that no feed has
 /// read yet: every one from OSV, and up to `nvd_max` CVEs from NVD.
 pub async fn enrich_issues(
-    db: &PgPool,
+    db: &StorePool,
     feeds: &Feeds,
     issue_ids: &[String],
     nvd_max: usize,
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     if issue_ids.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(String, String, Option<String>, bool, bool)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>, bool, bool)> = arsenal_store::query_as(
         "SELECT issue_id, issue_key, osv_id, osv_at IS NULL, \
          nvd_at IS NULL AND issue_key LIKE 'CVE-%' FROM compat_xr_issues \
          WHERE issue_id = ANY($1) AND provider <> 'Custom' ORDER BY issue_id",

@@ -451,10 +451,10 @@ pub fn gate_block_message(eval: &QualityGateEvaluation) -> String {
 /// Reads the `release_repository_id` value from the `repository_config` table,
 /// then resolves it to a repository key. Returns `None` when no link is configured.
 pub async fn resolve_release_target_key(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     staging_repo_id: Uuid,
 ) -> Result<Option<String>> {
-    let row: Option<(String,)> = sqlx::query_as(
+    let row: Option<(String,)> = arsenal_store::query_as(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'release_repository_id'",
     )
     .bind(staging_repo_id)
@@ -474,11 +474,12 @@ pub async fn resolve_release_target_key(
         ))
     })?;
 
-    let key: Option<(String,)> = sqlx::query_as("SELECT key FROM repositories WHERE id = $1")
-        .bind(release_id)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let key: Option<(String,)> =
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1")
+            .bind(release_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
     Ok(key.map(|(k,)| k))
 }
@@ -489,7 +490,7 @@ pub async fn resolve_release_target_key(
 /// linked release target from `repository_config` is used. Returns an error when
 /// neither is available.
 async fn resolve_effective_target(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     explicit_target: Option<&str>,
     staging_repo_id: Uuid,
 ) -> Result<String> {
@@ -515,7 +516,7 @@ async fn resolve_effective_target(
 /// When a staging repository has a linked release repository, promotions to any
 /// other repository are rejected.
 async fn enforce_release_target_link(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     staging_repo_id: Uuid,
     actual_target_key: &str,
 ) -> Result<()> {
@@ -716,11 +717,11 @@ async fn authorize_and_resolve_promotion(
 /// request with 404, the bulk endpoint records a per-item failure and carries
 /// on with the rest of the batch.
 async fn fetch_source_artifact(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: Uuid,
     source_repo_id: Uuid,
-) -> std::result::Result<Option<crate::models::artifact::Artifact>, sqlx::Error> {
-    sqlx::query_as!(
+) -> std::result::Result<Option<crate::models::artifact::Artifact>, arsenal_store::Error> {
+    arsenal_store::query_as!(
         crate::models::artifact::Artifact,
         r#"
         SELECT
@@ -962,7 +963,7 @@ fn screen_bulk_item(
 /// A promotion gate counts a source decision only if it would reach the target, and
 /// the carry moves one only for such a promoter, so the two ask the same question.
 pub(crate) async fn promoter_may_acknowledge(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: &AuthExtension,
     target_repo_id: Uuid,
 ) -> bool {
@@ -978,7 +979,7 @@ pub(crate) async fn promoter_may_acknowledge(
 }
 
 pub(super) async fn carry_scan_state_to_promoted(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     source_artifact_id: Uuid,
     new_artifact_id: Uuid,
     target_repo_id: Uuid,
@@ -1032,14 +1033,14 @@ pub(super) async fn carry_scan_state_to_promoted(
 /// Why [`insert_promoted_artifact_row`] stored nothing.
 #[derive(Debug)]
 enum PromotedInsertError {
-    Db(sqlx::Error),
+    Db(arsenal_store::Error),
     /// The copy is an MCP server version whose name is a case-only twin of
     /// one the target registry recorded (#5435): the stored spelling.
     NameCaseConflict(String),
 }
 
-impl From<sqlx::Error> for PromotedInsertError {
-    fn from(e: sqlx::Error) -> Self {
+impl From<arsenal_store::Error> for PromotedInsertError {
+    fn from(e: arsenal_store::Error) -> Self {
         Self::Db(e)
     }
 }
@@ -1061,7 +1062,7 @@ impl PromotedInsertError {
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_promoted_artifact_row(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     new_artifact_id: Uuid,
     target_repo_id: Uuid,
     artifact: &crate::models::artifact::Artifact,
@@ -1091,7 +1092,7 @@ async fn insert_promoted_artifact_row(
     // `carry_scan_state_to_promoted`).
     // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
     // promotion is bounded by the target's storage quota is open (#4422).
-    sqlx::query!(
+    arsenal_store::query!(
         r#"
         INSERT INTO artifacts (
             id, repository_id, path, name, version, size_bytes,
@@ -1123,7 +1124,7 @@ async fn insert_promoted_artifact_row(
     // repodata record (depends, constrains, md5, license, the CEP-50
     // attestation sidecar and its verdict) from it. Without the copy a
     // promoted package was served with no dependencies and no attestation.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          SELECT $1, format, metadata FROM artifact_metadata WHERE artifact_id = $2 \
          ON CONFLICT (artifact_id) DO NOTHING",
@@ -1159,10 +1160,10 @@ struct PromotionHistoryRecord {
 /// [`insert_promoted_artifact_row`]; the error is likewise returned raw
 /// because the single path surfaces it and the bulk path ignores it.
 async fn insert_promotion_history_row(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     record: PromotionHistoryRecord,
-) -> std::result::Result<(), sqlx::Error> {
-    sqlx::query!(
+) -> std::result::Result<(), arsenal_store::Error> {
+    arsenal_store::query!(
         r#"
         INSERT INTO promotion_history (
             id, artifact_id, source_repo_id, target_repo_id,
@@ -1244,7 +1245,7 @@ pub async fn promote_artifact(
     // (see #1376).
     let artifact = fetch_source_artifact(&state.db, artifact_id, source_repo.id)
         .await
-        .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
+        .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
 
     // Evaluate the quality gate exactly once per request. The block path and
@@ -1518,7 +1519,7 @@ pub async fn promote_artifact(
     // serving repository. The trigger keeps an explicitly supplied origin.
     let source_origin = crate::services::artifact_origin::recorded_origin(&state.db, artifact.id)
         .await
-        .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+        .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
 
     let mcp_server_name =
         crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
@@ -1561,7 +1562,7 @@ pub async fn promote_artifact(
         },
     )
     .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
 
     let scan_state = carry_scan_state_to_promoted(
         &state.db,
@@ -2148,14 +2149,14 @@ pub async fn reject_artifact(
     }
 
     // Verify artifact exists
-    let artifact_exists: bool = sqlx::query_scalar(
+    let artifact_exists: bool = arsenal_store::query_scalar(
         r#"SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1 AND repository_id = $2 AND is_deleted = false)"#,
     )
     .bind(artifact_id)
     .bind(source_repo.id)
     .fetch_one(&state.db)
     .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
 
     if !artifact_exists {
         return Err(AppError::NotFound(
@@ -2164,7 +2165,7 @@ pub async fn reject_artifact(
     }
 
     let rejection_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO promotion_history (
             id, artifact_id, source_repo_id, target_repo_id,
@@ -2181,7 +2182,7 @@ pub async fn reject_artifact(
     .bind(&req.notes)
     .execute(&state.db)
     .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
 
     tracing::info!(
         source_repo = %repo_key,
@@ -2252,7 +2253,7 @@ pub async fn promotion_history(
 
     let (page, per_page, offset) = compute_promotion_pagination(query.page, query.per_page);
 
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct HistoryRow {
         id: Uuid,
         artifact_id: Uuid,
@@ -2274,7 +2275,7 @@ pub async fn promotion_history(
 
     let status_filter = query.status.as_deref();
 
-    let rows: Vec<HistoryRow> = sqlx::query_as(
+    let rows: Vec<HistoryRow> = arsenal_store::query_as(
         r#"
         SELECT
             ph.id,
@@ -2312,9 +2313,9 @@ pub async fn promotion_history(
     .bind(query.artifact_id)
     .fetch_all(&state.db)
     .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
 
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = arsenal_store::query_scalar(
         r#"SELECT COUNT(*)::BIGINT FROM promotion_history
            WHERE (source_repo_id = $1 OR target_repo_id = $1)
              AND ($2::TEXT IS NULL OR status = $2)
@@ -2325,7 +2326,7 @@ pub async fn promotion_history(
     .bind(query.artifact_id)
     .fetch_one(&state.db)
     .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
 
     let total_pages = compute_total_pages(total, per_page);
 
@@ -2448,7 +2449,7 @@ pub async fn get_release_target(
         ));
     }
 
-    let row: Option<(String,)> = sqlx::query_as(
+    let row: Option<(String,)> = arsenal_store::query_as(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'release_repository_id'",
     )
     .bind(repo.id)
@@ -2465,7 +2466,7 @@ pub async fn get_release_target(
                 ))
             })?;
             let release: Option<(String, RepositoryVisibility)> =
-                sqlx::query_as("SELECT key, visibility FROM repositories WHERE id = $1")
+                arsenal_store::query_as("SELECT key, visibility FROM repositories WHERE id = $1")
                     .bind(release_id)
                     .fetch_optional(&state.db)
                     .await
@@ -2580,7 +2581,7 @@ pub async fn set_release_target(
             validate_release_target_link(&staging_repo, &release_repo)?;
 
             // Store the link in repository_config
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) \
                  VALUES ($1, 'release_repository_id', $2) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = $2, updated_at = NOW()",
@@ -2605,7 +2606,7 @@ pub async fn set_release_target(
         }
         None => {
             // Remove the link
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM repository_config WHERE repository_id = $1 AND key = 'release_repository_id'",
             )
             .bind(staging_repo.id)
@@ -2783,7 +2784,7 @@ mod tests {
         };
         let (target, target_key, dir) = tdh::create_repo(&pool, "local", "mcp").await;
         let (user, _) = tdh::create_user(&pool).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO mcp_version_tombstones (repository_id, name, version) \
              VALUES ($1, 'io.acme/tool', '1.0.0')",
         )
@@ -2813,7 +2814,7 @@ mod tests {
         let stored = |name: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name = $2",
                 )
                 .bind(target)
@@ -2910,12 +2911,12 @@ mod tests {
             .is_empty()
         );
 
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(target)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(target)
             .execute(&pool)
             .await
@@ -4724,8 +4725,8 @@ mod tests {
     // These exercise the new promotion_rules gate on the SINGLE and BULK
     // promote handlers, plus the `max_cve_severity` unset-vs-set default fix
     // via the shared evaluator. They run under `cargo llvm-cov --lib` with a
-    // live DATABASE_URL (the CI coverage job), and runtime-skip cleanly when
-    // no DATABASE_URL is configured (NOT `#[ignore]`, so the coverage instrument
+    // live INDENTIADB_URL (the CI coverage job), and runtime-skip cleanly when
+    // no INDENTIADB_URL is configured (NOT `#[ignore]`, so the coverage instrument
     // sees these paths). Mirrors the in-`src` DB-test pattern used elsewhere in
     // this crate (e.g. quality_gates.rs): `let Some(pool) = try_pool().await
     // else { return; };`.
@@ -4740,15 +4741,19 @@ mod tests {
         use crate::api::middleware::auth::AuthExtension;
         use crate::api::SharedState;
         use crate::services::promotion_rule_service::PromotionRuleService;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use std::sync::Arc;
 
         /// Create a hosted ('local') repo with its own filesystem storage dir.
-        async fn make_repo_key(pool: &PgPool, tag: &str, storage_path: &std::path::Path) -> String {
+        async fn make_repo_key(
+            pool: &StorePool,
+            tag: &str,
+            storage_path: &std::path::Path,
+        ) -> String {
             let id = Uuid::new_v4();
             let key = format!("pr1940-{}-{}", tag, &id.to_string()[..8]);
             std::fs::create_dir_all(storage_path).expect("create storage dir");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
                  VALUES ($1, $2, $2, $3, 'local', 'generic'::repository_format, false)",
             )
@@ -4761,18 +4766,19 @@ mod tests {
             key
         }
 
-        async fn repo_id_for_key(pool: &PgPool, key: &str) -> Uuid {
-            let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM repositories WHERE key = $1")
-                .bind(key)
-                .fetch_one(pool)
-                .await
-                .expect("repo id");
+        async fn repo_id_for_key(pool: &StorePool, key: &str) -> Uuid {
+            let (id,): (Uuid,) =
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
+                    .bind(key)
+                    .fetch_one(pool)
+                    .await
+                    .expect("repo id");
             id
         }
 
-        async fn make_admin(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_admin(pool: &StorePool, tag: &str) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
                  VALUES ($1, $2, $3, 'x', 'local', true, true)",
             )
@@ -4787,7 +4793,7 @@ mod tests {
             // tenant-ownership gate requires a grant on the source/target repos;
             // a NULL-scoped assignment satisfies it for every repository, which is
             // exactly what a real cross-tenant super-admin holds.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id) \
                  SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
             )
@@ -4803,9 +4809,9 @@ mod tests {
         /// NULL-scoped role assignment, only the per-repo grants explicitly added
         /// via `grant_repo`. This models a tenant admin (e.g. a corp admin) in a
         /// multi-tenant deployment for the cross-tenant promotion tests.
-        async fn make_tenant_admin(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_tenant_admin(pool: &StorePool, tag: &str) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
                  VALUES ($1, $2, $3, 'x', 'local', true, true)",
             )
@@ -4821,8 +4827,8 @@ mod tests {
         /// Grant `user` the `developer` role scoped to a single repository,
         /// mirroring the owner auto-grant in `RepositoryService::create`. Used to
         /// place a tenant admin inside one tenant's repositories only.
-        async fn grant_repo(pool: &PgPool, user: Uuid, repo: Uuid) {
-            sqlx::query(
+        async fn grant_repo(pool: &StorePool, user: Uuid, repo: Uuid) {
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id, repository_id) \
                  SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
                  ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -4869,7 +4875,7 @@ mod tests {
         /// Storage backend resolved through the repo's own storage_location().
         async fn storage_for(
             state: &SharedState,
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
         ) -> Arc<dyn crate::storage::StorageBackend> {
             let repo = RepositoryService::new(pool.clone())
@@ -4884,7 +4890,7 @@ mod tests {
         /// Insert an artifact whose `created_at` is now() with real bytes in the
         /// repo's storage, so any positive `min_staging_hours` rule is violated.
         async fn make_artifact(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             storage: &Arc<dyn crate::storage::StorageBackend>,
             name: &str,
@@ -4899,7 +4905,7 @@ mod tests {
                 format!("{:x}", h.finalize())
             };
             storage.put(&path, bytes).await.expect("write storage");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
                                        checksum_sha256, content_type, storage_key, is_deleted)
@@ -4922,7 +4928,7 @@ mod tests {
         /// `packages` catalog row — the shape `promote_artifact` produces in a
         /// target repository (#3382).
         async fn make_maven_artifact(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             storage: &Arc<dyn crate::storage::StorageBackend>,
             path: &str,
@@ -4936,7 +4942,7 @@ mod tests {
                 format!("{:x}", h.finalize())
             };
             storage.put(path, bytes).await.expect("write storage");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
                                        checksum_sha256, content_type, storage_key, is_deleted)
@@ -4961,7 +4967,7 @@ mod tests {
         /// is NULL, so this models a real source row rather than a fixture
         /// the database would reject. Returns `(artifact_id, path)`.
         async fn make_artifact_with_origin(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             storage: &Arc<dyn crate::storage::StorageBackend>,
             name: &str,
@@ -4977,7 +4983,7 @@ mod tests {
                 format!("{:x}", h.finalize())
             };
             storage.put(&path, bytes).await.expect("write storage");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
                                        checksum_sha256, content_type, storage_key, is_deleted,
@@ -4999,23 +5005,24 @@ mod tests {
 
         /// The stored path of an artifact row, so a test can look the
         /// promotion copy up in the target repository by the same path.
-        async fn artifact_path(pool: &PgPool, id: Uuid) -> String {
-            let (path,): (String,) = sqlx::query_as("SELECT path FROM artifacts WHERE id = $1")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .expect("artifact path");
+        async fn artifact_path(pool: &StorePool, id: Uuid) -> String {
+            let (path,): (String,) =
+                arsenal_store::query_as("SELECT path FROM artifacts WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("artifact path");
             path
         }
 
         async fn make_rule(
-            pool: &PgPool,
+            pool: &StorePool,
             source: Uuid,
             target: Uuid,
             max_cve_severity: Option<&str>,
             min_staging_hours: Option<i32>,
         ) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO promotion_rules (id, name, source_repo_id, target_repo_id, is_enabled, \
                  max_cve_severity, require_signature, min_staging_hours, auto_promote) \
                  VALUES ($1, $2, $3, $4, true, $5, false, $6, false)",
@@ -5031,8 +5038,8 @@ mod tests {
             .expect("insert rule");
         }
 
-        async fn target_has_artifact(pool: &PgPool, target: Uuid, path_like: &str) -> bool {
-            let (n,): (i64,) = sqlx::query_as(
+        async fn target_has_artifact(pool: &StorePool, target: Uuid, path_like: &str) -> bool {
+            let (n,): (i64,) = arsenal_store::query_as(
                 "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path LIKE $2 AND is_deleted = false",
             )
             .bind(target)
@@ -5043,40 +5050,40 @@ mod tests {
             n > 0
         }
 
-        async fn cleanup(pool: &PgPool, repos: &[Uuid], user: Uuid) {
+        async fn cleanup(pool: &StorePool, repos: &[Uuid], user: Uuid) {
             for r in repos {
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
                 )
                 .bind(r)
                 .execute(pool)
                 .await;
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "DELETE FROM promotion_history WHERE source_repo_id = $1 OR target_repo_id = $1",
                 )
                 .bind(r)
                 .execute(pool)
                 .await;
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "DELETE FROM promotion_rules WHERE source_repo_id = $1 OR target_repo_id = $1",
                 )
                 .bind(r)
                 .execute(pool)
                 .await;
-                let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+                let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                     .bind(r)
                     .execute(pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(r)
                     .execute(pool)
                     .await;
             }
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                 .bind(user)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user)
                 .execute(pool)
                 .await;
@@ -5139,12 +5146,12 @@ mod tests {
         /// Seed a completed scan with one high finding on `artifact` and acknowledge
         /// it. Returns the scan id.
         async fn seed_acknowledged_scan(
-            pool: &PgPool,
+            pool: &StorePool,
             repo: Uuid,
             artifact: Uuid,
             by: Uuid,
         ) -> Uuid {
-            let scan: Uuid = sqlx::query_scalar(
+            let scan: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                                            findings_count, high_count, completed_at, checksum_sha256) \
                  SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
@@ -5155,7 +5162,7 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("insert scan");
-            let finding: Uuid = sqlx::query_scalar(
+            let finding: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
                                             affected_component, affected_version) \
                  VALUES ($1, $2, 'high', 'seed', 'CVE-2031-5153', 'lodash', '4') RETURNING id",
@@ -5196,7 +5203,7 @@ mod tests {
             let src = repo_id_for_key(&pool, &src_key).await;
             let tgt = repo_id_for_key(&pool, &tgt_key).await;
             let user = make_admin(&pool, "c5153").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                             block_on_fail, is_enabled) \
                  VALUES ($1, $2, 'high', true, false, true)",
@@ -5243,7 +5250,7 @@ mod tests {
             assert_eq!(res.0.promoted, 1, "{:?}", res.0.results);
 
             let copies: Vec<Uuid> =
-                sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
                     .bind(tgt)
                     .fetch_all(&pool)
                     .await
@@ -5259,7 +5266,7 @@ mod tests {
                     "the copy must arrive scanned and acknowledged: {:?}",
                     result.violations
                 );
-                let (rows, acknowledged): (i64, i64) = sqlx::query_as(
+                let (rows, acknowledged): (i64, i64) = arsenal_store::query_as(
                     "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_acknowledged) \
                      FROM scan_findings_effective WHERE artifact_id = $1",
                 )
@@ -5291,7 +5298,7 @@ mod tests {
             let promoter = make_tenant_admin(&pool, "n5153p").await;
             grant_repo(&pool, promoter, src).await;
             grant_repo(&pool, promoter, tgt).await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                             block_on_fail, is_enabled) \
                  VALUES ($1, $2, 'high', true, false, true)",
@@ -5325,7 +5332,7 @@ mod tests {
             assert!(res.0.promoted, "{:?}", res.0.message);
 
             let copy: Uuid =
-                sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
                     .bind(tgt)
                     .fetch_one(&pool)
                     .await
@@ -5364,7 +5371,7 @@ mod tests {
             let storage = storage_for(&state, &pool, src).await;
             let artifact = make_artifact(&pool, src, &storage, "r5153").await;
             make_rule(&pool, src, tgt, Some("high"), Some(0)).await;
-            sqlx::query(
+            arsenal_store::query(
                 "WITH baseline AS ( \
                      INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                          findings_count, critical_count, completed_at, scan_completeness) \
@@ -5419,7 +5426,7 @@ mod tests {
 
             for (tag, age, carried) in [("fresh", "0 hours", true), ("soaked", "2 days", false)] {
                 let artifact = make_artifact(&pool, src, &storage, tag).await;
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                                                findings_count, completed_at, checksum_sha256) \
                      SELECT $1, $2, 'dependency', 'completed', 0, NOW() - $3::interval, checksum_sha256 \
@@ -5477,7 +5484,7 @@ mod tests {
             let tenant_admin = make_tenant_admin(&pool, "b5153t").await;
             grant_repo(&pool, tenant_admin, src).await;
             tdh::publish_repo(&pool, tgt).await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                             block_on_fail, is_enabled) \
                  VALUES ($1, $2, 'high', true, false, true)",
@@ -5506,7 +5513,7 @@ mod tests {
             .expect("promote");
             assert!(res.0.promoted, "{:?}", res.0.message);
             let copy: Uuid =
-                sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
                     .bind(tgt)
                     .fetch_one(&pool)
                     .await
@@ -5618,9 +5625,14 @@ mod tests {
             cleanup(&pool, &[src, tgt], admin).await;
         }
 
-        async fn seed_acknowledged_critical(pool: &PgPool, repo: Uuid, artifact: Uuid, by: Uuid) {
+        async fn seed_acknowledged_critical(
+            pool: &StorePool,
+            repo: Uuid,
+            artifact: Uuid,
+            by: Uuid,
+        ) {
             let scan = seed_acknowledged_scan(pool, repo, artifact, by).await;
-            let finding: Uuid = sqlx::query_scalar(
+            let finding: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
                                             affected_component, affected_version) \
                  VALUES ($1, $2, 'critical', 'c', 'CVE-2031-5154', 'lodash', '4') RETURNING id",
@@ -5885,7 +5897,7 @@ mod tests {
         /// query errors, which is exactly the "the gate could not be
         /// evaluated" case the issue calls out.
         fn state_with_broken_gate_service(state: &SharedState) -> SharedState {
-            let broken = sqlx::PgPool::connect_lazy("postgresql://127.0.0.1:1/ak_gate_eval_broken")
+            let broken = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
                 .expect("connect_lazy never fails");
             let mut app = (**state).clone();
             app.quality_check_service = Some(std::sync::Arc::new(QualityCheckService::new(broken)));
@@ -5931,12 +5943,13 @@ mod tests {
                 !target_has_artifact(&pool, tgt, "gfclosed").await,
                 "the artifact must NOT be promoted when the gate cannot run"
             );
-            let (history_rows,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM promotion_history WHERE artifact_id = $1")
-                    .bind(artifact)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count history rows");
+            let (history_rows,): (i64,) = arsenal_store::query_as(
+                "SELECT COUNT(*) FROM promotion_history WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&pool)
+            .await
+            .expect("count history rows");
             assert_eq!(
                 history_rows, 0,
                 "a refused promotion leaves no audit-trail success row"
@@ -6095,7 +6108,7 @@ mod tests {
         /// Seed a conda artifact with the metadata document a conda upload and
         /// an attestation upload write (depends, md5, attestation + verdict).
         async fn make_conda_artifact_with_metadata(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             storage: &Arc<dyn crate::storage::StorageBackend>,
             filename: &str,
@@ -6113,7 +6126,7 @@ mod tests {
                 "attestation": {"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"},
                 "attestation_verification": {"state": "verified", "method": "sigstore-key"},
             });
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'conda', $2)",
             )
@@ -6126,11 +6139,11 @@ mod tests {
         }
 
         async fn target_metadata(
-            pool: &PgPool,
+            pool: &StorePool,
             repo: Uuid,
             path: &str,
         ) -> Option<serde_json::Value> {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT am.metadata FROM artifacts a \
                  JOIN artifact_metadata am ON am.artifact_id = a.id \
                  WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",
@@ -6368,7 +6381,7 @@ mod tests {
             let sdir = std::env::temp_dir().join(format!("pr4710-rej-{}", Uuid::new_v4()));
             let src_key = make_repo_key(&pool, "rej4710", &sdir).await;
             let src = repo_id_for_key(&pool, &src_key).await;
-            sqlx::query("UPDATE repositories SET repo_type = 'staging' WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET repo_type = 'staging' WHERE id = $1")
                 .bind(src)
                 .execute(&pool)
                 .await
@@ -6437,7 +6450,7 @@ mod tests {
             // promotion_history row names the skip rather than reading like a
             // policy that ran and passed.
             let promotion_id = res.0.promotion_id.expect("promotion id");
-            let (marker,): (Option<String>,) = sqlx::query_as(
+            let (marker,): (Option<String>,) = arsenal_store::query_as(
                 "SELECT policy_result->>'policy_check_skipped' FROM promotion_history WHERE id = $1",
             )
             .bind(promotion_id)
@@ -6812,13 +6825,13 @@ mod tests {
     mod history_authz_db {
         use super::*;
         use crate::api::handlers::test_db_helpers as tdh;
+        use arsenal_store::StorePool;
         use axum::http::StatusCode;
-        use sqlx::PgPool;
 
         /// Two private repositories with one recorded promotion from the
         /// first (staging side) into the second (release side).
         struct HistoryFixture {
-            pool: PgPool,
+            pool: StorePool,
             state: SharedState,
             user: Uuid,
             username: String,
@@ -6832,7 +6845,7 @@ mod tests {
                 let (user, username) = tdh::create_user(&pool).await;
                 let (s_id, s_key, s_dir) = tdh::create_repo(&pool, "staging", "generic").await;
                 let (r_id, r_key, _r_dir) = tdh::create_repo(&pool, "local", "generic").await;
-                let artifact: Uuid = sqlx::query_scalar(
+                let artifact: Uuid = arsenal_store::query_scalar(
                     "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
                      checksum_sha256, content_type, storage_key) \
                      VALUES ($1, 'app/1.0/app.bin', 'app', 1, repeat('0', 64), \
@@ -6842,7 +6855,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("seed artifact");
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO promotion_history \
                      (artifact_id, source_repo_id, target_repo_id, status) \
                      VALUES ($1, $2, $3, 'promoted')",
@@ -6853,7 +6866,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("seed promotion history");
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO repository_config (repository_id, key, value) \
                      VALUES ($1, 'release_repository_id', $2)",
                 )
@@ -6918,10 +6931,11 @@ mod tests {
             }
 
             async fn teardown(self) {
-                let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
-                    .bind(self.staging.0)
-                    .execute(&self.pool)
-                    .await;
+                let _ =
+                    arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
+                        .bind(self.staging.0)
+                        .execute(&self.pool)
+                        .await;
                 tdh::cleanup(&self.pool, self.staging.0, self.user).await;
                 tdh::cleanup(&self.pool, self.release.0, self.user).await;
             }
@@ -6994,7 +7008,7 @@ mod tests {
                 return;
             };
             for visibility in ["internal", "public"] {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1",
                 )
                 .bind(f.release.0)
@@ -7027,12 +7041,12 @@ mod tests {
                 return;
             };
             let first: Uuid =
-                sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
                     .bind(f.staging.0)
                     .fetch_one(&f.pool)
                     .await
                     .expect("fixture artifact");
-            let second: Uuid = sqlx::query_scalar(
+            let second: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
                  VALUES ($1, 'app/2.0/app.bin', 'app', 1, repeat('1', 64), \
@@ -7042,7 +7056,7 @@ mod tests {
             .fetch_one(&f.pool)
             .await
             .expect("seed second artifact");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO promotion_history \
                  (artifact_id, source_repo_id, target_repo_id, status, rejection_reason) \
                  VALUES ($1, $2, $3, 'rejected', 'no')",
@@ -7234,7 +7248,7 @@ mod tests {
             }
 
             async fn staged_artifact(&self) -> Uuid {
-                sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
                     .bind(self.staging.0)
                     .fetch_one(&self.pool)
                     .await
@@ -7242,7 +7256,7 @@ mod tests {
             }
 
             async fn linked_release(&self) -> Option<String> {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT value FROM repository_config \
                      WHERE repository_id = $1 AND key = 'release_repository_id'",
                 )
@@ -7253,7 +7267,7 @@ mod tests {
             }
 
             async fn rejections(&self) -> i64 {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT COUNT(*) FROM promotion_history \
                      WHERE source_repo_id = $1 AND status = 'rejected'",
                 )
@@ -7400,7 +7414,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{json}");
             assert_eq!(f.rejections().await, 2);
 
-            let _ = sqlx::query("DELETE FROM promotion_history WHERE source_repo_id = $1")
+            let _ = arsenal_store::query("DELETE FROM promotion_history WHERE source_repo_id = $1")
                 .bind(f.staging.0)
                 .execute(&f.pool)
                 .await;

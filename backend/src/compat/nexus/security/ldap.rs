@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -25,7 +26,6 @@ use axum::{
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -528,8 +528,8 @@ fn duplicate() -> NexusError {
     NexusError::star(StatusCode::BAD_REQUEST, "Duplicate key")
 }
 
-fn is_unique_violation(err: &sqlx::Error) -> bool {
-    matches!(err, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
+fn is_unique_violation(err: &arsenal_store::Error) -> bool {
+    matches!(err, arsenal_store::Error::Database(d) if d.code().as_deref() == Some("23505"))
 }
 
 type NativeRow = (
@@ -548,8 +548,8 @@ type NativeRow = (
 
 /// Every server in Nexus order, adopting native rows that have no Nexus
 /// object yet (appended in native priority order).
-async fn load_all(db: &PgPool) -> Result<Vec<Server>, sqlx::Error> {
-    let orphans: Vec<NativeRow> = sqlx::query_as(
+async fn load_all(db: &StorePool) -> Result<Vec<Server>, arsenal_store::Error> {
+    let orphans: Vec<NativeRow> = arsenal_store::query_as(
         "SELECT c.id, c.name, c.server_url, c.bind_dn, c.user_base_dn, c.user_filter, \
                 c.group_base_dn, c.email_attribute, c.display_name_attribute, \
                 c.username_attribute, c.groups_attribute \
@@ -562,7 +562,7 @@ async fn load_all(db: &PgPool) -> Result<Vec<Server>, sqlx::Error> {
         let stored = adopt(
             &url, bind, &base, &filter, gbase, &email, &display, &user, &groups,
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO nexus_ldap_config (ldap_id, position, config) \
              SELECT $1, COALESCE(MAX(position), 0) + 1, $2 FROM nexus_ldap_config \
              ON CONFLICT (ldap_id) DO NOTHING",
@@ -572,7 +572,7 @@ async fn load_all(db: &PgPool) -> Result<Vec<Server>, sqlx::Error> {
         .execute(db)
         .await?;
     }
-    let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, serde_json::Value)> = arsenal_store::query_as(
         "SELECT c.id, c.name, n.config FROM ldap_configs c \
          JOIN nexus_ldap_config n ON n.ldap_id = c.id ORDER BY n.position, c.name",
     )
@@ -588,7 +588,7 @@ async fn load_all(db: &PgPool) -> Result<Vec<Server>, sqlx::Error> {
         .collect())
 }
 
-async fn find(db: &PgPool, name: &str) -> NexusResult<Server> {
+async fn find(db: &StorePool, name: &str) -> NexusResult<Server> {
     load_all(db)
         .await
         .map_err(db_err)?
@@ -601,7 +601,7 @@ fn encrypted(password: &str) -> String {
     hex::encode(encrypt_credentials(password, &encryption_key()))
 }
 
-async fn insert(db: &PgPool, name: &str, xo: &ServerXo) -> NexusResult<()> {
+async fn insert(db: &StorePool, name: &str, xo: &ServerXo) -> NexusResult<()> {
     let stored = to_stored(xo);
     let cols = native_cols(&stored);
     let password = xo
@@ -611,12 +611,12 @@ async fn insert(db: &PgPool, name: &str, xo: &ServerXo) -> NexusResult<()> {
         .map(encrypted);
     let mut tx = db.begin().await.map_err(db_err)?;
     let position: i32 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(position), 0) + 1 FROM nexus_ldap_config")
+        arsenal_store::query_scalar("SELECT COALESCE(MAX(position), 0) + 1 FROM nexus_ldap_config")
             .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO ldap_configs (id, name, server_url, bind_dn, bind_password_encrypted, \
             user_base_dn, user_filter, group_base_dn, email_attribute, display_name_attribute, \
             username_attribute, groups_attribute, is_enabled, priority) \
@@ -644,24 +644,26 @@ async fn insert(db: &PgPool, name: &str, xo: &ServerXo) -> NexusResult<()> {
             db_err(e)
         }
     })?;
-    sqlx::query("INSERT INTO nexus_ldap_config (ldap_id, position, config) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(position)
-        .bind(serde_json::to_value(&stored).map_err(db_err)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    arsenal_store::query(
+        "INSERT INTO nexus_ldap_config (ldap_id, position, config) VALUES ($1, $2, $3)",
+    )
+    .bind(id)
+    .bind(position)
+    .bind(serde_json::to_value(&stored).map_err(db_err)?)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
     tx.commit().await.map_err(db_err)
 }
 
 /// Rewrites a server (name included). A missing password keeps the stored
 /// one; a scheme without credentials clears it.
-async fn rewrite(db: &PgPool, id: Uuid, name: &str, xo: &ServerXo) -> NexusResult<()> {
+async fn rewrite(db: &StorePool, id: Uuid, name: &str, xo: &ServerXo) -> NexusResult<()> {
     let stored = to_stored(xo);
     let cols = native_cols(&stored);
     let password = xo.auth_password.as_deref().map(encrypted);
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE ldap_configs SET name = $2, server_url = $3, bind_dn = $4, \
             bind_password_encrypted = CASE WHEN $4::text IS NULL THEN NULL \
                 ELSE COALESCE($5, bind_password_encrypted) END, \
@@ -691,12 +693,14 @@ async fn rewrite(db: &PgPool, id: Uuid, name: &str, xo: &ServerXo) -> NexusResul
             db_err(e)
         }
     })?;
-    sqlx::query("UPDATE nexus_ldap_config SET config = $2, updated_at = NOW() WHERE ldap_id = $1")
-        .bind(id)
-        .bind(serde_json::to_value(&stored).map_err(db_err)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    arsenal_store::query(
+        "UPDATE nexus_ldap_config SET config = $2, updated_at = NOW() WHERE ldap_id = $1",
+    )
+    .bind(id)
+    .bind(serde_json::to_value(&stored).map_err(db_err)?)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
     tx.commit().await.map_err(db_err)
 }
 
@@ -818,7 +822,7 @@ async fn change_order(
     apply_order(&state.db, &body).await.into_response()
 }
 
-async fn apply_order(db: &PgPool, body: &[u8]) -> NexusResult<Response> {
+async fn apply_order(db: &StorePool, body: &[u8]) -> NexusResult<Response> {
     let names: Vec<String> = nexus_json::parse(body)?;
     let all = load_all(db).await.map_err(db_err)?;
     let ids = match reorder(&all, &names) {
@@ -829,13 +833,13 @@ async fn apply_order(db: &PgPool, body: &[u8]) -> NexusResult<Response> {
     let mut tx = db.begin().await.map_err(db_err)?;
     for (i, id) in ids.iter().enumerate() {
         let position = i32::try_from(i + 1).unwrap_or(i32::MAX);
-        sqlx::query("UPDATE nexus_ldap_config SET position = $2 WHERE ldap_id = $1")
+        arsenal_store::query("UPDATE nexus_ldap_config SET position = $2 WHERE ldap_id = $1")
             .bind(id)
             .bind(position)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query("UPDATE ldap_configs SET priority = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE ldap_configs SET priority = $2 WHERE id = $1")
             .bind(id)
             .bind(position)
             .execute(&mut *tx)
@@ -967,7 +971,7 @@ struct MappedUser {
 /// The stored bind password of `existing` (verify calls that reuse it),
 /// only while the body still names that server's protocol, host and port:
 /// the secret is never sent to a host the caller picks.
-async fn stored_password(db: &PgPool, existing: Option<&str>, xo: &ServerXo) -> Option<String> {
+async fn stored_password(db: &StorePool, existing: Option<&str>, xo: &ServerXo) -> Option<String> {
     let server = find(db, existing?).await.ok()?;
     if !same_endpoint(&server.stored, &to_stored(xo)) {
         return None;
@@ -994,7 +998,7 @@ struct Target {
 
 /// Validates a verify body under `op` and fills the stored password in.
 async fn verify_target(
-    db: &PgPool,
+    db: &StorePool,
     xo: ServerXo,
     op: &str,
     existing: Option<&str>,
@@ -1019,7 +1023,7 @@ async fn verify_target(
 /// Connects and binds as `bind` (`None`: anonymous). The host passes the
 /// SSRF check first; a refused host reads like an unreachable one.
 async fn connect(
-    db: &PgPool,
+    db: &StorePool,
     s: &Stored,
     bind: Option<(&str, &str)>,
 ) -> Result<ldap3::Ldap, String> {
@@ -1049,7 +1053,7 @@ async fn connect(
 }
 
 /// Connects with the server's service account (anonymous for `NONE`).
-async fn connect_service(db: &PgPool, t: &Target) -> Result<ldap3::Ldap, String> {
+async fn connect_service(db: &StorePool, t: &Target) -> Result<ldap3::Ldap, String> {
     let bind = (t.stored.auth_scheme != "NONE").then(|| {
         (
             t.stored.auth_username.as_deref().unwrap_or_default(),
@@ -1146,7 +1150,7 @@ async fn verify(
 }
 
 async fn check_connection(
-    db: &PgPool,
+    db: &StorePool,
     body: &[u8],
     existing: Option<&str>,
 ) -> NexusResult<Response> {
@@ -1168,7 +1172,7 @@ async fn check_connection(
 }
 
 async fn check_user_mapping(
-    db: &PgPool,
+    db: &StorePool,
     body: &[u8],
     existing: Option<&str>,
 ) -> NexusResult<Response> {
@@ -1203,7 +1207,7 @@ fn b64(v: Option<&str>) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-async fn check_login(db: &PgPool, body: &[u8], existing: Option<&str>) -> NexusResult<Response> {
+async fn check_login(db: &StorePool, body: &[u8], existing: Option<&str>) -> NexusResult<Response> {
     let login: LoginXo = nexus_json::parse(body)?;
     let xo = login.ldap_server.unwrap_or_default();
     let name = xo.name.clone().unwrap_or_default();

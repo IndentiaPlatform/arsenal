@@ -159,7 +159,7 @@ pub(super) fn too_broad(cap: i64, what: &str) -> ArtifactoryError {
     ))
 }
 
-pub(super) fn db_err(e: sqlx::Error) -> ArtifactoryError {
+pub(super) fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -374,7 +374,7 @@ async fn load_builds(
          ) rows WHERE {}",
         all_like("name", 1)
     );
-    let mut rows = sqlx::query_as::<_, BuildChecksum>(sqlx::AssertSqlSafe(sql))
+    let mut rows = arsenal_store::query_as::<_, BuildChecksum>(arsenal_store::AssertSqlSafe(sql))
         .bind(&push.build_name)
         .fetch(&state.db);
     let mut visible = VisibleRows::new(viewer, BUILD_ROW_CAP);

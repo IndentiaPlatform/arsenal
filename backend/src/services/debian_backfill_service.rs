@@ -42,15 +42,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use serde::Serialize;
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::models::repository::{Repository, RepositoryFormat};
 use crate::services::artifact_service::ArtifactService;
-use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{lease_object_id, ClusterLock, RegistryLock};
 use crate::storage::{StorageBackend, StorageRegistry};
 
 /// Advisory-lock class for the per-repository Debian backfill.
@@ -92,7 +92,7 @@ pub struct DebianBackfillResult {
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct Candidate {
     id: Uuid,
     path: String,
@@ -111,12 +111,12 @@ enum Relocated {
 }
 
 pub struct DebianBackfillService {
-    db: PgPool,
+    db: StorePool,
     storage_registry: Arc<StorageRegistry>,
 }
 
 impl DebianBackfillService {
-    pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>) -> Self {
+    pub fn new(db: StorePool, storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             db,
             storage_registry,
@@ -150,7 +150,7 @@ impl DebianBackfillService {
         let storage = self
             .storage_registry
             .backend_for(&repo.storage_location())?;
-        let lease = PgAdvisoryLock::new(self.db.clone())
+        let lease = RegistryLock::new(self.db.clone())
             .try_acquire(
                 DEBIAN_BACKFILL_LOCK_CLASS,
                 lease_object_id(&repo.id.to_string()),
@@ -194,7 +194,7 @@ impl DebianBackfillService {
         // call: a dry run resumed with `after` no longer knows them.
         let mut merged: HashSet<Uuid> = HashSet::new();
         'walk: loop {
-            let rows: Vec<Candidate> = sqlx::query_as(
+            let rows: Vec<Candidate> = arsenal_store::query_as(
                 r#"
                 SELECT a.id, a.path, a.storage_key, a.size_bytes, a.checksum_sha256
                 FROM artifacts a
@@ -353,9 +353,9 @@ impl DebianBackfillService {
         row: &Candidate,
         target_path: &str,
     ) -> std::result::Result<Relocated, String> {
-        let db_err = |e: sqlx::Error| format!("could not move to {target_path}: {e}");
+        let db_err = |e: arsenal_store::Error| format!("could not move to {target_path}: {e}");
         let mut tx = self.db.begin().await.map_err(db_err)?;
-        let existing: Option<(Uuid, bool, String)> = sqlx::query_as(
+        let existing: Option<(Uuid, bool, String)> = arsenal_store::query_as(
             "SELECT id, is_deleted, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 FOR UPDATE",
         )
@@ -370,7 +370,7 @@ impl DebianBackfillService {
             .map(|(id, deleted, checksum)| (*id, *deleted, checksum.as_str()));
         let outcome = match destination_verdict(existing, &row.checksum_sha256, target_path)? {
             None => {
-                let moved = sqlx::query(
+                let moved = arsenal_store::query(
                     "UPDATE artifacts SET path = $3, updated_at = NOW() \
                      WHERE id = $1 AND repository_id = $2 AND is_deleted = false",
                 )
@@ -387,7 +387,7 @@ impl DebianBackfillService {
                 Relocated::Moved
             }
             Some(id) => {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
                      WHERE id = $1 AND repository_id = $2",
                 )
@@ -426,7 +426,7 @@ impl DebianBackfillService {
             )?;
             return Ok(None);
         }
-        let existing: Option<(Uuid, bool, String)> = sqlx::query_as(
+        let existing: Option<(Uuid, bool, String)> = arsenal_store::query_as(
             "SELECT id, is_deleted, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -455,7 +455,7 @@ impl DebianBackfillService {
     /// native/generic upload under `dists/` is left for its owner to decide.
     async fn remove_migration_dists(&self, repo_id: Uuid, dry_run: bool) -> Result<u64> {
         if dry_run {
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM artifacts \
                  WHERE repository_id = $1 AND is_deleted = false AND path LIKE 'dists/%' \
                    AND origin->>'kind' = 'migration'",
@@ -467,7 +467,7 @@ impl DebianBackfillService {
             return Ok(count.max(0) as u64);
         }
 
-        let removed = sqlx::query(
+        let removed = arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
              WHERE repository_id = $1 AND is_deleted = false AND path LIKE 'dists/%' \
                AND origin->>'kind' = 'migration'",
@@ -551,7 +551,7 @@ mod tests {
     }
 
     async fn seed_dists_row(f: &tdh::Fixture, path: &str, origin: serde_json::Value) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key, origin) \
              VALUES ($1, $2, 'dists-index', 1, repeat('0', 64), 'text/plain', $3, $4) \
@@ -566,24 +566,24 @@ mod tests {
         .expect("seed dists row")
     }
 
-    async fn artifact_path(pool: &PgPool, artifact_id: Uuid) -> String {
-        sqlx::query_scalar("SELECT path FROM artifacts WHERE id = $1")
+    async fn artifact_path(pool: &StorePool, artifact_id: Uuid) -> String {
+        arsenal_store::query_scalar("SELECT path FROM artifacts WHERE id = $1")
             .bind(artifact_id)
             .fetch_one(pool)
             .await
             .expect("load artifact path")
     }
 
-    async fn is_deleted(pool: &PgPool, artifact_id: Uuid) -> bool {
-        sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+    async fn is_deleted(pool: &StorePool, artifact_id: Uuid) -> bool {
+        arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
             .bind(artifact_id)
             .fetch_one(pool)
             .await
             .expect("load is_deleted")
     }
 
-    async fn metadata_count(pool: &PgPool, artifact_id: Uuid) -> i64 {
-        sqlx::query_scalar(
+    async fn metadata_count(pool: &StorePool, artifact_id: Uuid) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifact_metadata \
              WHERE artifact_id = $1 AND format = 'debian'",
         )
@@ -640,18 +640,19 @@ mod tests {
         assert_eq!(result.registered_paths, vec![path.to_string()]);
 
         assert_eq!(metadata_count(&f.pool, artifact_id).await, 1);
-        let metadata: serde_json::Value =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("control document");
+        let metadata: serde_json::Value = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("control document");
         assert_eq!(metadata["format"], "debian");
         assert_eq!(metadata["component"], "main");
         assert_eq!(metadata["control"]["package"], "hello");
         assert_eq!(metadata["control"]["version"], "1.0-1");
 
-        let catalog: (String, String) = sqlx::query_as(
+        let catalog: (String, String) = arsenal_store::query_as(
             "SELECT p.name, pv.version FROM packages p \
              JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1",
@@ -668,7 +669,7 @@ mod tests {
         assert!(index.contains("Package: hello\n"), "{index}");
         assert!(index.contains(&format!("Filename: {path}\n")), "{index}");
 
-        let dists_live: i64 = sqlx::query_scalar(
+        let dists_live: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false AND path LIKE 'dists/%'",
         )
@@ -678,7 +679,7 @@ mod tests {
         .expect("count live dists");
         assert_eq!(dists_live, 1, "only the migration copy leaves the list");
         let imported_deleted: bool =
-            sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
                 .bind(imported_dists)
                 .fetch_one(&f.pool)
                 .await
@@ -688,7 +689,7 @@ mod tests {
             "the source dists copy leaves the artifact list"
         );
         let hosted_deleted: bool =
-            sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
                 .bind(hosted_dists)
                 .fetch_one(&f.pool)
                 .await
@@ -743,13 +744,13 @@ mod tests {
         assert_eq!(result.dists_removed, 1);
         assert_eq!(metadata_count(&f.pool, artifact_id).await, 0);
         let packages: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM packages WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
                 .expect("count packages");
         assert_eq!(packages, 0);
-        let dists_live: i64 = sqlx::query_scalar(
+        let dists_live: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false AND path LIKE 'dists/%'",
         )
@@ -898,12 +899,13 @@ mod tests {
         assert_eq!(result.registered_paths, vec![filed_path.to_string()]);
         assert_eq!(artifact_path(&f.pool, artifact_id).await, filed_path);
 
-        let metadata: serde_json::Value =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("control document");
+        let metadata: serde_json::Value = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("control document");
         assert_eq!(metadata["component"], "main");
 
         let main = render_packages_index(&f.pool, f.repo_id, "main", "amd64")
@@ -958,7 +960,7 @@ mod tests {
         let clash = seed("pool/c/clash/clash_1.0_amd64.deb", "clash", "ours").await;
         // A trashed row at the destination.
         let trashed = seed("pool/main/t/trash/trash_1.0_amd64.deb", "trash", "x").await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(trashed)
             .execute(&f.pool)
             .await
@@ -1094,14 +1096,14 @@ mod tests {
         let id_at = |n: i64| format!("{}-0000-4000-8000-{n:012}", &run[..8]);
         let (low, high) = (id_at(0), id_at(fillers + 1));
         for (old, new) in [(misfiled, &low), (destination, &high)] {
-            sqlx::query("UPDATE artifacts SET id = $2::uuid WHERE id = $1")
+            arsenal_store::query("UPDATE artifacts SET id = $2::uuid WHERE id = $1")
                 .bind(old)
                 .bind(new)
                 .execute(&f.pool)
                 .await
                 .expect("set walk order");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) \
              SELECT (left($2, 24) || lpad(n::text, 12, '0'))::uuid, $1, \

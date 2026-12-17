@@ -6,13 +6,13 @@ use crate::api::handlers::test_db_helpers as tdh;
 use crate::services::rpm_layout;
 use crate::services::storage_service::FilesystemBackend;
 
-async fn insert_artifact_with_a_download(pool: &PgPool, repo_id: Uuid, user_id: Uuid) -> Uuid {
+async fn insert_artifact_with_a_download(pool: &StorePool, repo_id: Uuid, user_id: Uuid) -> Uuid {
     insert_artifact_updated_at(pool, repo_id, user_id, Utc::now()).await
 }
 
 /// An artifact last changed at `updated_at`, downloaded once now.
 async fn insert_artifact_updated_at(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     user_id: Uuid,
     updated_at: DateTime<Utc>,
@@ -21,7 +21,7 @@ async fn insert_artifact_updated_at(
     // requires (`ak_rpm_depth_artifact_guard`).
     let checksum = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let storage_key = format!("{}/{}/{checksum}", &checksum[..2], &checksum[2..4]);
-    let artifact_id: Uuid = sqlx::query_scalar(
+    let artifact_id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, \
               content_type, storage_key, updated_at) \
@@ -36,7 +36,7 @@ async fn insert_artifact_updated_at(
     .fetch_one(pool)
     .await
     .expect("insert artifact");
-    sqlx::query("INSERT INTO download_statistics (artifact_id, user_id) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO download_statistics (artifact_id, user_id) VALUES ($1, $2)")
         .bind(artifact_id)
         .bind(user_id)
         .execute(pool)
@@ -46,7 +46,7 @@ async fn insert_artifact_updated_at(
 }
 
 fn backup_service(
-    pool: &PgPool,
+    pool: &StorePool,
     fx: &tdh::Fixture,
     archive_root: &std::path::Path,
 ) -> BackupService {
@@ -92,17 +92,17 @@ async fn back_up(
     (backup.id, entries)
 }
 
-async fn forget_backups(pool: &PgPool, backup_ids: &[Uuid]) {
-    sqlx::query("DELETE FROM backups WHERE id = ANY($1)")
+async fn forget_backups(pool: &StorePool, backup_ids: &[Uuid]) {
+    arsenal_store::query("DELETE FROM backups WHERE id = ANY($1)")
         .bind(backup_ids.to_vec())
         .execute(pool)
         .await
         .expect("delete backup rows");
 }
 
-async fn delete_repositories(pool: &PgPool, repos: &[Uuid]) {
+async fn delete_repositories(pool: &StorePool, repos: &[Uuid]) {
     for repo in repos {
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(pool)
             .await
@@ -206,18 +206,19 @@ async fn a_repository_scoped_backup_archives_only_its_repositories_and_their_dow
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let back: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM repositories WHERE id = ANY($1) ORDER BY id")
+        arsenal_store::query_scalar("SELECT id FROM repositories WHERE id = ANY($1) ORDER BY id")
             .bind(vec![a.repo_id, b_id])
             .fetch_all(&pool)
             .await
             .expect("read repositories");
     assert_eq!(back, vec![a.repo_id], "A is back and B is not");
-    let downloads: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM download_statistics WHERE artifact_id = ANY($1)")
-            .bind(vec![a_artifact, b_artifact])
-            .fetch_one(&pool)
-            .await
-            .expect("count downloads");
+    let downloads: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = ANY($1)",
+    )
+    .bind(vec![a_artifact, b_artifact])
+    .fetch_one(&pool)
+    .await
+    .expect("count downloads");
     assert_eq!(downloads, 1, "A's download is back and B's is not");
 
     delete_repositories(&pool, &[a.repo_id]).await;
@@ -341,7 +342,7 @@ async fn an_exclude_only_filter_is_read_in_the_backup_snapshot_5884() {
     let filter = filter.expect("an exclude-only filter");
     let (late_id, _late_key, late_dir) = tdh::create_repo(&pool, "local", "generic").await;
 
-    let mut in_snapshot: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM repositories")
+    let mut in_snapshot: Vec<Uuid> = arsenal_store::query_scalar("SELECT id FROM repositories")
         .fetch_all(&mut *snapshot)
         .await
         .expect("read the snapshot's repositories");
@@ -379,7 +380,7 @@ async fn a_scoped_backup_drops_a_curation_reference_to_an_out_of_scope_repositor
     let pool = staging.pool.clone();
     let (source_id, _source_key, source_dir) = tdh::create_repo(&pool, "remote", "generic").await;
     let (target_id, _target_key, target_dir) = tdh::create_repo(&pool, "local", "generic").await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repositories SET curation_enabled = true, \
          curation_source_repo_id = $2, curation_target_repo_id = $3 WHERE id = $1",
     )
@@ -439,7 +440,7 @@ async fn a_scoped_backup_drops_a_curation_reference_to_an_out_of_scope_repositor
         result.errors
     );
     assert!(result.errors.is_empty(), "{:?}", result.errors);
-    let (source, target): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+    let (source, target): (Option<Uuid>, Option<Uuid>) = arsenal_store::query_as(
         "SELECT curation_source_repo_id, curation_target_repo_id \
          FROM repositories WHERE id = $1",
     )

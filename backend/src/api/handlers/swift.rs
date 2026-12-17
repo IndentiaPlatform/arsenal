@@ -10,6 +10,7 @@
 //!   PUT  /swift/:repo_key/:scope/:name/:version         - Publish release (auth required)
 //!   GET  /swift/:repo_key/identifiers?url={package_url} - Lookup package identifiers
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -18,7 +19,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Extension;
 use axum::Router;
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -48,7 +48,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_swift_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_swift_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["swift"], "a Swift").await
 }
 
@@ -270,14 +270,14 @@ fn build_releases_body(
 /// Query the release versions of a Swift package in a single (non-virtual)
 /// repository, newest first.
 async fn query_release_versions(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     package_id: &str,
 ) -> Result<Vec<String>, Response> {
     // NOTE: the SELECT list is kept byte-identical to the pre-#1554 query so
     // the committed `.sqlx` offline cache entry still matches; `checksum_sha256`
     // is selected but unused.
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT a.version, a.checksum_sha256
         FROM artifacts a
@@ -312,7 +312,7 @@ async fn query_release_versions(
 /// are not consulted for listing because their upstream listing shape is
 /// format-specific; the `.zip`/metadata endpoints proxy them on demand.
 pub async fn query_release_versions_virtual(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&AuthExtension>,
     virtual_repo_id: uuid::Uuid,
     package_id: &str,
@@ -385,7 +385,7 @@ pub struct ReleaseRow {
 
 /// Query a single Swift release's metadata row from one (non-virtual) repo.
 async fn query_release_metadata(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     package_id: &str,
     version: &str,
@@ -393,7 +393,7 @@ async fn query_release_metadata(
     // NOTE: the SELECT list is kept byte-identical to the pre-#1554 query so
     // the committed `.sqlx` offline cache entry still matches; only
     // `checksum_sha256` and `metadata` are consumed here.
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         r#"
         SELECT a.id, a.version, a.size_bytes, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -427,7 +427,7 @@ async fn query_release_metadata(
 /// Fan out a release-metadata lookup across the Local/Staging members of a
 /// virtual repo, returning the first hit in priority order (issue #1554).
 pub async fn query_release_metadata_virtual(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&AuthExtension>,
     virtual_repo_id: uuid::Uuid,
     package_id: &str,
@@ -685,7 +685,7 @@ async fn download_archive(
         &[scope, name, version],
     )?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256
         FROM artifacts
@@ -860,12 +860,12 @@ async fn download_archive(
 /// Returns `Ok(None)` when the release does not exist in this repo, and
 /// `Ok(Some(None))` when the release exists but has no cached manifest.
 async fn query_manifest(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     package_id: &str,
     version: &str,
 ) -> Result<Option<Option<String>>, Response> {
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         r#"
         SELECT am.metadata as "metadata?"
         FROM artifacts a
@@ -914,7 +914,7 @@ async fn query_manifest(
 /// error rather than collapsing into the definitive "Release not found"
 /// below (#3321); a denied member is skipped, indistinguishable from a miss.
 async fn resolve_manifest_owner(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     repo: &RepoInfo,
     package_id: &str,
@@ -971,7 +971,7 @@ async fn fetch_manifest(
         None => {
             // Look up the storage key separately so the primary query above can
             // keep its existing .sqlx offline cache entry (no schema change).
-            let storage_key: String = sqlx::query_scalar(
+            let storage_key: String = arsenal_store::query_scalar(
                 "SELECT storage_key FROM artifacts \
                  WHERE repository_id = $1 AND is_deleted = false \
                  AND LOWER(name) = LOWER($2) AND version = $3 LIMIT 1",
@@ -1257,7 +1257,7 @@ async fn publish_release(
     let artifact_path = format!("{}/{}/{}/{}.zip", scope, name, version, name);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND LOWER(name) = LOWER($2) AND version = $3 AND is_deleted = false",
         repo.id,
         package_id,
@@ -1379,7 +1379,7 @@ async fn publish_release(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -1424,7 +1424,7 @@ async fn publish_release(
     .await;
 
     // Store metadata
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'swift', $2)
@@ -1437,7 +1437,7 @@ async fn publish_release(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -1510,7 +1510,7 @@ async fn lookup_identifiers(
     }
 
     // Look up packages that have a matching repository URL in their metadata
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT DISTINCT a.name
         FROM artifacts a
@@ -2102,7 +2102,7 @@ mod tests {
         };
         // A release row with no `artifact_metadata` (so no cached manifest):
         // the manifest route falls back to reading the archive bytes.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  id, repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -2222,7 +2222,7 @@ mod db_cov_tests {
             .mount(&mock_server)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock_server.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -2293,7 +2293,7 @@ mod virtual_member_authz_tests {
     /// `artifact_metadata`, the path `resolve_manifest_owner` prefers — no
     /// storage bytes are needed to serve it.
     async fn seed_member_release(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         member_id: uuid::Uuid,
         package_id: &str,
         version: &str,
@@ -2301,7 +2301,7 @@ mod virtual_member_authz_tests {
         uploaded_by: uuid::Uuid,
     ) {
         let artifact_id = uuid::Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  id, repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -2317,7 +2317,7 @@ mod virtual_member_authz_tests {
         .execute(pool)
         .await
         .expect("seed member release artifact row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'swift', $2)",
         )
@@ -2340,7 +2340,7 @@ mod virtual_member_authz_tests {
             tdh::create_repo(&fx.pool, "local", "swift").await;
         let (public_id, _public_key, public_dir) =
             tdh::create_repo(&fx.pool, "local", "swift").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(public_id)
             .execute(&fx.pool)
             .await
@@ -2614,7 +2614,7 @@ mod multipart_publish_tests {
         .await;
         let (meta_status, meta_body) =
             tdh::send(fx.router_with_auth(super::router()), tdh::get(base.clone())).await;
-        let stored_checksum: Option<String> = sqlx::query_scalar(
+        let stored_checksum: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 AND version = '1.0.0'",
         )
         .bind(fx.repo_id)

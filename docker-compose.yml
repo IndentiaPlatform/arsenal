@@ -29,112 +29,14 @@
 # =============================================================================
 
 services:
-  # ---------------------------------------------------------------------------
-  # PostgreSQL TLS certificates (init container)
-  # ---------------------------------------------------------------------------
-  # Generates self-signed certs so the backend connects to Postgres over TLS.
-  # In production, replace this with certs issued by your internal CA or use a
-  # managed database service that handles TLS for you.
-  pg-certs:
-    image: docker.io/library/alpine:3.24
-    container_name: artifact-keeper-pg-certs
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        if [ -f /certs/server.crt ]; then
-          echo "pg-certs: certificates already exist, skipping"
-          exit 0
-        fi
-        apk add --no-cache openssl >/dev/null 2>&1
-        echo "pg-certs: generating self-signed certificates..."
-        openssl genrsa -out /certs/ca.key 4096
-        openssl req -x509 -new -nodes -key /certs/ca.key -sha256 -days 365 \
-          -out /certs/ca.crt -subj "/CN=Artifact Keeper CA/O=Artifact Keeper/C=US"
-        openssl genrsa -out /certs/server.key 2048
-        openssl req -new -key /certs/server.key \
-          -out /certs/server.csr -subj "/CN=postgres/O=Artifact Keeper/C=US"
-        cat > /certs/server.ext <<EOF
-        authorityKeyIdentifier=keyid,issuer
-        basicConstraints=CA:FALSE
-        keyUsage=digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment
-        subjectAltName=DNS:localhost,DNS:postgres,IP:127.0.0.1
-        EOF
-        openssl x509 -req -in /certs/server.csr -CA /certs/ca.crt -CAkey /certs/ca.key \
-          -CAcreateserial -out /certs/server.crt -days 365 -sha256 -extfile /certs/server.ext
-        rm -f /certs/server.csr /certs/server.ext /certs/ca.srl
-        chown 70:70 /certs/server.key /certs/server.crt /certs/ca.crt
-        chmod 600 /certs/server.key
-        chmod 644 /certs/server.crt /certs/ca.crt
-        echo "pg-certs: done"
-    volumes:
-      - pg_certs:/certs
-    restart: "no"
-
-  # ---------------------------------------------------------------------------
-  # PostgreSQL
-  # ---------------------------------------------------------------------------
-  # Stores all metadata (artifacts, repositories, users, tokens, etc.).
-  # In production, consider a managed Postgres service (RDS, Cloud SQL, etc.)
-  # with proper backups, replication, and connection pooling.
-  # Default credentials below are for local evaluation only.
-  postgres:
-    image: docker.io/library/postgres:18-alpine
-    container_name: artifact-keeper-db
-    depends_on:
-      pg-certs:
-        condition: service_completed_successfully
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    volumes:
-      # PostgreSQL 18+ places PGDATA in a subdirectory and expects the mount at
-      # /var/lib/postgresql, not /var/lib/postgresql/data. Mounting the old path
-      # makes the image refuse to start ('unused mount/volume'). See
-      # https://github.com/docker-library/postgres/issues/37
-      - postgres_data:/var/lib/postgresql
-      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro,z
-      - ./docker/init-pg-ssl.sh:/docker-entrypoint-initdb.d/init-pg-ssl.sh:ro,z
-      - pg_certs:/var/lib/postgresql/certs:ro
-    # Loopback only (#4480). The backend reaches Postgres as postgres:5432 on
-    # the compose network and needs no published port; this one exists for
-    # running the backend from a host checkout (CONTRIBUTING.md: `docker
-    # compose up -d postgres` then `cargo run`). The credentials
-    # above are fixed, so never publish it on all interfaces. To reach it
-    # from another machine, replace the line with "30432:5432" knowingly.
-    ports:
-      - "127.0.0.1:30432:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
-
-  # ---------------------------------------------------------------------------
-  # Dependency-Track bootstrap (init container)
-  # ---------------------------------------------------------------------------
-  # Changes the default Dependency-Track password and extracts an API key so
-  # the backend can submit SBOMs automatically. Writes the key to a shared
-  # volume that the backend reads at startup.
-  # Gated behind the `dtrack` profile so the default stack does not pull in
-  # Dependency-Track (issue #1432: DT consumes ~4 GiB RAM and pegs the
-  # bundled Postgres while idle).
-  #
-  # This runs on a small shell-bearing image (alpine) rather than the backend
-  # image: the hardened runtime image (issue #2059) has no /bin/sh — nor the
-  # `jq` that init-dtrack.sh needs — so it can no longer host this bootstrap
-  # script (issue #2084). alpine keeps the hardening intact (the app image stays
-  # shell-free) while providing sh + curl + jq. Mirrors the pg-certs init
-  # container's `apk add` pattern above.
+  # Optional Dependency-Track uses its own embedded data directory. Arsenal
+  # stores its metadata in the external IndentiaDB tenant configured below.
   dtrack-init:
     image: docker.io/library/alpine:3.24
     container_name: artifact-keeper-dtrack-init
     profiles:
       - dtrack  # Only starts with: docker compose --profile dtrack up
     depends_on:
-      postgres:
-        condition: service_healthy
       dependency-track-apiserver:
         condition: service_healthy
     volumes:
@@ -172,7 +74,7 @@ services:
   # backend then cannot create per-scan subdirectories and OpenSCAP scans die
   # with "Failed to create scan workspace: Permission denied (os error 13)"
   # (issue #1563). This one-shot root init container chowns the volume to
-  # 1001:0 before the backend starts. Mirrors the pg-certs init pattern above.
+
   scan-workspace-init:
     image: docker.io/library/alpine:3.24
     container_name: artifact-keeper-scan-ws-init
@@ -211,8 +113,6 @@ services:
     image: ghcr.io/indentiaplatform/arsenal-backend:${ARTIFACT_KEEPER_VERSION:-latest}
     container_name: arsenal-backend
     depends_on:
-      postgres:
-        condition: service_healthy
       scan-workspace-init:
         condition: service_completed_successfully
       dtrack-init:
@@ -227,7 +127,9 @@ services:
     # dependency above (service_completed_successfully) already guarantees the
     # key file exists before the backend starts, so no in-shell wait is needed.
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry?sslmode=require
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -317,9 +219,6 @@ services:
       OPENSCAP_URL: http://openscap:8091
       SCAN_WORKSPACE_PATH: /scan-workspace
       # Connect to the IndentiaDB search listener managed by the operator.
-      ARSENAL_TENANT:
-      INDENTIADB_URL:
-      INDENTIADB_TOKEN:
       INDENTIADB_SEARCH_URL:
       INDENTIADB_SEARCH_USERNAME:
       INDENTIADB_SEARCH_PASSWORD:
@@ -363,7 +262,7 @@ services:
       # corporate proxies instead of the compose network. We append internal
       # service names so they always resolve directly.
       # ref: https://github.com/IndentiaPlatform/arsenal/issues/395
-      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,db,postgres,trivy,openscap,dependency-track-apiserver"
+      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,trivy,openscap,dependency-track-apiserver"
       HOST: 0.0.0.0
       PORT: 8080
     volumes:
@@ -486,31 +385,15 @@ services:
   # ---------------------------------------------------------------------------
   # Dependency-Track API server (SBOM analysis)
   # ---------------------------------------------------------------------------
-  # OWASP Dependency-Track provides SBOM ingestion, license analysis, and
-  # vulnerability tracking. Gated behind the `dtrack` profile because the
-  # Java apiserver consumes ~4 GiB RAM and continuously drives the bundled
-  # Postgres even with no inbound load (issue #1432). Opt in with:
-  #   docker compose --profile dtrack up
-  # and set DEPENDENCY_TRACK_ENABLED=true on the backend so the integration
-  # actually fires. To also run the upstream DT UI alongside, combine the
-  # profiles:
-  #   docker compose --profile dtrack --profile dtrack-ui up
-  # https://dependencytrack.org/
+  # Optional external SBOM analysis, enabled with the dtrack profile.
   dependency-track-apiserver:
     image: docker.io/dependencytrack/apiserver:4.14.3
     container_name: artifact-keeper-dtrack-api
     profiles:
       - dtrack  # Only starts with: docker compose --profile dtrack up
-    depends_on:
-      postgres:
-        condition: service_healthy
     environment:
-      # Database configuration (uses same Postgres, different database)
-      ALPINE_DATABASE_MODE: external
-      ALPINE_DATABASE_URL: jdbc:postgresql://postgres:5432/dependency_track
-      ALPINE_DATABASE_DRIVER: org.postgresql.Driver
-      ALPINE_DATABASE_USERNAME: registry
-      ALPINE_DATABASE_PASSWORD: registry
+
+      ALPINE_DATABASE_MODE: embedded
       # API configuration
       ALPINE_DATA_DIRECTORY: /data
       # Enable API key authentication
@@ -612,11 +495,9 @@ services:
 # Volumes
 # =============================================================================
 # All volumes use the local driver for simplicity. In production, consider
-# backing critical data (postgres_data, artifact_storage) with durable storage
+# backing critical data (artifact_storage) with durable storage
 # or external services (managed databases, S3, etc.).
 volumes:
-  postgres_data:
-    driver: local
   artifact_storage:
     driver: local
   backup_storage:
@@ -639,15 +520,12 @@ volumes:
     driver: local
   shared_config:
     driver: local
-  pg_certs:
-    driver: local
-
 # =============================================================================
 # Network
 # =============================================================================
 # A single bridge network for all services. All inter-container communication
 # stays on this network. Only Caddy is published on all host interfaces;
-# Postgres is published on 127.0.0.1 for host-side
+
 # development, and Trivy/OpenSCAP are not published at all (#4480).
 #
 # The subnet is PINNED so it is deterministic: the backend's

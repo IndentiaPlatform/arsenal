@@ -16,11 +16,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::scan::evaluate::{self, ArtifactRef, Input, Kind, Violation};
@@ -953,11 +953,11 @@ async fn depsdev_fetch(http: &reqwest::Client, id: &str) -> Option<Vec<String>> 
 /// The licences of `ids`: what indexed artifacts carry, else the cache,
 /// else deps.dev; then the License Studio overrides.
 pub(crate) async fn component_licenses(
-    db: &PgPool,
+    db: &StorePool,
     ids: &[String],
-) -> sqlx::Result<HashMap<String, Vec<String>>> {
+) -> arsenal_store::Result<HashMap<String, Vec<String>>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    let known: Vec<(String, Vec<String>)> = sqlx::query_as(
+    let known: Vec<(String, Vec<String>)> = arsenal_store::query_as(
         "SELECT DISTINCT ON (component_id) component_id, licenses FROM compat_xr_components \
          WHERE component_id = ANY($1) AND licenses <> ARRAY['Unknown']::text[] \
          AND cardinality(licenses) > 0 ORDER BY component_id",
@@ -971,7 +971,7 @@ pub(crate) async fn component_licenses(
         .filter(|i| !out.contains_key(*i))
         .cloned()
         .collect();
-    let cached: Vec<(String, Vec<String>)> = sqlx::query_as(
+    let cached: Vec<(String, Vec<String>)> = arsenal_store::query_as(
         "SELECT component_id, licenses FROM compat_xr_component_licenses \
          WHERE component_id = ANY($1)",
     )
@@ -994,7 +994,7 @@ pub(crate) async fn component_licenses(
         .await;
     for (id, l) in fetched {
         let Some(l) = l else { continue };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_component_licenses (component_id, licenses, fetched_at) \
              VALUES ($1, $2, now()) ON CONFLICT (component_id) DO UPDATE SET \
              licenses = EXCLUDED.licenses, fetched_at = now()",
@@ -1029,7 +1029,7 @@ pub(crate) async fn component_licenses(
 // ---------------------------------------------------------------------------
 
 /// A registry row a rendered issue reads.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct IssueRow {
     pub issue_id: String,
     pub issue_key: String,
@@ -1051,8 +1051,8 @@ pub struct IssueRow {
 }
 
 /// The registry rows of `ids`.
-pub async fn issue_rows(db: &PgPool, ids: &[String]) -> sqlx::Result<Vec<IssueRow>> {
-    sqlx::query_as(
+pub async fn issue_rows(db: &StorePool, ids: &[String]) -> arsenal_store::Result<Vec<IssueRow>> {
+    arsenal_store::query_as(
         "SELECT issue_id, issue_key, aliases, provider, issue_type, summary, description, \
          cvss_v2_vector, cvss_v2_score, cvss_v3_vector, cvss_v3_score, cvss_v4_vector, cwe, \
          published, created_at, refs, osv_affected FROM compat_xr_issues WHERE issue_id = ANY($1)",
@@ -1086,7 +1086,7 @@ pub fn extras(rows: &[IssueRow]) -> HashMap<String, IssueExtra> {
 }
 
 /// A stored graph scan.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ScanRow {
     pub id: Uuid,
     pub root: String,
@@ -1102,13 +1102,13 @@ pub struct ScanRow {
 
 /// Stores a new scan and starts its job.
 pub async fn create(
-    db: &PgPool,
+    db: &StorePool,
     request: &Value,
     watches: &[String],
     repo_path: Option<&str>,
     user: &str,
-) -> sqlx::Result<Uuid> {
-    sqlx::query(
+) -> arsenal_store::Result<Uuid> {
+    arsenal_store::query(
         "DELETE FROM compat_xr_graph_scans WHERE created_at < now() - make_interval(days => $1)",
     )
     .bind(RETENTION_DAYS as i32)
@@ -1120,7 +1120,7 @@ pub async fn create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_graph_scans (id, root, request, watches, repo_path, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -1137,14 +1137,14 @@ pub async fn create(
 }
 
 /// Runs the job of scan `id` in the background.
-pub fn spawn(db: PgPool, id: Uuid) {
+pub fn spawn(db: StorePool, id: Uuid) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
     tokio::spawn(async move {
         if let Err(e) = run(&db, id).await {
             tracing::warn!(scan = %id, error = %e, "compat xray graph scan failed");
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE compat_xr_graph_scans SET status = 'failed', error = $2, \
                  updated_at = now() WHERE id = $1",
             )
@@ -1157,8 +1157,8 @@ pub fn spawn(db: PgPool, id: Uuid) {
 }
 
 /// Scan `id`, unless it is no longer pending.
-pub async fn run(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    let Some((root, request)): Option<(String, Value)> = sqlx::query_as(
+pub async fn run(db: &StorePool, id: Uuid) -> arsenal_store::Result<()> {
+    let Some((root, request)): Option<(String, Value)> = arsenal_store::query_as(
         "SELECT root, request FROM compat_xr_graph_scans WHERE id = $1 AND status = 'pending'",
     )
     .bind(id)
@@ -1205,7 +1205,7 @@ pub async fn run(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
         let mut conn = db.acquire().await?;
         for h in &hits {
             let issue_id = if h.key.starts_with("custom:") {
-                let id: Option<String> = sqlx::query_scalar(
+                let id: Option<String> = arsenal_store::query_scalar(
                     "SELECT issue_id FROM compat_xr_issues WHERE issue_key = $1 \
                      AND provider = 'Custom'",
                 )
@@ -1252,7 +1252,7 @@ pub async fn run(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     } else {
         ("completed", None)
     };
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_xr_graph_scans SET status = $2, outcome = $3, error = $4, \
          updated_at = now() WHERE id = $1",
     )
@@ -1305,8 +1305,8 @@ pub fn place(raws: &[Raw], pkgs: &[Package], root: &ComponentId) -> Vec<Hit> {
 
 /// Scan `id` (`None` when unknown or expired); a pending scan untouched for
 /// [`STALE_SECS`] is marked stale.
-pub async fn get(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ScanRow>> {
-    sqlx::query_as(
+pub async fn get(db: &StorePool, id: Uuid) -> arsenal_store::Result<Option<ScanRow>> {
+    arsenal_store::query_as(
         "SELECT id, root, request, watches, repo_path, status, outcome, error, created_at, \
          (status = 'pending' AND updated_at < now() - make_interval(secs => $2)) AS stale \
          FROM compat_xr_graph_scans WHERE id = $1 \
@@ -1320,8 +1320,8 @@ pub async fn get(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ScanRow>> {
 }
 
 /// Restart a stale pending scan (its job died with the process).
-pub async fn restart(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    let n = sqlx::query(
+pub async fn restart(db: &StorePool, id: Uuid) -> arsenal_store::Result<()> {
+    let n = arsenal_store::query(
         "UPDATE compat_xr_graph_scans SET updated_at = now() WHERE id = $1 \
          AND status = 'pending' AND updated_at < now() - make_interval(secs => $2)",
     )
@@ -1340,10 +1340,10 @@ pub async fn restart(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 /// with `repo_path` the active watches covering its repository; each with
 /// its name and its policies' names.
 pub async fn watches_of(
-    db: &PgPool,
+    db: &StorePool,
     names: &[String],
     repo_path: Option<&str>,
-) -> sqlx::Result<Vec<evaluate::ActiveWatch>> {
+) -> arsenal_store::Result<Vec<evaluate::ActiveWatch>> {
     let all = evaluate::active_watches(db).await?;
     let repo = repo_path
         .map(|p| p.trim_matches('/'))

@@ -58,7 +58,7 @@ jobs:
         run: |
           docker compose -f docker-compose.test.yml --profile cache-correctness up \
             --build --exit-code-from virtual-resolution-test \
-            backend postgres trivy setup cache-mock-upstream virtual-resolution-test
+            backend trivy setup cache-mock-upstream virtual-resolution-test
 
       - name: Tear down between suites
         if: always()
@@ -69,7 +69,7 @@ jobs:
         run: |
           docker compose -f docker-compose.test.yml --profile cache-correctness up \
             --build --exit-code-from cache-correctness-test \
-            backend postgres trivy setup cache-mock-upstream cache-correctness-test
+            backend trivy setup cache-mock-upstream cache-correctness-test
 
       - name: Dump failure diagnostics
         if: always()

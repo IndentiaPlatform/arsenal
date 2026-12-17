@@ -10,6 +10,7 @@
 //! and path. Expressions are read fresh on every check, so a change applies
 //! on the next request.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -19,7 +20,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 
 use super::csel::Csel;
 use crate::api::SharedState;
@@ -45,11 +45,11 @@ pub fn routes() -> Router<SharedState> {
 // -------------------------------------------------------------------- model
 
 /// The REST view: exactly `{name, type, description, expression}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, arsenal_store::FromRow)]
 pub struct ApiSelector {
     pub name: String,
     #[serde(rename = "type")]
-    #[sqlx(skip)]
+    #[store(skip)]
     pub kind: SelectorType,
     pub description: Option<String>,
     pub expression: String,
@@ -109,22 +109,22 @@ fn not_found(name: &str) -> NexusError {
     )
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
 // ------------------------------------------------------------------ storage
 
-pub async fn load_all(db: &PgPool) -> Result<Vec<ApiSelector>, sqlx::Error> {
-    sqlx::query_as::<_, ApiSelector>(
+pub async fn load_all(db: &StorePool) -> Result<Vec<ApiSelector>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, ApiSelector>(
         "SELECT name, description, expression FROM nexus_content_selectors ORDER BY name",
     )
     .fetch_all(db)
     .await
 }
 
-async fn load_one(db: &PgPool, name: &str) -> Result<Option<ApiSelector>, sqlx::Error> {
-    sqlx::query_as::<_, ApiSelector>(
+async fn load_one(db: &StorePool, name: &str) -> Result<Option<ApiSelector>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, ApiSelector>(
         "SELECT name, description, expression FROM nexus_content_selectors WHERE name = $1",
     )
     .bind(name)
@@ -133,15 +133,17 @@ async fn load_one(db: &PgPool, name: &str) -> Result<Option<ApiSelector>, sqlx::
 }
 
 /// Whether a selector named `name` exists.
-pub async fn exists(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nexus_content_selectors WHERE name = $1)")
-        .bind(name)
-        .fetch_one(db)
-        .await
+pub async fn exists(db: &StorePool, name: &str) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nexus_content_selectors WHERE name = $1)",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await
 }
 
-async fn in_use(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+async fn in_use(db: &StorePool, name: &str) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM nexus_privileges \
           WHERE type = 'repository-content-selector' AND attrs->>'contentSelector' = $1)",
     )
@@ -173,7 +175,7 @@ async fn create(
     body.validate(true)?;
     let duplicate = || NexusError::validation([("name", DUPLICATE)]);
     let name = body.name.clone().unwrap_or_default();
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "INSERT INTO nexus_content_selectors (name, description, expression) VALUES ($1, $2, $3) \
          ON CONFLICT (name) DO NOTHING",
     )
@@ -195,7 +197,7 @@ async fn update(
     NexusJson(body): NexusJson<SelectorRequest>,
 ) -> NexusResult<Response> {
     body.validate(false)?;
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "UPDATE nexus_content_selectors SET description = $2, expression = $3, updated_at = NOW() \
          WHERE name = $1",
     )
@@ -224,7 +226,7 @@ async fn delete(
             format!("Content selector {name} is in use and cannot be deleted"),
         ));
     }
-    sqlx::query("DELETE FROM nexus_content_selectors WHERE name = $1")
+    arsenal_store::query("DELETE FROM nexus_content_selectors WHERE name = $1")
         .bind(&name)
         .execute(&state.db)
         .await
@@ -262,7 +264,7 @@ pub fn granted_of(
 /// [`granted_of`] over the stored selectors. A database error grants
 /// nothing.
 pub async fn granted(
-    db: &PgPool,
+    db: &StorePool,
     perms: &PermissionSet,
     format: &str,
     repo: &str,
@@ -281,7 +283,7 @@ pub async fn granted(
 /// `path` (leading `/`) of `repo` (the dispatcher's fallback when the
 /// repository-view privilege is missing).
 pub async fn permits_path(
-    db: &PgPool,
+    db: &StorePool,
     perms: &PermissionSet,
     format: &str,
     repo: &str,

@@ -14,15 +14,15 @@
 //! The freshness and fail-open/closed decision logic lives in pure functions so
 //! it is unit-testable without a database.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::models::security::Severity;
 
 /// A persisted proxy scan verdict row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ProxyScanRow {
     pub checksum_sha256: String,
     pub scan_type: String,
@@ -601,11 +601,11 @@ pub fn is_proxy_scan_stale(
 }
 
 pub struct ProxyScanService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl ProxyScanService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -615,7 +615,7 @@ impl ProxyScanService {
         checksum_sha256: &str,
         scan_type: &str,
     ) -> Result<Option<ProxyScanRow>> {
-        let row = sqlx::query_as!(
+        let row = arsenal_store::query_as!(
             ProxyScanRow,
             r#"
             SELECT checksum_sha256, scan_type, verdict,
@@ -644,14 +644,14 @@ impl ProxyScanService {
         checksum_sha256: &str,
         scan_type: &str,
     ) -> Result<Option<(ProxyScanRow, Option<String>, Option<i32>)>> {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct PinnedRow {
-            #[sqlx(flatten)]
+            #[store(flatten)]
             row: ProxyScanRow,
             pin_identity: Option<String>,
             components_cataloged: Option<i32>,
         }
-        let row = sqlx::query_as::<_, PinnedRow>(
+        let row = arsenal_store::query_as::<_, PinnedRow>(
             r#"
             SELECT checksum_sha256, scan_type, verdict,
                    findings_count, critical_count, high_count, medium_count, low_count,
@@ -708,7 +708,7 @@ impl ProxyScanService {
         checksum_sha256: &str,
         scan_type: &str,
     ) -> Result<Option<(String, Option<i32>, Option<String>, Option<String>)>> {
-        sqlx::query_as::<_, (String, Option<i32>, Option<String>, Option<String>)>(
+        arsenal_store::query_as::<_, (String, Option<i32>, Option<String>, Option<String>)>(
             "SELECT verdict, components_cataloged, pin_identity, max_severity \
              FROM proxy_scan_results \
              WHERE checksum_sha256 = $1 AND scan_type = $2",
@@ -740,7 +740,7 @@ impl ProxyScanService {
         scanner_version: Option<&str>,
         repository_id: Option<Uuid>,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO proxy_scan_results (
                 checksum_sha256, scan_type, verdict,
@@ -787,7 +787,7 @@ impl ProxyScanService {
         &self,
         checksum_sha256: &str,
     ) -> Result<Vec<ProxyScanRow>> {
-        sqlx::query_as::<_, ProxyScanRow>(
+        arsenal_store::query_as::<_, ProxyScanRow>(
             r#"
             SELECT checksum_sha256, scan_type, verdict,
                    findings_count, critical_count, high_count, medium_count, low_count,
@@ -815,7 +815,7 @@ impl ProxyScanService {
         &self,
         checksum_sha256: &str,
     ) -> Result<Vec<ProxyScanRow>> {
-        let deleted = sqlx::query_as::<_, ProxyScanRow>(
+        let deleted = arsenal_store::query_as::<_, ProxyScanRow>(
             r#"
             DELETE FROM proxy_scan_results
             WHERE checksum_sha256 = $1
@@ -865,7 +865,7 @@ impl ProxyScanService {
         let purls: Vec<Option<String>> = packages.iter().map(|p| p.purl.clone()).collect();
         let licenses: Vec<Option<String>> = packages.iter().map(|p| p.license.clone()).collect();
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO proxy_scan_packages (
                 checksum_sha256, scan_type, name, version, purl, license, recorded_at
@@ -915,7 +915,7 @@ impl ProxyScanService {
         scan_type: &str,
         scan_completeness: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE proxy_scan_results
             SET scan_completeness = $3
@@ -1040,7 +1040,7 @@ impl ProxyScanService {
         pin_identity: Option<&str>,
         observed: Option<Option<DateTime<Utc>>>,
     ) -> Result<bool> {
-        let written = sqlx::query(
+        let written = arsenal_store::query(
             r#"
             INSERT INTO proxy_scan_results (
                 checksum_sha256, scan_type, verdict,
@@ -1103,7 +1103,7 @@ impl ProxyScanService {
         checksum_sha256: &str,
         scan_type: &str,
     ) -> Result<Option<String>> {
-        let value: Option<Option<String>> = sqlx::query_scalar(
+        let value: Option<Option<String>> = arsenal_store::query_scalar(
             r#"
             SELECT scan_completeness
             FROM proxy_scan_results
@@ -1133,19 +1133,20 @@ impl ProxyScanService {
         scan_type: &str,
     ) -> Result<Vec<crate::models::security::RawPackage>> {
         #[allow(clippy::type_complexity)]
-        let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-            r#"
+        let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
+            arsenal_store::query_as(
+                r#"
             SELECT name, version, purl, license
             FROM proxy_scan_packages
             WHERE checksum_sha256 = $1 AND scan_type = $2
             ORDER BY name, version
             "#,
-        )
-        .bind(checksum_sha256)
-        .bind(scan_type)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+            )
+            .bind(checksum_sha256)
+            .bind(scan_type)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(rows
             .into_iter()
@@ -1200,7 +1201,7 @@ impl ProxyScanService {
         let fixed: Vec<Option<String>> = findings.iter().map(|f| f.fixed_version.clone()).collect();
         let titles: Vec<Option<String>> = findings.iter().map(|f| f.title.clone()).collect();
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO proxy_scan_findings (
                 checksum_sha256, scan_type, cve_id, severity,
@@ -1259,7 +1260,7 @@ impl ProxyScanService {
             Option<String>,
             Option<String>,
             Option<String>,
-        )> = sqlx::query_as(
+        )> = arsenal_store::query_as(
             r#"
             SELECT cve_id, severity, package_name, package_version, fixed_version, title
             FROM proxy_scan_findings
@@ -1632,7 +1633,7 @@ mod tests {
     /// DB-backed round trip: record → lookup → upsert-on-conflict → lookup.
     /// Covers the two sqlx paths (`record_verdict`, `lookup_verdict`) against
     /// the real `proxy_scan_results` schema (unique key + CHECK vocabulary).
-    /// Skips cleanly when DATABASE_URL is unset.
+    /// Skips cleanly when INDENTIADB_URL is unset.
     #[tokio::test]
     async fn record_and_lookup_verdict_roundtrip_and_upsert() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1708,7 +1709,7 @@ mod tests {
             .expect("lookup other type")
             .is_none());
 
-        sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await
@@ -1826,7 +1827,7 @@ mod tests {
             None
         );
 
-        sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await
@@ -2185,7 +2186,7 @@ mod tests {
         assert_eq!(capped.len(), 2);
         assert_eq!(capped[0].severity, "critical");
 
-        let _ = sqlx::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await;

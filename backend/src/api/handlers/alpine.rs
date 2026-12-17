@@ -9,6 +9,7 @@
 //!   POST /alpine/{repo_key}/upload                                        - Upload package (alternative)
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -23,7 +24,6 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures::StreamExt as _;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::io::Read;
 use tracing::info;
 
@@ -65,7 +65,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_alpine_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_alpine_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["alpine", "apk"], "an Alpine").await
 }
 
@@ -136,14 +136,14 @@ struct AlpineArtifact {
 }
 
 async fn list_alpine_artifacts(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     branch: &str,
     repository: &str,
     arch: &str,
 ) -> Result<Vec<AlpineArtifact>, Response> {
     let path_prefix = super::escape_path_prefix(&[branch, repository, arch]);
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
                a.storage_key, am.metadata as "metadata?"
@@ -1375,13 +1375,13 @@ async fn backfill_apk_metadata(
 /// touch the same row, and a plain `SET metadata = $2` would drop whatever they
 /// wrote in the meantime.
 async fn persist_apk_backfill(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: uuid::Uuid,
     patch: &serde_json::Value,
     identity: Option<&(String, String)>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query!(
+    arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'alpine', $2)
@@ -1394,7 +1394,7 @@ async fn persist_apk_backfill(
     .execute(&mut *tx)
     .await?;
     if let Some((name, version)) = identity {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE artifacts
             SET name = $2, version = $3, updated_at = NOW()
@@ -1488,7 +1488,7 @@ async fn download_package(
 
     let artifact_path = build_alpine_artifact_path(&branch, &repository, &arch, &filename);
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256
         FROM artifacts
@@ -2099,7 +2099,7 @@ async fn store_apk(
     let artifact_path = build_alpine_artifact_path(branch, repository, arch, filename);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -2144,7 +2144,7 @@ async fn store_apk(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -2190,7 +2190,7 @@ async fn store_apk(
         apk_info.as_ref(),
     );
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'alpine', $2)
@@ -2223,7 +2223,7 @@ async fn store_apk(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -4894,7 +4894,7 @@ mod db_cov_tests {
         publish_marker_and_fetch_index(&fx).await;
 
         // Rewind the artifact to how an older backend would have stored it.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata - 'apk_checksum' - 'installed_size' \
              WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -4912,7 +4912,7 @@ mod db_cov_tests {
         assert!(text.contains(&format!("I:{}\n", super::MARKER_APK_INSTALLED_SIZE)));
 
         // The backfill is persisted, so it is a one-off per artifact.
-        let stored: Option<String> = sqlx::query_scalar(
+        let stored: Option<String> = arsenal_store::query_scalar(
             "SELECT metadata->>'apk_checksum' FROM artifact_metadata \
              WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -4929,7 +4929,7 @@ mod db_cov_tests {
 
     /// Path to the stored bytes of the fixture repo's single artifact.
     async fn stored_package_path(fx: &tdh::Fixture) -> std::path::PathBuf {
-        let key: String = sqlx::query_scalar(
+        let key: String = arsenal_store::query_scalar(
             "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -4941,7 +4941,7 @@ mod db_cov_tests {
 
     /// Read back the recorded parse-failure marker, if any.
     async fn parse_failed_marker(fx: &tdh::Fixture) -> Option<i64> {
-        sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query_scalar::<_, Option<i64>>(arsenal_store::AssertSqlSafe(&*format!(
             "SELECT (metadata->>'{}')::bigint FROM artifact_metadata \
              WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
             super::APK_PARSE_FAILED_FIELD
@@ -4955,7 +4955,7 @@ mod db_cov_tests {
     /// Strip the index metadata recorded at upload, leaving the artifact in the
     /// state the backfill exists to resolve.
     async fn rewind_to_unindexed(fx: &tdh::Fixture) {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata - 'apk_checksum' - 'installed_size' \
              WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -5092,7 +5092,7 @@ mod db_cov_tests {
     /// The fixture repo's single artifact: its `(name, version)` columns and
     /// its metadata.
     async fn stored_row(fx: &tdh::Fixture) -> (String, Option<String>, serde_json::Value) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT a.name, a.version, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.is_deleted = false",
@@ -5109,7 +5109,7 @@ mod db_cov_tests {
     /// the checksum and descriptive fields but no identity, `k:`, `i:` or
     /// field-set marker.
     async fn rewind_to_pre_fix_generic_row(fx: &tdh::Fixture) {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata \
                - 'name' - 'version' - 'pkgname' - 'pkgver' \
                - 'provider_priority' - 'install_if' - 'apk_index_fields' \
@@ -5119,7 +5119,7 @@ mod db_cov_tests {
         .execute(&fx.pool)
         .await
         .expect("strip post-fix metadata");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET name = 'v3.24', version = 'main' WHERE repository_id = $1",
         )
         .bind(fx.repo_id)
@@ -5408,7 +5408,7 @@ mod scan_on_proxy_4113 {
         let Some(rig) = Rig::new(case, Some("fail_closed")).await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -5426,7 +5426,7 @@ mod scan_on_proxy_4113 {
         let (status, body, _) = rig.pull_remote().await;
         assert_eq!(status, StatusCode::LOCKED, "the re-fetch is gated");
         assert_ne!(&body[..], &rig.case.body[..]);
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(rig.fx.repo_id)
             .execute(&rig.fx.pool)
             .await;
@@ -5746,12 +5746,14 @@ mod virtual_apkindex_5622 {
                     Member::Hosted { .. } => panic!("one hosted member per rig"),
                     Member::Remote(upstream) => {
                         let (id, _, dir) = tdh::create_repo(&pool, "remote", "alpine").await;
-                        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
-                            .bind(upstream)
-                            .bind(id)
-                            .execute(&pool)
-                            .await
-                            .expect("point remote upstream at mock");
+                        arsenal_store::query(
+                            "UPDATE repositories SET upstream_url = $1 WHERE id = $2",
+                        )
+                        .bind(upstream)
+                        .bind(id)
+                        .execute(&pool)
+                        .await
+                        .expect("point remote upstream at mock");
                         repos.push((id, dir));
                         id
                     }
@@ -5780,10 +5782,11 @@ mod virtual_apkindex_5622 {
             for (id, dir) in &self.repos {
                 tdh::cleanup_member_repo(&self.fx.pool, *id, dir).await;
             }
-            let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
-                .bind(self.fx.repo_id)
-                .execute(&self.fx.pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+                    .bind(self.fx.repo_id)
+                    .execute(&self.fx.pool)
+                    .await;
             self.fx.teardown().await;
             let _ = std::fs::remove_dir_all(&self.scratch);
         }

@@ -12,11 +12,11 @@
 //! Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test promotion_open_cve_gating_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::models::sbom::PolicyAction;
@@ -26,10 +26,10 @@ use arsenal_backend::services::finding_acknowledgements::{
 use arsenal_backend::services::promotion_policy_service::PromotionPolicyService;
 use arsenal_backend::services::sbom_service::SbomService;
 
-async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
+async fn create_repo(pool: &StorePool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-1620-{}-{}", suffix, id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
@@ -43,11 +43,11 @@ async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
     id
 }
 
-async fn create_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
+async fn create_artifact(pool: &StorePool, repo_id: Uuid, name: &str) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
     let checksum = format!("{:0>64}", format!("{:x}", id.as_u128() & 0xffff_ffff));
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -69,7 +69,7 @@ async fn create_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
 /// critical finding carrying `cve_id`. `acknowledged` records a decision covering
 /// it (#5153). Returns the scan_result id.
 async fn insert_scan_with_cve_at(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     cve_id: &str,
@@ -77,7 +77,7 @@ async fn insert_scan_with_cve_at(
     age_seconds: i64,
 ) -> Uuid {
     let scan_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (
             id, artifact_id, repository_id, scan_type, status,
@@ -97,7 +97,7 @@ async fn insert_scan_with_cve_at(
     .await
     .expect("insert scan_result");
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO scan_findings \
          (scan_result_id, artifact_id, severity, title, cve_id, source) \
          VALUES ($1, $2, 'critical', $3, $4, 'test')",
@@ -111,7 +111,7 @@ async fn insert_scan_with_cve_at(
     .expect("insert scan_finding");
 
     if acknowledged {
-        let finding_id: Uuid = sqlx::query_scalar(
+        let finding_id: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM scan_findings WHERE scan_result_id = $1 AND cve_id = $2",
         )
         .bind(scan_id)
@@ -135,7 +135,7 @@ async fn insert_scan_with_cve_at(
 
 /// Convenience wrapper: a scan completed "now".
 async fn insert_scan_with_cve(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     cve_id: &str,
@@ -145,8 +145,8 @@ async fn insert_scan_with_cve(
 }
 
 /// Insert a repo-scoped scan policy that blocks on any CVE at/above critical.
-async fn insert_blocking_policy(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query(
+async fn insert_blocking_policy(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query(
         "INSERT INTO scan_policies (id, name, repository_id, max_severity, block_on_fail, is_enabled) \
          VALUES ($1, $2, $3, 'critical', true, true)",
     )
@@ -158,13 +158,13 @@ async fn insert_blocking_policy(pool: &PgPool, repo_id: Uuid) {
     .expect("insert scan_policy");
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM scan_findings WHERE scan_result_id IN \
          (SELECT id FROM scan_results WHERE repository_id = $1)",
     )
@@ -172,25 +172,25 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
     .execute(pool)
     .await
     .ok();
-    sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
 }
 
-async fn connect() -> PgPool {
-    PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+async fn connect() -> StorePool {
+    StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("connect")
 }
@@ -212,7 +212,7 @@ async fn test_unacknowledged_scan_finding_blocks_promotion() {
     // artifact, so the pre-fix code path would have returned `open_cves = []`
     // and let the artifact through. This proves the test exercises the bug.
     let legacy_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM cve_history WHERE artifact_id = $1")
+        arsenal_store::query_as("SELECT COUNT(*) FROM cve_history WHERE artifact_id = $1")
             .bind(artifact_id)
             .fetch_one(&pool)
             .await
@@ -322,7 +322,7 @@ async fn test_get_cve_history_returns_scan_derived_entry() {
     // The legacy table is empty, so any returned entry must come from the
     // repointed scan_findings read.
     let legacy_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM cve_history WHERE artifact_id = $1")
+        arsenal_store::query_as("SELECT COUNT(*) FROM cve_history WHERE artifact_id = $1")
             .bind(artifact_id)
             .fetch_one(&pool)
             .await

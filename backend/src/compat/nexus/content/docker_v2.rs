@@ -17,6 +17,7 @@
 
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -28,7 +29,6 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::nexus::CONTENT_PREFIX;
@@ -396,17 +396,19 @@ pub fn next_link(oci: bool, registry: &str, n: usize, after: &str) -> String {
 // --------------------------------------------------------------------- blobs
 
 /// The cached sha1 of the blob `digest`.
-pub async fn cached_sha1(db: &PgPool, digest: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>("SELECT sha1 FROM nexus_docker_blob_sha1 WHERE digest = $1")
-        .bind(digest)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
+pub async fn cached_sha1(db: &StorePool, digest: &str) -> Option<String> {
+    arsenal_store::query_scalar::<_, String>(
+        "SELECT sha1 FROM nexus_docker_blob_sha1 WHERE digest = $1",
+    )
+    .bind(digest)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
 }
 
-async fn store_sha1(db: &PgPool, digest: &str, sha1: &str) {
-    let _ = sqlx::query(
+async fn store_sha1(db: &StorePool, digest: &str, sha1: &str) {
+    let _ = arsenal_store::query(
         "INSERT INTO nexus_docker_blob_sha1 (digest, sha1) VALUES ($1, $2) \
          ON CONFLICT (digest) DO NOTHING",
     )
@@ -425,7 +427,7 @@ fn set_etag(headers: &mut HeaderMap, sha1: &str) {
 /// A blob read answered with its `ETag`. A `HEAD` whose sha1 is not cached
 /// yet was forwarded as a `GET` (see [`head_as_get`]): its body is hashed
 /// and dropped here.
-pub async fn with_etag(db: &PgPool, digest: &str, head: bool, response: Response) -> Response {
+pub async fn with_etag(db: &StorePool, digest: &str, head: bool, response: Response) -> Response {
     if response.status() != StatusCode::OK {
         return response;
     }
@@ -462,12 +464,16 @@ pub async fn with_etag(db: &PgPool, digest: &str, head: bool, response: Response
 }
 
 /// Whether a blob `HEAD` must be forwarded as a `GET` to learn the sha1.
-pub async fn head_as_get(db: &PgPool, digest: &str) -> bool {
+pub async fn head_as_get(db: &StorePool, digest: &str) -> bool {
     cached_sha1(db, digest).await.is_none()
 }
 
-async fn holds_blob(db: &PgPool, repository: Uuid, digest: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+async fn holds_blob(
+    db: &StorePool,
+    repository: Uuid,
+    digest: &str,
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2 \
            AND pending_delete_at IS NULL)",
     )
@@ -479,8 +485,12 @@ async fn holds_blob(db: &PgPool, repository: Uuid, digest: &str) -> Result<bool,
 
 /// Whether a live manifest of `repository` (tagged, a child of an index or a
 /// referrer) uses the blob `digest`.
-async fn blob_referenced(db: &PgPool, repository: Uuid, digest: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+async fn blob_referenced(
+    db: &StorePool,
+    repository: Uuid,
+    digest: &str,
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM manifest_blob_refs b \
            WHERE b.repository_id = $1 AND b.blob_digest = $2 AND ( \
              EXISTS(SELECT 1 FROM oci_tags t WHERE t.repository_id = $1 \
@@ -496,13 +506,13 @@ async fn blob_referenced(db: &PgPool, repository: Uuid, digest: &str) -> Result<
     .await
 }
 
-fn db_failure(e: sqlx::Error) -> Response {
+fn db_failure(e: arsenal_store::Error) -> Response {
     crate::compat::nexus::error::NexusError::from(crate::error::AppError::Database(e.to_string()))
         .into_response()
 }
 
 /// `DELETE /v2/<image>/blobs/<digest>` on a hosted repository.
-pub async fn delete_blob(db: &PgPool, repository: Uuid, digest: &str) -> Response {
+pub async fn delete_blob(db: &StorePool, repository: Uuid, digest: &str) -> Response {
     let unknown = || {
         registry_error(
             StatusCode::NOT_FOUND,
@@ -530,11 +540,12 @@ pub async fn delete_blob(db: &PgPool, repository: Uuid, digest: &str) -> Respons
     }
     // The row only: the storage object is shared by digest and swept by the
     // native blob GC once no repository holds it.
-    if let Err(e) = sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
-        .bind(repository)
-        .bind(digest)
-        .execute(db)
-        .await
+    if let Err(e) =
+        arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+            .bind(repository)
+            .bind(digest)
+            .execute(db)
+            .await
     {
         return db_failure(e);
     }
@@ -579,7 +590,7 @@ pub fn manifest_blobs(doc: &Value) -> Vec<String> {
 /// `400 BLOB_UNKNOWN` (detail: the first missing digest); otherwise the
 /// request goes on with its body intact.
 pub async fn check_manifest_blobs(
-    db: &PgPool,
+    db: &StorePool,
     repository: Uuid,
     request: Request,
 ) -> Result<Request, Response> {

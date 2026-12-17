@@ -4,13 +4,13 @@
 # partial/truncated artifacts. Acceptance gate for #1609.
 #
 # Topology:
-#   postgres        - one shared PostgreSQL (all replicas share metadata)
+
 #   minio + init    - one shared S3-compatible object store (all replicas share
 #                     blobs, so a blob cached by ONE replica is visible to ALL)
 #   mock-upstream   - controllable upstream serving ONE large artifact with a
 #                     known SHA-256, injectable latency, and a fetch counter
 #   backend         - >=3 replicas (scale via --scale backend=N), all pointed at
-#                     the SAME postgres + minio
+#                     the same IndentiaDB tenant and object store
 #   lb              - nginx round-robin in front of the backend replicas
 #
 # Usage (see scripts/concurrency/README.md):
@@ -25,24 +25,6 @@
 # single-flight) lands and then becomes its regression gate.
 
 services:
-  postgres:
-    # ci-mirror copy (see the minio services below).
-    image: postgres:18-alpine
-    container_name: concurrency-e2e-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    tmpfs:
-      - /var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
-    networks:
-      - concurrency-e2e-network
-
   minio:
     # ci-mirror copy: Docker Hub no longer hosts minio/minio, and every image CI
     # depends on is pulled from ghcr.io/artifact-keeper/ci-mirror (#3949).
@@ -116,8 +98,6 @@ services:
       dockerfile: docker/Dockerfile.backend
     # No container_name: compose appends a replica index when scaled.
     depends_on:
-      postgres:
-        condition: service_healthy
       minio-init:
         condition: service_completed_successfully
       mock-upstream:
@@ -130,7 +110,9 @@ services:
     env_file:
       - .env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       # SHARED S3 object storage: a blob cached by one replica is visible to all.
       STORAGE_BACKEND: s3
       S3_BUCKET: artifact-keeper

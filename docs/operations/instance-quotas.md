@@ -79,7 +79,7 @@ when the URL is issued, because those bytes leave the object store without
 passing through the backend.
 
 The counter is per calendar month in UTC. Each replica counts in memory and
-adds its count to one row per month in Postgres (`transfer_quota_usage`)
+adds its count to one row per month in IndentiaDB (`transfer_quota_usage`)
 every 10 seconds. The upsert returns the month's total, so every replica and
 every restart shares one counter. A replica that crashes loses at most its
 last 10 seconds of counting.

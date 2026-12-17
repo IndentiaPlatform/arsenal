@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use arsenal_store::{Row, StorePool};
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::formats::mcp::{
@@ -116,7 +116,7 @@ pub fn parse_namespace_allow(value: &str) -> Result<Vec<String>, String> {
 /// #4346): a mapping re-exports what it holds (existence, versions, digests)
 /// to every reader of the MCP registry, who may be a wider audience.
 pub(crate) async fn caller_may_map(
-    db: &PgPool,
+    db: &StorePool,
     caller: &crate::api::middleware::auth::AuthExtension,
     repo_id: Uuid,
 ) -> crate::error::Result<bool> {
@@ -132,7 +132,7 @@ pub(crate) async fn caller_may_map(
 /// token's repository scope is not consulted: a publish token scoped to the
 /// MCP registry still publishes packages its principal can read.
 pub(crate) async fn principal_may_read(
-    db: &PgPool,
+    db: &StorePool,
     caller: &crate::api::middleware::auth::AuthExtension,
     repo_id: Uuid,
 ) -> crate::error::Result<bool> {
@@ -173,7 +173,7 @@ pub fn unreadable_package_detail(pkg: &mcp::Package) -> String {
 /// `open` resolves through the same backing repositories (#5452), so it is
 /// checked the same way.
 pub async fn refuse_unreadable_backing(
-    db: &PgPool,
+    db: &StorePool,
     caller: &crate::api::middleware::auth::AuthExtension,
     settings: &McpSettings,
     server: &ServerJson,
@@ -217,7 +217,7 @@ pub async fn refuse_unreadable_backing(
 /// exist and one the caller may not read get the same answer, so the setting
 /// is not an existence oracle.
 pub async fn settings_to_store(
-    db: &PgPool,
+    db: &StorePool,
     caller: &crate::api::middleware::auth::AuthExtension,
     format: &RepositoryFormat,
     policy: Option<&str>,
@@ -298,8 +298,8 @@ pub fn creatable(format: &RepositoryFormat, repo_type: &str) -> Result<(), &'sta
 }
 
 /// Look repositories up by key.
-pub async fn repos_by_key(db: &PgPool, keys: &[String]) -> Result<Vec<BackingRepo>, McpError> {
-    let rows = sqlx::query(
+pub async fn repos_by_key(db: &StorePool, keys: &[String]) -> Result<Vec<BackingRepo>, McpError> {
+    let rows = arsenal_store::query(
         "SELECT id, key, repo_type::text AS repo_type, format::text AS format, upstream_url, \
                 storage_backend, storage_path \
          FROM repositories WHERE key = ANY($1) AND key NOT LIKE '~deleting~%'",
@@ -328,8 +328,8 @@ pub async fn repos_by_key(db: &PgPool, keys: &[String]) -> Result<Vec<BackingRep
 /// namespace allowlist. An absent policy is `own-repos`. A mapping that does
 /// not resolve to a repository of the right format is a configuration error
 /// (the settings write path validates on save, so this is a 500).
-pub async fn load_settings(db: &PgPool, repo_id: Uuid) -> Result<McpSettings, McpError> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+pub async fn load_settings(db: &StorePool, repo_id: Uuid) -> Result<McpSettings, McpError> {
+    let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT key, value FROM repository_config \
          WHERE repository_id = $1 AND key = ANY($2)",
     )
@@ -389,7 +389,7 @@ pub async fn load_settings(db: &PgPool, repo_id: Uuid) -> Result<McpSettings, Mc
 /// its leaf members (nested Virtuals expanded) in the order its download
 /// walk tries them, itself otherwise.
 pub(crate) async fn content_repo_ids(
-    db: &PgPool,
+    db: &StorePool,
     repo: &BackingRepo,
 ) -> Result<Vec<Uuid>, McpError> {
     if !repo.is_virtual() {
@@ -613,12 +613,12 @@ pub fn foreign_through_remote(index: usize, pkg: &mcp::Package, repo: &BackingRe
 /// members) whose upstream is not the registry `pkg` names
 /// ([`remote_may_serve`]).
 async fn remotes_not_named_by(
-    db: &PgPool,
+    db: &StorePool,
     repo: &BackingRepo,
     pkg: &mcp::Package,
 ) -> Result<Vec<BackingRepo>, McpError> {
     let keys: Vec<String> = if repo.is_virtual() {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT r.key FROM virtual_repo_members m JOIN repositories r ON r.id = m.member_repo_id \
              WHERE m.virtual_repo_id = $1 AND r.repo_type = 'remote'",
         )
@@ -656,7 +656,7 @@ pub fn note_foreign_coordinates(
 }
 
 async fn resolve_artifact_package(
-    db: &PgPool,
+    db: &StorePool,
     index: usize,
     pkg: &mcp::Package,
     repo: &BackingRepo,
@@ -744,7 +744,7 @@ async fn resolve_artifact_package(
 /// coordinate a Remote member would serve instead (#5456); for any other
 /// repository its own rows (PyPI: every file of the version).
 async fn pinned_rows(
-    db: &PgPool,
+    db: &StorePool,
     index: usize,
     pkg: &mcp::Package,
     repo: &BackingRepo,
@@ -824,7 +824,7 @@ fn shadowed_detail(
 
 /// The rows of a coordinate in a repository that is not a Virtual.
 async fn own_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo: &BackingRepo,
     registry_type: &str,
     identifier: &str,
@@ -959,7 +959,7 @@ fn oci_host_refusal(r: &mcp::OciRef, repo: &BackingRepo, base_url: &str) -> Opti
 ///   is foreign, accepted only under `open`, as for a hosted backing
 ///   repository ([`oci_backing_path`]).
 async fn virtual_oci_winner_refusal(
-    db: &PgPool,
+    db: &StorePool,
     index: usize,
     pkg: &mcp::Package,
     repo: &BackingRepo,
@@ -967,7 +967,7 @@ async fn virtual_oci_winner_refusal(
     base_url: &str,
     policy: PackagePolicy,
 ) -> Result<bool, McpError> {
-    let key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+    let key: String = arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
         .bind(winner)
         .fetch_one(db)
         .await
@@ -1012,13 +1012,13 @@ struct FoundManifest {
 }
 
 async fn find_oci_manifest(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     names: &[String],
     r: &mcp::OciRef,
 ) -> Result<Option<FoundManifest>, McpError> {
     let tagged: Option<(Uuid, String, String, String)> = match r.tag.as_deref() {
-        Some(tag) => sqlx::query_as(
+        Some(tag) => arsenal_store::query_as(
             "SELECT repository_id, name, manifest_digest, manifest_content_type FROM oci_tags \
              WHERE repository_id = ANY($1) AND name = ANY($2) AND tag = $3 \
              ORDER BY array_position($1, repository_id), array_position($2, name) LIMIT 1",
@@ -1045,7 +1045,7 @@ async fn find_oci_manifest(
     // A digest was given: it is the pin, whatever the tag says now. It must
     // exist under the submitted image name (a tag row, or a manifest row at
     // `v2/<name>/manifests/...`), never merely somewhere in the repository.
-    let by_digest: Option<(Uuid, String, String)> = sqlx::query_as(
+    let by_digest: Option<(Uuid, String, String)> = arsenal_store::query_as(
         "SELECT repository_id, name, manifest_content_type FROM oci_tags \
          WHERE repository_id = ANY($1) AND name = ANY($2) AND manifest_digest = $3 \
          UNION ALL \
@@ -1191,7 +1191,7 @@ async fn resolve_oci_package(
         hex_of(&found.digest).to_string(),
         hex_of(&gate_digest).to_string(),
     ];
-    let artifact_ids: Vec<Uuid> = sqlx::query_scalar(
+    let artifact_ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND checksum_sha256 = ANY($2) AND path LIKE 'v2/%/manifests/%' ORDER BY path",
     )
@@ -1249,13 +1249,14 @@ async fn resolve_oci_package(
     })
 }
 
-async fn repos_location(db: &PgPool, repo_id: Uuid) -> Result<StorageLocation, McpError> {
-    let (backend, path): (String, String) =
-        sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_one(db)
-            .await
-            .map_err(db_err)?;
+async fn repos_location(db: &StorePool, repo_id: Uuid) -> Result<StorageLocation, McpError> {
+    let (backend, path): (String, String) = arsenal_store::query_as(
+        "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)?;
     Ok(StorageLocation { backend, path })
 }
 
@@ -1360,13 +1361,13 @@ pub async fn resolve_one(
 ///
 /// A Remote repository already holds both from the pull.
 pub async fn hold_oci_pin(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     name: &str,
     digest: &str,
     media_type: &str,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query(
+) -> Result<Option<Uuid>, arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
          VALUES ($1, $2, $3, $3, $4) ON CONFLICT (repository_id, name, tag) DO NOTHING",
     )
@@ -1376,7 +1377,7 @@ pub async fn hold_oci_pin(
     .bind(media_type)
     .execute(&mut *conn)
     .await?;
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
                                 content_type, storage_key, uploaded_by, \
                                 quarantine_status, quarantine_until, quarantine_source) \
@@ -1405,9 +1406,9 @@ pub async fn hold_oci_pin(
 /// mapped repository is not. Returns `(repository, artifact)` of each
 /// manifest row the holds created.
 pub async fn hold_pins(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     pins: &[PackagePin],
-) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+) -> Result<Vec<(Uuid, Uuid)>, arsenal_store::Error> {
     let mut created = Vec::new();
     for pin in pins.iter().filter(|p| p.registry_type == "oci") {
         let r = &pin.resolved;
@@ -1415,7 +1416,7 @@ pub async fn hold_pins(
             continue;
         };
         let repo_type: Option<String> =
-            sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
+            arsenal_store::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
                 .bind(r.repository_id)
                 .fetch_optional(&mut *conn)
                 .await?;
@@ -1446,7 +1447,7 @@ pub fn outcome_for_gate_error(e: &crate::error::AppError) -> GateOutcome {
 /// What the backing gates are evaluated with.
 #[derive(Clone, Copy)]
 pub struct GateCtx<'a> {
-    pub db: &'a PgPool,
+    pub db: &'a StorePool,
     /// The age-gate service; `None` fails a gated Remote closed.
     pub age_gate: Option<&'a crate::services::age_gate_service::AgeGateService>,
     /// Whether an age-gate hold records (or bumps) the version's pending
@@ -1525,14 +1526,14 @@ const GATE_ROW_COLUMNS: &str = "id, repository_id, checksum_sha256::text, create
 /// pinned bytes addressable. A pin with no live row cannot be gated and is
 /// unresolvable.
 async fn gate_rows(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     pin: &PackagePin,
-) -> Result<Vec<GateRow>, sqlx::Error> {
+) -> Result<Vec<GateRow>, arsenal_store::Error> {
     if let Some(path) = pin.resolved.cache_path.as_deref() {
         // A cache pin is present while the Remote still caches the pinned
         // bytes at its path; a refresh to other bytes (or an eviction) makes
         // it unresolvable rather than gating something else.
-        let rows: Vec<GateRowTuple> = sqlx::query_as(
+        let rows: Vec<GateRowTuple> = arsenal_store::query_as(
             "SELECT id, repository_id, checksum_sha256, cached_at, \
                     CASE WHEN quarantine_released_at IS NULL THEN NULL ELSE 'released' END, \
                     quarantine_until \
@@ -1575,7 +1576,7 @@ async fn gate_rows(
             })
             .collect()
     } else {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
             "SELECT {GATE_ROW_COLUMNS} FROM artifacts WHERE id = ANY($1) AND is_deleted = false"
         )))
         .bind(&pin.resolved.artifact_ids)
@@ -1646,7 +1647,7 @@ pub(crate) struct ShadowCache {
 /// OCI pins are digest-addressed and MCPB bundles are served from their own
 /// route, so neither is affected.
 async fn pin_shadowed(
-    db: &PgPool,
+    db: &StorePool,
     cache: &mut ShadowCache,
     pin: &PackagePin,
     rows: &[GateRow],
@@ -1730,7 +1731,7 @@ async fn pin_shadowed(
 /// Refuse a cache pin (a package a Remote member of `repo` has in its proxy
 /// cache) that the Virtual `repo` would not serve from that Remote (#5456).
 pub(crate) async fn refuse_shadowed_cache_pin(
-    db: &PgPool,
+    db: &StorePool,
     repo: &BackingRepo,
     pin: &PackagePin,
 ) -> Result<(), McpError> {
@@ -1783,9 +1784,9 @@ pub(crate) async fn refuse_shadowed_cache_pin(
 /// moving after [`HELD_BACKING_ATTEMPTS`] reads is reported held (fail
 /// closed); the caller's next attempt evaluates it afresh.
 pub async fn held_backing_package(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     stored: &mcp::StoredVersion,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, arsenal_store::Error> {
     if let Some(package) = stored.unpinned_package() {
         return Ok(Some(package));
     }
@@ -1800,7 +1801,7 @@ pub async fn held_backing_package(
         ids.sort();
         ids.dedup();
         let locked: HashMap<Uuid, LockedRow> =
-            sqlx::query_as::<_, (Uuid, String, Option<String>, Option<DateTime<Utc>>)>(
+            arsenal_store::query_as::<_, (Uuid, String, Option<String>, Option<DateTime<Utc>>)>(
                 "SELECT id, checksum_sha256::text, quarantine_status, quarantine_until \
              FROM artifacts WHERE id = ANY($1) AND is_deleted = false ORDER BY id FOR SHARE",
             )
@@ -1848,9 +1849,9 @@ type LockedRow = (String, Option<String>, Option<DateTime<Utc>>);
 
 /// The gate rows of every pin of `stored`, read on `conn`.
 async fn all_gate_rows<'p>(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     stored: &'p mcp::StoredVersion,
-) -> Result<Vec<(&'p PackagePin, Vec<GateRow>)>, sqlx::Error> {
+) -> Result<Vec<(&'p PackagePin, Vec<GateRow>)>, arsenal_store::Error> {
     let mut pins = Vec::with_capacity(stored.pins.len());
     for pin in &stored.pins {
         pins.push((pin, gate_rows(&mut *conn, pin).await?));
@@ -1889,9 +1890,9 @@ fn rows_settled(
 }
 
 /// Whether the pinned OCI manifest still exists in its repository.
-async fn oci_pin_present(db: &PgPool, pin: &PackagePin) -> Result<bool, sqlx::Error> {
+async fn oci_pin_present(db: &StorePool, pin: &PackagePin) -> Result<bool, arsenal_store::Error> {
     let r = &pin.resolved;
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2) \
              OR EXISTS (SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = $2)",
     )
@@ -1920,7 +1921,7 @@ impl RepoFacts {
 type FactsCache = HashMap<Uuid, RepoFacts>;
 
 async fn repo_facts<'c>(
-    db: &PgPool,
+    db: &StorePool,
     cache: &'c mut FactsCache,
     repo_id: Uuid,
 ) -> Result<&'c RepoFacts, ()> {
@@ -1945,7 +1946,7 @@ async fn repo_facts<'c>(
 /// best-effort helper the NuGet repair path uses, an unreadable verdict is an
 /// error here: the MCP gate fails closed.
 async fn stored_verdict_blocks(
-    db: &PgPool,
+    db: &StorePool,
     hex: &str,
     gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> Result<bool, ()> {
@@ -2441,23 +2442,24 @@ pub struct PinDrift {
 /// `artifact_metadata.metadata`), skipped outright on an instance without an
 /// MCP repository.
 pub async fn mark_pin_drift(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     tag: &str,
     observed: &str,
-) -> Result<Vec<PinDrift>, sqlx::Error> {
-    let any_mcp: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE format = 'mcp')")
-            .fetch_one(db)
-            .await?;
+) -> Result<Vec<PinDrift>, arsenal_store::Error> {
+    let any_mcp: bool = arsenal_store::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM repositories WHERE format = 'mcp')",
+    )
+    .fetch_one(db)
+    .await?;
     if !any_mcp {
         return Ok(Vec::new());
     }
     let probe = serde_json::json!({ "packages": [{ "resolved": {
         "repositoryId": repo_id, "name": name, "tag": tag,
     }}]});
-    let rows: Vec<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, serde_json::Value)> = arsenal_store::query_as(
         "SELECT a.id, a.name, a.version, m.metadata->'packages' FROM artifact_metadata m \
          JOIN artifacts a ON a.id = m.artifact_id \
          WHERE m.metadata @> $1::jsonb AND m.format = 'mcp' AND a.is_deleted = false",
@@ -2503,7 +2505,7 @@ pub async fn mark_pin_drift(
         if !changed {
             continue;
         }
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{packages}', $2) \
              WHERE artifact_id = $1",
         )
@@ -2528,7 +2530,7 @@ pub async fn mark_pin_drift(
 /// pins on it and audit `MCP_PIN_DRIFT_DETECTED` per version. Best-effort: a
 /// failure is logged and never fails the push.
 pub async fn record_pin_drift(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     tag: &str,

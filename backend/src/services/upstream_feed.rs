@@ -39,16 +39,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde::Deserialize;
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::config::Config;
 use crate::error::{AppError, Result};
-use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{lease_object_id, ClusterLock, RegistryLock};
 use crate::services::cluster_work::WorkerIdentity;
 use crate::services::npm_packument_cache::{self, NpmPackumentCache};
 use crate::services::upstream_pause::{self, DbPauseProbe, PauseProbe, UpstreamPauseGate};
@@ -523,12 +523,12 @@ impl UpstreamFeedAdapter for NpmReplicationFeedAdapter {
 /// (or background refresh) recomputes from the upstream, so a fresh publish
 /// becomes visible without waiting out the fresh window.
 pub struct PackumentInvalidationAction {
-    db: PgPool,
+    db: StorePool,
     cache: Arc<NpmPackumentCache>,
 }
 
 impl PackumentInvalidationAction {
-    pub fn new(db: PgPool, cache: Arc<NpmPackumentCache>) -> Self {
+    pub fn new(db: StorePool, cache: Arc<NpmPackumentCache>) -> Self {
         Self { db, cache }
     }
 }
@@ -538,7 +538,7 @@ impl FeedAction for PackumentInvalidationAction {
     async fn apply(&self, events: &[FeedEvent]) -> bool {
         // Resolve the covered repositories (and their virtuals) once per
         // batch; the per-event work is then pure cache invalidation.
-        let repos: Vec<(uuid::Uuid, String, Option<String>)> = match sqlx::query_as(
+        let repos: Vec<(uuid::Uuid, String, Option<String>)> = match arsenal_store::query_as(
             "SELECT id, key, upstream_url FROM repositories \
              WHERE format = 'npm'::repository_format \
              AND repo_type = 'remote'::repository_type",
@@ -581,29 +581,29 @@ impl FeedAction for PackumentInvalidationAction {
 
 /// Postgres-backed [`FeedStateStore`] over `upstream_feed_state`
 /// (migration 156).
-pub struct PgFeedStateStore {
-    pool: PgPool,
+pub struct GraphFeedStateStore {
+    pool: StorePool,
 }
 
-impl PgFeedStateStore {
-    pub fn new(pool: PgPool) -> Self {
+impl GraphFeedStateStore {
+    pub fn new(pool: StorePool) -> Self {
         Self { pool }
     }
 }
 
 #[async_trait]
-impl FeedStateStore for PgFeedStateStore {
+impl FeedStateStore for GraphFeedStateStore {
     async fn load(&self, feed_key: &str) -> Result<Option<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT last_seq FROM upstream_feed_state WHERE feed_key = $1")
-                .bind(feed_key)
-                .fetch_optional(&self.pool)
-                .await?,
+        Ok(arsenal_store::query_scalar(
+            "SELECT last_seq FROM upstream_feed_state WHERE feed_key = $1",
         )
+        .bind(feed_key)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn save(&self, feed_key: &str, last_seq: &str) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO upstream_feed_state (feed_key, last_seq, updated_at) \
              VALUES ($1, $2, now()) \
              ON CONFLICT (feed_key) \
@@ -766,33 +766,25 @@ fn npm_feed_identity(configured_url: &str) -> (String, Option<String>) {
 
 /// Read the persisted cursor row for `feed_key`.
 async fn load_feed_state_row(
-    pool: &PgPool,
+    pool: &StorePool,
     feed_key: &str,
 ) -> Result<Option<(String, chrono::DateTime<chrono::Utc>)>> {
-    Ok(
-        sqlx::query_as("SELECT last_seq, updated_at FROM upstream_feed_state WHERE feed_key = $1")
-            .bind(feed_key)
-            .fetch_optional(pool)
-            .await?,
+    Ok(arsenal_store::query_as(
+        "SELECT last_seq, updated_at FROM upstream_feed_state WHERE feed_key = $1",
     )
+    .bind(feed_key)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Whether any session in this database holds the feed's advisory lock. The
-/// two-key `pg_try_advisory_lock(int4, int4)` form shows in `pg_locks` as
+/// two-key `registry_try_lease(int4, int4)` form shows in `pg_locks` as
 /// `classid`/`objid` (as `oid`, i.e. the int4 bit pattern) with
 /// `objsubid = 2`.
-async fn feed_lock_held_cluster_wide(pool: &PgPool, feed_key: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS ( \
-             SELECT 1 FROM pg_locks \
-             WHERE locktype = 'advisory' AND granted AND objsubid = 2 \
-               AND classid = ($1::int4)::oid AND objid = ($2::int4)::oid \
-               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
-    )
-    .bind(UPSTREAM_FEED_LOCK_CLASS)
-    .bind(lease_object_id(feed_key))
-    .fetch_one(pool)
-    .await?)
+async fn feed_lock_held_cluster_wide(pool: &StorePool, feed_key: &str) -> Result<bool> {
+    Ok(pool
+        .lease_held(UPSTREAM_FEED_LOCK_CLASS, lease_object_id(feed_key))
+        .await?)
 }
 
 /// Assemble the admin status of the npm change-feed (#3069) from the
@@ -800,7 +792,7 @@ async fn feed_lock_held_cluster_wide(pool: &PgPool, feed_key: &str) -> Result<bo
 /// table and this replica's live [`FeedStatus`].
 pub async fn npm_feed_status(
     config: &Config,
-    pool: &PgPool,
+    pool: &StorePool,
     live: &FeedStatus,
 ) -> Result<NpmUpstreamFeedStatus> {
     let (feed_url, feed_key) = npm_feed_identity(&config.npm_upstream_feed_url);
@@ -1199,7 +1191,7 @@ impl FeedConsumer {
 /// endpoint (#3069); a consumer that is not started records why in it.
 pub fn spawn_npm_feed_consumer(
     config: &Config,
-    db: PgPool,
+    db: StorePool,
     cache: Option<Arc<NpmPackumentCache>>,
     cancel: CancellationToken,
     status: Arc<FeedStatus>,
@@ -1229,8 +1221,8 @@ pub fn spawn_npm_feed_consumer(
     let consumer = FeedConsumer::new(
         adapter,
         Arc::new(PackumentInvalidationAction::new(db.clone(), cache)),
-        Arc::new(PgFeedStateStore::new(db.clone())),
-        Arc::new(PgAdvisoryLock::new(db.clone())),
+        Arc::new(GraphFeedStateStore::new(db.clone())),
+        Arc::new(RegistryLock::new(db.clone())),
         cancel,
     )
     .with_status(status)
@@ -2222,8 +2214,8 @@ mod tests {
     /// #3069: an enabled feed whose consumer cannot start says why.
     #[tokio::test]
     async fn spawn_records_why_the_consumer_did_not_start() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        let pool = arsenal_store::driver::PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool");
         let mut config = Config::test_config();
         config.npm_upstream_feed_enabled = true;
@@ -2324,11 +2316,11 @@ mod tests {
         assert!(!empty.is_leader && !empty.consumer_running);
         assert_eq!(empty.leader_term_secs, LEADER_TERM.as_secs());
 
-        PgFeedStateStore::new(pool.clone())
+        GraphFeedStateStore::new(pool.clone())
             .save(&feed_key, "4242")
             .await
             .expect("seed cursor");
-        let lease = PgAdvisoryLock::new(pool.clone())
+        let lease = RegistryLock::new(pool.clone())
             .try_acquire(UPSTREAM_FEED_LOCK_CLASS, lease_object_id(&feed_key))
             .await
             .expect("lock query")
@@ -2338,7 +2330,7 @@ mod tests {
         let seeded = npm_feed_status(&config, &pool, &live).await;
         lease.release().await;
         let released = npm_feed_status(&config, &pool, &live).await;
-        sqlx::query("DELETE FROM upstream_feed_state WHERE feed_key = $1")
+        arsenal_store::query("DELETE FROM upstream_feed_state WHERE feed_key = $1")
             .bind(&feed_key)
             .execute(&pool)
             .await
@@ -2940,14 +2932,14 @@ mod tests {
             .expect("join");
     }
 
-    // -- DB-gated integration (skips without DATABASE_URL) -----------------------
+    // -- DB-gated integration (skips without INDENTIADB_URL) -----------------------
 
     #[tokio::test]
     async fn pg_feed_state_store_round_trips() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
-        let store = PgFeedStateStore::new(pool.clone());
+        let store = GraphFeedStateStore::new(pool.clone());
         let feed_key = format!("it-feed-{}", uuid::Uuid::new_v4().simple());
 
         assert_eq!(store.load(&feed_key).await.expect("load empty"), None);
@@ -2962,7 +2954,7 @@ mod tests {
             Some("200-abc".to_string())
         );
 
-        sqlx::query("DELETE FROM upstream_feed_state WHERE feed_key = $1")
+        arsenal_store::query("DELETE FROM upstream_feed_state WHERE feed_key = $1")
             .bind(&feed_key)
             .execute(&pool)
             .await
@@ -2996,7 +2988,7 @@ mod tests {
             ),
             (virtual_id, &virtual_key, "virtual", None),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(&*format!(
+            arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
                  VALUES ($1, $2, $3, $4, '{repo_type}'::repository_type, 'npm'::repository_format, $5)"
             )))
@@ -3009,7 +3001,7 @@ mod tests {
             .await
             .expect("seed repo");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -3075,12 +3067,12 @@ mod tests {
             "other packages in the covered repo must survive"
         );
 
-        sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await
             .expect("cleanup members");
-        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![covered_id, other_id, virtual_id])
             .execute(&pool)
             .await

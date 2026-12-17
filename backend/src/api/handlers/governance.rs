@@ -1,6 +1,7 @@
 //! AppTrust-compatible Governance API (`/api/v1/governance`):
 //! Applications, Policies & Rules, Evaluations, Waivers, and Activity Log.
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
@@ -10,7 +11,6 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -63,7 +63,7 @@ async fn log_activity(
     resource_id: &str,
     details: Value,
 ) {
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "INSERT INTO governance_activity_log (application_id, actor, action, resource_type, resource_id, details)
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -426,14 +426,14 @@ async fn list_applications(
     Query(q): Query<AppQuery>,
 ) -> Result<Json<Vec<GovernanceApplication>>> {
     let rows = if let Some(project) = q.project_key.filter(|s| !s.is_empty()) {
-        sqlx::query_as::<_, GovernanceApplication>(
+        arsenal_store::query_as::<_, GovernanceApplication>(
             "SELECT * FROM governance_applications WHERE project_key = $1 ORDER BY name ASC",
         )
         .bind(project)
         .fetch_all(&state.db)
         .await?
     } else {
-        sqlx::query_as::<_, GovernanceApplication>(
+        arsenal_store::query_as::<_, GovernanceApplication>(
             "SELECT * FROM governance_applications ORDER BY name ASC",
         )
         .fetch_all(&state.db)
@@ -446,7 +446,7 @@ async fn get_application(
     State(state): State<SharedState>,
     Path(key): Path<String>,
 ) -> Result<Json<GovernanceApplication>> {
-    let app = sqlx::query_as::<_, GovernanceApplication>(
+    let app = arsenal_store::query_as::<_, GovernanceApplication>(
         "SELECT * FROM governance_applications WHERE key = $1",
     )
     .bind(&key)
@@ -468,7 +468,7 @@ async fn create_application(
             "key and name are required".to_string(),
         ));
     }
-    let app = sqlx::query_as::<_, GovernanceApplication>(
+    let app = arsenal_store::query_as::<_, GovernanceApplication>(
         "INSERT INTO governance_applications (key, name, description, project_key, criticality, owner, labels, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *",
@@ -506,7 +506,7 @@ async fn update_application(
     Json(req): Json<UpdateApplicationRequest>,
 ) -> Result<Json<GovernanceApplication>> {
     require_admin(&auth)?;
-    let app = sqlx::query_as::<_, GovernanceApplication>(
+    let app = arsenal_store::query_as::<_, GovernanceApplication>(
         "UPDATE governance_applications
          SET name = COALESCE($2, name),
              description = COALESCE($3, description),
@@ -547,7 +547,7 @@ async fn delete_application(
     Path(key): Path<String>,
 ) -> Result<StatusCode> {
     require_admin(&auth)?;
-    let res = sqlx::query("DELETE FROM governance_applications WHERE key = $1")
+    let res = arsenal_store::query("DELETE FROM governance_applications WHERE key = $1")
         .bind(&key)
         .execute(&state.db)
         .await?;
@@ -570,7 +570,7 @@ async fn delete_application(
 }
 
 async fn list_policies(State(state): State<SharedState>) -> Result<Json<Vec<GovernancePolicy>>> {
-    let rows = sqlx::query_as::<_, GovernancePolicy>(
+    let rows = arsenal_store::query_as::<_, GovernancePolicy>(
         "SELECT * FROM governance_policies ORDER BY name ASC",
     )
     .fetch_all(&state.db)
@@ -582,12 +582,13 @@ async fn get_policy(
     State(state): State<SharedState>,
     Path(key): Path<String>,
 ) -> Result<Json<GovernancePolicy>> {
-    let policy =
-        sqlx::query_as::<_, GovernancePolicy>("SELECT * FROM governance_policies WHERE key = $1")
-            .bind(&key)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Governance policy '{key}' not found")))?;
+    let policy = arsenal_store::query_as::<_, GovernancePolicy>(
+        "SELECT * FROM governance_policies WHERE key = $1",
+    )
+    .bind(&key)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Governance policy '{key}' not found")))?;
     Ok(Json(policy))
 }
 
@@ -603,7 +604,7 @@ async fn create_policy(
             "key and name are required".to_string(),
         ));
     }
-    let policy = sqlx::query_as::<_, GovernancePolicy>(
+    let policy = arsenal_store::query_as::<_, GovernancePolicy>(
         "INSERT INTO governance_policies (key, name, description, policy_type, enforcement, rules, rego_source, stage_scope, enabled, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING *",
@@ -643,7 +644,7 @@ async fn update_policy(
     Json(req): Json<UpdatePolicyRequest>,
 ) -> Result<Json<GovernancePolicy>> {
     require_admin(&auth)?;
-    let policy = sqlx::query_as::<_, GovernancePolicy>(
+    let policy = arsenal_store::query_as::<_, GovernancePolicy>(
         "UPDATE governance_policies
          SET name = COALESCE($2, name),
              description = COALESCE($3, description),
@@ -688,7 +689,7 @@ async fn delete_policy(
     Path(key): Path<String>,
 ) -> Result<StatusCode> {
     require_admin(&auth)?;
-    let res = sqlx::query("DELETE FROM governance_policies WHERE key = $1")
+    let res = arsenal_store::query("DELETE FROM governance_policies WHERE key = $1")
         .bind(&key)
         .execute(&state.db)
         .await?;
@@ -714,7 +715,7 @@ async fn list_evaluations(
     State(state): State<SharedState>,
     Path(key): Path<String>,
 ) -> Result<Json<Vec<GovernanceEvaluation>>> {
-    let app = sqlx::query_as::<_, GovernanceApplication>(
+    let app = arsenal_store::query_as::<_, GovernanceApplication>(
         "SELECT * FROM governance_applications WHERE key = $1",
     )
     .bind(&key)
@@ -722,7 +723,7 @@ async fn list_evaluations(
     .await?
     .ok_or_else(|| AppError::NotFound(format!("Governance application '{key}' not found")))?;
 
-    let evals = sqlx::query_as::<_, GovernanceEvaluation>(
+    let evals = arsenal_store::query_as::<_, GovernanceEvaluation>(
         "SELECT * FROM governance_evaluations WHERE application_id = $1 ORDER BY evaluated_at DESC LIMIT 100",
     )
     .bind(app.id)
@@ -737,7 +738,7 @@ async fn run_evaluation(
     Path(key): Path<String>,
     Json(req): Json<RunEvaluationRequest>,
 ) -> Result<(StatusCode, Json<GovernanceEvaluation>)> {
-    let app = sqlx::query_as::<_, GovernanceApplication>(
+    let app = arsenal_store::query_as::<_, GovernanceApplication>(
         "SELECT * FROM governance_applications WHERE key = $1",
     )
     .bind(&key)
@@ -745,13 +746,13 @@ async fn run_evaluation(
     .await?
     .ok_or_else(|| AppError::NotFound(format!("Governance application '{key}' not found")))?;
 
-    let policies = sqlx::query_as::<_, GovernancePolicy>(
+    let policies = arsenal_store::query_as::<_, GovernancePolicy>(
         "SELECT * FROM governance_policies WHERE enabled = TRUE ORDER BY key ASC",
     )
     .fetch_all(&state.db)
     .await?;
 
-    let waivers = sqlx::query_as::<_, GovernanceWaiver>(
+    let waivers = arsenal_store::query_as::<_, GovernanceWaiver>(
         "SELECT * FROM governance_waivers WHERE application_id = $1 AND status = 'approved'",
     )
     .bind(app.id)
@@ -780,7 +781,7 @@ async fn run_evaluation(
     });
     let verdicts_json = serde_json::to_value(&verdicts).unwrap_or_else(|_| json!([]));
 
-    let eval = sqlx::query_as::<_, GovernanceEvaluation>(
+    let eval = arsenal_store::query_as::<_, GovernanceEvaluation>(
         "INSERT INTO governance_evaluations
          (application_id, release_bundle_name, release_bundle_version, stage, status, summary, verdicts, evaluated_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -816,7 +817,7 @@ async fn list_waivers(
     Query(q): Query<WaiverQuery>,
 ) -> Result<Json<Vec<GovernanceWaiver>>> {
     let rows = if let Some(app_key) = q.application_key.filter(|s| !s.is_empty()) {
-        sqlx::query_as::<_, GovernanceWaiver>(
+        arsenal_store::query_as::<_, GovernanceWaiver>(
             "SELECT w.* FROM governance_waivers w
              JOIN governance_applications a ON a.id = w.application_id
              WHERE a.key = $1
@@ -826,14 +827,14 @@ async fn list_waivers(
         .fetch_all(&state.db)
         .await?
     } else if let Some(st) = q.status.filter(|s| !s.is_empty()) {
-        sqlx::query_as::<_, GovernanceWaiver>(
+        arsenal_store::query_as::<_, GovernanceWaiver>(
             "SELECT * FROM governance_waivers WHERE status = $1 ORDER BY created_at DESC",
         )
         .bind(st)
         .fetch_all(&state.db)
         .await?
     } else {
-        sqlx::query_as::<_, GovernanceWaiver>(
+        arsenal_store::query_as::<_, GovernanceWaiver>(
             "SELECT * FROM governance_waivers ORDER BY created_at DESC LIMIT 200",
         )
         .fetch_all(&state.db)
@@ -855,7 +856,7 @@ async fn create_waiver(
     if req.reason.trim().is_empty() {
         return Err(AppError::Validation("reason is required".to_string()));
     }
-    let app = sqlx::query_as::<_, GovernanceApplication>(
+    let app = arsenal_store::query_as::<_, GovernanceApplication>(
         "SELECT * FROM governance_applications WHERE key = $1",
     )
     .bind(&req.application_key)
@@ -868,7 +869,7 @@ async fn create_waiver(
         ))
     })?;
 
-    let waiver = sqlx::query_as::<_, GovernanceWaiver>(
+    let waiver = arsenal_store::query_as::<_, GovernanceWaiver>(
         "INSERT INTO governance_waivers (application_id, policy_key, rule_id, scope_ref, reason, status, requested_by, expires_at)
          VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
          RETURNING *",
@@ -904,7 +905,7 @@ async fn transition_waiver(
     new_status: &str,
 ) -> Result<Json<GovernanceWaiver>> {
     require_admin(auth)?;
-    let waiver = sqlx::query_as::<_, GovernanceWaiver>(
+    let waiver = arsenal_store::query_as::<_, GovernanceWaiver>(
         "UPDATE governance_waivers
          SET status = $2,
              approved_by = CASE WHEN $2 = 'approved' THEN $3 ELSE approved_by END,
@@ -958,7 +959,7 @@ async fn revoke_waiver(
 }
 
 async fn list_activity(State(state): State<SharedState>) -> Result<Json<Vec<GovernanceActivity>>> {
-    let rows = sqlx::query_as::<_, GovernanceActivity>(
+    let rows = arsenal_store::query_as::<_, GovernanceActivity>(
         "SELECT * FROM governance_activity_log ORDER BY created_at DESC LIMIT 200",
     )
     .fetch_all(&state.db)

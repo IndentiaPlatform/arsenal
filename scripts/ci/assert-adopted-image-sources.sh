@@ -22,7 +22,7 @@
 # THE INPUT SET
 #   Exactly what docker/Dockerfile.backend consumes from the build context --
 #   its only context COPYs are `Cargo.toml Cargo.lock ./`, `backend ./backend`
-#   and `.sqlx ./.sqlx` -- plus the Dockerfile itself (base images, build
+#   plus the Dockerfile itself (base images, build
 #   steps, tool pins) and .dockerignore (it shapes what `COPY backend` sees).
 #   If the Dockerfile grows a new context COPY, this list MUST grow with it.
 #
@@ -57,7 +57,7 @@ set -uo pipefail
 SHA="${ADOPT_TAG_SHA:-}"
 REV="${ADOPT_PUBLISHED_REV:-}"
 LABEL="${ADOPT_LABEL:-the published backend image}"
-DEFAULT_PATHS="Cargo.toml Cargo.lock backend .sqlx docker/Dockerfile.backend .dockerignore"
+DEFAULT_PATHS="Cargo.toml Cargo.lock backend docker/Dockerfile.backend .dockerignore"
 read -r -a PATHS <<< "${ADOPT_PATHS:-$DEFAULT_PATHS}"
 
 summary() {

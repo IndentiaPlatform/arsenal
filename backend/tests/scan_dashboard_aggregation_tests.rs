@@ -9,18 +9,14 @@
 //! Both paths are now covered: the global dashboard via #1126, and the
 //! per-repo score via #1127.
 //!
-//! Requires PostgreSQL with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! TEST_PG_PW="$(openssl rand -hex 16)"
-//! podman run -d --rm --name ak-test-pg -p 5432:5432 \
-//!     -e POSTGRES_PASSWORD="${TEST_PG_PW}" -e POSTGRES_DB=artifact_registry postgres:16
-//! # apply backend/migrations/*.sql in lexicographic order
-//! DATABASE_URL="postgres://postgres:${TEST_PG_PW}@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test scan_dashboard_aggregation_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 /// `policy_violations_blocked` is one global count, so the tests that
@@ -30,21 +26,21 @@ static BLOCKED_COUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 use arsenal_backend::models::security::{RawFinding, Severity};
 use arsenal_backend::services::scan_result_service::ScanResultService;
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set; see module docstring for setup");
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set; see module docstring for setup");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to test database")
 }
 
 /// Insert a test repository and return its id. Uses a unique key so parallel
 /// runs and earlier-test residue do not collide.
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("scan-agg-{}", id.as_simple());
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format)
          VALUES ($1, $2, $2, $3, 'local', 'generic')",
     )
@@ -58,11 +54,11 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
 }
 
 /// Insert a single artifact in the given repo and return its id.
-async fn create_test_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
+async fn create_test_artifact(pool: &StorePool, repo_id: Uuid) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/pkg.tar.gz", id.as_simple());
     let checksum = format!("{:0>64}", id.as_simple());
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes,
             checksum_sha256, content_type, storage_key, is_deleted)
@@ -86,7 +82,7 @@ async fn create_test_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
 /// deterministic "latest".
 async fn create_scans_with_findings(
     svc: &ScanResultService,
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     scan_type: &str,
@@ -165,7 +161,7 @@ async fn create_scans_with_findings(
 
         // Stagger completed_at so DISTINCT ON ordering is deterministic.
         // The most recently inserted scan is the "latest of record".
-        sqlx::query("UPDATE scan_results SET completed_at = NOW() + ($2 || ' seconds')::interval WHERE id = $1")
+        arsenal_store::query("UPDATE scan_results SET completed_at = NOW() + ($2 || ' seconds')::interval WHERE id = $1")
             .bind(scan.id)
             .bind(i.to_string())
             .execute(pool)
@@ -177,14 +173,14 @@ async fn create_scans_with_findings(
     scan_ids
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
     // scan_findings cascades from scan_results, scan_results from artifacts,
     // artifacts from repositories. Only need to delete the repo + its score.
-    let _ = sqlx::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
@@ -194,7 +190,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 /// findings each must NOT add 150 findings to either the dashboard total
 /// (#1126) or the per-repo security score (#1127).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn rescan_does_not_inflate_dashboard_finding_counts() {
     const SCANS: usize = 10;
     const FINDINGS_PER_SCAN: usize = 15;
@@ -231,7 +227,7 @@ async fn rescan_does_not_inflate_dashboard_finding_counts() {
     // (150) for this artifact. Without that, asserting 15 below would
     // tautologically pass on broken code.
     let raw_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1")
             .bind(artifact_id)
             .fetch_one(&pool)
             .await
@@ -304,7 +300,7 @@ async fn rescan_does_not_inflate_dashboard_finding_counts() {
 /// drops back. Measured as deltas so other rows in the shared database do not
 /// matter.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
     let _serial = BLOCKED_COUNT_LOCK.lock().await;
     let pool = connect_db().await;
@@ -312,7 +308,7 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
 
     let repo_id = Uuid::new_v4();
     let key = format!("scan-agg-proxy-{}", repo_id.as_simple());
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url)
          VALUES ($1, $2, $2, $3, 'remote', 'docker', 'https://registry-1.docker.io')",
     )
@@ -322,7 +318,7 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
     .execute(&pool)
     .await
     .expect("insert remote repo");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
              block_on_policy_violation, severity_threshold, proxy_scan_action)
          VALUES ($1, true, false, true, true, 'critical', 'fail_open')",
@@ -341,7 +337,7 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
     let blocked = format!("{:0>64}", Uuid::new_v4().as_simple());
     let below = format!("{:0>64}", Uuid::new_v4().as_simple());
     for (digest, max_severity) in [(&blocked, "critical"), (&below, "high")] {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind)
              VALUES ($1, $2, $3, 'layer')",
         )
@@ -351,7 +347,7 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
         .execute(&pool)
         .await
         .expect("insert blob ref");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict,
                  findings_count, critical_count, max_severity, scanner_version, repository_id)
              VALUES ($1, 'grype', 'vulnerable', 1, 0, $2, 'grype-test', $3)",
@@ -370,7 +366,7 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
         .expect("dashboard after")
         .policy_violations_blocked;
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE scan_configs SET proxy_scan_action = 'record_only' WHERE repository_id = $1",
     )
     .bind(repo_id)
@@ -384,12 +380,12 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
         .policy_violations_blocked;
 
     for digest in [&blocked, &below] {
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(digest)
             .execute(&pool)
             .await;
     }
-    let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await;
@@ -413,16 +409,16 @@ async fn proxied_image_blocked_by_policy_counts_on_dashboard() {
 /// (gated since #4585) and nothing through the helm remote, which stores
 /// `scan_on_proxy` but serves the package unscanned.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn proxied_verdict_counts_only_on_a_gated_format_4582() {
     let _serial = BLOCKED_COUNT_LOCK.lock().await;
     let pool = connect_db().await;
     let svc = ScanResultService::new(pool.clone());
 
-    async fn remote_with_cached(pool: &PgPool, format: &str, digest: &str) -> Uuid {
+    async fn remote_with_cached(pool: &StorePool, format: &str, digest: &str) -> Uuid {
         let repo_id = Uuid::new_v4();
         let key = format!("scan-agg-4582-{}", repo_id.as_simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url)
              VALUES ($1, $2, $2, $3, 'remote', $4::repository_format, 'https://upstream.invalid')",
         )
@@ -433,7 +429,7 @@ async fn proxied_verdict_counts_only_on_a_gated_format_4582() {
         .execute(pool)
         .await
         .expect("insert remote repo");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
                  block_on_policy_violation, severity_threshold, proxy_scan_action)
              VALUES ($1, true, false, true, true, 'high', 'fail_open')",
@@ -442,7 +438,7 @@ async fn proxied_verdict_counts_only_on_a_gated_format_4582() {
         .execute(pool)
         .await
         .expect("insert scan config");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key,
                  size_bytes, checksum_sha256)
              VALUES ($1, 'noarch/pkg-1.0-0.conda', 'k', 'm', 1, $2)",
@@ -456,7 +452,7 @@ async fn proxied_verdict_counts_only_on_a_gated_format_4582() {
     }
 
     let digest = format!("{:0>64}", Uuid::new_v4().as_simple());
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict,
              findings_count, high_count, max_severity, scanner_version)
          VALUES ($1, 'grype', 'vulnerable', 1, 1, 'high', 'grype-test')",
@@ -478,12 +474,12 @@ async fn proxied_verdict_counts_only_on_a_gated_format_4582() {
     let conda = remote_with_cached(&pool, "conda", &digest).await;
     let gated = count().await;
 
-    let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+    let _ = arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
         .bind(&digest)
         .execute(&pool)
         .await;
     for repo_id in [helm, conda] {
-        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;

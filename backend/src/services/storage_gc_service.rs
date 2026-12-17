@@ -4,9 +4,9 @@
 //! by any live artifact, deletes the physical storage files, and hard-deletes
 //! the artifact records from the database.
 
+use arsenal_store::{Graph, Row, StorePool, Transaction};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -532,7 +532,7 @@ pub(crate) struct OrphanKeyCursor {
 }
 
 impl OrphanKeyCursor {
-    fn from_row(row: &sqlx::postgres::PgRow) -> Option<Self> {
+    fn from_row(row: &arsenal_store::driver::Record) -> Option<Self> {
         Some(Self {
             storage_key: row.try_get("storage_key").ok()?,
             storage_backend: row.try_get("storage_backend").ok()?,
@@ -551,7 +551,7 @@ pub(crate) struct BlobCursor {
 }
 
 impl BlobCursor {
-    fn from_row(row: &sqlx::postgres::PgRow) -> Option<Self> {
+    fn from_row(row: &arsenal_store::driver::Record) -> Option<Self> {
         Some(Self {
             repository_id: row.try_get("repository_id").ok()?,
             digest: row.try_get("digest").ok()?,
@@ -1074,7 +1074,7 @@ pub struct OciBlobFootprintReport {
 /// each repository has its own storage directory, so the service resolves the
 /// correct backend per repo using the repository's `storage_path`.
 pub struct StorageGcService {
-    db: PgPool,
+    db: StorePool,
     storage_registry: Arc<StorageRegistry>,
     /// Days a soft-deleted artifact stays restorable before GC may reclaim it
     /// (#2072). `0`, the default from [`StorageGcService::new`], keeps the
@@ -1168,10 +1168,10 @@ const CLEANUP_JOURNAL_KEY_LOCK_SEED: i64 = 3851;
 /// runs after a registration sees the fresh sibling row and skips the delete;
 /// a registration after a tombstone sees it and refuses the push.
 pub(crate) async fn lock_cleanup_journal_key(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     storage_key: &str,
-) -> sqlx::Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
+) -> arsenal_store::Result<()> {
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, $2))")
         .bind(storage_key)
         .bind(CLEANUP_JOURNAL_KEY_LOCK_SEED)
         .execute(conn)
@@ -1227,7 +1227,7 @@ impl CleanupSweepKind {
 }
 
 impl StorageGcService {
-    pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>) -> Self {
+    pub fn new(db: StorePool, storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             db,
             storage_registry,
@@ -1654,7 +1654,7 @@ impl StorageGcService {
     /// had (the lock never blocked an INSERT of a new row).
     async fn claim_orphan_key(
         &self,
-        row: &sqlx::postgres::PgRow,
+        row: &arsenal_store::driver::Record,
         result: &mut StorageGcResult,
     ) -> Option<Vec<ClaimedDelete>> {
         let storage_key: String = row.try_get("storage_key").unwrap_or_default();
@@ -1746,7 +1746,7 @@ impl StorageGcService {
             crate::services::proxy_service::ProxyService::is_proxy_cache_key(&storage_key);
 
         // Delete promotion_approvals (no CASCADE on this FK)
-        if let Err(e) = sqlx::query(
+        if let Err(e) = arsenal_store::query(
             r#"
             DELETE FROM promotion_approvals
             WHERE artifact_id IN (
@@ -1784,7 +1784,7 @@ impl StorageGcService {
         // inside its retention window, or one whose own object lives under a
         // different filesystem root. Deleting it would empty that scope's
         // trash entry and strand its object with no row (#2072).
-        let purged: Vec<(uuid::Uuid, String)> = match sqlx::query_as(
+        let purged: Vec<(uuid::Uuid, String)> = match arsenal_store::query_as(
             "DELETE FROM artifacts a USING repositories r \
              WHERE r.id = a.repository_id AND a.storage_key = $1 AND a.is_deleted = true \
                AND r.storage_backend = $2 \
@@ -2032,16 +2032,16 @@ impl StorageGcService {
 
     /// Remove a claimed delete's journal row once it is settled (object gone,
     /// or the key found live again).
-    async fn finish_journal(&self, c: &ClaimedDelete) -> sqlx::Result<()> {
+    async fn finish_journal(&self, c: &ClaimedDelete) -> arsenal_store::Result<()> {
         match c.journal {
             DeleteJournal::Candidate { id, .. } => {
-                sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
+                arsenal_store::query("DELETE FROM oci_gc_candidates WHERE id = $1")
                     .bind(id)
                     .execute(&self.db)
                     .await?;
             }
             DeleteJournal::CleanupKey { id, token } => {
-                sqlx::query(
+                arsenal_store::query(
                     "DELETE FROM oci_upload_cleanup_keys WHERE id = $1 AND claim_token = $2",
                 )
                 .bind(id)
@@ -2071,7 +2071,7 @@ impl StorageGcService {
     async fn release_journal(&self, c: &ClaimedDelete, error: &str) {
         match c.journal {
             DeleteJournal::Candidate { id, leased_at, .. } => {
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "UPDATE oci_gc_candidates SET leased_at = NULL \
                      WHERE id = $1 AND leased_at = $2",
                 )
@@ -2081,7 +2081,7 @@ impl StorageGcService {
                 .await;
             }
             DeleteJournal::CleanupKey { id, token } => {
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "UPDATE oci_upload_cleanup_keys SET last_error = $3, claim_expires_at = NOW() \
                      WHERE id = $1 AND claim_token = $2",
                 )
@@ -2100,7 +2100,7 @@ impl StorageGcService {
     /// failed and are waiting to be retried) and
     /// `ak_storage_gc_journal_oldest_age_seconds`. Best-effort.
     async fn publish_journal_backlog(&self) {
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             "SELECT COUNT(*)::BIGINT AS rows, \
                     COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(recorded_at)), 0)::DOUBLE PRECISION \
                         AS oldest \
@@ -2371,7 +2371,7 @@ impl StorageGcService {
         &self,
         phase: BlobGcPhase,
         after: &BlobCursor,
-    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
         match phase {
             BlobGcPhase::Mark => self.select_orphan_blobs(after).await,
             BlobGcPhase::Sweep { grace_secs } => {
@@ -2382,7 +2382,11 @@ impl StorageGcService {
 
     /// Phase A per-row step: re-check one candidate under its `FOR UPDATE`
     /// row lock and stamp `pending_delete_at` (see [`Self::run_blob_gc_mark`]).
-    async fn mark_orphan_blob(&self, row: &sqlx::postgres::PgRow, result: &mut StorageGcResult) {
+    async fn mark_orphan_blob(
+        &self,
+        row: &arsenal_store::driver::Record,
+        result: &mut StorageGcResult,
+    ) {
         let digest: String = row.try_get("digest").unwrap_or_default();
         let storage_key: String = row.try_get("storage_key").unwrap_or_default();
         let repository_id: Uuid = match row.try_get("repository_id") {
@@ -2433,7 +2437,7 @@ impl StorageGcService {
         // timestamp untouched, so the sweep grace is always measured from
         // the FIRST mark and a re-mark affects zero rows — we only count /
         // log a blob that was NEWLY marked this pass.
-        let newly_marked = match sqlx::query(
+        let newly_marked = match arsenal_store::query(
             r#"
             UPDATE oci_blobs
             SET pending_delete_at = NOW()
@@ -2482,7 +2486,7 @@ impl StorageGcService {
     /// claim failed (recorded in `result`).
     async fn claim_marked_blob(
         &self,
-        row: &sqlx::postgres::PgRow,
+        row: &arsenal_store::driver::Record,
         result: &mut StorageGcResult,
     ) -> Option<ClaimedDelete> {
         let digest: String = row.try_get("digest").unwrap_or_default();
@@ -2525,7 +2529,7 @@ impl StorageGcService {
                     "Blob GC sweep skipped digest: resurrected or no longer orphan after \
                      row-lock re-check"
                 );
-                return Ok::<_, sqlx::Error>(None);
+                return Ok::<_, arsenal_store::Error>(None);
             }
             // Serialize with push registration and commit for this key
             // (#3851). A fresh, un-tombstoned journal row is a push of these
@@ -2534,7 +2538,7 @@ impl StorageGcService {
             // lease is live); a live tombstone is another sweep's delete.
             // Either way the bytes are not this sweep's to delete now.
             lock_cleanup_journal_key(&mut tx, &storage_key).await?;
-            let busy = sqlx::query(
+            let busy = arsenal_store::query(
                 "SELECT 1 AS present FROM oci_upload_cleanup_keys c \
                  WHERE c.storage_key = $1 \
                    AND ((c.pending_delete_at IS NOT NULL \
@@ -2558,7 +2562,7 @@ impl StorageGcService {
             // Delete only while still marked: belt-and-suspenders against ever
             // removing a resurrected (un-marked) row; we hold the lock and the
             // re-check already proved the marker is set.
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM oci_blobs \
                  WHERE repository_id = $1 AND digest = $2 AND pending_delete_at IS NOT NULL",
             )
@@ -2583,7 +2587,7 @@ impl StorageGcService {
                      claim_expires_at = EXCLUDED.claim_expires_at \
                  RETURNING id, claim_token"
             );
-            let tombstone = sqlx::query(sqlx::AssertSqlSafe(&*tombstone_sql))
+            let tombstone = arsenal_store::query(arsenal_store::AssertSqlSafe(&*tombstone_sql))
             .bind(repository_id)
             .bind(&storage_key)
             .bind(crate::services::cluster_work::WorkerIdentity::for_process().as_str())
@@ -2639,7 +2643,7 @@ impl StorageGcService {
     /// reclaimable. A row the re-check keeps (a fresh write, or another
     /// reference) is left for the reconcile.
     async fn prune_orphan_blob_refs(&self) -> Result<u64> {
-        let pruned: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        let pruned: Vec<(Uuid, String, i64)> = arsenal_store::query_as(
             r#"
             WITH pruned AS (
                 DELETE FROM manifest_blob_refs mbr
@@ -2714,7 +2718,10 @@ impl StorageGcService {
     /// the shared bucket; filesystem protects only within the same
     /// `storage_path`). The grace period is the only safeguard against the
     /// push-time race described on [`Self::run_blob_gc`].
-    async fn select_orphan_blobs(&self, after: &BlobCursor) -> Result<Vec<sqlx::postgres::PgRow>> {
+    async fn select_orphan_blobs(
+        &self,
+        after: &BlobCursor,
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
         let sql =
             blob_candidate_page_sql("ob.created_at < NOW() - make_interval(secs => $1::BIGINT)");
         self.fetch_blob_candidate_page(&sql, self.min_blob_age_bind(), after)
@@ -2735,7 +2742,7 @@ impl StorageGcService {
         &self,
         sweep_grace_secs: i64,
         after: &BlobCursor,
-    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
         let sql = blob_candidate_page_sql(
             "ob.pending_delete_at IS NOT NULL \
              AND ob.pending_delete_at < NOW() - make_interval(secs => $1::BIGINT)",
@@ -2752,8 +2759,8 @@ impl StorageGcService {
         sql: &str,
         age_secs: i64,
         after: &BlobCursor,
-    ) -> Result<Vec<sqlx::postgres::PgRow>> {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
+        arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
             .bind(age_secs)
             .bind(after.repository_id)
             .bind(&after.digest)
@@ -2789,7 +2796,7 @@ impl StorageGcService {
         &self,
         repo_scope: Option<Uuid>,
         after: &OrphanKeyCursor,
-    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
         // Keyset page (#2524): groups are ordered by their full group key and
         // the page resumes strictly after `after`, so memory is bounded by the
         // page size however large the orphan set is. The row-value comparison
@@ -2817,7 +2824,7 @@ impl StorageGcService {
             predicate = orphan_predicate_sql(self.trash_retention_days),
             scope = repo_scope_clause("a.repository_id", 5, repo_scope),
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        let mut query = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(&after.storage_key)
             .bind(&after.storage_backend)
             .bind(&after.storage_path)
@@ -2838,7 +2845,7 @@ impl StorageGcService {
     pub(crate) async fn select_orphans(
         &self,
         repo_scope: Option<Uuid>,
-    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
         let mut all = Vec::new();
         let mut cursor = OrphanKeyCursor::default();
         loop {
@@ -2884,7 +2891,7 @@ impl StorageGcService {
             GROUP BY repository_id
             ORDER BY logical_bytes DESC, repository_id ASC
         "#;
-        let per_repo_rows = sqlx::query(sqlx::AssertSqlSafe(per_repo_sql))
+        let per_repo_rows = arsenal_store::query(arsenal_store::AssertSqlSafe(per_repo_sql))
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2991,7 +2998,7 @@ impl StorageGcService {
             FROM per_object
         "#;
 
-        let totals = sqlx::query(sqlx::AssertSqlSafe(totals_sql))
+        let totals = arsenal_store::query(arsenal_store::AssertSqlSafe(totals_sql))
             .bind(grace_hours)
             .bind(digest_scope)
             .fetch_one(&self.db)
@@ -3092,7 +3099,7 @@ impl StorageGcService {
             // registered, and those rows are deliberately kept (see below),
             // so an object whose delete fails or never runs is still reaped
             // by the cleanup-key sweeps once nothing references it.
-            if let Err(e) = sqlx::query("DELETE FROM oci_upload_sessions WHERE id = $1")
+            if let Err(e) = arsenal_store::query("DELETE FROM oci_upload_sessions WHERE id = $1")
                 .bind(session.id)
                 .execute(&mut *tx)
                 .await
@@ -3188,8 +3195,8 @@ impl StorageGcService {
             ttl = ABANDONED_OCI_UPLOAD_TTL_SQL,
             scope = repo_scope_clause("repository_id", 2, repo_scope),
         );
-        let mut query =
-            sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(ABANDONED_OCI_UPLOAD_SCAN_LIMIT);
+        let mut query = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(ABANDONED_OCI_UPLOAD_SCAN_LIMIT);
         if let Some(id) = repo_scope {
             query = query.bind(id);
         }
@@ -3286,7 +3293,7 @@ impl StorageGcService {
             // PHASE 3 (#3187): reap the journal row. `pending_delete_at IS NOT
             // NULL` ties this to the tombstone phase 1 published, so the row we
             // remove is provably the one whose object we just deleted.
-            let reaped = sqlx::query(
+            let reaped = arsenal_store::query(
                 r#"
                 DELETE FROM oci_upload_cleanup_keys
                 WHERE id = $1
@@ -3415,8 +3422,8 @@ impl StorageGcService {
             ttl = ABANDONED_OCI_UPLOAD_TTL_SQL,
             scope = repo_scope_clause("c.repository_id", 2, repo_scope),
         );
-        let mut query =
-            sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(OCI_UPLOAD_CLEANUP_KEY_SCAN_LIMIT);
+        let mut query = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(OCI_UPLOAD_CLEANUP_KEY_SCAN_LIMIT);
         if let Some(id) = repo_scope {
             query = query.bind(id);
         }
@@ -3497,7 +3504,7 @@ impl StorageGcService {
             claim_ttl = OCI_CLEANUP_KEY_CLAIM_TTL_SQL,
             scope = repo_scope_clause("c.repository_id", 3, repo_scope),
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        let mut query = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(OCI_UPLOAD_CLEANUP_KEY_SCAN_LIMIT)
             .bind(crate::services::cluster_work::WorkerIdentity::for_process().as_str());
         if let Some(id) = repo_scope {
@@ -3516,7 +3523,7 @@ impl StorageGcService {
     /// Token-guarded claim release after a failed storage delete: records the
     /// error and lapses the claim so the next sweep (on any replica) retries.
     async fn release_cleanup_key_claim(&self, cleanup_key: &OciUploadCleanupKey, error: &str) {
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             r#"
             UPDATE oci_upload_cleanup_keys
             SET last_error = $2, claim_expires_at = NOW()
@@ -3615,13 +3622,13 @@ impl StorageGcService {
         let tombstoned = async {
             let mut tx = self.db.begin().await?;
             lock_cleanup_journal_key(&mut tx, &cleanup_key.storage_key).await?;
-            let r = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+            let r = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(cleanup_key.id)
                 .bind(cleanup_key.claim_token)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            Ok::<_, sqlx::Error>(r.rows_affected() == 1)
+            Ok::<_, arsenal_store::Error>(r.rows_affected() == 1)
         }
         .await;
         match tombstoned {
@@ -3740,7 +3747,7 @@ impl StorageGcService {
             // session's storage_temp_key.
             // PHASE 3 (#3187): see the unreferenced sweep. `pending_delete_at
             // IS NOT NULL` ties the reap to the tombstone phase 1 published.
-            let reaped = sqlx::query(
+            let reaped = arsenal_store::query(
                 r#"
                 DELETE FROM oci_upload_cleanup_keys
                 WHERE id = $1
@@ -3848,8 +3855,8 @@ impl StorageGcService {
             ttl = ABANDONED_OCI_UPLOAD_TTL_SQL,
             scope = repo_scope_clause("c.repository_id", 2, repo_scope),
         );
-        let mut query =
-            sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(OCI_UPLOAD_CLEANUP_KEY_SCAN_LIMIT);
+        let mut query = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(OCI_UPLOAD_CLEANUP_KEY_SCAN_LIMIT);
         if let Some(id) = repo_scope {
             query = query.bind(id);
         }
@@ -4052,7 +4059,7 @@ impl StorageGcService {
     pub(crate) async fn select_orphan_maven_flat_objects(
         &self,
         repo_scope: Option<Uuid>,
-    ) -> Result<Vec<sqlx::postgres::PgRow>> {
+    ) -> Result<Vec<arsenal_store::driver::Record>> {
         let sql = format!(
             r#"
             SELECT o.storage_key, o.storage_backend, r.storage_path
@@ -4066,7 +4073,8 @@ impl StorageGcService {
             predicate = ORPHAN_MAVEN_FLAT_PREDICATE_SQL.as_str(),
             scope = repo_scope_clause("o.repository_id", 2, repo_scope),
         );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(ORPHAN_MAVEN_FLAT_SCAN_LIMIT);
+        let mut query = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(ORPHAN_MAVEN_FLAT_SCAN_LIMIT);
         if let Some(id) = repo_scope {
             query = query.bind(id);
         }
@@ -4237,14 +4245,14 @@ impl StorageGcService {
         storage_key: &str,
         location: &StorageLocation,
     ) -> Result<CandidateClaim> {
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let mut tx = self.db.begin().await.map_err(db_err)?;
         let sql = format!(
             "SELECT id FROM oci_gc_candidates \
               WHERE id = $1 AND recorded_at < NOW() - {OCI_GC_CANDIDATE_MIN_AGE_SQL} \
               FOR UPDATE SKIP LOCKED"
         );
-        let locked = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        let locked = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(id)
             .bind(self.min_blob_age_bind())
             .fetch_optional(&mut *tx)
@@ -4256,14 +4264,14 @@ impl StorageGcService {
         }
         let referenced = candidate_is_still_referenced(&mut *tx, storage_key, location).await?;
         let outcome = if referenced {
-            sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
+            arsenal_store::query("DELETE FROM oci_gc_candidates WHERE id = $1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
             CandidateClaim::Dropped
         } else {
-            let leased_at = sqlx::query_scalar(
+            let leased_at = arsenal_store::query_scalar(
                 "UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE id = $1 \
                  RETURNING leased_at",
             )
@@ -4289,7 +4297,7 @@ impl StorageGcService {
               ORDER BY id \
               LIMIT $1"
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        let rows = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(OCI_GC_CANDIDATE_SCAN_LIMIT)
             .bind(self.min_blob_age_bind())
             .fetch_all(&self.db)
@@ -4384,7 +4392,7 @@ impl OciCleanupKeyFamily {
 /// Any error propagates so the caller rolls back and retries the whole key
 /// on the next pass (the base storage delete is idempotent).
 pub(crate) async fn reclaim_maven_sidecars(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     storage: &dyn StorageBackend,
     storage_key: &str,
     storage_backend: &str,
@@ -4412,7 +4420,7 @@ pub(crate) async fn reclaim_maven_sidecars(
 /// artifacts-driven sweep. Empty for a non-Maven key. Reads only, inside the
 /// caller's transaction.
 async fn maven_sidecars_to_reclaim(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     storage_key: &str,
     storage_backend: &str,
 ) -> Result<Vec<String>> {
@@ -4422,7 +4430,7 @@ async fn maven_sidecars_to_reclaim(
     let mut sidecars = Vec::new();
     for suffix in MAVEN_SIDECAR_SUFFIXES {
         let sidecar_key = format!("{storage_key}{suffix}");
-        let row_backed: bool = sqlx::query_scalar(
+        let row_backed: bool = arsenal_store::query_scalar(
             "SELECT EXISTS ( \
                  SELECT 1 FROM artifacts a \
                  JOIN repositories r ON r.id = a.repository_id \
@@ -4445,14 +4453,14 @@ async fn maven_sidecars_to_reclaim(
 /// `storage_backend`, inside the caller's transaction. A no-op for keys that
 /// have none (every non-Maven key).
 async fn drop_maven_attribution_rows(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     storage_backend: &str,
     keys: &[String],
 ) -> Result<()> {
     if !keys.iter().any(|k| k.starts_with(MAVEN_FLAT_KEY_PREFIX)) {
         return Ok(());
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM maven_flat_object_owner \
          WHERE storage_backend = $1 AND storage_key = ANY($2)",
     )
@@ -4473,11 +4481,11 @@ async fn drop_maven_attribution_rows(
 /// An existing row for the same object (recorded by a repository delete, or
 /// left by a failed earlier pass) is taken over the same way.
 async fn journal_gc_candidates(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     scope: &StorageLocation,
     keys: &[String],
 ) -> Result<Vec<(String, i64, Option<chrono::DateTime<chrono::Utc>>)>> {
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path) \
          SELECT k, $2, $3 FROM UNNEST($1::TEXT[]) AS k \
          ON CONFLICT (storage_backend, storage_path, storage_key) \
@@ -4512,11 +4520,11 @@ async fn journal_gc_candidates(
 /// re-evaluates [`ORPHAN_MAVEN_FLAT_PREDICATE_SQL`] — the same constant the
 /// candidate scan uses, so the two checks cannot drift (#1180).
 async fn is_maven_flat_object_still_orphan(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<bool> {
-    let locked = sqlx::query(
+    let locked = arsenal_store::query(
         "SELECT storage_key FROM maven_flat_object_owner \
          WHERE storage_backend = $1 AND storage_key = $2 \
          FOR UPDATE",
@@ -4541,7 +4549,7 @@ async fn is_maven_flat_object_still_orphan(
         "#,
         predicate = ORPHAN_MAVEN_FLAT_PREDICATE_SQL.as_str(),
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(storage_backend)
         .bind(storage_key)
         .fetch_one(&mut **tx)
@@ -4587,7 +4595,7 @@ impl OciGcCandidate {
     }
 }
 
-fn decode_oci_gc_candidate_row(row: &sqlx::postgres::PgRow) -> Result<OciGcCandidate> {
+fn decode_oci_gc_candidate_row(row: &arsenal_store::driver::Record) -> Result<OciGcCandidate> {
     let decode = |column: &str| -> Result<String> {
         row.try_get(column)
             .map_err(|e| AppError::Database(e.to_string()))
@@ -4636,13 +4644,13 @@ async fn candidate_is_still_referenced<'e, E>(
     location: &StorageLocation,
 ) -> Result<bool>
 where
-    E: sqlx::Executor<'e, Database = Postgres>,
+    E: arsenal_store::Executor<'e, Database = Graph>,
 {
     let sql = format!(
         "SELECT ({}) AS referenced",
         OCI_GC_CANDIDATE_REFERENCED_SQL.as_str()
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(storage_key)
         .bind(&location.backend)
         .bind(&location.path)
@@ -4656,7 +4664,7 @@ where
 /// [`candidate_is_still_referenced`] with the orphan-key sweep's semantics
 /// ([`ORPHAN_KEY_REFERENCED_SQL`]), for the key that sweep claimed.
 async fn claimed_orphan_key_is_still_referenced(
-    db: &PgPool,
+    db: &StorePool,
     storage_key: &str,
     scope: &StorageLocation,
 ) -> Result<bool> {
@@ -4664,7 +4672,7 @@ async fn claimed_orphan_key_is_still_referenced(
         "SELECT ({}) AS referenced",
         ORPHAN_KEY_REFERENCED_SQL.as_str()
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(storage_key)
         .bind(&scope.backend)
         .bind(&scope.path)
@@ -4679,7 +4687,7 @@ async fn claimed_orphan_key_is_still_referenced(
 /// tombstoned under cleanup-key row `journal_id` (#2524), which must not count
 /// as a reference to itself.
 async fn tombstoned_key_is_still_referenced(
-    db: &PgPool,
+    db: &StorePool,
     storage_key: &str,
     scope: &StorageLocation,
     journal_id: i64,
@@ -4688,7 +4696,7 @@ async fn tombstoned_key_is_still_referenced(
         "SELECT ({}) AS referenced",
         TOMBSTONED_KEY_REFERENCED_SQL.as_str()
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(storage_key)
         .bind(&scope.backend)
         .bind(&scope.path)
@@ -4728,7 +4736,7 @@ async fn tombstoned_key_is_still_referenced(
 /// this whole-repository form remains for the tests that pin the hand-off.
 #[cfg(test)]
 pub(crate) async fn record_spared_artifact_gc_candidates(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     location: &StorageLocation,
     purged: &std::collections::BTreeSet<String>,
@@ -4754,7 +4762,7 @@ pub(crate) async fn record_spared_artifact_gc_candidates(
         manifest = crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
         blob = OCI_BLOB_STORAGE_PREFIX,
     );
-    let recorded = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let recorded = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(repo_id)
         .bind(&scope.backend)
         .bind(&scope.path)
@@ -4773,7 +4781,7 @@ pub(crate) async fn record_spared_artifact_gc_candidates(
 /// before its delete; a key it keeps, or a job that never gets to it, is left
 /// to the candidate sweep. Idempotent.
 pub(crate) async fn journal_repository_delete_keys(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     location: &StorageLocation,
     keys: &[String],
@@ -4782,7 +4790,7 @@ pub(crate) async fn journal_repository_delete_keys(
         return Ok(0);
     }
     let scope = oci_gc_candidate_scope(location);
-    let recorded = sqlx::query(
+    let recorded = arsenal_store::query(
         "INSERT INTO oci_gc_candidates \
              (storage_key, storage_backend, storage_path, source_repository_id) \
          SELECT DISTINCT k, $2, $3, $1 FROM UNNEST($4::text[]) AS k \
@@ -4819,7 +4827,7 @@ pub(crate) async fn journal_repository_delete_keys(
 /// delete neither duplicates work nor restarts the sweep's grace window.
 /// Returns the number of candidate rows newly recorded.
 pub(crate) async fn record_oci_gc_candidates(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     location: &StorageLocation,
 ) -> Result<u64> {
@@ -4870,7 +4878,7 @@ pub(crate) async fn record_oci_gc_candidates(
         manifest = crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
         blob = OCI_BLOB_STORAGE_PREFIX,
     );
-    let recorded = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let recorded = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(repo_id)
         .bind(&scope.backend)
         .bind(&scope.path)
@@ -4884,7 +4892,7 @@ pub(crate) async fn record_oci_gc_candidates(
 /// Decode an `oci_upload_cleanup_keys` JOIN `repositories` row into an
 /// [`OciUploadCleanupKey`]. Shared by the unreferenced and pending cleanup-key
 /// selects, which project the identical column set.
-fn decode_oci_cleanup_key_row(row: &sqlx::postgres::PgRow) -> Result<OciUploadCleanupKey> {
+fn decode_oci_cleanup_key_row(row: &arsenal_store::driver::Record) -> Result<OciUploadCleanupKey> {
     Ok(OciUploadCleanupKey {
         id: row
             .try_get::<i64, _>("id")
@@ -4907,9 +4915,9 @@ fn decode_oci_cleanup_key_row(row: &sqlx::postgres::PgRow) -> Result<OciUploadCl
 }
 
 async fn lock_abandoned_oci_upload_session(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     session_id: Uuid,
-) -> sqlx::Result<Option<AbandonedOciUploadSession>> {
+) -> arsenal_store::Result<Option<AbandonedOciUploadSession>> {
     let sql = format!(
         r#"
         SELECT s.id, r.storage_backend, r.storage_path,
@@ -4922,7 +4930,7 @@ async fn lock_abandoned_oci_upload_session(
         "#,
         ttl = ABANDONED_OCI_UPLOAD_TTL_SQL,
     );
-    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let Some(row) = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(session_id)
         .fetch_optional(&mut **tx)
         .await?
@@ -4931,7 +4939,7 @@ async fn lock_abandoned_oci_upload_session(
     };
 
     let storage_temp_key: String = row.try_get("storage_temp_key")?;
-    let part_rows = sqlx::query(
+    let part_rows = arsenal_store::query(
         r#"
         SELECT storage_key
         FROM oci_upload_parts
@@ -4946,7 +4954,7 @@ async fn lock_abandoned_oci_upload_session(
     let mut storage_keys: Vec<String> = part_rows
         .into_iter()
         .map(|row| row.try_get::<String, _>("storage_key"))
-        .collect::<sqlx::Result<Vec<_>>>()?;
+        .collect::<arsenal_store::Result<Vec<_>>>()?;
     storage_keys.push(storage_temp_key);
     storage_keys.sort();
     storage_keys.dedup();
@@ -4998,12 +5006,12 @@ async fn lock_abandoned_oci_upload_session(
 /// committed before the snapshot. Widening the lock to all repos on
 /// the same cloud backend closes that window.
 async fn is_still_orphan(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     storage_key: &str,
     storage_backend: &str,
     storage_path: &str,
     trash_retention_days: u32,
-) -> sqlx::Result<bool> {
+) -> arsenal_store::Result<bool> {
     // Step 1: acquire row locks. We do not care about the returned
     // rows; we just need them locked for the rest of the transaction.
     // `FOR UPDATE OF a` restricts the lock to the artifacts table so
@@ -5013,7 +5021,7 @@ async fn is_still_orphan(
     // filesystem root); cloud backends span every repo on the same
     // backend type because they all share one bucket and the same
     // storage_key resolves to the same object.
-    sqlx::query(
+    arsenal_store::query(
         r#"
         SELECT a.id
         FROM artifacts a
@@ -5050,7 +5058,7 @@ async fn is_still_orphan(
         predicate = orphan_predicate_sql(trash_retention_days),
     );
 
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(storage_key)
         .bind(storage_backend)
         .bind(storage_path)
@@ -5082,14 +5090,14 @@ async fn is_still_orphan(
 /// step 1 is taken unconditionally in both phases, so the mark/sweep/resurrect
 /// operations serialize on the row regardless of the marker filter.
 async fn is_blob_still_orphan(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     repository_id: Uuid,
     digest: &str,
     require_pending_mark: bool,
-) -> sqlx::Result<bool> {
+) -> arsenal_store::Result<bool> {
     // Step 1: lock the (repo, digest) row so a racing pusher cannot
     // re-reference this blob between the re-check and the delete.
-    sqlx::query(
+    arsenal_store::query(
         r#"
         SELECT id FROM oci_blobs
         WHERE repository_id = $1 AND digest = $2
@@ -5117,7 +5125,7 @@ async fn is_blob_still_orphan(
         "#,
         protected = BLOB_PROTECTED_BY_REFS_SQL,
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(repository_id)
         .bind(digest)
         .bind(require_pending_mark)
@@ -5199,11 +5207,11 @@ pub(crate) enum CleanupJournalClaim {
 /// [`Doomed`]: CleanupJournalClaim::Doomed
 /// [`Cleared`]: CleanupJournalClaim::Cleared
 pub(crate) async fn claim_cleanup_journal_row_for_blob_commit(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     journal_id: i64,
     repository_id: Uuid,
     storage_key: &str,
-) -> sqlx::Result<CleanupJournalClaim> {
+) -> arsenal_store::Result<CleanupJournalClaim> {
     // Step 0 (#3851): take the per-key lock shared with registration and the
     // sweep's phase-1 tombstone, for the rest of the caller's transaction, and
     // refuse if ANY repository's row for this key is tombstoned under a live
@@ -5215,7 +5223,7 @@ pub(crate) async fn claim_cleanup_journal_row_for_blob_commit(
     // commits also means a sweep's tombstone that runs after us sees that row
     // and skips the delete.
     lock_cleanup_journal_key(&mut *conn, storage_key).await?;
-    let foreign_sweep = sqlx::query(
+    let foreign_sweep = arsenal_store::query(
         "SELECT 1 AS present FROM oci_upload_cleanup_keys \
          WHERE storage_key = $1 AND id <> $2 \
            AND pending_delete_at IS NOT NULL \
@@ -5242,7 +5250,7 @@ pub(crate) async fn claim_cleanup_journal_row_for_blob_commit(
     // default. Phase 1 always writes the tombstone and the lease together, so
     // a tombstone with no lease should not exist; if one ever does, refusing
     // the push is the safe way to be wrong.
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT pending_delete_at IS NOT NULL \
               AND (claim_expires_at IS NULL OR claim_expires_at > NOW()) AS doomed \
          FROM oci_upload_cleanup_keys WHERE id = $1 FOR UPDATE",
@@ -5259,7 +5267,7 @@ pub(crate) async fn claim_cleanup_journal_row_for_blob_commit(
         // ours pushed to this same repository: its proof row is in this
         // repository, and a deletion of this repository is also a deletion
         // of the row's owner (checked below).
-        let live = sqlx::query(
+        let live = arsenal_store::query(
             "SELECT 1 AS present FROM oci_blobs \
              WHERE storage_key = $1 AND repository_id = $2 LIMIT 1",
         )
@@ -5273,10 +5281,11 @@ pub(crate) async fn claim_cleanup_journal_row_for_blob_commit(
         // Not a peer push. Before blaming a sweep, rule out the repository
         // having been deleted underneath us, which cascades the journal row
         // away for reasons that have nothing to do with GC.
-        let repo_alive = sqlx::query("SELECT 1 AS present FROM repositories WHERE id = $1")
-            .bind(repository_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+        let repo_alive =
+            arsenal_store::query("SELECT 1 AS present FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .fetch_optional(&mut *conn)
+                .await?;
         return Ok(if repo_alive.is_some() {
             CleanupJournalClaim::Doomed
         } else {
@@ -5294,7 +5303,7 @@ pub(crate) async fn claim_cleanup_journal_row_for_blob_commit(
     // Step 3: we hold the lock and the key is not doomed. Remove the journal
     // row inside the caller's transaction so it lands atomically with the
     // `oci_blobs` INSERT that follows.
-    sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
+    arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
         .bind(journal_id)
         .execute(&mut *conn)
         .await?;
@@ -5361,7 +5370,7 @@ pub(crate) struct BlobFootprintTotals {
 /// this codebase keeps re-finding — a plausible default standing in for an
 /// error — and a footprint report that reads 0 could steer a wrong
 /// deletion decision downstream.
-fn decode_report_i64(row: &sqlx::postgres::PgRow, column: &str) -> Result<i64> {
+fn decode_report_i64(row: &arsenal_store::driver::Record, column: &str) -> Result<i64> {
     row.try_get(column)
         .map_err(|e| AppError::Database(format!("decode footprint column {column}: {e}")))
 }
@@ -5522,7 +5531,7 @@ mod tests {
                 .expect("seed object");
         }
         for key in [&cache_key, &hosted_key] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key, uploaded_by, is_deleted) \
                  VALUES ($1, $2, 'six', '1.0', 7, 'cafe', 'application/zip', $2, $3, true)",
@@ -5547,7 +5556,7 @@ mod tests {
             .exists(&hosted_key)
             .await
             .expect("probe hosted object");
-        let rows_left: i64 = sqlx::query_scalar(
+        let rows_left: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND storage_key = ANY($2)",
         )
         .bind(fixture.repo_id)
@@ -5625,7 +5634,7 @@ mod tests {
         };
         let digest = format!("sha256:{}", Uuid::new_v4().simple().to_string().repeat(2));
         let blob_key = format!("{OCI_BLOB_STORAGE_PREFIX}{digest}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key, created_at) \
              VALUES ($1, $2, 1, $3, NOW() - INTERVAL '2 hours')",
         )
@@ -5639,7 +5648,7 @@ mod tests {
             "{OCI_BLOB_STORAGE_PREFIX}sha256:{}",
             Uuid::new_v4().simple()
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, recorded_at) \
              VALUES ($1, 'filesystem', $2, NOW() - INTERVAL '2 hours')",
         )
@@ -5691,7 +5700,7 @@ mod tests {
             sees(StorageGcService::new(fx.pool.clone(), registry).with_min_blob_age_secs(3600))
                 .await;
 
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&candidate_key)
             .execute(&fx.pool)
             .await
@@ -5786,7 +5795,7 @@ mod tests {
         // cross-repo blob sharing is observable at all.
         let (repo_b, _repo_b_key, repo_b_dir) = tdh::create_repo(&fx.pool, "local", "docker").await;
         let shared_root = fx.storage_dir.to_string_lossy().into_owned();
-        sqlx::query("UPDATE repositories SET storage_path = $1 WHERE id = ANY($2)")
+        arsenal_store::query("UPDATE repositories SET storage_path = $1 WHERE id = ANY($2)")
             .bind(&shared_root)
             .bind(&[fx.repo_id, repo_b][..])
             .execute(&fx.pool)
@@ -5833,7 +5842,7 @@ mod tests {
             (fx.repo_id, &solo_layer),
             (repo_b, &shared_layer),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                  VALUES ($1, $2, 7, $3)",
             )
@@ -5849,7 +5858,7 @@ mod tests {
             (fx.repo_id, &manifest_a, &solo_layer),
             (repo_b, &manifest_b, &shared_layer),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO manifest_blob_refs \
                  (manifest_digest, blob_digest, repository_id, kind) VALUES ($1, $2, $3, 'layer')",
             )
@@ -5861,7 +5870,7 @@ mod tests {
             .expect("seed manifest_blob_refs row");
         }
         for (repo, manifest) in [(fx.repo_id, &manifest_a), (repo_b, &manifest_b)] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_tags \
                  (repository_id, name, tag, manifest_digest, manifest_content_type) \
                  VALUES ($1, 'temp', 'v1', $2, 'application/vnd.oci.image.manifest.v1+json')",
@@ -5871,7 +5880,7 @@ mod tests {
             .execute(&fx.pool)
             .await
             .expect("seed oci_tags row");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, 'temp', 'v1', 7, 'cafe', \
@@ -5995,7 +6004,7 @@ mod tests {
             backends,
             "filesystem".to_string(),
         ));
-        sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
             .bind(CLOUD)
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -6011,7 +6020,7 @@ mod tests {
             .put(&key, Bytes::from_static(b"abandoned push"))
             .await
             .expect("final copy");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key) VALUES ($1, $2)",
         )
         .bind(fx.repo_id)
@@ -6041,8 +6050,8 @@ mod tests {
 
     /// Seed an `artifacts` row naming `key` in `repo` (generic, content-addressed
     /// shape), soft-deleted when `trashed`.
-    async fn seed_generic_artifact_row(pool: &PgPool, repo: Uuid, key: &str, trashed: bool) {
-        sqlx::query(
+    async fn seed_generic_artifact_row(pool: &StorePool, repo: Uuid, key: &str, trashed: bool) {
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
                  content_type, storage_key, is_deleted, deleted_at) \
              VALUES ($1, $2, 'payload.bin', 7, $3, 'application/octet-stream', $4, $5, \
@@ -6076,7 +6085,7 @@ mod tests {
         let (repo_b, _kb, repo_b_dir) = tdh::create_repo(&fx.pool, "local", "generic").await;
         let (repo_c, _kc, repo_c_dir) = tdh::create_repo(&fx.pool, "local", "generic").await;
         let shared_root = fx.storage_dir.to_string_lossy().into_owned();
-        sqlx::query("UPDATE repositories SET storage_path = $1 WHERE id = ANY($2)")
+        arsenal_store::query("UPDATE repositories SET storage_path = $1 WHERE id = ANY($2)")
             .bind(&shared_root)
             .bind(&[fx.repo_id, repo_b, repo_c][..])
             .execute(&fx.pool)
@@ -6101,7 +6110,7 @@ mod tests {
             seed_generic_artifact_row(&fx.pool, fx.repo_id, key, false).await;
             seed_generic_artifact_row(&fx.pool, repo_b, key, false).await;
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_versions (repository_id, path, revision, name, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'dir/old.bin', 1, 'old.bin', 7, $2, 'application/octet-stream', $3)",
@@ -6121,7 +6130,7 @@ mod tests {
                 .await
                 .expect("record spared keys");
         }
-        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(&[fx.repo_id, repo_b][..])
             .execute(&fx.pool)
             .await
@@ -6136,7 +6145,7 @@ mod tests {
         let left =
             surviving_candidate_count(&fx.pool, &[orphaned.clone(), revision_held.clone()]).await;
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_c)
             .execute(&fx.pool)
             .await
@@ -6200,7 +6209,7 @@ mod tests {
             .expect("gc");
         let a_survived = storage_a.exists(&key).await.expect("exists A");
         let b_survived = storage_b.exists(&key).await.expect("exists B");
-        let b_rows: i64 = sqlx::query_scalar(
+        let b_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND storage_key = $2",
         )
         .bind(repo_b)
@@ -6209,7 +6218,7 @@ mod tests {
         .await
         .expect("count B rows");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_b)
             .execute(&fx.pool)
             .await
@@ -6228,14 +6237,14 @@ mod tests {
     /// Repository-delete hand-off, as `delete_repository` performs it: record
     /// the committed OCI keys, then let the delete CASCADE the rows away.
     async fn delete_repo_recording_candidates(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         location: &StorageLocation,
     ) {
         record_oci_gc_candidates(pool, repo_id, location)
             .await
             .expect("record OCI GC candidates");
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await
@@ -6246,22 +6255,26 @@ mod tests {
     /// protects an object written before the row that references it; nothing
     /// in this fixture is mid-push, so aging the rows is the honest way to
     /// reach the sweep in one pass.
-    async fn age_oci_gc_candidates(pool: &PgPool) {
-        sqlx::query("UPDATE oci_gc_candidates SET recorded_at = NOW() - INTERVAL '48 hours'")
-            .execute(pool)
-            .await
-            .expect("age OCI GC candidates");
+    async fn age_oci_gc_candidates(pool: &StorePool) {
+        arsenal_store::query(
+            "UPDATE oci_gc_candidates SET recorded_at = NOW() - INTERVAL '48 hours'",
+        )
+        .execute(pool)
+        .await
+        .expect("age OCI GC candidates");
     }
 
     /// Candidate rows still naming any of `keys`. Scoped to this test's own
     /// randomized keys so a sibling test's rows in the shared database cannot
     /// make the assertion flap.
-    async fn surviving_candidate_count(pool: &PgPool, keys: &[String]) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = ANY($1)")
-            .bind(keys)
-            .fetch_one(pool)
-            .await
-            .expect("count surviving candidates")
+    async fn surviving_candidate_count(pool: &StorePool, keys: &[String]) -> i64 {
+        arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = ANY($1)",
+        )
+        .bind(keys)
+        .fetch_one(pool)
+        .await
+        .expect("count surviving candidates")
     }
 
     // -----------------------------------------------------------------------
@@ -6293,20 +6306,16 @@ mod tests {
         }
     }
 
-    fn make_pool() -> PgPool {
-        use sqlx::postgres::PgPoolOptions;
-        PgPoolOptions::new()
+    fn make_pool() -> StorePool {
+        use arsenal_store::driver::PoolOptions;
+        PoolOptions::new()
             .max_connections(1)
-            .idle_timeout(std::time::Duration::from_secs(1))
             // Every acquire is doomed (no DB at localhost/test); fail in 1s
             // instead of sqlx's default 30s so the db-unreachable tests do
             // not serialize 30-60s sleeps through the db-serial group.
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy_with(
-                sqlx::postgres::PgConnectOptions::new()
-                    .host("localhost")
-                    .database("test"),
-            )
+            .connect_lazy("http://127.0.0.1:1")
+            .unwrap()
     }
 
     fn make_service(backend_type: &str) -> StorageGcService {
@@ -6901,7 +6910,7 @@ mod tests {
         let storage_path_str = fixture.storage_dir.to_string_lossy().into_owned();
         fixture.teardown().await;
 
-        let key_present = |orphans: &[sqlx::postgres::PgRow]| {
+        let key_present = |orphans: &[arsenal_store::driver::Record]| {
             orphans.iter().any(|row| {
                 let key: String = row.try_get("storage_key").unwrap_or_default();
                 let path: String = row.try_get("storage_path").unwrap_or_default();
@@ -6981,7 +6990,7 @@ mod tests {
                 // Another replica reclaims the job: overwrite the claim
                 // token, which is what an expired-and-reclaimed row looks
                 // like to the old holder.
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE scheduler_leases SET claim_token = gen_random_uuid() \
                      WHERE job_name = $1",
                 )
@@ -7012,7 +7021,7 @@ mod tests {
             "the follow-on must have been invoked with the lease-loss token"
         );
 
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(&job)
             .execute(&pool)
             .await;
@@ -7066,7 +7075,7 @@ mod tests {
         // Defensive: a previous crashed run of this test could have left the
         // singleton row behind, which would make the first assertion pass for
         // the wrong reason.
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(job)
             .execute(&fixture.pool)
             .await;
@@ -7159,7 +7168,7 @@ mod tests {
             "a completed tick must release the lease, not hold it forever"
         );
 
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(job)
             .execute(&fixture.pool)
             .await;
@@ -7239,7 +7248,7 @@ mod tests {
         let ops_rows_enabled =
             count_rows(&fixture.pool, COUNT_ATTRIBUTION_SQL, &operator_key).await;
 
-        let _ = sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+        let _ = arsenal_store::query("DELETE FROM scheduler_leases WHERE job_name = $1")
             .bind(&job)
             .execute(&fixture.pool)
             .await;
@@ -7293,7 +7302,7 @@ mod tests {
     /// previously lived inline in the three GC isolation tests and makes
     /// it easy for new regression tests to follow the same pattern.
     async fn insert_referenced_soft_deleted_artifact(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         user_id: Uuid,
         digest: &str,
@@ -7303,7 +7312,7 @@ mod tests {
     ) {
         let (path, name, version, content_type, checksum) = match &kind {
             RefKind::Tag { image, tag } => {
-                sqlx::query(
+                arsenal_store::query(
                     r#"
                     INSERT INTO oci_tags (
                         repository_id, name, tag, manifest_digest, manifest_content_type
@@ -7327,7 +7336,7 @@ mod tests {
                 )
             }
             RefKind::Blob => {
-                sqlx::query(
+                arsenal_store::query(
                     r#"
                     INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key)
                     VALUES ($1, $2, $3, $4)
@@ -7350,7 +7359,7 @@ mod tests {
             }
         };
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -7380,7 +7389,7 @@ mod tests {
     /// isolation-safe alternative to asserting on the global
     /// `storage_keys_deleted` counter (see #1493).
     fn assert_key_not_orphaned(
-        orphans: &[sqlx::postgres::PgRow],
+        orphans: &[arsenal_store::driver::Record],
         storage_key: &str,
         storage_path: &str,
         ref_kind: &str,
@@ -7488,7 +7497,7 @@ mod tests {
     ///
     /// This is the only check on the `.asc` gap that runs WITHOUT a database;
     /// `test_orphan_maven_flat_scan_spares_asc_signature_of_live_base_3197`
-    /// skips silently when `DATABASE_URL` is unset.
+    /// skips silently when `INDENTIADB_URL` is unset.
     #[test]
     fn test_maven_sidecar_suffixes_match_flat_predicate_sql() {
         use crate::services::maven_flat_attribution::GUARDED_SIDECAR_SUFFIXES;
@@ -7840,7 +7849,7 @@ mod tests {
     /// Seed a parent `artifacts` row plus an `artifact_metadata` row whose
     /// `files[]` array lists a row-less companion under `json_key_name`.
     async fn seed_flat_parent_metadata(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         user_id: Uuid,
         parent_key: &str,
@@ -7860,13 +7869,13 @@ mod tests {
     /// Insert a Maven `artifacts` row pointing at `storage_key`
     /// (`path` = key without the `maven/` prefix).
     async fn insert_maven_artifact_row(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         user_id: Uuid,
         storage_key: &str,
         is_deleted: bool,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -7890,7 +7899,7 @@ mod tests {
     /// Insert a `maven_flat_object_owner` attribution row aged `age_hours`
     /// into the past (0 = fresh).
     async fn insert_flat_attribution_row(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         storage_key: &str,
         age_hours: i32,
@@ -7909,13 +7918,13 @@ mod tests {
     /// #3431 tests that turn on which writer produced the row. `source` is a
     /// test literal, never external input.
     async fn insert_flat_attribution_row_with_source(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         storage_key: &str,
         age_hours: i32,
         source: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO maven_flat_object_owner \
                  (storage_backend, storage_key, repository_id, source, created_at) \
              VALUES ('filesystem', $1, $2, $4, \
@@ -7987,8 +7996,8 @@ mod tests {
         left
     }
 
-    async fn count_rows(pool: &PgPool, table_sql: &str, key: &str) -> i64 {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(table_sql))
+    async fn count_rows(pool: &StorePool, table_sql: &str, key: &str) -> i64 {
+        arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(table_sql))
             .bind(key)
             .fetch_one(pool)
             .await
@@ -8535,12 +8544,12 @@ mod tests {
         let temp_exists = storage.exists(&temp_key).await.expect("temp exists check");
         let part_exists = storage.exists(&part_key).await.expect("part exists check");
         let session_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM oci_upload_sessions WHERE id = $1")
                 .bind(upload_id)
                 .fetch_one(&fixture.pool)
                 .await
                 .expect("count upload sessions");
-        let part_count: i64 = sqlx::query_scalar(
+        let part_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_parts WHERE upload_session_id = $1",
         )
         .bind(upload_id)
@@ -8589,12 +8598,12 @@ mod tests {
         let temp_exists = storage.exists(&temp_key).await.expect("temp exists check");
         let part_exists = storage.exists(&part_key).await.expect("part exists check");
         let session_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_upload_sessions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM oci_upload_sessions WHERE id = $1")
                 .bind(upload_id)
                 .fetch_one(&fixture.pool)
                 .await
                 .expect("count upload sessions");
-        let part_count: i64 = sqlx::query_scalar(
+        let part_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_parts WHERE upload_session_id = $1",
         )
         .bind(upload_id)
@@ -8656,7 +8665,7 @@ mod tests {
             .await
             .expect("write unreferenced cleanup key");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (
                 repository_id, storage_key, created_at, storage_write_completed_at
@@ -8675,7 +8684,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&storage_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&storage_key)
@@ -8737,7 +8746,7 @@ mod tests {
             .expect("write live blob object");
 
         // A live `oci_blobs` row references the key (concurrent committed push).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, $4)",
         )
         .bind(fixture.repo_id)
@@ -8750,7 +8759,7 @@ mod tests {
 
         // An aged, committed cleanup-journal entry for the same key (left behind
         // when the success-path clear was lost, e.g. a transient DB blip).
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (
                 repository_id, storage_key, created_at, storage_write_completed_at
@@ -8769,7 +8778,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&blob_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&blob_key)
@@ -8830,7 +8839,7 @@ mod tests {
 
         // NULL-marked (storage_write_completed_at IS NULL) aged journal entry,
         // no referencing oci_blobs row: the orphan left by a failed commit.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (
                 repository_id, storage_key, created_at
@@ -8849,7 +8858,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&blob_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&blob_key)
@@ -8905,7 +8914,7 @@ mod tests {
             .await
             .expect("write active part");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_sessions (
                 id, repository_id, user_id, bytes_received, storage_temp_key, updated_at
@@ -8920,7 +8929,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("insert active upload session");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_parts (
                 upload_session_id, part_index, storage_key, size_bytes, digest_sha256
@@ -8933,7 +8942,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("insert active upload part");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (
                 repository_id, upload_session_id, storage_key, created_at,
@@ -8954,7 +8963,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&part_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&part_key)
@@ -9007,7 +9016,7 @@ mod tests {
             .await
             .expect("write pending part");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_sessions (
                 id, repository_id, user_id, bytes_received, storage_temp_key, updated_at
@@ -9022,7 +9031,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("insert active upload session");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (
                 repository_id, upload_session_id, storage_key, created_at
@@ -9045,7 +9054,7 @@ mod tests {
             .exists(&pending_part_key)
             .await
             .expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&pending_part_key)
@@ -9104,7 +9113,7 @@ mod tests {
         // it alone. Only once the row ages past the TTL without being marked
         // does the pending reaper treat it as a crashed-writer leak
         // (covered by test_run_gc_reaps_aged_pending_oci_upload_cleanup_key).
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at)
             VALUES ($1, $2, NOW())
@@ -9121,7 +9130,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&storage_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&storage_key)
@@ -9187,7 +9196,7 @@ mod tests {
             .await
             .expect("write aged pending cleanup key");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at)
             VALUES ($1, $2, NOW() - INTERVAL '25 hours')
@@ -9204,7 +9213,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&storage_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&storage_key)
@@ -9265,7 +9274,7 @@ mod tests {
             .await
             .expect("write recent pending cleanup key");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at)
             VALUES ($1, $2, NOW())
@@ -9282,7 +9291,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&storage_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&storage_key)
@@ -9343,7 +9352,7 @@ mod tests {
         // A live (recently updated) session whose storage_temp_key matches
         // the cleanup row's storage_key, so the reaper's NOT EXISTS guard
         // must protect it despite the cleanup row being aged + NULL.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_sessions (
                 id, repository_id, user_id, bytes_received, storage_temp_key, updated_at
@@ -9358,7 +9367,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("insert live upload session");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_cleanup_keys (
                 repository_id, upload_session_id, storage_key, created_at
@@ -9378,7 +9387,7 @@ mod tests {
         let result = service.run_gc(false).await.expect("live gc succeeds");
 
         let key_exists = storage.exists(&temp_key).await.expect("exists check");
-        let cleanup_key_count: i64 = sqlx::query_scalar(
+        let cleanup_key_count: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&temp_key)
@@ -9419,8 +9428,8 @@ mod tests {
     /// global GC counts. Tests share the database with other concurrent
     /// integration tests, so global counts are unreliable for narrow
     /// regression assertions; per-key checks are not.
-    async fn count_soft_deleted_with_key(pool: &PgPool, storage_key: &str) -> i64 {
-        sqlx::query_scalar::<_, i64>(
+    async fn count_soft_deleted_with_key(pool: &StorePool, storage_key: &str) -> i64 {
+        arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM artifacts WHERE storage_key = $1 AND is_deleted = true",
         )
         .bind(storage_key)
@@ -9454,7 +9463,7 @@ mod tests {
             .await
             .expect("write upload part object");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_sessions (
                 id, repository_id, user_id, bytes_received, storage_temp_key, updated_at
@@ -9469,7 +9478,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("insert abandoned upload session");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_upload_parts (
                 upload_session_id, part_index, storage_key, size_bytes, digest_sha256
@@ -9543,7 +9552,7 @@ mod tests {
                 .expect("write child manifest stub");
         }
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_tags (
                 repository_id, name, tag, manifest_digest, manifest_content_type
@@ -9560,7 +9569,7 @@ mod tests {
         .expect("insert oci tag for index");
 
         for child in [&child_amd64_digest, &child_arm64_digest] {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id)
                 VALUES ($1, $2, $3)
@@ -9577,7 +9586,7 @@ mod tests {
             // unless something else protects it. The new oci_manifest_refs
             // NOT EXISTS clause is the only thing that should protect it
             // here: the child digest is not in oci_tags or oci_blobs.
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, path, name, version, size_bytes,
@@ -9654,7 +9663,7 @@ mod tests {
         let moved = format!("sha256:{}", "c3".repeat(32));
         let blob = format!("sha256:{}", "d4".repeat(32));
         for digest in [&index, &child, &moved] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes, \
                  last_referenced_at) VALUES ($1, $2, 'application/json', 2, NOW() - INTERVAL '1 hour')",
             )
@@ -9664,7 +9673,7 @@ mod tests {
             .await
             .expect("seed oci_manifests row");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
              VALUES ($1, $2, $3)",
         )
@@ -9675,7 +9684,7 @@ mod tests {
         .await
         .expect("seed index edge");
         for digest in [&child, &moved] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
                  VALUES ($1, $2, $3, 'layer')",
             )
@@ -9693,7 +9702,7 @@ mod tests {
         let refs = |digest: String| {
             let pool = fixture.pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM manifest_blob_refs \
                      WHERE repository_id = $1 AND manifest_digest = $2",
                 )
@@ -9707,7 +9716,7 @@ mod tests {
         let rows = |digest: String| {
             let pool = fixture.pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM oci_manifests WHERE repository_id = $1 AND digest = $2",
                 )
                 .bind(repo)
@@ -9762,7 +9771,7 @@ mod tests {
             .put(&key, Bytes::from_static(b"{}"))
             .await
             .expect("write manifest stub");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes) \
              VALUES ($1, $2, 'application/json', 2)",
         )
@@ -9771,7 +9780,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("seed row");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -9840,7 +9849,7 @@ mod tests {
 
         // oci_manifest_refs row exists, but oci_tags does NOT point at
         // the index (e.g. the tag was overwritten or deleted).
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id)
             VALUES ($1, $2, $3)
@@ -9853,7 +9862,7 @@ mod tests {
         .await
         .expect("insert orphaned ref row");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -9955,7 +9964,7 @@ mod tests {
             .await
             .expect("write manifest to storage");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -10007,7 +10016,7 @@ mod tests {
             // happily delete the storage file because its per-key
             // delete did not re-check, so the new live row would point
             // at a dangling key.
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO oci_tags (
                     repository_id, name, tag, manifest_digest, manifest_content_type
@@ -10333,7 +10342,7 @@ mod tests {
     // The no-DB error-mapping tests run anywhere. The database-backed tests
     // exercise the blob-orphan source against a real postgres + filesystem
     // backend; they are gated on `tdh::Fixture::setup` returning Some, which
-    // only happens when DATABASE_URL is set and migrations are applied (the
+    // only happens when INDENTIADB_URL is set and migrations are applied (the
     // same gate the pre-existing storage GC tests above use).
     // -----------------------------------------------------------------------
 
@@ -10369,13 +10378,13 @@ mod tests {
     /// Stash a blob row with a `created_at` far enough in the past that
     /// `MIN_BLOB_AGE_SECS` does not protect it.
     async fn insert_old_blob(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         digest: &str,
         storage_key: &str,
         size: i64,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key, created_at)
             VALUES ($1, $2, $3, $4, NOW() - INTERVAL '30 days')
@@ -10395,8 +10404,8 @@ mod tests {
     /// so the GC predicate protects it cross-repo; filesystem fixtures (the
     /// default) get an independent copy per `storage_path`. Exercises the
     /// cloud branch of [`BLOB_PROTECTED_BY_REFS_SQL`].
-    async fn set_repo_backend(pool: &PgPool, repo_id: Uuid, backend: &str) {
-        sqlx::query("UPDATE repositories SET storage_backend = $2 WHERE id = $1")
+    async fn set_repo_backend(pool: &StorePool, repo_id: Uuid, backend: &str) {
+        arsenal_store::query("UPDATE repositories SET storage_backend = $2 WHERE id = $1")
             .bind(repo_id)
             .bind(backend)
             .execute(pool)
@@ -10434,7 +10443,7 @@ mod tests {
             555,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind)
             VALUES ($1, $2, $3, 'layer')
@@ -10465,7 +10474,7 @@ mod tests {
     /// so concurrent tests' rows can't leak into the assertion, and so
     /// cloud-vs-filesystem scoping is observable from the evaluated repo's
     /// perspective.
-    async fn would_gc_flag_blob(pool: &PgPool, repo_id: Uuid, digest: &str) -> bool {
+    async fn would_gc_flag_blob(pool: &StorePool, repo_id: Uuid, digest: &str) -> bool {
         let sql = format!(
             r#"
             SELECT EXISTS(
@@ -10479,7 +10488,7 @@ mod tests {
             "#,
             protected = BLOB_PROTECTED_BY_REFS_SQL,
         );
-        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(&*sql))
+        arsenal_store::query_scalar::<_, bool>(arsenal_store::AssertSqlSafe(&*sql))
             .bind(repo_id)
             .bind(digest)
             .bind(MIN_BLOB_AGE_SECS as i64)
@@ -10549,7 +10558,7 @@ mod tests {
             321,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind)
             VALUES ($1, $2, $3, 'layer')
@@ -10650,7 +10659,7 @@ mod tests {
         let _ = service.run_blob_gc(false).await.expect("apply succeeds");
 
         let row_remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_blobs WHERE digest = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM oci_blobs WHERE digest = $1")
                 .bind(&digest)
                 .fetch_one(&fixture.pool)
                 .await
@@ -10701,7 +10710,7 @@ mod tests {
             .await
             .expect("apply succeeds even when the storage object is already absent");
 
-        let row_remaining: i64 = sqlx::query_scalar(
+        let row_remaining: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(fixture.repo_id)
@@ -10764,7 +10773,7 @@ mod tests {
             blob_body.len() as i64,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind)
             VALUES ($1, $2, $3, 'layer')
@@ -10781,7 +10790,7 @@ mod tests {
         // reachable (#1409 H1), so an untagged manifest's ref would be
         // correctly removed and its blob reclaimed. Tagging keeps this the
         // "referenced by a live manifest" case the test asserts.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_tags (
                 repository_id, name, tag, manifest_digest, manifest_content_type
@@ -10800,7 +10809,7 @@ mod tests {
             StorageGcService::new(fixture.pool.clone(), fixture.state.storage_registry.clone());
         let _ = service.run_blob_gc(false).await.expect("apply succeeds");
 
-        let row_remaining: i64 = sqlx::query_scalar(
+        let row_remaining: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(fixture.repo_id)
@@ -10867,7 +10876,7 @@ mod tests {
         .await;
         // A ref from a manifest that is NOT tagged and NOT an index child:
         // stale, so prune must remove it.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind)
             VALUES ($1, $2, $3, 'layer')
@@ -10884,7 +10893,7 @@ mod tests {
             StorageGcService::new(fixture.pool.clone(), fixture.state.storage_registry.clone());
         let _ = service.run_blob_gc(false).await.expect("apply succeeds");
 
-        let refs_remaining: i64 = sqlx::query_scalar(
+        let refs_remaining: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
         )
         .bind(fixture.repo_id)
@@ -10892,7 +10901,7 @@ mod tests {
         .fetch_one(&fixture.pool)
         .await
         .expect("count manifest_blob_refs");
-        let blob_remaining: i64 = sqlx::query_scalar(
+        let blob_remaining: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(fixture.repo_id)
@@ -10935,7 +10944,7 @@ mod tests {
         let digest = format!("sha256:{}", "f".repeat(64));
         let storage_key = format!("oci-blobs/{}", digest);
         // created_at = NOW() default; well inside MIN_BLOB_AGE_SECS.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key)
             VALUES ($1, $2, 1024, $3)
@@ -11002,11 +11011,11 @@ mod tests {
 
     /// Read a blob's `pending_delete_at` marker (NULL when unmarked).
     async fn blob_pending_delete_at(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         digest: &str,
     ) -> Option<chrono::DateTime<chrono::Utc>> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT pending_delete_at FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(repo_id)
@@ -11017,8 +11026,8 @@ mod tests {
     }
 
     /// Count the `oci_blobs` rows for one (repo, digest).
-    async fn blob_row_count(pool: &PgPool, repo_id: Uuid, digest: &str) -> i64 {
-        sqlx::query_scalar(
+    async fn blob_row_count(pool: &StorePool, repo_id: Uuid, digest: &str) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(repo_id)
@@ -11080,7 +11089,7 @@ mod tests {
         let body = Bytes::from_static(b"referenced-not-marked");
         let _storage = seed_orphan_blob_object(&fixture, &blob_digest, &storage_key, &body).await;
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
              VALUES ($1, $2, $3, 'layer')",
         )
@@ -11092,7 +11101,7 @@ mod tests {
         .expect("insert manifest_blob_refs row");
         // Tag the manifest so its ref is LIVE (mark prunes refs of dead
         // manifests first, so an untagged manifest's ref would be removed).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, 'keep-img', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
         )
@@ -11159,7 +11168,7 @@ mod tests {
         // Concurrent re-push resurrects D: the finalize upsert clears the
         // marker under the push-path lock (#1660 PR1). We issue the same
         // marker-clearing UPDATE here.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_blobs SET pending_delete_at = NULL \
              WHERE repository_id = $1 AND digest = $2",
         )
@@ -11440,10 +11449,10 @@ mod tests {
     /// `storage_path` is derived from the unique key, so two filesystem
     /// repos never share a path and two cloud repos never share one either
     /// (proving path is IGNORED for shared backends).
-    async fn seed_footprint_repo(pool: &PgPool, backend: &str, blobs: &[(&str, i64)]) -> Uuid {
+    async fn seed_footprint_repo(pool: &StorePool, backend: &str, blobs: &[(&str, i64)]) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("gc-fp-{}", &id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories \
                  (id, key, name, format, repo_type, storage_backend, storage_path) \
              VALUES ($1, $2, $2, 'docker'::repository_format, \
@@ -11457,7 +11466,7 @@ mod tests {
         .await
         .expect("insert repository");
         for (digest, size) in blobs {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                  VALUES ($1, $2, $3, 'oci-blobs/' || $2)",
             )
@@ -11589,7 +11598,7 @@ mod tests {
         // figures must move by exactly that blob (all our other rows are
         // seconds old). A filter that ignores `first_seen` in either
         // direction fails these exact assertions.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_blobs SET created_at = NOW() - INTERVAL '48 hours' \
              WHERE repository_id = $1 AND digest = $2",
         )
@@ -11630,14 +11639,14 @@ mod tests {
 
         // Cleanup (repositories cascade-deletes oci_blobs).
         for repo in [repo_a, repo_b, repo_c, repo_d] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo)
                 .execute(&pool)
                 .await;
         }
     }
 
-    /// Cleanup-journal sweep claims (Tier-2: no-op without DATABASE_URL).
+    /// Cleanup-journal sweep claims (Tier-2: no-op without INDENTIADB_URL).
     ///
     /// The claim (not the row DELETE) is what stops two replicas from both
     /// attempting the external storage delete for one key: while a claim is
@@ -11657,7 +11666,7 @@ mod tests {
         };
 
         let storage_key = format!("oci-uploads/claim-test/{}", Uuid::new_v4());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES ($1, $2, NOW() - INTERVAL '48 hours', NOW() - INTERVAL '48 hours')",
@@ -11710,7 +11719,7 @@ mod tests {
             Some(first_token),
             "reclaim must mint a fresh token"
         );
-        let last_error: Option<String> = sqlx::query_scalar(
+        let last_error: Option<String> = arsenal_store::query_scalar(
             "SELECT last_error FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&storage_key)
@@ -11719,7 +11728,7 @@ mod tests {
         .expect("fetch last_error");
         assert_eq!(last_error.as_deref(), Some("storage boom"));
 
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
             .bind(&storage_key)
             .execute(&fixture.pool)
             .await;
@@ -11746,7 +11755,7 @@ mod tests {
         let committed_b = format!("oci-uploads/scoped-committed-b/{}", Uuid::new_v4());
         let pending_a = format!("oci-uploads/scoped-pending-a/{}", Uuid::new_v4());
         let pending_b = format!("oci-uploads/scoped-pending-b/{}", Uuid::new_v4());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES \
@@ -11781,7 +11790,7 @@ mod tests {
         assert!(pending.iter().any(|key| key.storage_key == pending_a));
         assert!(pending.iter().all(|key| key.storage_key != pending_b));
 
-        let other_claims: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        let other_claims: (Option<Uuid>, Option<Uuid>) = arsenal_store::query_as(
             "SELECT \
                  (SELECT claim_token FROM oci_upload_cleanup_keys WHERE storage_key = $1), \
                  (SELECT claim_token FROM oci_upload_cleanup_keys WHERE storage_key = $2)",
@@ -11797,7 +11806,7 @@ mod tests {
             "repo B keys must remain entirely unclaimed by repo A's live sweep"
         );
 
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM oci_upload_cleanup_keys \
              WHERE storage_key IN ($1, $2, $3, $4)",
         )
@@ -11827,7 +11836,7 @@ mod tests {
         };
 
         let storage_key = format!("oci-uploads/renew-test/{}", Uuid::new_v4());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES ($1, $2, NOW() - INTERVAL '48 hours', NOW() - INTERVAL '48 hours')",
@@ -11870,7 +11879,7 @@ mod tests {
         // Tail-lapse scenario: the claim expires mid-batch and another
         // replica re-claims the key. The original sweeper's pre-delete
         // renewal must now fail, so it skips the destructive delete.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_upload_cleanup_keys SET claim_expires_at = NOW() - INTERVAL '1 minute' \
              WHERE storage_key = $1",
         )
@@ -11893,7 +11902,7 @@ mod tests {
             "a superseded token must not renew (the delete is skipped)"
         );
 
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
             .bind(&storage_key)
             .execute(&fixture.pool)
             .await;
@@ -11960,7 +11969,7 @@ mod tests {
     /// while an earlier key in the batch is being deleted makes a later key in
     /// the same batch live before the sweep reaches it.
     struct MidBatchPushStorage {
-        db: PgPool,
+        db: StorePool,
         revive_key: String,
         revive_repo: Uuid,
         revive_digest: String,
@@ -12011,7 +12020,7 @@ mod tests {
                     && !self.pushed.swap(true, std::sync::atomic::Ordering::SeqCst)
             };
             if tripped {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                      VALUES ($1, $2, 1, $3)",
                 )
@@ -12055,7 +12064,7 @@ mod tests {
         // it last, maximising the chance another key is deleted (and so fires
         // the push) before the sweep reaches it. The tests assert the push
         // actually fired rather than trusting this.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES ($1, $2, NOW() - INTERVAL '72 hours', NOW() - INTERVAL '72 hours'), \
@@ -12100,11 +12109,12 @@ mod tests {
         keys: &[String; 3],
     ) -> Vec<String> {
         let deleted = storage.deleted_keys();
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = ANY($1)")
-            .bind(&keys[..])
-            .execute(&fixture.pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM oci_blobs WHERE storage_key = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = ANY($1)")
+                .bind(&keys[..])
+                .execute(&fixture.pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM oci_blobs WHERE storage_key = $1")
             .bind(&keys[1])
             .execute(&fixture.pool)
             .await;
@@ -12200,7 +12210,7 @@ mod tests {
         let [trip_key, revive_key, control_key] = keys.clone();
         // The pending reaper only sees rows whose storage write was never
         // marked complete.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_upload_cleanup_keys SET storage_write_completed_at = NULL \
              WHERE storage_key = ANY($1)",
         )
@@ -12282,7 +12292,7 @@ mod tests {
     /// row lands, and the invariant assertion below fails on live bytes being
     /// deleted.
     struct PreDeleteWindowStorage {
-        db: PgPool,
+        db: StorePool,
         target_key: String,
         target_journal_id: i64,
         target_repo: Uuid,
@@ -12332,7 +12342,7 @@ mod tests {
                 match claim {
                     CleanupJournalClaim::Cleared => {
                         // The protocol said it was safe to publish the blob.
-                        sqlx::query(
+                        arsenal_store::query(
                             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, \
                              storage_key) VALUES ($1, $2, 1, $3) \
                              ON CONFLICT (repository_id, digest) DO NOTHING",
@@ -12383,7 +12393,7 @@ mod tests {
             "NULL"
         };
 
-        let journal_id: i64 = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        let journal_id: i64 = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES ($1, $2, NOW() - INTERVAL '72 hours', {marker}) RETURNING id"
@@ -12396,7 +12406,7 @@ mod tests {
         .try_get("id")
         .expect("journal id");
 
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES ($1, $2, NOW() - INTERVAL '71 hours', {marker})"
@@ -12430,8 +12440,8 @@ mod tests {
     }
 
     /// Is there a live `oci_blobs` row for this storage key?
-    async fn blob_row_exists(pool: &PgPool, storage_key: &str) -> bool {
-        sqlx::query("SELECT 1 AS present FROM oci_blobs WHERE storage_key = $1")
+    async fn blob_row_exists(pool: &StorePool, storage_key: &str) -> bool {
+        arsenal_store::query("SELECT 1 AS present FROM oci_blobs WHERE storage_key = $1")
             .bind(storage_key)
             .fetch_optional(pool)
             .await
@@ -12443,11 +12453,12 @@ mod tests {
         fixture: &crate::api::handlers::test_db_helpers::Fixture,
         keys: &[String; 2],
     ) {
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = ANY($1)")
-            .bind(&keys[..])
-            .execute(&fixture.pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM oci_blobs WHERE storage_key = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = ANY($1)")
+                .bind(&keys[..])
+                .execute(&fixture.pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM oci_blobs WHERE storage_key = $1")
             .bind(&keys[0])
             .execute(&fixture.pool)
             .await;
@@ -12604,7 +12615,7 @@ mod tests {
         let digest = format!("sha256:{run}{}", "0".repeat(32));
         let blob_key = format!("oci-blobs/{digest}");
         let claim_token = Uuid::new_v4();
-        let journal_id: i64 = sqlx::query(
+        let journal_id: i64 = arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at, \
                   claim_token, claim_expires_at) \
@@ -12680,7 +12691,7 @@ mod tests {
              pushed bytes survive"
         );
 
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
             .bind(journal_id)
             .execute(&fixture.pool)
             .await;
@@ -12701,7 +12712,7 @@ mod tests {
 
         let run = Uuid::new_v4().simple().to_string();
         let blob_key = format!("oci-blobs/sha256:{run}{}", "0".repeat(32));
-        let journal_id: i64 = sqlx::query(
+        let journal_id: i64 = arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, storage_write_completed_at, \
                   claim_token, claim_expires_at, pending_delete_at) \
@@ -12728,7 +12739,7 @@ mod tests {
         .expect("push runs the cleanup-journal guard");
         tx.commit().await.expect("push commits");
 
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
             .bind(journal_id)
             .execute(&fixture.pool)
             .await;
@@ -12757,7 +12768,7 @@ mod tests {
 
         let run = Uuid::new_v4().simple().to_string();
         let blob_key = format!("oci-blobs/sha256:{run}{}", "0".repeat(32));
-        let journal_id: i64 = sqlx::query(
+        let journal_id: i64 = arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key) \
              VALUES ($1, $2) RETURNING id",
         )
@@ -12770,7 +12781,7 @@ mod tests {
         .expect("journal id");
 
         // The sweep completes: object deleted, row reaped.
-        sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
+        arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
             .bind(journal_id)
             .execute(&fixture.pool)
             .await
@@ -12818,7 +12829,7 @@ mod tests {
 
         let run = Uuid::new_v4().simple().to_string();
         let blob_key = format!("oci-blobs/sha256:{run}{}", "0".repeat(32));
-        let journal_id: i64 = sqlx::query(
+        let journal_id: i64 = arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key) \
              VALUES ($1, $2) RETURNING id",
         )
@@ -12873,7 +12884,7 @@ mod tests {
         /// Deletes the journal row out from under the sweep, mid storage
         /// delete — the old push behaviour this fix removed.
         struct RowStealingStorage {
-            db: PgPool,
+            db: StorePool,
             journal_id: i64,
         }
 
@@ -12889,7 +12900,7 @@ mod tests {
                 Ok(true)
             }
             async fn delete(&self, _key: &str) -> crate::error::Result<()> {
-                sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
+                arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE id = $1")
                     .bind(self.journal_id)
                     .execute(&self.db)
                     .await
@@ -12908,7 +12919,7 @@ mod tests {
         set_repo_backend(&fixture.pool, fixture.repo_id, "s3").await;
         let run = Uuid::new_v4().simple().to_string();
         let blob_key = format!("oci-blobs/sha256:{run}{}", "0".repeat(32));
-        let journal_id: i64 = sqlx::query(
+        let journal_id: i64 = arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys \
                  (repository_id, storage_key, created_at, storage_write_completed_at) \
              VALUES ($1, $2, NOW() - INTERVAL '72 hours', NOW() - INTERVAL '72 hours') \
@@ -12944,7 +12955,7 @@ mod tests {
             .await
             .expect("unreferenced cleanup-key sweep runs");
 
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
             .bind(&blob_key)
             .execute(&fixture.pool)
             .await;
@@ -12996,7 +13007,7 @@ mod tests {
         };
 
         let key = format!("oci-blobs/sha256:{}", Uuid::new_v4().simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at) \
              VALUES ($1, $3, NOW() - INTERVAL '48 hours'), ($2, $3, NOW())",
         )
@@ -13026,7 +13037,7 @@ mod tests {
 
         // Repository B's push finishes (its row is cleared at commit): the
         // abandoned row is reclaimable again.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM oci_upload_cleanup_keys WHERE repository_id = $1 AND storage_key = $2",
         )
         .bind(repo_b.repo_id)
@@ -13041,7 +13052,7 @@ mod tests {
             "with no live sibling the sweep may tombstone its abandoned row"
         );
 
-        let _ = sqlx::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_upload_cleanup_keys WHERE storage_key = $1")
             .bind(&key)
             .execute(&repo_a.pool)
             .await;
@@ -13195,7 +13206,7 @@ mod tests {
                 .await
                 .expect("seed object");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by, is_deleted, deleted_at) \
              VALUES ($1, $2, 'trashed', '1.0', 7, 'cafe', 'application/octet-stream', $3, $4, true, \
@@ -13211,7 +13222,7 @@ mod tests {
         .expect("insert trashed row");
         if deleted_days_ago.is_none() {
             // Only `deleted_at` changes, so the stamp trigger does not fire.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET deleted_at = NULL WHERE repository_id = $1 AND path = $2",
             )
             .bind(fixture.repo_id)
@@ -13245,12 +13256,14 @@ mod tests {
             .expect("probe object")
     }
 
-    async fn surviving_rows(pool: &PgPool, repo_id: Uuid) -> Vec<String> {
-        sqlx::query_scalar("SELECT path FROM artifacts WHERE repository_id = $1 ORDER BY path")
-            .bind(repo_id)
-            .fetch_all(pool)
-            .await
-            .expect("list surviving rows")
+    async fn surviving_rows(pool: &StorePool, repo_id: Uuid) -> Vec<String> {
+        arsenal_store::query_scalar(
+            "SELECT path FROM artifacts WHERE repository_id = $1 ORDER BY path",
+        )
+        .bind(repo_id)
+        .fetch_all(pool)
+        .await
+        .expect("list surviving rows")
     }
 
     /// #2524 regression: candidate selection is keyset-paged and the sweep
@@ -13331,7 +13344,7 @@ mod tests {
 
         let dry = service.run_blob_gc(true).await.expect("dry run");
         let live = service.run_blob_gc(false).await.expect("live run");
-        let left: i64 = sqlx::query_scalar(
+        let left: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = ANY($2)",
         )
         .bind(fixture.repo_id)
@@ -13476,7 +13489,7 @@ mod tests {
             return;
         };
         let path = format!("generic/trigger-{}", Uuid::new_v4().simple());
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
                  content_type, storage_key, uploaded_by) \
              VALUES ($1, $2, 't', 1, 'cafe', 'application/octet-stream', $2, $3) RETURNING id",
@@ -13487,8 +13500,8 @@ mod tests {
         .fetch_one(&fixture.pool)
         .await
         .expect("insert live row");
-        let deleted_at = |pool: PgPool| async move {
-            sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        let deleted_at = |pool: StorePool| async move {
+            arsenal_store::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
                 "SELECT deleted_at FROM artifacts WHERE id = $1",
             )
             .bind(id)
@@ -13496,8 +13509,12 @@ mod tests {
             .await
             .expect("read deleted_at")
         };
-        let exec = |pool: PgPool, sql: &'static str| async move {
-            sqlx::query(sql).bind(id).execute(&pool).await.expect(sql);
+        let exec = |pool: StorePool, sql: &'static str| async move {
+            arsenal_store::query(sql)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect(sql);
         };
 
         let live = deleted_at(fixture.pool.clone()).await;
@@ -13548,14 +13565,14 @@ mod tests {
     struct TxProbeStorage {
         objects: std::sync::Mutex<std::collections::HashMap<String, Bytes>>,
         deleted: std::sync::Mutex<Vec<String>>,
-        probe_pool: PgPool,
+        probe_pool: StorePool,
         gc_application_name: String,
         max_open_tx_during_delete: std::sync::atomic::AtomicI64,
         fail_deletes: std::sync::atomic::AtomicUsize,
     }
 
     impl TxProbeStorage {
-        fn new(probe_pool: PgPool, gc_application_name: String) -> Self {
+        fn new(probe_pool: StorePool, gc_application_name: String) -> Self {
             Self {
                 objects: Default::default(),
                 deleted: Default::default(),
@@ -13595,7 +13612,7 @@ mod tests {
             Ok(self.holds(key))
         }
         async fn delete(&self, key: &str) -> crate::error::Result<()> {
-            let open: i64 = sqlx::query_scalar(
+            let open: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM pg_stat_activity \
                  WHERE application_name = $1 AND xact_start IS NOT NULL",
             )
@@ -13635,27 +13652,24 @@ mod tests {
         fx: crate::api::handlers::test_db_helpers::Fixture,
         backend: String,
         storage: Arc<TxProbeStorage>,
-        gc_pool: PgPool,
+        gc_pool: StorePool,
     }
 
     impl ProbeRig {
         async fn setup(format: &str) -> Option<Self> {
             use crate::api::handlers::test_db_helpers as tdh;
-            use std::str::FromStr;
             let fx = tdh::Fixture::setup("local", format).await?;
             let tag = Uuid::new_v4().simple().to_string();
             let backend = format!("probe-{}", &tag[..12]);
             let application_name = format!("ak-gc-probe-{}", &tag[..12]);
-            let url = std::env::var("DATABASE_URL").ok()?;
-            let options = sqlx::postgres::PgConnectOptions::from_str(&url)
-                .ok()?
-                .application_name(&application_name);
-            let gc_pool = sqlx::postgres::PgPoolOptions::new()
+            let url = std::env::var("INDENTIADB_URL").ok()?;
+
+            let gc_pool = arsenal_store::driver::PoolOptions::new()
                 .max_connections(4)
-                .connect_with(options)
+                .connect(&url)
                 .await
                 .ok()?;
-            sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
                 .bind(&backend)
                 .bind(fx.repo_id)
                 .execute(&fx.pool)
@@ -13700,26 +13714,31 @@ mod tests {
         }
 
         async fn rows_left(&self, keys: &[String]) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE storage_key = ANY($1)")
-                .bind(keys)
-                .fetch_one(&self.fx.pool)
-                .await
-                .unwrap()
+            arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM artifacts WHERE storage_key = ANY($1)",
+            )
+            .bind(keys)
+            .fetch_one(&self.fx.pool)
+            .await
+            .unwrap()
         }
 
         async fn journal_rows(&self, keys: &[String]) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = ANY($1)")
-                .bind(keys)
-                .fetch_one(&self.fx.pool)
-                .await
-                .unwrap()
+            arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM oci_gc_candidates WHERE storage_key = ANY($1)",
+            )
+            .bind(keys)
+            .fetch_one(&self.fx.pool)
+            .await
+            .unwrap()
         }
 
         async fn teardown(self) {
-            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_backend = $1")
-                .bind(&self.backend)
-                .execute(&self.fx.pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_backend = $1")
+                    .bind(&self.backend)
+                    .execute(&self.fx.pool)
+                    .await;
             self.gc_pool.close().await;
             self.fx.teardown().await;
         }
@@ -13781,7 +13800,7 @@ mod tests {
             .put(&key, Bytes::from_static(b"layer"))
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key, created_at, \
                  pending_delete_at) \
              VALUES ($1, $2, 5, $3, NOW() - INTERVAL '3 days', NOW() - INTERVAL '2 hours')",
@@ -13802,12 +13821,12 @@ mod tests {
         let max_open = rig.storage.max_open_tx();
         let held = rig.storage.holds(&key);
         let blob_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oci_blobs WHERE storage_key = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM oci_blobs WHERE storage_key = $1")
                 .bind(&key)
                 .fetch_one(&rig.fx.pool)
                 .await
                 .unwrap();
-        let journal: i64 = sqlx::query_scalar(
+        let journal: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&key)
@@ -13844,7 +13863,7 @@ mod tests {
             .put(&key, Bytes::from_static(b"spared"))
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, \
                  recorded_at) VALUES ($1, $2, '', NOW() - INTERVAL '3 days')",
         )
@@ -13997,7 +14016,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key, created_at, \
                  pending_delete_at) \
              VALUES ($1, $2, 1, $3, NOW() - INTERVAL '3 days', NOW() - INTERVAL '2 hours')",
@@ -14008,7 +14027,7 @@ mod tests {
         .execute(&rig.fx.pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, \
                  recorded_at) VALUES ($1, $2, '', NOW() - INTERVAL '3 days')",
         )
@@ -14022,21 +14041,21 @@ mod tests {
         let sweep = gc.run_blob_gc_sweep(true, 3600).await.unwrap();
         let pass = gc.run_gc(true).await.unwrap();
 
-        let blob_rows: i64 = sqlx::query_scalar(
+        let blob_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE storage_key = $1 AND pending_delete_at IS NOT NULL",
         )
         .bind(&blob_key)
         .fetch_one(&rig.fx.pool)
         .await
         .unwrap();
-        let tombstones: i64 = sqlx::query_scalar(
+        let tombstones: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_upload_cleanup_keys WHERE storage_key = $1",
         )
         .bind(&blob_key)
         .fetch_one(&rig.fx.pool)
         .await
         .unwrap();
-        let still_aged: i64 = sqlx::query_scalar(
+        let still_aged: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_gc_candidates \
              WHERE storage_key = $1 AND recorded_at < NOW() - INTERVAL '2 days'",
         )
@@ -14078,7 +14097,7 @@ mod tests {
         let rows = rig.rows_left(&keys).await;
         let journal_after_failure = rig.journal_rows(&keys).await;
         let held_after_failure = rig.storage.holds(&keys[0]);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_gc_candidates SET recorded_at = NOW() - INTERVAL '3 days' \
              WHERE storage_key = ANY($1)",
         )
@@ -14137,7 +14156,7 @@ mod tests {
         chrono::DateTime<chrono::Utc>,
         Option<chrono::DateTime<chrono::Utc>>,
     ) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT recorded_at, leased_at FROM oci_gc_candidates WHERE storage_key = $1",
         )
         .bind(key)
@@ -14173,11 +14192,13 @@ mod tests {
         let held = rig.storage.holds(&keys[0]);
         let location = StorageLocation {
             backend: rig.backend.clone(),
-            path: sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
-                .bind(rig.fx.repo_id)
-                .fetch_one(&rig.fx.pool)
-                .await
-                .unwrap(),
+            path: arsenal_store::query_scalar(
+                "SELECT storage_path FROM repositories WHERE id = $1",
+            )
+            .bind(rig.fx.repo_id)
+            .fetch_one(&rig.fx.pool)
+            .await
+            .unwrap(),
         };
         let mut tx = rig.fx.pool.begin().await.unwrap();
         let guard = crate::services::artifact_service::guard_cas_key_for_commit(
@@ -14225,11 +14246,13 @@ mod tests {
 
         // A second claim takes the slot, as `journal_gc_candidates` and the
         // repository-delete purge do: the trigger moves the lease with it.
-        sqlx::query("UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = $1")
-            .bind(&keys[0])
-            .execute(&rig.fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = $1",
+        )
+        .bind(&keys[0])
+        .execute(&rig.fx.pool)
+        .await
+        .unwrap();
         let (_, second_lease) = journal_lease(&rig, &keys[0]).await;
 
         let mut result = empty_gc_result(false);

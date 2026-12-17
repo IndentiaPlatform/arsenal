@@ -34,11 +34,10 @@ fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; fails=$((fails + 1)); }
 REPO="$WORK/repo"
 git init -q "$REPO"
 git -C "$REPO" config user.email t@t; git -C "$REPO" config user.name t
-mkdir -p "$REPO/backend/src" "$REPO/.sqlx" "$REPO/docker" "$REPO/scripts/ci"
+mkdir -p "$REPO/backend/src" "$REPO/docker" "$REPO/scripts/ci"
 echo 'fn main() {}'        > "$REPO/backend/src/main.rs"
 echo '[package]'           > "$REPO/Cargo.toml"
 echo 'lock v1'             > "$REPO/Cargo.lock"
-echo '{"q":1}'             > "$REPO/.sqlx/query-1.json"
 echo 'FROM scratch'        > "$REPO/docker/Dockerfile.backend"
 echo 'target/'             > "$REPO/.dockerignore"
 echo '# changelog'         > "$REPO/CHANGELOG.md"

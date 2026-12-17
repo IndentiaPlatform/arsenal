@@ -1,12 +1,12 @@
 //! Group management handlers.
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::get,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -55,8 +55,8 @@ fn group_members_audit_details(
 }
 
 /// The group's name for an audit row; the id when it cannot be read.
-async fn group_name_for_audit(db: &sqlx::PgPool, id: Uuid) -> String {
-    sqlx::query_scalar::<_, String>("SELECT name FROM groups WHERE id = $1")
+async fn group_name_for_audit(db: &arsenal_store::StorePool, id: Uuid) -> String {
+    arsenal_store::query_scalar::<_, String>("SELECT name FROM groups WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await
@@ -288,7 +288,7 @@ pub async fn list_groups(
         .map(|s| format!("%{}%", super::escape_like_literal(s)));
 
     // Check if groups table exists first
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'groups')",
     )
     .fetch_one(&state.db)
@@ -329,10 +329,11 @@ pub async fn list_groups(
         LIMIT $3
         "#
     );
-    let mut select_query = sqlx::query_as::<_, GroupRow>(sqlx::AssertSqlSafe(&*select_sql))
-        .bind(&search_pattern)
-        .bind(offset)
-        .bind(per_page as i64);
+    let mut select_query =
+        arsenal_store::query_as::<_, GroupRow>(arsenal_store::AssertSqlSafe(&*select_sql))
+            .bind(&search_pattern)
+            .bind(offset)
+            .bind(per_page as i64);
     if scoped {
         select_query = select_query.bind(auth.user_id);
     }
@@ -355,7 +356,8 @@ pub async fn list_groups(
         "#
     );
     let mut count_query =
-        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*count_sql)).bind(&search_pattern);
+        arsenal_store::query_scalar::<_, i64>(arsenal_store::AssertSqlSafe(&*count_sql))
+            .bind(&search_pattern);
     if scoped {
         count_query = count_query.bind(auth.user_id);
     }
@@ -436,7 +438,7 @@ pub async fn create_group(
         }
     }
 
-    let group: CreatedGroupRow = sqlx::query_as(
+    let group: CreatedGroupRow = arsenal_store::query_as(
         r#"
         INSERT INTO groups (name, description)
         VALUES ($1, $2)
@@ -539,7 +541,7 @@ async fn load_visible_group(
     id: Uuid,
 ) -> Result<GroupRow> {
     // Check if groups table exists first
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'groups')",
     )
     .fetch_one(&state.db)
@@ -567,7 +569,8 @@ async fn load_visible_group(
         GROUP BY g.id
         "#
     );
-    let mut group_query = sqlx::query_as::<_, GroupRow>(sqlx::AssertSqlSafe(&*group_sql)).bind(id);
+    let mut group_query =
+        arsenal_store::query_as::<_, GroupRow>(arsenal_store::AssertSqlSafe(&*group_sql)).bind(id);
     if scoped {
         group_query = group_query.bind(auth.user_id);
     }
@@ -583,12 +586,12 @@ async fn load_visible_group(
 /// members joined in the same transaction). Shared by `GET /api/v1/groups/{id}`
 /// and `GET /api/v1/groups/{id}/members`.
 async fn fetch_group_members(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     group_id: Uuid,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<MemberRow>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         r#"
         SELECT ugm.user_id, u.username, u.display_name, ugm.joined_at
         FROM user_group_members ugm
@@ -650,13 +653,13 @@ pub async fn update_group(
     }
 
     let before: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT name, description FROM groups WHERE id = $1")
+        arsenal_store::query_as("SELECT name, description FROM groups WHERE id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let group: CreatedGroupRow = sqlx::query_as(
+    let group: CreatedGroupRow = arsenal_store::query_as(
         r#"
         UPDATE groups
         SET name = $2, description = $3, updated_at = NOW()
@@ -673,7 +676,7 @@ pub async fn update_group(
     .ok_or_else(|| AppError::NotFound("Group not found".to_string()))?;
 
     let member_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
             .bind(id)
             .fetch_one(&state.db)
             .await
@@ -747,13 +750,13 @@ pub async fn delete_group(
     }
 
     let member_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
             .bind(id)
             .fetch_one(&state.db)
             .await
             .unwrap_or(0);
     let deleted: Option<(String, Option<String>)> =
-        sqlx::query_as("DELETE FROM groups WHERE id = $1 RETURNING name, external_source")
+        arsenal_store::query_as("DELETE FROM groups WHERE id = $1 RETURNING name, external_source")
             .bind(id)
             .fetch_optional(&state.db)
             .await
@@ -801,13 +804,14 @@ fn check_membership_editable(external_source: Option<Option<String>>) -> Result<
 }
 
 /// Look up a group's `external_source` and enforce [`check_membership_editable`].
-async fn ensure_membership_editable(db: &sqlx::PgPool, id: Uuid) -> Result<()> {
-    let external_source =
-        sqlx::query_scalar::<_, Option<String>>("SELECT external_source FROM groups WHERE id = $1")
-            .bind(id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+async fn ensure_membership_editable(db: &arsenal_store::StorePool, id: Uuid) -> Result<()> {
+    let external_source = arsenal_store::query_scalar::<_, Option<String>>(
+        "SELECT external_source FROM groups WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     check_membership_editable(external_source)
 }
 
@@ -896,7 +900,7 @@ pub async fn add_members(
 
     let mut added = Vec::new();
     for user_id in payload.user_ids {
-        let inserted = sqlx::query(
+        let inserted = arsenal_store::query(
             r#"
             INSERT INTO user_group_members (user_id, group_id)
             VALUES ($1, $2)
@@ -977,13 +981,14 @@ pub async fn remove_members(
 
     let mut removed = Vec::new();
     for user_id in payload.user_ids {
-        let deleted =
-            sqlx::query("DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2")
-                .bind(user_id)
-                .bind(id)
-                .execute(&state.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let deleted = arsenal_store::query(
+            "DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2",
+        )
+        .bind(user_id)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
         if deleted.rows_affected() > 0 {
             removed.push(user_id);
         }
@@ -1909,7 +1914,7 @@ mod tests {
     /// `get_group`. A non-admin sees only the group it is a member of (not a
     /// non-member group), and a non-member `get_group` returns NotFound (no
     /// existence oracle); an admin is unscoped and sees both. Skips cleanly when
-    /// no DATABASE_URL is configured (the `try_pool` convention).
+    /// no INDENTIADB_URL is configured (the `try_pool` convention).
     #[tokio::test]
     async fn test_group_read_scoping_db() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1928,7 +1933,7 @@ mod tests {
         let other = Uuid::new_v4();
         let mine_name = format!("ph-grp-mine-{mine}");
         let other_name = format!("ph-grp-other-{other}");
-        sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2), ($3, $4)")
+        arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2), ($3, $4)")
             .bind(mine)
             .bind(&mine_name)
             .bind(other)
@@ -1936,7 +1941,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("seed groups");
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
             .bind(user_id)
             .bind(mine)
             .execute(&pool)
@@ -2035,7 +2040,7 @@ mod tests {
         // `principal_type IN ('user','service_account')` arm is what carries it.
         let sa_id = Uuid::new_v4();
         let sa_username = format!("ph-grp-sa-{sa_id}");
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO users
                  (id, username, email, password_hash, auth_provider,
                   is_admin, is_active, is_service_account)
@@ -2048,7 +2053,7 @@ mod tests {
         .await
         .expect("seed service account");
         let grant_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO permissions
                  (id, principal_type, principal_id, target_type, target_id, actions)
                VALUES ($1, 'service_account', $2, 'group', $3, ARRAY['read'])"#,
@@ -2096,16 +2101,16 @@ mod tests {
         );
 
         // cleanup (user_group_members cascades on group/user delete).
-        let _ = sqlx::query("DELETE FROM permissions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE id = $1")
             .bind(grant_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id IN ($1, $2)")
             .bind(mine)
             .bind(other)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id IN ($1, $2)")
             .bind(user_id)
             .bind(sa_id)
             .execute(&pool)
@@ -2133,7 +2138,7 @@ mod tests {
         // A group the user can only reach through a CONDITIONED grant.
         let gated = Uuid::new_v4();
         let gated_name = format!("ph-grp-gated-{gated}");
-        sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
             .bind(gated)
             .bind(&gated_name)
             .execute(&pool)
@@ -2141,7 +2146,7 @@ mod tests {
             .expect("seed group");
         // read on the group, only from 10.50.0.0/16.
         let grant_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO permissions
                  (id, principal_type, principal_id, target_type, target_id, actions, conditions)
                VALUES ($1, 'user', $2, 'group', $3, ARRAY['read'], $4)"#,
@@ -2221,11 +2226,11 @@ mod tests {
             "with no request IP a conditioned grant must fail closed: {names_no_scope:?}"
         );
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE id = $1")
             .bind(grant_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(gated)
             .execute(&pool)
             .await;
@@ -2374,7 +2379,7 @@ mod tests {
         let group_name = format!("ph-grp-members-{group}");
         let other = Uuid::new_v4();
         let other_name = format!("ph-grp-members-other-{other}");
-        sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2), ($3, $4)")
+        arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2), ($3, $4)")
             .bind(group)
             .bind(&group_name)
             .bind(other)
@@ -2384,13 +2389,15 @@ mod tests {
             .expect("seed groups");
         // The viewer is a member of `group` (so it may read it) and `member`
         // is the listed user.
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2), ($3, $2)")
-            .bind(viewer_id)
-            .bind(group)
-            .bind(member_id)
-            .execute(&pool)
-            .await
-            .expect("seed membership");
+        arsenal_store::query(
+            "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2), ($3, $2)",
+        )
+        .bind(viewer_id)
+        .bind(group)
+        .bind(member_id)
+        .execute(&pool)
+        .await
+        .expect("seed membership");
 
         let viewer = tdh::make_auth(viewer_id, &viewer_name); // is_admin = false
         let admin = AuthExtension {
@@ -2464,7 +2471,7 @@ mod tests {
             "admin must be able to list any group's members"
         );
 
-        let _ = sqlx::query("DELETE FROM groups WHERE id IN ($1, $2)")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id IN ($1, $2)")
             .bind(group)
             .bind(other)
             .execute(&pool)
@@ -2499,7 +2506,7 @@ mod tests {
             Path(group_id),
         )
         .await;
-        let remaining: i64 = sqlx::query_scalar(
+        let remaining: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM permissions \
              WHERE principal_type = 'group' AND principal_id = $1",
         )
@@ -2540,14 +2547,16 @@ mod tests {
         }
 
         let group = Uuid::new_v4();
-        sqlx::query("INSERT INTO groups (id, name, external_source) VALUES ($1, $2, 'ldap')")
-            .bind(group)
-            .bind(format!("ph-grp-members-ldap-{group}"))
-            .execute(&pool)
-            .await
-            .expect("seed ldap group");
+        arsenal_store::query(
+            "INSERT INTO groups (id, name, external_source) VALUES ($1, $2, 'ldap')",
+        )
+        .bind(group)
+        .bind(format!("ph-grp-members-ldap-{group}"))
+        .execute(&pool)
+        .await
+        .expect("seed ldap group");
         // One statement, so all three rows share the same joined_at.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO user_group_members (user_id, group_id) \
              SELECT u, $1 FROM UNNEST($2::uuid[]) AS u",
         )
@@ -2622,7 +2631,7 @@ mod tests {
         let (detail_status, _) = tdh::send(app(outsider), tdh::get(format!("/{group}"))).await;
         assert_eq!(detail_status, axum::http::StatusCode::NOT_FOUND);
 
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group)
             .execute(&pool)
             .await;
@@ -2717,7 +2726,7 @@ mod tests {
         // The audit writes are detached; give them a moment.
         let db = &pool;
         let fetch = || async move {
-            sqlx::query_as::<_, (String, Option<Uuid>, String, serde_json::Value)>(
+            arsenal_store::query_as::<_, (String, Option<Uuid>, String, serde_json::Value)>(
                 "SELECT action, resource_id, resource_type, details FROM audit_log \
                   WHERE user_id = $1 ORDER BY action",
             )
@@ -2735,11 +2744,11 @@ mod tests {
         // Long enough for a stray sixth row (the no-op add) to land.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let rows = fetch().await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE user_id = $1")
             .bind(admin_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group)
             .execute(&pool)
             .await;
@@ -2791,7 +2800,7 @@ mod tests {
     // flush can make the second check see the change
 
     struct GroupGrantFixture {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         dir: std::path::PathBuf,
         user_id: Uuid,
@@ -2809,13 +2818,13 @@ mod tests {
             let (user_id, username) = tdh::create_user(&pool).await;
             let group_id = Uuid::new_v4();
             let target = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+            arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
                 .bind(group_id)
                 .bind(format!("ph-grp-5607-{group_id}"))
                 .execute(&pool)
                 .await
                 .expect("seed group");
-            sqlx::query(
+            arsenal_store::query(
                 r#"INSERT INTO permissions
                      (id, principal_type, principal_id, target_type, target_id, actions)
                    VALUES ($1, 'group', $2, 'repository', $3, ARRAY['read'])"#,
@@ -2827,12 +2836,14 @@ mod tests {
             .await
             .expect("seed group grant");
             if member {
-                sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                    .bind(user_id)
-                    .bind(group_id)
-                    .execute(&pool)
-                    .await
-                    .expect("seed membership");
+                arsenal_store::query(
+                    "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+                )
+                .bind(user_id)
+                .bind(group_id)
+                .execute(&pool)
+                .await
+                .expect("seed membership");
             }
             let admin = AuthExtension {
                 is_admin: true,
@@ -2865,11 +2876,11 @@ mod tests {
 
         async fn teardown(self) {
             use crate::api::handlers::test_db_helpers as tdh;
-            let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(self.group_id)
                 .execute(&self.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
                 .bind(self.group_id)
                 .execute(&self.pool)
                 .await;

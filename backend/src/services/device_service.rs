@@ -15,10 +15,10 @@
 
 use std::net::IpAddr;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -43,7 +43,7 @@ pub const MAX_LIVE_SESSIONS: i64 = 10_000;
 
 /// A stored device authorization. Neither code is present: only digests are
 /// stored.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct DeviceSession {
     pub id: Uuid,
     pub client_id: String,
@@ -99,7 +99,7 @@ pub enum PollOutcome {
 
 /// An approved authorization deleted by the expiry sweep before anyone
 /// redeemed it.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 pub struct ExpiredApproval {
     pub id: Uuid,
     pub client_id: String,
@@ -107,7 +107,7 @@ pub struct ExpiredApproval {
 }
 
 pub struct DeviceService {
-    pub db: PgPool,
+    pub db: StorePool,
 }
 
 /// SHA-256 digest (hex) under which a code is stored and looked up.
@@ -140,7 +140,7 @@ pub fn format_user_code(code: &str) -> String {
 }
 
 impl DeviceService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -177,17 +177,18 @@ impl DeviceService {
         interval_secs: u32,
         requester_ip: Option<IpAddr>,
     ) -> Result<NewDeviceSession> {
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let mut tx = self.db.begin().await.map_err(db_err)?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('device_sessions_live_cap'))")
+        arsenal_store::query("SELECT registry_tx_lease(hashtext('device_sessions_live_cap'))")
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        let live: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM device_sessions WHERE expires_at > now()")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        let live: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM device_sessions WHERE expires_at > now()",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
         if live >= MAX_LIVE_SESSIONS {
             return Err(AppError::ServiceUnavailable(
                 "Too many device authorizations are in progress. Retry later.".into(),
@@ -198,7 +199,7 @@ impl DeviceService {
         for _ in 0..5 {
             let device_code = Self::generate_device_code();
             let user_code = Self::generate_user_code();
-            let inserted = sqlx::query_as::<_, DeviceSession>(
+            let inserted = arsenal_store::query_as::<_, DeviceSession>(
                 r#"
                 INSERT INTO device_sessions
                     (device_code_hash, user_code_hash, client_id, requested_scopes,
@@ -236,7 +237,7 @@ impl DeviceService {
 
     /// The pending, unexpired session for a canonical user code, if any.
     pub async fn find_pending(&self, user_code: &str) -> Result<Option<DeviceSession>> {
-        sqlx::query_as::<_, DeviceSession>(
+        arsenal_store::query_as::<_, DeviceSession>(
             r#"
             SELECT id, client_id, requested_scopes, status, decided_by_user_id,
                    granted_scopes, approver_iat, requester_ip, interval_secs, expires_at,
@@ -262,7 +263,7 @@ impl DeviceService {
         granted_scopes: &[String],
         approver_iat: DateTime<Utc>,
     ) -> Result<bool> {
-        let rows = sqlx::query(
+        let rows = arsenal_store::query(
             r#"
             UPDATE device_sessions
             SET status = 'approved',
@@ -287,7 +288,7 @@ impl DeviceService {
     /// Deny the pending session for a canonical user code. Returns the
     /// session id, or `None` when there is no pending, unexpired session.
     pub async fn deny(&self, user_code: &str, user_id: Uuid) -> Result<Option<Uuid>> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             r#"
             UPDATE device_sessions
             SET status = 'denied', decided_by_user_id = $2, decided_at = now()
@@ -318,7 +319,7 @@ impl DeviceService {
     pub async fn poll(&self, device_code: &str, client_id: &str) -> Result<PollOutcome> {
         let digest = code_digest(device_code);
 
-        let claimed: Option<String> = sqlx::query_scalar(
+        let claimed: Option<String> = arsenal_store::query_scalar(
             r#"
             UPDATE device_sessions
             SET last_polled_at = now(), poll_count = poll_count + 1
@@ -339,7 +340,7 @@ impl DeviceService {
         match claimed.as_deref() {
             Some("pending") => return Ok(PollOutcome::Pending),
             Some(_) => {
-                let redeemed = sqlx::query_as::<_, DeviceSession>(
+                let redeemed = arsenal_store::query_as::<_, DeviceSession>(
                     r#"
                     UPDATE device_sessions
                     SET status = 'consumed', consumed_at = now()
@@ -364,13 +365,13 @@ impl DeviceService {
             None => {}
         }
 
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct Classified {
-            #[sqlx(flatten)]
+            #[store(flatten)]
             session: DeviceSession,
             expired: bool,
         }
-        let row = sqlx::query_as::<_, Classified>(
+        let row = arsenal_store::query_as::<_, Classified>(
             r#"
             SELECT id, client_id, requested_scopes, status, decided_by_user_id,
                    granted_scopes, approver_iat, requester_ip, interval_secs, expires_at,
@@ -399,7 +400,7 @@ impl DeviceService {
             return Ok(PollOutcome::Denied);
         }
 
-        let interval_secs: i32 = sqlx::query_scalar(
+        let interval_secs: i32 = arsenal_store::query_scalar(
             r#"
             UPDATE device_sessions
             SET interval_secs = LEAST(interval_secs + $2, $3), last_polled_at = now()
@@ -457,7 +458,7 @@ impl DeviceService {
         let from_iat =
             approver_iat + chrono::Duration::milliseconds(CREDENTIAL_DB_CLOCK_SKEW_TOLERANCE_MS);
         let since = decided_at.map_or(from_iat, |decided| decided.min(from_iat));
-        let row = sqlx::query_as::<_, (bool, bool, bool, bool)>(
+        let row = arsenal_store::query_as::<_, (bool, bool, bool, bool)>(
             r#"
             SELECT
                 u.is_active,
@@ -493,13 +494,13 @@ impl DeviceService {
     /// Delete expired sessions. Returns how many rows were removed and the
     /// approved-but-never-redeemed ones among them, which the caller audits.
     pub async fn cleanup_expired(&self) -> Result<(u64, Vec<ExpiredApproval>)> {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct Deleted {
-            #[sqlx(flatten)]
+            #[store(flatten)]
             approval: ExpiredApproval,
             status: String,
         }
-        let deleted = sqlx::query_as::<_, Deleted>(
+        let deleted = arsenal_store::query_as::<_, Deleted>(
             r#"
             DELETE FROM device_sessions
             WHERE expires_at < now()
@@ -524,14 +525,14 @@ impl DeviceService {
 mod tests {
     use super::*;
 
-    async fn seed_user(pool: &PgPool) -> Uuid {
+    async fn seed_user(pool: &StorePool) -> Uuid {
         crate::api::handlers::test_db_helpers::create_user(pool)
             .await
             .0
     }
 
-    async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-        sqlx::query("DELETE FROM users WHERE id = $1")
+    async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await
@@ -616,7 +617,7 @@ mod tests {
             .await
             .expect("create session");
 
-        let (device_hash, user_hash): (String, String) = sqlx::query_as(
+        let (device_hash, user_hash): (String, String) = arsenal_store::query_as(
             "SELECT device_code_hash, user_code_hash FROM device_sessions WHERE id = $1",
         )
         .bind(created.session.id)
@@ -761,7 +762,7 @@ mod tests {
         }
 
         // The increase is capped.
-        sqlx::query("UPDATE device_sessions SET interval_secs = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE device_sessions SET interval_secs = $2 WHERE id = $1")
             .bind(created.session.id)
             .bind(MAX_INTERVAL_SECS)
             .execute(&pool)
@@ -777,7 +778,7 @@ mod tests {
         }
 
         // Once the interval has passed the client is served again.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE device_sessions SET last_polled_at = now() - interval '2 minutes' WHERE id = $1",
         )
         .bind(created.session.id)
@@ -863,7 +864,7 @@ mod tests {
             )
             .await
             .unwrap());
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE device_sessions SET expires_at = now() - interval '1 second' WHERE id = $1",
         )
         .bind(expiring.session.id)
@@ -883,7 +884,7 @@ mod tests {
             .create_session("bound-client", &scopes(&["read:artifacts"]), 600, 1, None)
             .await
             .expect("create session");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE device_sessions SET expires_at = now() - interval '1 second' WHERE id = $1",
         )
         .bind(stale.session.id)
@@ -914,7 +915,7 @@ mod tests {
             .any(|a| a.id == expiring.session.id && a.decided_by_user_id == Some(user_id)));
         assert!(!unredeemed.iter().any(|a| a.id == stale.session.id));
         let left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM device_sessions WHERE id = ANY($1)")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM device_sessions WHERE id = ANY($1)")
                 .bind(vec![expiring.session.id, stale.session.id])
                 .fetch_one(&pool)
                 .await
@@ -965,12 +966,13 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let decided: Option<Uuid> =
-            sqlx::query_scalar("SELECT decided_by_user_id FROM device_sessions WHERE id = $1")
-                .bind(created.session.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let decided: Option<Uuid> = arsenal_store::query_scalar(
+            "SELECT decided_by_user_id FROM device_sessions WHERE id = $1",
+        )
+        .bind(created.session.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(decided, Some(first));
 
         cleanup_user(&pool, first).await;

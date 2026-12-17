@@ -1,12 +1,12 @@
 //! Build management handlers.
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::{get, post},
     Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -170,7 +170,7 @@ fn split_artifact_path(path: &str) -> Option<(&str, &str)> {
 /// A build row with the creator, which decides who sees its details.
 #[derive(FromRow)]
 struct BuildReadRow {
-    #[sqlx(flatten)]
+    #[store(flatten)]
     build: Build,
     created_by: Option<Uuid>,
 }
@@ -204,7 +204,7 @@ async fn readable_artifacts(
         let (keys, paths): (Vec<String>, Vec<String>) = candidates.into_iter().unzip();
         // `artifacts.path` is stored without a leading `/`; the second form
         // tolerates rows written with one. Both hit UNIQUE(repository_id, path).
-        let rows: Vec<(Uuid, RepositoryVisibility, String, String)> = sqlx::query_as(
+        let rows: Vec<(Uuid, RepositoryVisibility, String, String)> = arsenal_store::query_as(
             r#"
             SELECT r.id, r.visibility, c.key, c.path
             FROM unnest($1::text[], $2::text[]) AS c(key, path)
@@ -505,7 +505,7 @@ pub async fn list_builds(
     let sort_desc = query.sort_order.as_deref() == Some("desc");
 
     // Check if builds table exists first
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'builds')",
     )
     .fetch_one(&state.db)
@@ -542,7 +542,7 @@ pub async fn list_builds(
         order_clause
     );
 
-    let builds: Vec<BuildReadRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let builds: Vec<BuildReadRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
         .bind(&query.status)
         .bind(&search_pattern)
         .bind(offset)
@@ -551,7 +551,7 @@ pub async fn list_builds(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COUNT(*)
         FROM builds
@@ -604,7 +604,7 @@ pub async fn get_build(
     let auth = require_auth(auth)?;
 
     // Check if builds table exists first
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'builds')",
     )
     .fetch_one(&state.db)
@@ -615,7 +615,7 @@ pub async fn get_build(
         return Err(AppError::NotFound("Build not found".to_string()));
     }
 
-    let build: BuildReadRow = sqlx::query_as(
+    let build: BuildReadRow = arsenal_store::query_as(
         r#"
         SELECT id, name, build_number, status, started_at, finished_at,
                duration_ms, agent, artifact_count,
@@ -978,7 +978,7 @@ mod tests {
     /// Each field refuses one at deserialization — the `Json` extractor's
     /// ordinary 400 VALIDATION_ERROR envelope, before the handler and before
     /// the pool checkout. Router-level and DB-backed (no-op without
-    /// `DATABASE_URL`) because the counterfactual *is* the query: with a hook
+    /// `INDENTIADB_URL`) because the counterfactual *is* the query: with a hook
     /// removed that field's request answers 500.
     #[tokio::test]
     async fn create_build_rejects_a_nul_in_any_bound_text_field() {
@@ -1060,11 +1060,11 @@ mod tests {
             String::from_utf8_lossy(&bytes)
         );
 
-        let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE name = $1")
             .bind(&name)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1162,15 +1162,15 @@ mod tests {
         );
 
         let build_uuid = Uuid::parse_str(&build_id).unwrap();
-        let _ = sqlx::query("DELETE FROM build_artifacts WHERE build_id = $1")
+        let _ = arsenal_store::query("DELETE FROM build_artifacts WHERE build_id = $1")
             .bind(build_uuid)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM builds WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE id = $1")
             .bind(build_uuid)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1220,7 +1220,7 @@ mod tests {
 
     fn test_state() -> crate::api::SharedState {
         use std::sync::Arc;
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(
             crate::storage::filesystem::FilesystemStorage::new("/tmp/test-builds"),
@@ -2038,7 +2038,7 @@ mod tests {
         let status_of = |id: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, String>("SELECT status FROM builds WHERE id = $1")
+                arsenal_store::query_scalar::<_, String>("SELECT status FROM builds WHERE id = $1")
                     .bind(id)
                     .fetch_one(&pool)
                     .await
@@ -2075,7 +2075,7 @@ mod tests {
             .expect("admin updates");
 
         // A build with no recorded creator (created before this change).
-        let legacy: Uuid = sqlx::query_scalar(
+        let legacy: Uuid = arsenal_store::query_scalar(
             "INSERT INTO builds (name, build_number, status) \
              VALUES ('ph-mvmh-legacy', 1, 'running') RETURNING id",
         )
@@ -2087,7 +2087,7 @@ mod tests {
             .await
             .expect("admin updates a legacy build");
 
-        let _ = sqlx::query("DELETE FROM builds WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE id = ANY($1)")
             .bind(vec![build.id, legacy])
             .execute(&pool)
             .await;
@@ -2156,7 +2156,7 @@ mod tests {
         // #6281: a public repository every signed-in user reads, holding
         // nothing at the paths the build records under its key.
         let (public_repo, public_key, _) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
             .bind(public_repo)
             .execute(&pool)
             .await
@@ -2170,7 +2170,7 @@ mod tests {
             ("/com/org/slash.jar", false),
             ("com/org/deleted.jar", true),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
                  checksum_sha256, content_type, storage_key, is_deleted) \
                  VALUES ($1, $2, 'stored.jar', 10, $3, 'application/java-archive', $4, $5)",
@@ -2227,7 +2227,7 @@ mod tests {
         let id = created["id"].as_str().expect("build id").to_string();
         assert_eq!(created["vcs_url"], "https://github.com/org/private");
         let stored: Option<String> =
-            sqlx::query_scalar("SELECT vcs_url FROM builds WHERE id = $1::uuid")
+            arsenal_store::query_scalar("SELECT vcs_url FROM builds WHERE id = $1::uuid")
                 .bind(&id)
                 .fetch_one(&pool)
                 .await
@@ -2270,7 +2270,7 @@ mod tests {
         )
         .await;
         // A row stored before create stripped credentials reads back without them.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE builds SET vcs_url = 'https://u:legacy_SECRET@github.com/org/private' \
              WHERE id = $1::uuid",
         )
@@ -2346,7 +2346,7 @@ mod tests {
             }
         }
 
-        let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE name = $1")
             .bind(&name)
             .execute(&pool)
             .await;
@@ -2379,7 +2379,7 @@ mod tests {
         .await;
         let id = created["id"].as_str().expect("build id").to_string();
         let stored: Option<String> =
-            sqlx::query_scalar("SELECT vcs_url FROM builds WHERE id = $1::uuid")
+            arsenal_store::query_scalar("SELECT vcs_url FROM builds WHERE id = $1::uuid")
                 .bind(&id)
                 .fetch_one(&pool)
                 .await
@@ -2390,7 +2390,7 @@ mod tests {
         let got = send_json(app, tdh::get(format!("/{id}"))).await;
         assert_eq!(got["vcs_url"], read.as_str(), "{got}");
 
-        let _ = sqlx::query("DELETE FROM builds WHERE name = $1")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE name = $1")
             .bind(&name)
             .execute(&pool)
             .await;
@@ -2406,7 +2406,7 @@ mod tests {
         };
         let (user_id, _) = tdh::create_user(&pool).await;
         let name = format!("ph-6240-cap-{}", Uuid::new_v4());
-        let build_id: Uuid = sqlx::query_scalar(
+        let build_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO builds (name, build_number, status, created_by) \
              VALUES ($1, 1, 'running', $2) RETURNING id",
         )
@@ -2415,7 +2415,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("build");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO build_artifacts (build_id, name, path, checksum_sha256) \
              SELECT $1, 'a' || g, 'dist/a' || g, repeat('0', 64) FROM generate_series(1, 60) g",
         )
@@ -2438,7 +2438,7 @@ mod tests {
             .windows(2)
             .all(|w| (w[0].created_at, w[0].id) <= (w[1].created_at, w[1].id)));
 
-        let _ = sqlx::query("DELETE FROM builds WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE id = $1")
             .bind(build_id)
             .execute(&pool)
             .await;
@@ -2468,7 +2468,7 @@ mod tests {
                 ),
             )
             .await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE builds SET created_at = NOW() - make_interval(hours => $2) WHERE id = $1",
             )
             .bind(Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid"))
@@ -2504,7 +2504,7 @@ mod tests {
         assert_eq!(numbers("sort_order=desc").await, [3, 2, 1]);
         assert_eq!(numbers("sort_by=nope&sort_order=asc").await, [1, 2, 3]);
 
-        let _ = sqlx::query("DELETE FROM builds WHERE name LIKE $1")
+        let _ = arsenal_store::query("DELETE FROM builds WHERE name LIKE $1")
             .bind(format!("{prefix}-%"))
             .execute(&pool)
             .await;

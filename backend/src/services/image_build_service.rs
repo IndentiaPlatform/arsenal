@@ -32,11 +32,11 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, Semaphore};
 use utoipa::ToSchema;
@@ -817,7 +817,7 @@ pub fn render_containerfile_with(spec: &ImageBuildSpec, pip_index_url: Option<&s
 // Persistence
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ImageBuildRecord {
     pub id: Uuid,
     pub repository_id: Uuid,
@@ -850,17 +850,17 @@ pub struct NewImageBuild<'a> {
 }
 
 pub struct ImageBuildStore<'a> {
-    db: &'a PgPool,
+    db: &'a StorePool,
 }
 
 impl<'a> ImageBuildStore<'a> {
-    pub fn new(db: &'a PgPool) -> Self {
+    pub fn new(db: &'a StorePool) -> Self {
         Self { db }
     }
 
     pub async fn insert(&self, new: NewImageBuild<'_>) -> Result<ImageBuildRecord> {
         let spec_json = serde_json::to_value(new.spec)?;
-        let row = sqlx::query_as::<_, ImageBuildRecord>(sqlx::AssertSqlSafe(&*format!(
+        let row = arsenal_store::query_as::<_, ImageBuildRecord>(arsenal_store::AssertSqlSafe(&*format!(
             "INSERT INTO image_builds (repository_id, image, tag, spec, containerfile, requested_by, requested_by_name)
              VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {RECORD_COLUMNS}"
         )))
@@ -877,7 +877,7 @@ impl<'a> ImageBuildStore<'a> {
     }
 
     pub async fn list(&self, repository_id: Uuid, limit: i64) -> Result<Vec<ImageBuildRecord>> {
-        Ok(sqlx::query_as::<_, ImageBuildRecord>(sqlx::AssertSqlSafe(&*format!(
+        Ok(arsenal_store::query_as::<_, ImageBuildRecord>(arsenal_store::AssertSqlSafe(&*format!(
             "SELECT {RECORD_COLUMNS} FROM image_builds WHERE repository_id = $1 ORDER BY created_at DESC LIMIT $2"
         )))
         .bind(repository_id)
@@ -888,9 +888,11 @@ impl<'a> ImageBuildStore<'a> {
 
     pub async fn get(&self, repository_id: Uuid, id: Uuid) -> Result<Option<ImageBuildRecord>> {
         Ok(
-            sqlx::query_as::<_, ImageBuildRecord>(sqlx::AssertSqlSafe(&*format!(
+            arsenal_store::query_as::<_, ImageBuildRecord>(arsenal_store::AssertSqlSafe(
+                &*format!(
                 "SELECT {RECORD_COLUMNS} FROM image_builds WHERE repository_id = $1 AND id = $2"
-            )))
+            ),
+            ))
             .bind(repository_id)
             .bind(id)
             .fetch_optional(self.db)
@@ -899,7 +901,7 @@ impl<'a> ImageBuildStore<'a> {
     }
 
     pub async fn log(&self, repository_id: Uuid, id: Uuid) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar::<_, String>(
+        Ok(arsenal_store::query_scalar::<_, String>(
             "SELECT log FROM image_builds WHERE repository_id = $1 AND id = $2",
         )
         .bind(repository_id)
@@ -909,16 +911,18 @@ impl<'a> ImageBuildStore<'a> {
     }
 
     async fn mark_running(&self, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE image_builds SET status = $2, started_at = NOW() WHERE id = $1")
-            .bind(id)
-            .bind(STATUS_RUNNING)
-            .execute(self.db)
-            .await?;
+        arsenal_store::query(
+            "UPDATE image_builds SET status = $2, started_at = NOW() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(STATUS_RUNNING)
+        .execute(self.db)
+        .await?;
         Ok(())
     }
 
     async fn append_log(&self, id: Uuid, chunk: &str) -> Result<()> {
-        sqlx::query("UPDATE image_builds SET log = left(log || $2, $3) WHERE id = $1")
+        arsenal_store::query("UPDATE image_builds SET log = left(log || $2, $3) WHERE id = $1")
             .bind(id)
             .bind(chunk)
             .bind(MAX_LOG_BYTES as i32)
@@ -934,7 +938,7 @@ impl<'a> ImageBuildStore<'a> {
         digest: Option<&str>,
         error: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE image_builds SET status = $2, digest = $3, error = $4, finished_at = NOW() WHERE id = $1",
         )
         .bind(id)
@@ -952,7 +956,7 @@ impl<'a> ImageBuildStore<'a> {
         image: &str,
         tag: &str,
     ) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar::<_, String>(
+        Ok(arsenal_store::query_scalar::<_, String>(
             "SELECT manifest_digest FROM oci_tags WHERE repository_id = $1 AND name = $2 AND tag = $3",
         )
         .bind(repository_id)
@@ -977,7 +981,7 @@ fn build_slots(max: usize) -> Arc<Semaphore> {
 
 /// Everything a queued build needs to run detached from the request.
 pub struct BuildJob {
-    pub db: PgPool,
+    pub db: StorePool,
     pub config: Arc<crate::config::Config>,
     pub settings: ImageBuildSettings,
     pub record: ImageBuildRecord,

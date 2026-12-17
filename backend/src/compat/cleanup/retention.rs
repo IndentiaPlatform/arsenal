@@ -48,7 +48,7 @@ pub fn routes() -> Router<SharedState> {
         .route(&format!("{RT}/repositories/:repo/status"), get(repo_status))
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::error!("compat retention views: {e}");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
@@ -214,8 +214,8 @@ pub fn status_doc(repo: &RepoRow, policies: &[Policy], runs: &[Run]) -> Value {
     json!({ "repository": repo.key, "applied_policies": applied })
 }
 
-async fn policies(db: &sqlx::PgPool) -> Result<Vec<Policy>, ArtifactoryError> {
-    let rows: Vec<(String, bool, Value)> = sqlx::query_as(
+async fn policies(db: &arsenal_store::StorePool) -> Result<Vec<Policy>, ArtifactoryError> {
+    let rows: Vec<(String, bool, Value)> = arsenal_store::query_as(
         "SELECT policy_key, enabled, document FROM compat_cu_policies ORDER BY policy_key",
     )
     .fetch_all(db)
@@ -248,7 +248,7 @@ fn to_runs(rows: Vec<RunTuple>) -> Vec<Run> {
 pub async fn coverage(State(state): State<SharedState>, CompatAdmin(_): CompatAdmin) -> Answer {
     let repos = all_repos(&state.db).await?;
     let pols = policies(&state.db).await?;
-    let sizes: Vec<(Uuid, i64)> = sqlx::query_as(
+    let sizes: Vec<(Uuid, i64)> = arsenal_store::query_as(
         "SELECT repository_id, COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
          WHERE is_deleted = false GROUP BY repository_id",
     )
@@ -262,7 +262,7 @@ pub async fn coverage(State(state): State<SharedState>, CompatAdmin(_): CompatAd
 /// `GET $RT/policies/failures`.
 pub async fn failures(State(state): State<SharedState>, CompatAdmin(_): CompatAdmin) -> Answer {
     let pols = policies(&state.db).await?;
-    let latest: Vec<RunTuple> = sqlx::query_as(
+    let latest: Vec<RunTuple> = arsenal_store::query_as(
         "SELECT DISTINCT ON (policy_key) policy_key, status, bytes_processed, started_at \
          FROM compat_cu_runs WHERE status <> 'RUNNING' ORDER BY policy_key, trigger_id DESC",
     )
@@ -280,7 +280,7 @@ pub async fn impact(
 ) -> Answer {
     let days = window_days(query.as_deref())?;
     let since = Utc::now() - Duration::days(days);
-    let rows: Vec<RunTuple> = sqlx::query_as(
+    let rows: Vec<RunTuple> = arsenal_store::query_as(
         "SELECT policy_key, status, bytes_processed, started_at FROM compat_cu_runs \
          WHERE dry_run = false AND status <> 'RUNNING' AND started_at >= $1 \
          ORDER BY trigger_id DESC",
@@ -305,7 +305,7 @@ pub async fn repo_status(
         .ok_or_else(|| ArtifactoryError::not_found(format!("Repository '{repo}' not found")))?;
     let pols = policies(&state.db).await?;
     let keys: Vec<String> = covering(&pols, row).iter().map(|p| p.key.clone()).collect();
-    let rows: Vec<RunTuple> = sqlx::query_as(
+    let rows: Vec<RunTuple> = arsenal_store::query_as(
         "SELECT policy_key, status, bytes_processed, started_at FROM compat_cu_runs \
          WHERE policy_key = ANY($1) AND dry_run = false AND status <> 'RUNNING' \
          ORDER BY trigger_id DESC",

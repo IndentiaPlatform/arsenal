@@ -4,10 +4,12 @@ This document covers the testing infrastructure for Artifact Keeper, including u
 
 ## Quick Start
 
+For the [local harness](docs/registry-store.md#local-validation), set `IG_BIN` to the IndentiaDB server. Run backend test commands with `node scripts/indentiadb/registry-e2e.mjs --with-engine` before the cargo command to supply a fresh authenticated tenant. Compose suites need an endpoint reachable from their containers.
+
 ### Run All Tests Locally
 
 ```bash
-# Backend unit tests (needs a migrated database; see "Pre-push Quality Checklist" in CLAUDE.md)
+# Backend unit tests (needs an isolated IndentiaDB tenant; see "Pre-push Quality Checklist" in CLAUDE.md)
 cargo nextest run --workspace --lib --test-threads 8
 
 # E2E tests with Docker (fully automated, no human in the loop)
@@ -32,7 +34,7 @@ Tests run automatically on push/PR via GitHub Actions. See `.github/workflows/ci
 │                    ┌┴─────────────────┴┐                         │
 │                   ┌┴───────────────────┴┐                        │
 │                   │  Integration Tests   │  Cargo test            │
-│                   │  (PostgreSQL)        │  (API + DB)            │
+│                   │  (IndentiaDB)        │  (API + DB)            │
 │                  ┌┴─────────────────────┴┐                       │
 │                 ┌┴───────────────────────┴┐                      │
 │                ┌┴─────────────────────────┴┐                     │
@@ -57,7 +59,7 @@ cargo nextest run --workspace --lib --no-capture
 # Run specific test
 cargo nextest run --workspace --lib test_create_repository
 
-# Run one integration suite (#[ignore]d; requires PostgreSQL and DATABASE_URL)
+# Run one integration suite (#[ignore]d; use an isolated IndentiaDB tenant)
 cargo nextest run --workspace --run-ignored ignored-only --test integration_tests
 ```
 
@@ -89,7 +91,7 @@ Run fully automated E2E tests without any manual setup:
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐     ┌─────────────┐     ┌─────────────┐        │
-│  │  PostgreSQL │────▶│   Backend   │◀────│  Native     │        │
+│  │  IndentiaDB │────▶│   Backend   │◀────│  Native     │        │
 │  │   (tmpfs)   │     │   (Rust)    │     │  Clients    │        │
 │  └─────────────┘     └─────────────┘     └─────────────┘        │
 │                                                                  │
@@ -100,7 +102,7 @@ Run fully automated E2E tests without any manual setup:
 
 | Service | Image | Purpose |
 |---------|-------|---------|
-| `postgres` | postgres:18-alpine | Test database (tmpfs for speed) |
+| IndentiaDB | Separate test endpoint | Isolated tenant, scoped test token |
 | `backend` | Custom (Rust) | API server |
 | `pypi-test` | python:3.14-slim | PyPI native client test |
 | `npm-test` | node:26-slim | NPM native client test |
@@ -159,7 +161,7 @@ Tests run automatically via `.github/workflows/ci.yml`:
 2. **test-backend-unit-shard** - the unit tests (lib + bins) as a matrix of
    test shards on GitHub-hosted runners, each leg one `cargo llvm-cov`-instrumented
    build of one shard plus its `lcov.info` (see "Test shards" below)
-3. **test-backend-integration** - the PostgreSQL-backed integration suites
+3. **test-backend-integration** - the IndentiaDB-backed integration suites
    (pushes and backend-touching PRs)
 4. **test-backend-unit** - the required `🧪 Backend Unit Tests` check: passes
    when every shard and the integration suites passed

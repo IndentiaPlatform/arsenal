@@ -13,6 +13,7 @@
 
 use std::path::{Path as FsPath, PathBuf};
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -22,7 +23,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -451,7 +451,7 @@ pub fn valid_container(c: &str) -> bool {
 
 // ----------------------------------------------------------------- storage
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     name: String,
     path: String,
@@ -469,8 +469,8 @@ impl From<Row> for FileStore {
 }
 
 /// The store called `name` (exact), the virtual `default` included.
-pub async fn load(db: &PgPool, name: &str) -> Result<Option<FileStore>, sqlx::Error> {
-    let row = sqlx::query_as::<_, Row>(
+pub async fn load(db: &StorePool, name: &str) -> Result<Option<FileStore>, arsenal_store::Error> {
+    let row = arsenal_store::query_as::<_, Row>(
         "SELECT name, path, soft_quota FROM nexus_blob_stores WHERE name = $1",
     )
     .bind(name)
@@ -484,12 +484,12 @@ pub async fn load(db: &PgPool, name: &str) -> Result<Option<FileStore>, sqlx::Er
 }
 
 /// Whether a store of that name exists (repository references).
-pub async fn exists(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+pub async fn exists(db: &StorePool, name: &str) -> Result<bool, arsenal_store::Error> {
     Ok(load(db, name).await?.is_some())
 }
 
-pub async fn load_all(db: &PgPool) -> Result<Vec<FileStore>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, Row>(
+pub async fn load_all(db: &StorePool) -> Result<Vec<FileStore>, arsenal_store::Error> {
+    let rows = arsenal_store::query_as::<_, Row>(
         "SELECT name, path, soft_quota FROM nexus_blob_stores ORDER BY name",
     )
     .fetch_all(db)
@@ -501,11 +501,11 @@ pub async fn load_all(db: &PgPool) -> Result<Vec<FileStore>, sqlx::Error> {
     Ok(out)
 }
 
-async fn name_taken(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+async fn name_taken(db: &StorePool, name: &str) -> Result<bool, arsenal_store::Error> {
     if name.eq_ignore_ascii_case(DEFAULT_BLOB_STORE) {
         return Ok(true);
     }
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM nexus_blob_stores WHERE name_lower = lower($1))",
     )
     .bind(name)
@@ -513,8 +513,8 @@ async fn name_taken(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
     .await
 }
 
-async fn upsert(db: &PgPool, s: &FileStore) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn upsert(db: &StorePool, s: &FileStore) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO nexus_blob_stores (name, name_lower, path, soft_quota) \
          VALUES ($1, lower($1), $2, $3) \
          ON CONFLICT (name) DO UPDATE SET path = EXCLUDED.path, \
@@ -529,8 +529,8 @@ async fn upsert(db: &PgPool, s: &FileStore) -> Result<(), sqlx::Error> {
 }
 
 /// Live repositories using the store.
-async fn users(db: &PgPool, name: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(
+async fn users(db: &StorePool, name: &str) -> Result<i64, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM nexus_repo_config c JOIN repositories r ON r.id = c.repository_id \
          WHERE c.blob_store = $1 AND NOT starts_with(r.key, $2)",
     )
@@ -542,8 +542,8 @@ async fn users(db: &PgPool, name: &str) -> Result<i64, sqlx::Error> {
 
 /// Blob counters per store name (repositories without a side row are on
 /// `default`).
-async fn usage(db: &PgPool) -> Result<Vec<(String, Usage)>, sqlx::Error> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+async fn usage(db: &StorePool) -> Result<Vec<(String, Usage)>, arsenal_store::Error> {
+    let rows: Vec<(String, i64, i64)> = arsenal_store::query_as(
         "SELECT COALESCE(c.blob_store, 'default'), COUNT(a.id)::BIGINT, \
                 COALESCE(SUM(a.size_bytes), 0)::BIGINT \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -644,7 +644,7 @@ pub async fn place_repository(
         return Ok(());
     };
     let path = store_root(&state.config.storage_path, &s.path).join(key);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repositories SET storage_path = $2 \
          WHERE id = $1 AND storage_backend = 'filesystem'",
     )
@@ -813,7 +813,7 @@ async fn delete_inner(state: &SharedState, name: &str) -> NexusResult<Response> 
             format!("BlobStore {name} is in use and cannot be deleted"),
         ));
     }
-    sqlx::query("DELETE FROM nexus_blob_stores WHERE name = $1")
+    arsenal_store::query("DELETE FROM nexus_blob_stores WHERE name = $1")
         .bind(name)
         .execute(&state.db)
         .await

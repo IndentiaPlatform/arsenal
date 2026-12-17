@@ -1,14 +1,14 @@
 //! Integration tests for lifecycle policy execution.
 //!
-//! These tests require a PostgreSQL database with migrations applied.
-//! Set DATABASE_URL and run:
+//! These tests require an isolated IndentiaDB tenant.
+//! Set INDENTIADB_URL and run:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test lifecycle_policy_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::lifecycle_service::{
@@ -16,11 +16,11 @@ use arsenal_backend::services::lifecycle_service::{
 };
 
 /// Create a test repository and return its ID.
-async fn create_test_repo(pool: &PgPool, name: &str) -> Uuid {
+async fn create_test_repo(pool: &StorePool, name: &str) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-{}", id);
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
     .bind(id)
@@ -34,12 +34,12 @@ async fn create_test_repo(pool: &PgPool, name: &str) -> Uuid {
 }
 
 /// Insert a test artifact and return its ID.
-async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str, size: i64) -> Uuid {
+async fn insert_artifact(pool: &StorePool, repo_id: Uuid, name: &str, size: i64) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
     // checksum_sha256 is CHAR(64), so pad to 64 hex chars
     let checksum = format!("{:0>64}", "deadbeef");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, content_type, storage_key, is_deleted)
         VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $4, false)
@@ -58,8 +58,8 @@ async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str, size: i64) ->
 }
 
 /// Check if an artifact is marked as deleted.
-async fn is_deleted(pool: &PgPool, artifact_id: Uuid) -> bool {
-    let row: (bool,) = sqlx::query_as("SELECT is_deleted FROM artifacts WHERE id = $1")
+async fn is_deleted(pool: &StorePool, artifact_id: Uuid) -> bool {
+    let row: (bool,) = arsenal_store::query_as("SELECT is_deleted FROM artifacts WHERE id = $1")
         .bind(artifact_id)
         .fetch_one(pool)
         .await
@@ -68,18 +68,18 @@ async fn is_deleted(pool: &PgPool, artifact_id: Uuid) -> bool {
 }
 
 /// Clean up test data after each test.
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM lifecycle_policies WHERE repository_id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM lifecycle_policies WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -93,7 +93,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 #[tokio::test]
 #[ignore]
 async fn test_tag_pattern_keep_deletes_non_matching_artifacts() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -181,7 +181,7 @@ async fn test_tag_pattern_keep_deletes_non_matching_artifacts() {
 #[tokio::test]
 #[ignore]
 async fn test_tag_pattern_keep_all_match_deletes_nothing() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -223,7 +223,7 @@ async fn test_tag_pattern_keep_all_match_deletes_nothing() {
 #[tokio::test]
 #[ignore]
 async fn test_tag_pattern_keep_none_match_deletes_all() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -266,7 +266,7 @@ async fn test_tag_pattern_keep_none_match_deletes_all() {
 #[tokio::test]
 #[ignore]
 async fn test_tag_pattern_delete_still_works() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -313,8 +313,8 @@ async fn test_tag_pattern_delete_still_works() {
 // =============================================================================
 
 /// Record a download for an artifact at a specific time.
-async fn record_download(pool: &PgPool, artifact_id: Uuid, downloaded_at: &str) {
-    sqlx::query(
+async fn record_download(pool: &StorePool, artifact_id: Uuid, downloaded_at: &str) {
+    arsenal_store::query(
         "INSERT INTO download_statistics (id, artifact_id, downloaded_at) VALUES ($1, $2, $3::timestamptz)",
     )
     .bind(Uuid::new_v4())
@@ -333,8 +333,8 @@ async fn record_download(pool: &PgPool, artifact_id: Uuid, downloaded_at: &str) 
 /// not a hardcoded calendar date — otherwise the fixture silently rots out of
 /// the window as real time advances and the test starts failing on a date that
 /// has nothing to do with the code under test.
-async fn record_download_days_ago(pool: &PgPool, artifact_id: Uuid, days_ago: i64) {
-    sqlx::query(
+async fn record_download_days_ago(pool: &StorePool, artifact_id: Uuid, days_ago: i64) {
+    arsenal_store::query(
         "INSERT INTO download_statistics (id, artifact_id, downloaded_at) \
          VALUES ($1, $2, NOW() - make_interval(days => $3::INT))",
     )
@@ -347,9 +347,9 @@ async fn record_download_days_ago(pool: &PgPool, artifact_id: Uuid, days_ago: i6
 }
 
 /// Clean up test data including download statistics.
-async fn cleanup_with_downloads(pool: &PgPool, repo_id: Uuid) {
+async fn cleanup_with_downloads(pool: &StorePool, repo_id: Uuid) {
     // Delete download stats for all artifacts in this repo
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM download_statistics WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
     )
     .bind(repo_id)
@@ -362,7 +362,7 @@ async fn cleanup_with_downloads(pool: &PgPool, repo_id: Uuid) {
 #[tokio::test]
 #[ignore]
 async fn test_size_quota_lru_evicts_never_downloaded_first() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -428,7 +428,7 @@ async fn test_size_quota_lru_evicts_never_downloaded_first() {
 #[tokio::test]
 #[ignore]
 async fn test_size_quota_lru_frequently_downloaded_survives() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -500,7 +500,7 @@ async fn test_size_quota_lru_frequently_downloaded_survives() {
 
 /// Insert a fake OCI manifest artifact with realistic storage_key shape.
 async fn insert_oci_manifest_artifact(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     image: &str,
     tag: &str,
@@ -512,7 +512,7 @@ async fn insert_oci_manifest_artifact(
     let path = format!("v2/{image}/manifests/{tag}");
     let storage_key = format!("oci-manifests/{digest}");
     let checksum = format!("{:0>64}", "deadbeef");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, version, path, size_bytes,
                                checksum_sha256, content_type, storage_key, is_deleted)
@@ -534,8 +534,8 @@ async fn insert_oci_manifest_artifact(
 }
 
 /// Insert a matching oci_tags row.
-async fn insert_oci_tag(pool: &PgPool, repo_id: Uuid, image: &str, tag: &str, digest: &str) {
-    sqlx::query(
+async fn insert_oci_tag(pool: &StorePool, repo_id: Uuid, image: &str, tag: &str, digest: &str) {
+    arsenal_store::query(
         r#"
         INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
         VALUES ($1, $2, $3, $4, 'application/vnd.oci.image.manifest.v1+json')
@@ -554,14 +554,14 @@ async fn insert_oci_tag(pool: &PgPool, repo_id: Uuid, image: &str, tag: &str, di
 /// `oci_tags` is authoritative for the tag's last successful push, while the
 /// path-keyed `artifacts` row preserves its original `created_at`.
 async fn simulate_oci_manifest_push(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     image: &str,
     tag: &str,
     digest: &str,
     size: i64,
 ) -> Uuid {
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO oci_tags (
             repository_id, name, tag, manifest_digest, manifest_content_type
@@ -587,7 +587,7 @@ async fn simulate_oci_manifest_push(
     let path = format!("v2/{image}/manifests/{tag}");
     let storage_key = format!("oci-manifests/{digest}");
     let checksum = digest.strip_prefix("sha256:").unwrap_or(digest);
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes, checksum_sha256,
@@ -623,14 +623,14 @@ async fn simulate_oci_manifest_push(
 /// Make one OCI tag mapping genuinely old by backdating both the artifact's
 /// first-seen timestamp and the authoritative `oci_tags.updated_at`.
 async fn backdate_oci_manifest_push(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     artifact_id: Uuid,
     image: &str,
     tag: &str,
     days_ago: i32,
 ) {
-    sqlx::query(
+    arsenal_store::query(
         r#"
         UPDATE artifacts
         SET created_at = NOW() - make_interval(days => $2::INT),
@@ -644,7 +644,7 @@ async fn backdate_oci_manifest_push(
     .await
     .expect("failed to backdate oci manifest artifact");
 
-    sqlx::query(
+    arsenal_store::query(
         r#"
         UPDATE oci_tags
         SET created_at = NOW() - make_interval(days => $4::INT),
@@ -668,8 +668,8 @@ async fn backdate_oci_manifest_push(
 /// isolation issue fixed in #1499 cannot affect the assertion. Shared by the
 /// #1407 cascade tests and the #1682 retention-must-not-orphan tests so they
 /// assert against the exact same orphan-detection logic.
-async fn is_storage_key_orphan(pool: &PgPool, repo_id: Uuid, storage_key: &str) -> bool {
-    let row: (i64,) = sqlx::query_as(
+async fn is_storage_key_orphan(pool: &StorePool, repo_id: Uuid, storage_key: &str) -> bool {
+    let row: (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)
         FROM artifacts a
@@ -707,8 +707,8 @@ async fn is_storage_key_orphan(pool: &PgPool, repo_id: Uuid, storage_key: &str) 
 }
 
 /// Return true if an oci_tags row still exists for the given (repo, image, tag).
-async fn oci_tag_exists(pool: &PgPool, repo_id: Uuid, image: &str, tag: &str) -> bool {
-    let row: (i64,) = sqlx::query_as(
+async fn oci_tag_exists(pool: &StorePool, repo_id: Uuid, image: &str, tag: &str) -> bool {
+    let row: (i64,) = arsenal_store::query_as(
         "SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1 AND name = $2 AND tag = $3",
     )
     .bind(repo_id)
@@ -732,7 +732,7 @@ async fn oci_tag_exists(pool: &PgPool, repo_id: Uuid, image: &str, tag: &str) ->
 #[tokio::test]
 #[ignore]
 async fn test_tag_pattern_delete_cascades_oci_tags_for_soft_deleted_manifest() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -850,7 +850,7 @@ async fn test_tag_pattern_delete_cascades_oci_tags_for_soft_deleted_manifest() {
 #[tokio::test]
 #[ignore]
 async fn test_max_age_days_cascades_oci_tags() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -913,7 +913,7 @@ async fn test_max_age_days_cascades_oci_tags() {
 #[tokio::test]
 #[ignore]
 async fn test_max_age_days_uses_last_push_for_moving_oci_tag() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -940,7 +940,7 @@ async fn test_max_age_days_uses_last_push_for_moving_oci_tag() {
         "moving tags must reuse their path-keyed artifacts row"
     );
 
-    let state: (bool, bool, bool, String, String) = sqlx::query_as(
+    let state: (bool, bool, bool, String, String) = arsenal_store::query_as(
         r#"
         SELECT
             a.created_at < NOW() - INTERVAL '90 days',
@@ -972,7 +972,7 @@ async fn test_max_age_days_uses_last_push_for_moving_oci_tag() {
         "latest tag must point at the fresh manifest"
     );
 
-    let legacy_match_count: i64 = sqlx::query_scalar(
+    let legacy_match_count: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COUNT(*)
         FROM artifacts
@@ -1039,7 +1039,7 @@ async fn test_max_age_days_uses_last_push_for_moving_oci_tag() {
 #[tokio::test]
 #[ignore]
 async fn test_cascade_respects_repo_scope() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1066,7 +1066,7 @@ async fn test_cascade_respects_repo_scope() {
     insert_oci_tag(&pool, repo_a, "img", "keep-alias", digest).await;
 
     // Mark repo_b's artifact soft-deleted with no policy involvement.
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
         .bind(b_id)
         .execute(&pool)
         .await
@@ -1116,7 +1116,7 @@ async fn test_cascade_respects_repo_scope() {
 #[tokio::test]
 #[ignore]
 async fn test_cascade_handles_port_in_image_name() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1184,7 +1184,7 @@ async fn test_cascade_handles_port_in_image_name() {
 #[tokio::test]
 #[ignore]
 async fn test_cascade_handles_digest_reference() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1258,7 +1258,7 @@ async fn test_cascade_handles_digest_reference() {
 #[tokio::test]
 #[ignore]
 async fn test_execute_policy_reclaims_orphan_oci_tags() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1271,7 +1271,7 @@ async fn test_execute_policy_reclaims_orphan_oci_tags() {
     let digest = "sha256:7777777777777777777777777777777777777777777777777777777777777777";
     let id = insert_oci_manifest_artifact(&pool, repo_id, "img", "stale", digest, 100).await;
     insert_oci_tag(&pool, repo_id, "img", "stale", digest).await;
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
         .bind(id)
         .execute(&pool)
         .await
@@ -1360,7 +1360,7 @@ async fn test_execute_policy_reclaims_orphan_oci_tags() {
 #[tokio::test]
 #[ignore]
 async fn test_cascade_picks_up_orphans_from_prior_run() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1393,7 +1393,7 @@ async fn test_cascade_picks_up_orphans_from_prior_run() {
         insert_oci_tag(&pool, repo_id, image, tag, digest).await;
         // Direct SQL = the soft-delete from a prior tx1 that committed
         // before the process died.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await
@@ -1485,7 +1485,7 @@ async fn test_cascade_picks_up_orphans_from_prior_run() {
 #[tokio::test]
 #[ignore]
 async fn test_size_quota_under_limit_evicts_nothing() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1539,12 +1539,12 @@ async fn test_size_quota_under_limit_evicts_nothing() {
 #[tokio::test]
 #[ignore]
 async fn test_max_versions_cascades_oci_tags() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
     let repo_id = create_test_repo(&pool, &format!("test-cascade-mv-{}", Uuid::new_v4())).await;
-    sqlx::query("UPDATE repositories SET format = 'docker' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET format = 'docker' WHERE id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await
@@ -1582,14 +1582,14 @@ async fn test_max_versions_cascades_oci_tags() {
     insert_oci_tag(&pool, repo_id, "other-mid", "alias-mid", digest_mid).await;
 
     // Backdate so created_at ordering is deterministic.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET created_at = NOW() - INTERVAL '3 days' WHERE storage_key = $1",
     )
     .bind(format!("oci-manifests/{}", digest_old))
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET created_at = NOW() - INTERVAL '2 days' WHERE storage_key = $1",
     )
     .bind(format!("oci-manifests/{}", digest_mid))
@@ -1650,7 +1650,7 @@ async fn test_max_versions_cascades_oci_tags() {
 #[tokio::test]
 #[ignore]
 async fn test_no_downloads_days_cascades_oci_tags() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1678,21 +1678,27 @@ async fn test_no_downloads_days_cascades_oci_tags() {
         insert_oci_manifest_artifact(&pool, repo_id, "img", "cold-alias", cold_digest, 100).await;
     insert_oci_tag(&pool, repo_id, "img", "cold-alias", cold_digest).await;
 
-    sqlx::query("UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1")
-        .bind(cold_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1")
-        .bind(warm_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1")
-        .bind(cold_alias_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1",
+    )
+    .bind(cold_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1",
+    )
+    .bind(warm_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days' WHERE id = $1",
+    )
+    .bind(cold_alias_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     record_download_days_ago(&pool, warm_id, 1).await;
     record_download_days_ago(&pool, cold_alias_id, 1).await;
 
@@ -1741,7 +1747,7 @@ async fn test_no_downloads_days_cascades_oci_tags() {
 #[tokio::test]
 #[ignore]
 async fn test_tag_pattern_keep_cascades_oci_tags() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1814,7 +1820,7 @@ async fn test_tag_pattern_keep_cascades_oci_tags() {
 #[tokio::test]
 #[ignore]
 async fn test_size_quota_bytes_cascades_oci_tags() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1900,7 +1906,7 @@ async fn test_size_quota_bytes_cascades_oci_tags() {
 #[tokio::test]
 #[ignore]
 async fn test_lifecycle_cascade_unblocks_storage_gc_orphan_detection() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -1987,7 +1993,7 @@ async fn test_lifecycle_cascade_unblocks_storage_gc_orphan_detection() {
 #[tokio::test]
 #[ignore]
 async fn cascade_prunes_sole_tag_of_expired_manifest() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -2045,7 +2051,7 @@ async fn cascade_prunes_sole_tag_of_expired_manifest() {
 #[tokio::test]
 #[ignore]
 async fn cascade_prunes_redundant_tag_when_sibling_survives() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -2110,7 +2116,7 @@ async fn cascade_prunes_redundant_tag_when_sibling_survives() {
 #[tokio::test]
 #[ignore]
 async fn cascade_prunes_all_tags_when_every_backing_artifact_expired() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 

@@ -15,8 +15,8 @@
 //! approvals ([`spans_namespaces`]); the probe lock also covers
 //! `mcp_sandbox_introspection`.
 
+use arsenal_store::StorePool;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -393,8 +393,8 @@ pub fn to_store(
 }
 
 /// Raw `(key, value)` rows of this module's keys for one repository.
-pub async fn load_rows(db: &PgPool, repo_id: Uuid) -> Result<Vec<(String, Option<String>)>> {
-    sqlx::query_as(
+pub async fn load_rows(db: &StorePool, repo_id: Uuid) -> Result<Vec<(String, Option<String>)>> {
+    arsenal_store::query_as(
         "SELECT key, value FROM repository_config WHERE repository_id = $1 AND key = ANY($2)",
     )
     .bind(repo_id)
@@ -463,7 +463,7 @@ pub fn effective(rows: &[(String, Option<String>)], repo_type: &str) -> McpRepoS
 }
 
 /// Effective settings of one repository.
-pub async fn load(db: &PgPool, repo_id: Uuid, repo_type: &str) -> Result<McpRepoSettings> {
+pub async fn load(db: &StorePool, repo_id: Uuid, repo_type: &str) -> Result<McpRepoSettings> {
     Ok(effective(&load_rows(db, repo_id).await?, repo_type))
 }
 

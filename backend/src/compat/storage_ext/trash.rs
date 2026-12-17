@@ -77,13 +77,13 @@ pub fn restores_in_place(to: Option<&str>, repo: &str, path: &str) -> bool {
     }
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     storage::db_err(e)
 }
 
 /// The trashed row of `path` in repository `repo_id`.
 async fn trashed_id(state: &SharedState, repo_id: Uuid, path: &str) -> ApiResult<Option<Uuid>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
     )
     .bind(repo_id)
@@ -114,9 +114,9 @@ async fn move_to_trash(
     repo_type: &str,
     path: &str,
     user: Option<&AuthExtension>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let path = path.trim_matches('/');
-    let row: Option<(Uuid, Uuid)> = sqlx::query_as(
+    let row: Option<(Uuid, Uuid)> = arsenal_store::query_as(
         "SELECT a.id, a.repository_id FROM artifacts a JOIN repositories r \
          ON r.id = a.repository_id WHERE r.key = $1 AND a.path = $2 AND a.is_deleted = true",
     )
@@ -130,11 +130,11 @@ async fn move_to_trash(
     let who = user.map_or("anonymous", |u| u.username.as_str());
     let millis = chrono::Utc::now().timestamp_millis();
     let mut tx = state.db.begin().await?;
-    sqlx::query("DELETE FROM compat_trash_properties WHERE artifact_id = $1")
+    arsenal_store::query("DELETE FROM compat_trash_properties WHERE artifact_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_trash_properties (artifact_id, key, value) \
          SELECT $1, key, value FROM compat_properties \
          WHERE repository_id = $2 AND path = $3 AND NOT starts_with(key, $4) \
@@ -146,13 +146,13 @@ async fn move_to_trash(
     .bind(TRASH_KEY_PREFIX)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2")
+    arsenal_store::query("DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2")
         .bind(repo_id)
         .bind(path)
         .execute(&mut *tx)
         .await?;
     for (k, v) in trash_properties(key, repo_type, path, who, millis) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_trash_properties (artifact_id, key, value) VALUES ($1, $2, $3) \
              ON CONFLICT DO NOTHING",
         )
@@ -177,7 +177,7 @@ async fn trashed_item(state: &SharedState, id: Uuid, shown: &str) -> ApiResult<I
         chrono::DateTime<chrono::Utc>,
         Option<String>,
     );
-    let (size, sha1, md5, sha256, mime_type, created, created_by): Row = sqlx::query_as(
+    let (size, sha1, md5, sha256, mime_type, created, created_by): Row = arsenal_store::query_as(
         "SELECT a.size_bytes, a.checksum_sha1::text, a.checksum_md5::text, \
                 a.checksum_sha256::text, a.content_type, \
                 COALESCE(a.deleted_at, a.updated_at), u.username \
@@ -203,7 +203,7 @@ async fn trashed_properties(
     state: &SharedState,
     id: Uuid,
 ) -> ApiResult<BTreeMap<String, Vec<String>>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT key, value FROM compat_trash_properties WHERE artifact_id = $1 \
          ORDER BY key, created_at, value",
     )
@@ -324,7 +324,7 @@ async fn restore(
     crate::api::handlers::trash::invalidate_restored_packument(state, &restored).await;
     crate::api::handlers::trash::audit_restore(state, user, &restored).await;
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_properties (repository_id, path, key, value) \
          SELECT $2, $3, key, value FROM compat_trash_properties \
          WHERE artifact_id = $1 AND NOT starts_with(key, $4) ON CONFLICT DO NOTHING",
@@ -336,7 +336,7 @@ async fn restore(
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query("DELETE FROM compat_trash_properties WHERE artifact_id = $1")
+    arsenal_store::query("DELETE FROM compat_trash_properties WHERE artifact_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await

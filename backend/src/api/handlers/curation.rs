@@ -744,7 +744,9 @@ async fn get_package(
     // `fetch_one` RowNotFound would otherwise surface as a 500) so it is
     // indistinguishable from the not-visible case gated below.
     let pkg = svc.get_package(id).await.map_err(|e| match e {
-        sqlx::Error::RowNotFound => AppError::NotFound("Curation package not found".to_string()),
+        arsenal_store::Error::RowNotFound => {
+            AppError::NotFound("Curation package not found".to_string())
+        }
         other => AppError::from(other),
     })?;
     // Cross-repo authorization (#2443): resolve the package's staging repo and
@@ -2345,7 +2347,7 @@ mod tests {
 
         // No invalid create was written, and no invalid update changed a row.
         let stored: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM curation_rules WHERE reason = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM curation_rules WHERE reason = $1")
                 .bind(&reason)
                 .fetch_one(&pool)
                 .await
@@ -2382,8 +2384,8 @@ mod tests {
     // ----------------------------------------------------------------------
 
     #[cfg(test)]
-    async fn seed_rule(pool: &sqlx::PgPool, staging: Uuid) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_rule(pool: &arsenal_store::StorePool, staging: Uuid) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO curation_rules \
              (staging_repo_id, package_pattern, version_constraint, architecture, action, \
               priority, reason, enabled) \
@@ -2455,7 +2457,7 @@ mod tests {
         assert!(admin.is_ok(), "admin must see rule: {admin:?}");
 
         // public flip -> non-member passes.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(staging)
             .execute(&pool)
             .await
@@ -2473,8 +2475,8 @@ mod tests {
     }
 
     #[cfg(test)]
-    async fn seed_package(pool: &sqlx::PgPool, staging: Uuid, remote: Uuid) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_package(pool: &arsenal_store::StorePool, staging: Uuid, remote: Uuid) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO curation_packages \
              (staging_repo_id, remote_repo_id, format, package_name, version, upstream_path) \
              VALUES ($1, $2, 'rpm', 'pkg2443', '1.0', '/pkg2443') RETURNING id",
@@ -2742,17 +2744,19 @@ mod tests {
         // queue the proxy filled and sends no request.
         let (staging, skey, _sd) = tdh::create_repo(&pool, "staging", "pypi").await;
         let (remote, rkey, _rd) = tdh::create_repo(&pool, "remote", "pypi").await;
-        sqlx::query("UPDATE repositories SET curation_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET curation_enabled = true WHERE id = $1")
             .bind(staging)
             .execute(&pool)
             .await
             .unwrap();
         // Loopback upstream, which the upstream URL validation refuses.
-        sqlx::query("UPDATE repositories SET upstream_url = 'http://127.0.0.1:1' WHERE id = $1")
-            .bind(remote)
-            .execute(&pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE repositories SET upstream_url = 'http://127.0.0.1:1' WHERE id = $1",
+        )
+        .bind(remote)
+        .execute(&pool)
+        .await
+        .unwrap();
         let (admin, aname) = tdh::create_user(&pool).await;
         tdh::grant_repo_access(&pool, staging, admin).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
@@ -2799,7 +2803,7 @@ mod tests {
         }
 
         let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
-        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
             .bind(remote)
             .bind(server.uri())
             .execute(&pool)
@@ -2841,7 +2845,7 @@ mod tests {
         // authz + audit behavior is what we assert.
         let (staging, skey, _sd) = tdh::create_repo(&pool, "staging", "pypi").await;
         let (remote, _rk, _rd) = tdh::create_repo(&pool, "remote", "pypi").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET curation_enabled = true, curation_source_repo_id = $2 WHERE id = $1",
         )
         .bind(staging)
@@ -2852,7 +2856,7 @@ mod tests {
         // An allowlisted upstream the trigger accepts (#5207 refuses one the
         // upstream URL validation would skip); nothing is fetched from it.
         let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
-        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
             .bind(remote)
             .bind(server.uri())
             .execute(&pool)
@@ -2953,7 +2957,7 @@ mod tests {
         let (remote, _rk, _rd) = tdh::create_repo(&pool, "remote", "rpm").await;
         // Seed two RPM packages so the name filter is exercised.
         for (name, arch) in [("bash", "x86_64"), ("curl", "x86_64")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO curation_packages \
                  (staging_repo_id, remote_repo_id, format, package_name, version, release, architecture, upstream_path, status) \
                  VALUES ($1, $2, 'rpm', $3, '5.1.8', '1.el9', $4, $5, 'approved')",

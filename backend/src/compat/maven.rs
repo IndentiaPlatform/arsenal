@@ -25,6 +25,7 @@
 
 use std::collections::BTreeSet;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{OriginalUri, State},
     http::StatusCode,
@@ -33,7 +34,6 @@ use axum::{
     Router,
 };
 use serde_json::Value;
-use sqlx::PgPool;
 
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -130,8 +130,8 @@ fn deploy_kind(path: &str) -> Option<Kind> {
 
 /// The deploy rules of the repository `key` names (`None`: no compat row,
 /// or not a Maven repository).
-pub async fn load_rules(db: &PgPool, key: &str) -> Option<DeployRules> {
-    let config: Option<Value> = sqlx::query_scalar(
+pub async fn load_rules(db: &StorePool, key: &str) -> Option<DeployRules> {
+    let config: Option<Value> = arsenal_store::query_scalar(
         "SELECT c.config FROM repositories r \
          JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.key = $1 AND r.format::text IN ('maven', 'gradle')",
@@ -315,7 +315,7 @@ async fn recalculate(
     } else {
         format!("{path}/")
     };
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND (path = $2 OR starts_with(path, $3))",
     )

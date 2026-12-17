@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -226,9 +226,9 @@ pub(crate) fn ci_account_mint_refusal(
 
 /// Refuse (403) a self-service API-token mint when the caller is a CI OIDC
 /// service account. See [`ci_account_mint_refusal`].
-pub(crate) async fn refuse_ci_account_mint(db: &PgPool, user_id: Uuid) -> Result<()> {
+pub(crate) async fn refuse_ci_account_mint(db: &StorePool, user_id: Uuid) -> Result<()> {
     let provider: Option<crate::models::user::AuthProvider> =
-        sqlx::query_scalar("SELECT auth_provider FROM users WHERE id = $1")
+        arsenal_store::query_scalar("SELECT auth_provider FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(db)
             .await
@@ -284,13 +284,13 @@ pub(crate) fn scopes_grant_access(scopes: &[String], required_scope: &str) -> bo
 /// delegating core operations to AuthService while adding additional
 /// functionality like listing, filtering, and bulk operations.
 pub struct TokenService {
-    db: PgPool,
+    db: StorePool,
     config: Arc<Config>,
 }
 
 impl TokenService {
     /// Create a new token service instance.
-    pub fn new(db: PgPool, config: Arc<Config>) -> Self {
+    pub fn new(db: StorePool, config: Arc<Config>) -> Self {
         Self { db, config }
     }
 
@@ -365,7 +365,7 @@ impl TokenService {
     /// # Returns
     /// * `Ok(Vec<TokenInfo>)` - List of token information (without actual token values)
     pub async fn list_tokens(&self, user_id: Uuid) -> Result<Vec<TokenInfo>> {
-        let tokens = sqlx::query_as::<_, ApiToken>(
+        let tokens = arsenal_store::query_as::<_, ApiToken>(
             r#"
             SELECT id, user_id, name, token_hash, token_prefix, scopes,
                    expires_at, last_used_at, created_at,
@@ -394,7 +394,7 @@ impl TokenService {
     /// * `Ok(TokenInfo)` - Token information
     /// * `Err(AppError::NotFound)` - If token doesn't exist or belongs to another user
     pub async fn get_token(&self, token_id: Uuid, user_id: Uuid) -> Result<TokenInfo> {
-        let token = sqlx::query_as::<_, ApiToken>(
+        let token = arsenal_store::query_as::<_, ApiToken>(
             r#"
             SELECT id, user_id, name, token_hash, token_prefix, scopes,
                    expires_at, last_used_at, created_at,
@@ -438,7 +438,7 @@ impl TokenService {
     pub async fn revoke_all_tokens(&self, user_id: Uuid) -> Result<u64> {
         // Fetch active token IDs before revoking so we can invalidate the
         // in-memory cache for each one.
-        let token_ids: Vec<Uuid> = sqlx::query_scalar(
+        let token_ids: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM api_tokens WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
@@ -446,7 +446,7 @@ impl TokenService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE api_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
@@ -478,7 +478,7 @@ impl TokenService {
             Ok(validation) => {
                 // Get token details
                 if let Some(prefix) = AuthService::api_token_prefix(token) {
-                    if let Ok(Some(token_info)) = sqlx::query!(
+                    if let Ok(Some(token_info)) = arsenal_store::query!(
                         // Live row first: a re-minted caller-supplied value
                         // shares its prefix with the revoked token (#5864).
                         "SELECT scopes, expires_at FROM api_tokens WHERE token_prefix = $1 \
@@ -535,7 +535,7 @@ impl TokenService {
         let Some(prefix) = AuthService::api_token_prefix(token) else {
             return Err(AppError::Authentication("Invalid token format".to_string()));
         };
-        let token_info = sqlx::query!(
+        let token_info = arsenal_store::query!(
             // Live row first, as in `validate_api_token` (#5864).
             "SELECT scopes FROM api_tokens WHERE token_prefix = $1 \
              ORDER BY revoked_at IS NOT NULL LIMIT 1",
@@ -557,7 +557,7 @@ impl TokenService {
     /// # Returns
     /// * `Ok(u64)` - Number of expired tokens deleted
     pub async fn cleanup_expired_tokens(&self) -> Result<u64> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             "DELETE FROM api_tokens WHERE expires_at IS NOT NULL AND expires_at < NOW()"
         )
         .execute(&self.db)
@@ -575,7 +575,7 @@ impl TokenService {
     /// # Returns
     /// * `Ok(TokenStats)` - Token statistics
     pub async fn get_token_stats(&self, user_id: Uuid) -> Result<TokenStats> {
-        let stats = sqlx::query!(
+        let stats = arsenal_store::query!(
             r#"
             SELECT
                 COUNT(*)::bigint as "total!: i64",
@@ -647,7 +647,7 @@ mod tests {
         };
         let (local, _) = tdh::create_user(&pool).await;
         let (ci, _) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE users SET auth_provider = 'ci' WHERE id = $1")
+        arsenal_store::query("UPDATE users SET auth_provider = 'ci' WHERE id = $1")
             .bind(ci)
             .execute(&pool)
             .await

@@ -56,13 +56,13 @@ mod tests {
         dir: std::path::PathBuf,
     }
 
-    async fn repo(pool: &sqlx::PgPool, repo_type: &str, format: &str) -> Repo {
+    async fn repo(pool: &arsenal_store::StorePool, repo_type: &str, format: &str) -> Repo {
         let (id, key, dir) = tdh::create_repo(pool, repo_type, format).await;
         Repo { id, key, dir }
     }
 
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         owner: Uuid,
         conda_virtual: Repo,
@@ -82,7 +82,7 @@ mod tests {
     /// metadata document an upload writes (repodata is built from it).
     async fn seed_conda(
         state: &SharedState,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         r: &Repo,
         filename: &str,
         bytes: &[u8],
@@ -106,7 +106,7 @@ mod tests {
             by,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'conda', $2)",
     )
     .bind(id)
@@ -123,7 +123,7 @@ mod tests {
 
     async fn seed_pypi(
         state: &SharedState,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         r: &Repo,
         project: &str,
         filename: &str,
@@ -148,7 +148,7 @@ mod tests {
     }
 
     impl Rig {
-        async fn new(pool: sqlx::PgPool) -> Self {
+        async fn new(pool: arsenal_store::StorePool) -> Self {
             let upstream = MockServer::start().await;
             let forge_record = serde_json::json!({
                 "build": "0", "build_number": 0, "depends": [], "md5": "1".repeat(32),
@@ -179,7 +179,7 @@ mod tests {
             let pypi_virtual = repo(&pool, "virtual", "pypi").await;
             let pypi_internal = repo(&pool, "local", "pypi").await;
             let pypi_secret = repo(&pool, "local", "pypi").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(upstream.uri())
                 .bind(conda_forge.id)
                 .execute(&pool)
@@ -285,17 +285,21 @@ mod tests {
         /// (`repo_tokens.rs`) pins it: restriction marker, then the join row.
         async fn repo_token(&self, repo: &Repo) -> String {
             let (token, id) = self.mint("consumer-repo").await;
-            sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
-                .bind(id)
-                .execute(&self.pool)
-                .await
-                .expect("mark restricted");
-            sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
-                .bind(id)
-                .bind(repo.id)
-                .execute(&self.pool)
-                .await
-                .expect("pin token");
+            arsenal_store::query(
+                "UPDATE api_tokens SET repository_restricted = true WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .expect("mark restricted");
+            arsenal_store::query(
+                "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+            )
+            .bind(id)
+            .bind(repo.id)
+            .execute(&self.pool)
+            .await
+            .expect("pin token");
             token
         }
 
@@ -377,7 +381,7 @@ mod tests {
         }
 
         async fn cleanup(self) {
-            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
                 .bind(self.owner)
                 .execute(&self.pool)
                 .await;
@@ -391,14 +395,18 @@ mod tests {
                 &self.pypi_internal,
                 &self.pypi_secret,
             ] {
-                let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
-                    .bind(r.id)
-                    .execute(&self.pool)
-                    .await;
-                let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
-                    .bind(r.id)
-                    .execute(&self.pool)
-                    .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1",
+                )
+                .bind(r.id)
+                .execute(&self.pool)
+                .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
+                )
+                .bind(r.id)
+                .execute(&self.pool)
+                .await;
                 tdh::cleanup_member_repo(&self.pool, r.id, &r.dir).await;
             }
             tdh::cleanup_user(&self.pool, self.owner).await;

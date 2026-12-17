@@ -18,8 +18,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::oci_digest::compute_sha256;
@@ -86,7 +86,7 @@ pub(crate) struct PreparedOciImage {
 /// source image is incomplete (a referenced manifest or blob is missing), so
 /// a promotion never reports success for an image the target cannot serve.
 pub(crate) async fn prepare(
-    db: &PgPool,
+    db: &StorePool,
     source: &dyn StorageBackend,
     target: &dyn StorageBackend,
     source_repo_id: Uuid,
@@ -95,7 +95,7 @@ pub(crate) async fn prepare(
     let Some((image, reference)) = parse_manifest_artifact_path(artifact_path) else {
         return Ok(None);
     };
-    let root: Option<(String, String)> = sqlx::query_as(
+    let root: Option<(String, String)> = arsenal_store::query_as(
         "SELECT manifest_digest, manifest_content_type FROM oci_tags \
          WHERE repository_id = $1 AND name = $2 AND tag = $3",
     )
@@ -158,7 +158,7 @@ pub(crate) async fn prepare(
         let stored_type = match stored_type {
             Some(t) => Some(t),
             None => {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT manifest_content_type FROM oci_tags \
                  WHERE repository_id = $1 AND manifest_digest = $2 LIMIT 1",
                 )
@@ -169,7 +169,7 @@ pub(crate) async fn prepare(
             }
         };
         let content_type = resolve_manifest_content_type(stored_type.as_deref(), &body);
-        let source_row: Option<(i64, Option<serde_json::Value>)> = sqlx::query_as(
+        let source_row: Option<(i64, Option<serde_json::Value>)> = arsenal_store::query_as(
             "SELECT size_bytes, origin FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -188,7 +188,7 @@ pub(crate) async fn prepare(
         });
     }
 
-    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+    let rows: Vec<(String, i64, String)> = arsenal_store::query_as(
         "SELECT digest, size_bytes, storage_key FROM oci_blobs \
          WHERE repository_id = $1 AND digest = ANY($2)",
     )
@@ -255,15 +255,15 @@ impl PreparedOciImage {
     /// reference and its `artifacts` row is left to the caller.
     pub(crate) async fn register_in_tx(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         target_repo_id: Uuid,
         uploaded_by: Uuid,
-    ) -> std::result::Result<(), sqlx::Error> {
+    ) -> std::result::Result<(), arsenal_store::Error> {
         if !self.blobs.is_empty() {
             let digests: Vec<&str> = self.blobs.iter().map(|b| b.digest.as_str()).collect();
             let sizes: Vec<i64> = self.blobs.iter().map(|b| b.size_bytes).collect();
             let keys: Vec<&str> = self.blobs.iter().map(|b| b.storage_key.as_str()).collect();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                  SELECT $1, d, s, k FROM UNNEST($2::text[], $3::bigint[], $4::text[]) AS t(d, s, k) \
                  ON CONFLICT (repository_id, digest) DO UPDATE SET pending_delete_at = NULL",

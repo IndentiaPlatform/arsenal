@@ -288,7 +288,7 @@ pub(crate) async fn fetch_oidc_discovery(issuer_url: &str) -> Result<serde_json:
 /// segment on both sides, so the `AssertionConsumerServiceURL` we advertise
 /// and the `Destination`/`Recipient` we accept are one string.
 fn saml_service_from_row(
-    db: sqlx::PgPool,
+    db: arsenal_store::StorePool,
     row: &SamlConfigRow,
     acs_url: &str,
     expected_acs: Option<&str>,
@@ -1208,7 +1208,10 @@ fn build_saml_acs_url(use_absolute: bool, trusted_base: Option<&str>, segment: &
 ///
 /// Both SAML entry points (login and ACS) resolve through here, so a disabled
 /// provider is refused for either spelling (#5482).
-async fn resolve_saml_config(db: &sqlx::PgPool, segment: &str) -> Result<(SamlConfigRow, String)> {
+async fn resolve_saml_config(
+    db: &arsenal_store::StorePool,
+    segment: &str,
+) -> Result<(SamlConfigRow, String)> {
     if let Ok(id) = Uuid::parse_str(segment) {
         let row = AuthConfigService::get_saml_decrypted(db, id).await?;
         require_enabled_provider(row.is_enabled, "SAML")?;
@@ -2160,7 +2163,7 @@ async fn fetch_userinfo_groups(
 /// `oidc` source tag, preserved so the #1094 call site and tests stay
 /// unchanged.
 pub(crate) async fn sync_oidc_groups_to_local_groups(
-    pool: &sqlx::PgPool,
+    pool: &arsenal_store::StorePool,
     user_id: Uuid,
     provider_id: Uuid,
     oidc_groups: &[String],
@@ -2234,7 +2237,7 @@ const GROUP_SYNC_SAVEPOINT: &str = "federated_group_sync";
 /// group or by a different federated source/provider. The ownership guard is
 /// shared by normal login synchronization and admin pre-provisioning.
 pub(crate) async fn ensure_federated_group(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     provider_id: Uuid,
     source: &str,
     name: &str,
@@ -2254,7 +2257,7 @@ pub(crate) async fn ensure_federated_group(
     // with an operator-managed group (NULL external_source — the
     // NULL = $3 comparison is never true) or with a group owned by a
     // different source/provider returns no row.
-    let group_id: Option<(Uuid,)> = sqlx::query_as(
+    let group_id: Option<(Uuid,)> = arsenal_store::query_as(
         r#"
             INSERT INTO groups (name, description, external_source, external_provider_id)
             VALUES ($1, $2, $3, $4)
@@ -2284,7 +2287,7 @@ pub(crate) async fn ensure_federated_group(
 /// Returns the group id, or `None` when the name collides with a group outside
 /// this provider's namespace (the #2759 ownership refusal).
 async fn sync_one_federated_group(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     user_id: Uuid,
     provider_id: Uuid,
     source: &str,
@@ -2295,7 +2298,7 @@ async fn sync_one_federated_group(
         return Ok(None);
     };
 
-    sqlx::query(
+    arsenal_store::query(
         r#"
             INSERT INTO user_group_members (user_id, group_id)
             VALUES ($1, $2)
@@ -2312,7 +2315,7 @@ async fn sync_one_federated_group(
 }
 
 pub(crate) async fn sync_federated_groups_to_local_groups(
-    pool: &sqlx::PgPool,
+    pool: &arsenal_store::StorePool,
     user_id: Uuid,
     provider_id: Uuid,
     source: &str,
@@ -2352,7 +2355,7 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
             }
         }
 
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
             "SAVEPOINT {GROUP_SYNC_SAVEPOINT}"
         )))
         .execute(&mut *tx)
@@ -2363,7 +2366,7 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
             // (savepoint bookkeeping below keeps one bad group from poisoning
             // the transaction the rest of the sync runs in)
             Ok(Some(group_id)) => {
-                sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                     "RELEASE SAVEPOINT {GROUP_SYNC_SAVEPOINT}"
                 )))
                 .execute(&mut *tx)
@@ -2372,7 +2375,7 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
                 current_group_ids.push(group_id);
             }
             Ok(None) => {
-                sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                     "RELEASE SAVEPOINT {GROUP_SYNC_SAVEPOINT}"
                 )))
                 .execute(&mut *tx)
@@ -2389,7 +2392,7 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
                 );
             }
             Err(e) => {
-                sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                     "ROLLBACK TO SAVEPOINT {GROUP_SYNC_SAVEPOINT}"
                 )))
                 .execute(&mut *tx)
@@ -2414,7 +2417,7 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
     // external_source = source AND external_provider_id = provider_id so we
     // never strip membership in operator-managed groups, groups owned by
     // other IdPs, or groups managed by the other protocol (SAML vs OIDC).
-    sqlx::query(
+    arsenal_store::query(
         r#"
         DELETE FROM user_group_members
         WHERE user_id = $1
@@ -2850,7 +2853,7 @@ mod tests {
                 chars: MAX_GROUP_NAME_CHARS + 1
             }),
             "an oversized IdP group name must be rejected before it reaches \
-             Postgres, or it aborts the transaction and drops every other \
+             Graph, or it aborts the transaction and drops every other \
              group the user has (#2835)"
         );
 
@@ -4507,7 +4510,7 @@ mod tests {
     /// request without it is a 401. The field refuses one at deserialization
     /// — the `Json` extractor's ordinary 400 VALIDATION_ERROR envelope, before
     /// the handler and before the pool checkout. Router-level and DB-backed
-    /// (no-op without `DATABASE_URL`) because the counterfactual *is* the
+    /// (no-op without `INDENTIADB_URL`) because the counterfactual *is* the
     /// query: with the hook removed this answers 500.
     /// #4676: a rejected SSO step is counted in
     /// `ak_auth_failures_total{surface="sso"}`: an unknown exchange code and
@@ -4618,7 +4621,7 @@ mod tests {
     // DB-backed tests for sync_oidc_groups_to_local_groups (issue #1094).
     //
     // These opt into a real Postgres via test_db_helpers::try_pool(): when
-    // DATABASE_URL is unset they no-op so `cargo test --lib` stays usable
+    // INDENTIADB_URL is unset they no-op so `cargo test --lib` stays usable
     // without a database. The coverage CI job provisions Postgres and runs
     // migrations, so the group-reconciliation paths are exercised there.
     // =======================================================================
@@ -4637,9 +4640,9 @@ mod tests {
         use std::sync::Arc;
         use uuid::Uuid;
 
-        async fn seed(pool: &sqlx::PgPool, totp: bool) -> crate::models::user::User {
+        async fn seed(pool: &arsenal_store::StorePool, totp: bool) -> crate::models::user::User {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, auth_provider, external_id, \
                  is_admin, is_active, totp_enabled, totp_secret) \
                  VALUES ($1, $2, $3, 'oidc', $4, false, true, $5, $6)",
@@ -4653,7 +4656,7 @@ mod tests {
             .execute(pool)
             .await
             .expect("seed user");
-            sqlx::query_as("SELECT * FROM users WHERE id = $1")
+            arsenal_store::query_as("SELECT * FROM users WHERE id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -4712,7 +4715,7 @@ mod tests {
                 .await;
                 let body: serde_json::Value = serde_json::from_slice(&ex_body).unwrap();
                 let ex_cookies = ex_headers.get_all("set-cookie").iter().count();
-                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                     .bind(user.id)
                     .execute(&pool)
                     .await;
@@ -4774,7 +4777,7 @@ mod tests {
                 )
                 .await
                 .expect("completion");
-                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                     .bind(user.id)
                     .execute(&pool)
                     .await;
@@ -4846,7 +4849,7 @@ mod tests {
                         .expect("body");
                     (status, String::from_utf8(body.to_vec()).unwrap(), headers)
                 };
-                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                     .bind(user.id)
                     .execute(&pool)
                     .await;
@@ -4958,7 +4961,7 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
 
             for c in [&code, &pending] {
-                let _ = sqlx::query("DELETE FROM sso_exchange_codes WHERE code = $1")
+                let _ = arsenal_store::query("DELETE FROM sso_exchange_codes WHERE code = $1")
                     .bind(c)
                     .execute(&pool)
                     .await;
@@ -4999,13 +5002,13 @@ mod tests {
             sync_oidc_groups_to_local_groups,
         };
         use crate::api::handlers::test_db_helpers as db_helpers;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use uuid::Uuid;
 
         /// Insert a user with the local auth_provider and a random username.
-        async fn make_user(pool: &PgPool) -> Uuid {
+        async fn make_user(pool: &StorePool) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
                 VALUES ($1, $2, $3, 'unused', 'oidc', false, true)
@@ -5020,17 +5023,18 @@ mod tests {
             id
         }
 
-        async fn group_id_by_name(pool: &PgPool, name: &str) -> Option<Uuid> {
-            let row: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM groups WHERE name = $1")
-                .bind(name)
-                .fetch_optional(pool)
-                .await
-                .expect("group lookup");
+        async fn group_id_by_name(pool: &StorePool, name: &str) -> Option<Uuid> {
+            let row: Option<(Uuid,)> =
+                arsenal_store::query_as("SELECT id FROM groups WHERE name = $1")
+                    .bind(name)
+                    .fetch_optional(pool)
+                    .await
+                    .expect("group lookup");
             row.map(|(id,)| id)
         }
 
-        async fn user_is_in_group(pool: &PgPool, user_id: Uuid, group_id: Uuid) -> bool {
-            let row: Option<(Uuid,)> = sqlx::query_as(
+        async fn user_is_in_group(pool: &StorePool, user_id: Uuid, group_id: Uuid) -> bool {
+            let row: Option<(Uuid,)> = arsenal_store::query_as(
                 "SELECT group_id FROM user_group_members WHERE user_id = $1 AND group_id = $2",
             )
             .bind(user_id)
@@ -5041,9 +5045,9 @@ mod tests {
             row.is_some()
         }
 
-        async fn group_external_source(pool: &PgPool, group_id: Uuid) -> Option<String> {
+        async fn group_external_source(pool: &StorePool, group_id: Uuid) -> Option<String> {
             let row: Option<(Option<String>,)> =
-                sqlx::query_as("SELECT external_source FROM groups WHERE id = $1")
+                arsenal_store::query_as("SELECT external_source FROM groups WHERE id = $1")
                     .bind(group_id)
                     .fetch_optional(pool)
                     .await
@@ -5057,25 +5061,25 @@ mod tests {
             format!("{prefix}-{}", Uuid::new_v4().as_simple())
         }
 
-        async fn cleanup_groups(pool: &PgPool, ids: &[Uuid]) {
+        async fn cleanup_groups(pool: &StorePool, ids: &[Uuid]) {
             for id in ids {
-                let _ = sqlx::query("DELETE FROM user_group_members WHERE group_id = $1")
+                let _ = arsenal_store::query("DELETE FROM user_group_members WHERE group_id = $1")
                     .bind(id)
                     .execute(pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
                     .bind(id)
                     .execute(pool)
                     .await;
             }
         }
 
-        async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-            let _ = sqlx::query("DELETE FROM user_group_members WHERE user_id = $1")
+        async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM user_group_members WHERE user_id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await;
@@ -5207,7 +5211,7 @@ mod tests {
 
             // Pre-create an operator-managed group (NULL external_source).
             let preexisting_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name, description) VALUES ($1, $2, $3)")
+            arsenal_store::query("INSERT INTO groups (id, name, description) VALUES ($1, $2, $3)")
                 .bind(preexisting_id)
                 .bind(&name)
                 .bind("operator-managed")
@@ -5256,7 +5260,7 @@ mod tests {
             let legit = rand_group_name("ldap-contractors");
 
             let privileged_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name, description) VALUES ($1, $2, $3)")
+            arsenal_store::query("INSERT INTO groups (id, name, description) VALUES ($1, $2, $3)")
                 .bind(privileged_id)
                 .bind(&privileged)
                 .bind("operator-managed privileged group")
@@ -5307,7 +5311,7 @@ mod tests {
             // Group owned by an OIDC provider (same provider UUID to prove
             // the source participates in the namespace, not just the id).
             let oidc_group_id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO groups (id, name, external_source, external_provider_id) \
                  VALUES ($1, $2, 'oidc', $3)",
             )
@@ -5368,18 +5372,20 @@ mod tests {
 
             // Add the user to an operator-managed group (NULL external_source).
             let op_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+            arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
                 .bind(op_id)
                 .bind(&operator_name)
                 .execute(&pool)
                 .await
                 .expect("create op group");
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(user_id)
-                .bind(op_id)
-                .execute(&pool)
-                .await
-                .expect("op membership");
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(user_id)
+            .bind(op_id)
+            .execute(&pool)
+            .await
+            .expect("op membership");
 
             // Second sync drops oidc_name_b from the claim list. Expect a_id
             // membership to survive, b_id membership to be pruned, and the
@@ -5654,7 +5660,7 @@ mod tests {
 
             // Operator-managed group (NULL external_source).
             let op_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+            arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
                 .bind(op_id)
                 .bind(rand_group_name("op-managed"))
                 .execute(&pool)
@@ -5663,7 +5669,7 @@ mod tests {
 
             // OIDC-managed group tagged with the SAME provider UUID.
             let oidc_id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO groups (id, name, external_source, external_provider_id) \
                  VALUES ($1, $2, 'oidc', $3)",
             )
@@ -5675,12 +5681,14 @@ mod tests {
             .expect("create oidc group");
 
             for gid in [op_id, oidc_id] {
-                sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                    .bind(user_id)
-                    .bind(gid)
-                    .execute(&pool)
-                    .await
-                    .expect("seed membership");
+                arsenal_store::query(
+                    "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+                )
+                .bind(user_id)
+                .bind(gid)
+                .execute(&pool)
+                .await
+                .expect("seed membership");
             }
 
             // A SAML sync that names NEITHER group must leave both intact.

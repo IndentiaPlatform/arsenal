@@ -184,7 +184,7 @@ async fn get_proxy_sbom(
     // Resolve the path to a digest, scoped to THIS repository. Rows whose
     // checksum is still NULL are placeholders written before the content
     // committed; they resolve to no inventory, not to an empty one.
-    let digest: Option<String> = sqlx::query_scalar(
+    let digest: Option<String> = arsenal_store::query_scalar(
         r#"
         SELECT checksum_sha256
         FROM proxy_cache_artifacts
@@ -795,11 +795,11 @@ async fn generate_sbom(
 
     // Get artifact and repository
     let (_, repository_id): (Uuid, Uuid) =
-        sqlx::query_as("SELECT id, repository_id FROM artifacts WHERE id = $1")
+        arsenal_store::query_as("SELECT id, repository_id FROM artifacts WHERE id = $1")
             .bind(body.artifact_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
+            .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?
             .ok_or_else(|| AppError::NotFound(SBOM_NOT_AVAILABLE_MSG.into()))?;
 
     // GHSA-ww52-pmcg-f53c: read visibility must not authorize a mutation.
@@ -935,26 +935,28 @@ async fn list_sboms(
 
         let docs: Vec<SbomDocument> = if let Some(repo_id) = query.repository_id {
             if let Some(fmt) = &query.format {
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
                     .bind(repo_id)
                     .bind(fmt)
                     .fetch_all(&state.db)
                     .await?
             } else {
-                sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
                     .bind(repo_id)
                     .fetch_all(&state.db)
                     .await?
             }
         } else if let Some(fmt) = &query.format {
-            sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(fmt)
                 .fetch_all(&state.db)
                 .await?
         } else {
-            sqlx::query_as("SELECT * FROM sbom_documents ORDER BY created_at DESC LIMIT 100")
-                .fetch_all(&state.db)
-                .await?
+            arsenal_store::query_as(
+                "SELECT * FROM sbom_documents ORDER BY created_at DESC LIMIT 100",
+            )
+            .fetch_all(&state.db)
+            .await?
         };
 
         docs.into_iter().map(SbomResponse::from).collect()
@@ -1497,7 +1499,7 @@ async fn update_cve_status(
         .ok_or_else(|| AppError::Validation(format!("Unknown status: {}", body.status)))?;
 
     // #1438 (1c): a non-existent CVE history id used to bubble out of
-    // sqlx::Error::RowNotFound as 500 DATABASE_ERROR. Map it explicitly to
+    // arsenal_store::Error::RowNotFound as 500 DATABASE_ERROR. Map it explicitly to
     // 404 so the client can distinguish bad input from server failure. All
     // other sqlx errors continue to flow through the default mapping.
     //
@@ -1517,7 +1519,7 @@ async fn update_cve_status(
         )
         .await
         .map_err(|e| match e {
-            AppError::Sqlx(sqlx::Error::RowNotFound) => {
+            AppError::Store(arsenal_store::Error::RowNotFound) => {
                 AppError::NotFound(format!("CVE history entry {} not found", id))
             }
             other => other,
@@ -1642,7 +1644,7 @@ async fn list_license_policies(
     Extension(_auth): Extension<AuthExtension>,
 ) -> Result<Json<Vec<LicensePolicyResponse>>> {
     let policies: Vec<LicensePolicy> =
-        sqlx::query_as("SELECT * FROM license_policies ORDER BY name")
+        arsenal_store::query_as("SELECT * FROM license_policies ORDER BY name")
             .fetch_all(&state.db)
             .await?;
 
@@ -1673,11 +1675,12 @@ async fn get_license_policy(
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<LicensePolicyResponse>> {
-    let policy: LicensePolicy = sqlx::query_as("SELECT * FROM license_policies WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("License policy not found".into()))?;
+    let policy: LicensePolicy =
+        arsenal_store::query_as("SELECT * FROM license_policies WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("License policy not found".into()))?;
 
     Ok(Json(LicensePolicyResponse::from(policy)))
 }
@@ -1705,7 +1708,7 @@ async fn upsert_license_policy(
     let action = PolicyAction::parse(&body.action)
         .ok_or_else(|| AppError::Validation(format!("Unknown action: {}", body.action)))?;
 
-    let policy: LicensePolicy = sqlx::query_as(
+    let policy: LicensePolicy = arsenal_store::query_as(
         r#"
         INSERT INTO license_policies (
             repository_id, name, description, allowed_licenses,
@@ -1760,7 +1763,7 @@ async fn delete_license_policy(
 ) -> Result<Json<serde_json::Value>> {
     auth.require_admin()?;
 
-    sqlx::query("DELETE FROM license_policies WHERE id = $1")
+    arsenal_store::query("DELETE FROM license_policies WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
@@ -1794,7 +1797,7 @@ async fn check_license_compliance(
     // per-repo data, so it stays open to any authenticated user.
     if let Some(repo_id) = body.repository_id {
         let repo: Option<(Uuid, RepositoryVisibility)> =
-            sqlx::query_as("SELECT id, visibility FROM repositories WHERE id = $1")
+            arsenal_store::query_as("SELECT id, visibility FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .fetch_optional(&state.db)
                 .await
@@ -1891,7 +1894,7 @@ async fn extract_dependencies_for_artifact(
     );
     #[allow(clippy::type_complexity)]
     let packages: Vec<(String, Option<String>, Option<String>, Option<String>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(&*packages_sql))
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*packages_sql))
             .bind(artifact_id)
             .bind(SBOM_INVENTORY_ROW_CAP)
             .fetch_all(db)
@@ -1928,7 +1931,7 @@ async fn extract_dependencies_for_artifact(
             crate::services::scanner_service::LATEST_SCANS_FOR_ARTIFACT_CTE,
         );
         let findings: Vec<(String, Option<String>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*findings_sql))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*findings_sql))
                 .bind(artifact_id)
                 .fetch_all(db)
                 .await
@@ -1959,7 +1962,7 @@ async fn extract_dependencies_for_artifact(
     {
         #[allow(clippy::type_complexity)]
         let vendored_rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT name, version, source_url, git_url \
                  FROM package_vendored_components WHERE artifact_id = $1",
             )
@@ -1995,16 +1998,17 @@ async fn fill_conda_artifact_purls(
     artifact_id: Uuid,
     deps: &mut [DependencyInfo],
 ) {
-    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<serde_json::Value>)>(
-        "SELECT r.format::text, a.name, a.version, am.metadata
+    let row =
+        arsenal_store::query_as::<_, (String, String, Option<String>, Option<serde_json::Value>)>(
+            "SELECT r.format::text, a.name, a.version, am.metadata
          FROM artifacts a
          JOIN repositories r ON r.id = a.repository_id
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
          WHERE a.id = $1 AND NOT a.is_deleted",
-    )
-    .bind(artifact_id)
-    .fetch_optional(&state.db)
-    .await;
+        )
+        .bind(artifact_id)
+        .fetch_optional(&state.db)
+        .await;
 
     let row = match row {
         Ok(r) => r,
@@ -2044,7 +2048,7 @@ async fn declared_deps_for_artifact(
     use crate::services::declared_dependencies as dd;
 
     // Repository format + stored manifest metadata in one lookup.
-    let row = sqlx::query_as::<_, (String, Option<serde_json::Value>)>(
+    let row = arsenal_store::query_as::<_, (String, Option<serde_json::Value>)>(
         "SELECT r.format::text, am.metadata
          FROM artifacts a
          JOIN repositories r ON r.id = a.repository_id
@@ -2125,7 +2129,7 @@ async fn load_maven_pom(
 ) -> Option<crate::formats::maven::PomProject> {
     use crate::formats::maven::MavenHandler;
 
-    let (jar_key, backend, path): (String, String, String) = sqlx::query_as(
+    let (jar_key, backend, path): (String, String, String) = arsenal_store::query_as(
         "SELECT a.storage_key, r.storage_backend, r.storage_path
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id
          WHERE a.id = $1",
@@ -2211,7 +2215,7 @@ fn require_repo_access(
 /// `missing_msg`. Membership denials also 404 (never 403) so a non-member
 /// cannot enumerate resource ids by status code.
 async fn require_repo_visibility(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: &AuthExtension,
     repo: Option<(Uuid, RepositoryVisibility)>,
     missing_msg: &'static str,
@@ -2248,12 +2252,12 @@ async fn require_repo_visibility(
 /// paths that are handed a bare `repository_id`. A repository id that does not
 /// resolve yields the same existence-hiding 404 as one the caller may not see.
 async fn ensure_repo_visibility(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: &AuthExtension,
     repo_id: Uuid,
 ) -> Result<()> {
     let repo: Option<(Uuid, RepositoryVisibility)> =
-        sqlx::query_as("SELECT r.id, r.visibility FROM repositories r WHERE r.id = $1")
+        arsenal_store::query_as("SELECT r.id, r.visibility FROM repositories r WHERE r.id = $1")
             .bind(repo_id)
             .fetch_optional(db)
             .await
@@ -2292,12 +2296,12 @@ async fn ensure_artifact_served(
 /// "not eligible for SBOM generation" names the wrong capability (#3344
 /// finding 2).
 async fn ensure_artifact_repo_access(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: &AuthExtension,
     artifact_id: Uuid,
     missing_msg: &'static str,
 ) -> Result<()> {
-    let repo: Option<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+    let repo: Option<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT r.id, r.visibility FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE a.id = $1 AND NOT a.is_deleted",
@@ -2313,11 +2317,11 @@ async fn ensure_artifact_repo_access(
 /// Like [`ensure_artifact_repo_access`] but resolves through `sbom_documents`
 /// when the caller has only the SBOM id.
 async fn ensure_sbom_repo_access(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: &AuthExtension,
     sbom_id: Uuid,
 ) -> Result<()> {
-    let repo: Option<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+    let repo: Option<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT r.id, r.visibility FROM sbom_documents s \
          JOIN repositories r ON r.id = s.repository_id \
          WHERE s.id = $1",
@@ -2345,7 +2349,7 @@ async fn ensure_sbom_repo_action(
 ) -> Result<()> {
     ensure_sbom_repo_access(&state.db, auth, sbom_id).await?;
     let repo_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT repository_id FROM sbom_documents WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repository_id FROM sbom_documents WHERE id = $1")
             .bind(sbom_id)
             .fetch_optional(&state.db)
             .await
@@ -2873,7 +2877,7 @@ package:
         use crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE;
         use crate::services::proxy_scan_service::{ProxyScanService, VERDICT_CLEAN};
         let digest = format!("{:0>64}", Uuid::new_v4().simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
              (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
              VALUES ($1, $2, $3, $4, 1024, $5)",
@@ -2922,12 +2926,12 @@ package:
         digest
     }
 
-    async fn teardown_proxy_inventory(pool: &sqlx::PgPool, digest: &str) {
-        let _ = sqlx::query("DELETE FROM proxy_scan_packages WHERE checksum_sha256 = $1")
+    async fn teardown_proxy_inventory(pool: &arsenal_store::StorePool, digest: &str) {
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_packages WHERE checksum_sha256 = $1")
             .bind(digest)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(digest)
             .execute(pool)
             .await;
@@ -4295,7 +4299,7 @@ package:
 
     // -----------------------------------------------------------------------
     // #1438 (1c): POST /sbom/cve/status/{uuid} for a missing id used to
-    // surface `sqlx::Error::RowNotFound` as 500 DATABASE_ERROR. The handler
+    // surface `arsenal_store::Error::RowNotFound` as 500 DATABASE_ERROR. The handler
     // now maps that one variant to NotFound (404) explicitly. The mapping
     // is a small inline closure inside `update_cve_status`; we replicate
     // the exact match arm here so the contract is pinned without spinning
@@ -4304,7 +4308,7 @@ package:
 
     fn map_update_cve_status_err(id: Uuid, e: AppError) -> AppError {
         match e {
-            AppError::Sqlx(sqlx::Error::RowNotFound) => {
+            AppError::Store(arsenal_store::Error::RowNotFound) => {
                 AppError::NotFound(format!("CVE history entry {} not found", id))
             }
             other => other,
@@ -4314,7 +4318,7 @@ package:
     #[test]
     fn test_update_cve_status_maps_row_not_found_to_404() {
         let id = Uuid::new_v4();
-        let err = AppError::Sqlx(sqlx::Error::RowNotFound);
+        let err = AppError::Store(arsenal_store::Error::RowNotFound);
         match map_update_cve_status_err(id, err) {
             AppError::NotFound(msg) => {
                 assert!(msg.contains(&id.to_string()));
@@ -4329,11 +4333,11 @@ package:
         // A non-RowNotFound sqlx error must keep flowing as a DB error so
         // operators still see 500s for genuine database failures.
         let id = Uuid::new_v4();
-        let err = AppError::Sqlx(sqlx::Error::PoolTimedOut);
+        let err = AppError::Store(arsenal_store::Error::PoolTimedOut);
         match map_update_cve_status_err(id, err) {
-            AppError::Sqlx(sqlx::Error::PoolTimedOut) => {}
+            AppError::Store(arsenal_store::Error::PoolTimedOut) => {}
             other => panic!(
-                "expected Sqlx(PoolTimedOut) to pass through, got {:?}",
+                "expected Store(PoolTimedOut) to pass through, got {:?}",
                 other
             ),
         }
@@ -4395,7 +4399,7 @@ package:
     // These exercise the full handler call chain (CVE-id validation,
     // ensure_artifact_repo_access, CveStatus::parse, service invocation,
     // JSON serialization) against a real Postgres pool. They no-op when
-    // `DATABASE_URL` is unset so `cargo test --lib` still works locally,
+    // `INDENTIADB_URL` is unset so `cargo test --lib` still works locally,
     // and run in CI's coverage job where Postgres is seeded.
     // -----------------------------------------------------------------------
 
@@ -4404,14 +4408,14 @@ package:
     /// `services::sbom_service::tests` but lives here so handler tests
     /// don't depend on internal service plumbing.
     async fn seed_finding_for_handler(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         repo_id: Uuid,
         cve_id: &str,
         severity: &str,
     ) {
         let scan_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_results (id, artifact_id, repository_id, scan_type,
                                       status, findings_count, started_at, completed_at)
@@ -4425,7 +4429,7 @@ package:
         .await
         .expect("seed scan_result");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title,
                                        cve_id, source, is_acknowledged)
@@ -4444,10 +4448,10 @@ package:
 
     /// Seed an artifact row attached to the fixture's repo so
     /// `ensure_artifact_repo_access` finds it.
-    async fn seed_artifact_for_handler(pool: &sqlx::PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact_for_handler(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Uuid {
         let id = Uuid::new_v4();
         let path = format!("{}/{}", repo_id, id);
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (id, repository_id, name, path, version,
                                    size_bytes, checksum_sha256, content_type,
@@ -4470,15 +4474,15 @@ package:
     /// Drop scan_findings/scan_results owned by this repo. Used in addition
     /// to `tdh::cleanup` because that helper only knows about artifacts +
     /// repositories.
-    async fn teardown_scans(pool: &sqlx::PgPool, repo_id: Uuid) {
-        let _ = sqlx::query(
+    async fn teardown_scans(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query(
             "DELETE FROM scan_findings WHERE scan_result_id IN \
              (SELECT id FROM scan_results WHERE repository_id = $1)",
         )
         .bind(repo_id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -4797,11 +4801,11 @@ package:
     /// `internal` at all, which is the whole point of the column.
     #[cfg(test)]
     async fn set_repo_visibility(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         visibility: RepositoryVisibility,
     ) {
-        sqlx::query("UPDATE repositories SET visibility = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET visibility = $1 WHERE id = $2")
             .bind(visibility)
             .bind(repo_id)
             .execute(pool)
@@ -4810,8 +4814,8 @@ package:
     }
 
     #[cfg(test)]
-    async fn set_repo_public(pool: &sqlx::PgPool, repo_id: Uuid, public: bool) {
-        sqlx::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
+    async fn set_repo_public(pool: &arsenal_store::StorePool, repo_id: Uuid, public: bool) {
+        arsenal_store::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
             .bind(public)
             .bind(repo_id)
             .execute(pool)
@@ -4820,8 +4824,8 @@ package:
     }
 
     #[cfg(test)]
-    async fn sbom_row_count(pool: &sqlx::PgPool, artifact_id: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1")
+    async fn sbom_row_count(pool: &arsenal_store::StorePool, artifact_id: Uuid) -> i64 {
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .fetch_one(pool)
             .await
@@ -4877,7 +4881,7 @@ package:
         )
         .await;
         teardown_scans(&fx.pool, fx.repo_id).await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -4910,7 +4914,7 @@ package:
         .await;
         let count = sbom_row_count(&fx.pool, artifact_id).await;
         teardown_scans(&fx.pool, fx.repo_id).await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5124,12 +5128,12 @@ package:
     /// Seed one `sbom_documents` row for (artifact, repo, format). Returns id.
     #[cfg(test)]
     async fn seed_sbom_for_handler(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         repo_id: Uuid,
         format: &str,
     ) -> Uuid {
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO sbom_documents (artifact_id, repository_id, format, format_version, \
                  content, content_hash) \
              VALUES ($1, $2, $3, '1.5', '{}'::jsonb, $4) RETURNING id",
@@ -5144,8 +5148,12 @@ package:
     }
 
     #[cfg(test)]
-    async fn sbom_format_count(pool: &sqlx::PgPool, artifact_id: Uuid, format: &str) -> i64 {
-        sqlx::query_scalar(
+    async fn sbom_format_count(
+        pool: &arsenal_store::StorePool,
+        artifact_id: Uuid,
+        format: &str,
+    ) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1 AND format = $2",
         )
         .bind(artifact_id)
@@ -5174,7 +5182,7 @@ package:
         )
         .await;
         let spdx_rows = sbom_format_count(&fx.pool, artifact_id, "spdx").await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5209,7 +5217,7 @@ package:
             }),
         )
         .await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5241,7 +5249,7 @@ package:
         )
         .await;
         let spdx_rows = sbom_format_count(&fx.pool, artifact_id, "spdx").await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5272,8 +5280,8 @@ package:
 
     /// Grant `user_id` the read-only `reader` role scoped to `repo_id`.
     #[cfg(test)]
-    async fn grant_reader_role(pool: &sqlx::PgPool, repo_id: Uuid, user_id: Uuid) {
-        sqlx::query(
+    async fn grant_reader_role(pool: &arsenal_store::StorePool, repo_id: Uuid, user_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) \
              SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'reader' \
              ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -5304,7 +5312,7 @@ package:
         .await;
 
         let remaining = sbom_row_count(&fx.pool, artifact_id).await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5342,7 +5350,7 @@ package:
         .await;
 
         let spdx_rows = sbom_format_count(&fx.pool, artifact_id, "spdx").await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5385,7 +5393,7 @@ package:
 
         let remaining = sbom_row_count(&fx.pool, artifact_id).await;
         teardown_scans(&fx.pool, fx.repo_id).await;
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5405,7 +5413,7 @@ package:
     }
 
     /// Pin the GHSA-ww52-pmcg-f53c gate structurally: the DB-backed tests
-    /// above skip without Postgres, so assert in source that every SBOM
+    /// above skip without Graph, so assert in source that every SBOM
     /// mutation handler routes through the per-action gate
     /// (`ensure_sbom_repo_action` itself calls `require_repo_action`).
     #[test]
@@ -5442,7 +5450,7 @@ package:
             return;
         };
         // Seed a repo-scoped license policy so a permitted caller reaches 200.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO license_policies (name, repository_id, allow_unknown, action) \
              VALUES ('p2443', $1, true, 'warn')",
         )
@@ -5478,7 +5486,7 @@ package:
         .await;
         assert!(seen.is_ok(), "member must pass: {:?}", seen.err());
 
-        let _ = sqlx::query("DELETE FROM license_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM license_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -5539,7 +5547,7 @@ package:
         let admin =
             list_sboms_by_repo(&fx, tdh::admin_auth(fx.user_id, &fx.username), fx.repo_id).await;
 
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;
@@ -5581,7 +5589,7 @@ package:
 
         let res = list_sboms_by_repo(&fx, tdh::make_auth(outsider, &outname), fx.repo_id).await;
 
-        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await;

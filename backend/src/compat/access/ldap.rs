@@ -84,7 +84,7 @@ fn group_not_found(name: &str) -> AccessError {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -186,7 +186,7 @@ pub fn strip_secrets(body: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// The stored native values of one setting.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct SettingRow {
     pub id: Uuid,
     pub name: String,
@@ -277,7 +277,7 @@ macro_rules! setting_select {
 }
 
 async fn find_setting(state: &SharedState, key: &str) -> AccessResult<Option<SettingRow>> {
-    sqlx::query_as::<_, SettingRow>(concat!(setting_select!(), " WHERE l.name = $1"))
+    arsenal_store::query_as::<_, SettingRow>(concat!(setting_select!(), " WHERE l.name = $1"))
         .bind(key)
         .fetch_optional(&state.db)
         .await
@@ -285,7 +285,7 @@ async fn find_setting(state: &SharedState, key: &str) -> AccessResult<Option<Set
 }
 
 async fn store_doc(state: &SharedState, id: Uuid, doc: &Map<String, Value>) -> AccessResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_ax_ldap_settings (ldap_config_id, doc) VALUES ($1, $2) \
          ON CONFLICT (ldap_config_id) DO UPDATE SET doc = EXCLUDED.doc",
     )
@@ -344,11 +344,13 @@ pub(crate) async fn list_settings(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> AccessResult<Json<Value>> {
-    let rows =
-        sqlx::query_as::<_, SettingRow>(concat!(setting_select!(), " ORDER BY l.priority, l.name"))
-            .fetch_all(&state.db)
-            .await
-            .map_err(db_err)?;
+    let rows = arsenal_store::query_as::<_, SettingRow>(concat!(
+        setting_select!(),
+        " ORDER BY l.priority, l.name"
+    ))
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
     Ok(Json(Value::Array(
         rows.iter().map(setting_document).collect(),
     )))
@@ -490,11 +492,13 @@ async fn apply_setting_update(
     )
     .await?;
     if drop_password {
-        sqlx::query("UPDATE ldap_configs SET bind_password_encrypted = NULL WHERE id = $1")
-            .bind(existing.id)
-            .execute(&state.db)
-            .await
-            .map_err(db_err)?;
+        arsenal_store::query(
+            "UPDATE ldap_configs SET bind_password_encrypted = NULL WHERE id = $1",
+        )
+        .bind(existing.id)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
     }
     store_doc(state, existing.id, &setting.doc).await?;
     audit(
@@ -661,7 +665,7 @@ pub fn parse_group(body: &Map<String, Value>) -> AccessResult<LdapGroup> {
     })
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct GroupRow {
     pub name: String,
     pub enabled_ldap: String,
@@ -699,7 +703,7 @@ macro_rules! group_select {
 }
 
 async fn find_group(state: &SharedState, name: &str) -> AccessResult<Option<GroupRow>> {
-    sqlx::query_as::<_, GroupRow>(concat!(group_select!(), " WHERE name = $1"))
+    arsenal_store::query_as::<_, GroupRow>(concat!(group_select!(), " WHERE name = $1"))
         .bind(name)
         .fetch_optional(&state.db)
         .await
@@ -717,7 +721,7 @@ pub(crate) async fn list_groups(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> AccessResult<Json<Value>> {
-    let rows = sqlx::query_as::<_, GroupRow>(concat!(group_select!(), " ORDER BY name"))
+    let rows = arsenal_store::query_as::<_, GroupRow>(concat!(group_select!(), " ORDER BY name"))
         .fetch_all(&state.db)
         .await
         .map_err(db_err)?;
@@ -748,7 +752,7 @@ async fn create_group(
 ) -> AccessResult<Response> {
     let group = parse_group(&body_object(&body)?)?;
     require_setting(&state, &group.enabled_ldap).await?;
-    let row = sqlx::query_as::<_, GroupRow>(
+    let row = arsenal_store::query_as::<_, GroupRow>(
         "INSERT INTO compat_ax_ldap_groups (name, enabled_ldap, strategy, doc) \
          VALUES ($1, $2, $3, $4) RETURNING name, enabled_ldap, strategy, doc",
     )
@@ -759,11 +763,11 @@ async fn create_group(
     .fetch_one(&state.db)
     .await
     .map_err(|e| match e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => AccessError::new(
+        arsenal_store::Error::Database(d) if d.is_unique_violation() => AccessError::new(
             StatusCode::CONFLICT,
             format!("Ldap group already exists. name: {}", group.name),
         ),
-        sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad_request(format!(
+        arsenal_store::Error::Database(d) if d.is_foreign_key_violation() => bad_request(format!(
             "Ldap setting not found. key: {}",
             group.enabled_ldap
         )),
@@ -801,7 +805,7 @@ async fn patch_group(
 
 async fn apply_group_update(state: &SharedState, group: LdapGroup) -> AccessResult<Json<Value>> {
     require_setting(state, &group.enabled_ldap).await?;
-    let row = sqlx::query_as::<_, GroupRow>(
+    let row = arsenal_store::query_as::<_, GroupRow>(
         "UPDATE compat_ax_ldap_groups SET enabled_ldap = $2, strategy = $3, doc = $4 \
          WHERE name = $1 RETURNING name, enabled_ldap, strategy, doc",
     )
@@ -821,7 +825,7 @@ async fn delete_group(
     CompatAdmin(_): CompatAdmin,
     Path(name): Path<String>,
 ) -> AccessResult<StatusCode> {
-    let done = sqlx::query("DELETE FROM compat_ax_ldap_groups WHERE name = $1")
+    let done = arsenal_store::query("DELETE FROM compat_ax_ldap_groups WHERE name = $1")
         .bind(&name)
         .execute(&state.db)
         .await

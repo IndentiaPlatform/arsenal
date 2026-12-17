@@ -31,10 +31,10 @@
 //!    own URL cannot catch a wrong URL.
 //! 5. They assert on **response bodies**, not just statuses.
 //!
-//! These tests require a PostgreSQL database with all migrations applied:
+//! These tests require an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test ansible_galaxy_tests -- --ignored
 //! ```
 
@@ -46,12 +46,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::middleware;
 use axum::Router;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -72,7 +72,7 @@ use arsenal_backend::services::auth_service::AuthService;
 /// used elsewhere in `backend/tests/` multiplies quickly once a format needs
 /// both a read-scoped and a write-scoped credential.
 struct Ctx {
-    pool: PgPool,
+    pool: StorePool,
     app: Router,
     repo_key: String,
     repo_id: Uuid,
@@ -86,7 +86,7 @@ struct Ctx {
 
 impl Ctx {
     async fn setup() -> Ctx {
-        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
             .await
             .unwrap();
 
@@ -96,7 +96,7 @@ impl Ctx {
         let user_id = Uuid::new_v4();
         let username = format!("ansible-it-u-{}", short);
         let pw_hash = bcrypt::hash("test-password", 4).expect("bcrypt hash failed");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
              VALUES ($1, $2, $3, $4, 'local', true, true)",
         )
@@ -115,7 +115,7 @@ impl Ctx {
         let repo_key = format!("ansible-it-{}", short);
         let storage_path = std::env::temp_dir().join(format!("ansible-it-{}", suffix));
         std::fs::create_dir_all(&storage_path).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $3, $4, 'local', 'ansible', false)",
         )
@@ -134,7 +134,7 @@ impl Ctx {
         // private repo answers 404 on read (existence hiding) and 403 on write,
         // which is correct behaviour and exactly what the real deployment in
         // #3137 was doing.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ('user', $1, 'repository', $2, ARRAY['read','write','delete'])",
         )
@@ -146,7 +146,7 @@ impl Ctx {
 
         let storage_str = storage_path.to_string_lossy().to_string();
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: storage_str.clone(),
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             setup_password_hint: None,
@@ -282,30 +282,30 @@ impl Ctx {
     }
 
     async fn cleanup(&self) {
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
         .bind(self.repo_id)
         .execute(&self.pool)
         .await;
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(self.repo_id)
             .execute(&self.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(self.repo_id)
             .execute(&self.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(self.repo_id)
             .execute(&self.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(self.user_id)
             .execute(&self.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(self.user_id)
             .execute(&self.pool)
             .await;

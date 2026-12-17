@@ -18,6 +18,7 @@
 
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::Request,
     http::{header, HeaderValue, StatusCode, Uri},
@@ -26,7 +27,6 @@ use axum::{
     Router,
 };
 use serde_json::Value;
-use sqlx::PgPool;
 use tower::ServiceExt;
 
 use crate::compat::nexus::error::NexusError;
@@ -37,11 +37,11 @@ use crate::models::repository::DELETING_PREFIX;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathForm(pub String);
 
-static APP: OnceLock<(Router, PgPool)> = OnceLock::new();
+static APP: OnceLock<(Router, StorePool)> = OnceLock::new();
 
 /// Called once at boot with the application router (see
 /// [`super::connectors::start`]); before it, [`intercept`] passes everything.
-pub fn install(app: Router, db: PgPool) {
+pub fn install(app: Router, db: StorePool) {
     let _ = APP.set((app, db));
 }
 
@@ -90,8 +90,8 @@ pub fn outward(repo: &str, value: &str) -> String {
 
 /// The `docker.pathEnabled` of the Nexus docker/oci repository `key`;
 /// `None` when the Nexus layer does not know it.
-async fn path_enabled(db: &PgPool, key: &str) -> Option<bool> {
-    let doc = sqlx::query_scalar::<_, Value>(
+async fn path_enabled(db: &StorePool, key: &str) -> Option<bool> {
+    let doc = arsenal_store::query_scalar::<_, Value>(
         "SELECT c.document FROM nexus_repo_config c \
          JOIN repositories r ON r.id = c.repository_id \
          WHERE r.key = $1 AND c.nexus_format IN ('docker', 'oci') \

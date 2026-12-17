@@ -11,13 +11,13 @@
 //! While the capability is off they answer the HTML 404 page, without
 //! authentication, as Nexus does for a path it does not serve.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::Request,
     http::{StatusCode, Uri},
     response::{IntoResponse, Response},
     Router,
 };
-use sqlx::PgPool;
 use tower::ServiceExt;
 
 use super::{error::NexusError, system::capability_effects, CONTENT_PREFIX};
@@ -31,7 +31,7 @@ pub const LEGACY_PREFIXES: [&str; 3] = [
 
 /// The NXRM2 routes; `current` is the authenticated Nexus router that
 /// answers `/repository/...`.
-pub fn routes<S: Clone + Send + Sync + 'static>(db: PgPool, current: Router) -> Router<S> {
+pub fn routes<S: Clone + Send + Sync + 'static>(db: StorePool, current: Router) -> Router<S> {
     LEGACY_PREFIXES
         .iter()
         .fold(Router::new(), |router, prefix| {

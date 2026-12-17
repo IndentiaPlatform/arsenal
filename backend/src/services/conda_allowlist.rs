@@ -97,11 +97,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use moka::future::Cache as MokaCache;
 use once_cell::sync::Lazy;
 use rattler_conda_types::{ParseStrictness, Version, VersionSpec};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -487,17 +487,19 @@ fn parse_stored(raw: &str) -> std::result::Result<(CondaAllowlist, CompiledAllow
     Ok((list, compiled))
 }
 
-async fn load_raw(db: &PgPool, repo_id: Uuid) -> Result<Option<String>> {
-    sqlx::query_scalar("SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2")
-        .bind(repo_id)
-        .bind(CONDA_ALLOWLIST_CONFIG_KEY)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))
+async fn load_raw(db: &StorePool, repo_id: Uuid) -> Result<Option<String>> {
+    arsenal_store::query_scalar(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+    )
+    .bind(repo_id)
+    .bind(CONDA_ALLOWLIST_CONFIG_KEY)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
 }
 
 /// Load the stored list for display.
-pub async fn load_allowlist(db: &PgPool, repo_id: Uuid) -> Result<StoredAllowlist> {
+pub async fn load_allowlist(db: &StorePool, repo_id: Uuid) -> Result<StoredAllowlist> {
     Ok(match load_raw(db, repo_id).await? {
         None => StoredAllowlist::None,
         Some(raw) => match parse_stored(&raw) {
@@ -508,11 +510,11 @@ pub async fn load_allowlist(db: &PgPool, repo_id: Uuid) -> Result<StoredAllowlis
 }
 
 /// Validate and persist `list` (enabled or not).
-pub async fn save_allowlist(db: &PgPool, repo_id: Uuid, list: &CondaAllowlist) -> Result<()> {
+pub async fn save_allowlist(db: &StorePool, repo_id: Uuid, list: &CondaAllowlist) -> Result<()> {
     list.compile().map_err(AppError::Validation)?;
     let value = serde_json::to_string(list)
         .map_err(|e| AppError::Internal(format!("Failed to serialize allowlist: {e}")))?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $3, updated_at = NOW()",
     )
@@ -526,13 +528,14 @@ pub async fn save_allowlist(db: &PgPool, repo_id: Uuid, list: &CondaAllowlist) -
 }
 
 /// Remove the list (idempotent). Returns whether a row was removed.
-pub async fn delete_allowlist(db: &PgPool, repo_id: Uuid) -> Result<bool> {
-    let done = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
-        .bind(repo_id)
-        .bind(CONDA_ALLOWLIST_CONFIG_KEY)
-        .execute(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+pub async fn delete_allowlist(db: &StorePool, repo_id: Uuid) -> Result<bool> {
+    let done =
+        arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
+            .bind(repo_id)
+            .bind(CONDA_ALLOWLIST_CONFIG_KEY)
+            .execute(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -588,7 +591,7 @@ fn compile_for_enforcement(repo_id: Uuid, raw: &str) -> Option<Arc<CompiledAllow
 /// when none is configured or it is disabled. A database error is returned,
 /// never treated as "no list" (callers fail closed).
 pub async fn enforced_allowlist(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<Option<Arc<CompiledAllowlist>>> {
     Ok(enforced_allowlist_with_source(db, repo_id).await?.0)
@@ -599,7 +602,7 @@ pub async fn enforced_allowlist(
 /// document derived under the list (the merged index of a virtual, #4608)
 /// is reusable exactly while it is unchanged.
 pub async fn enforced_allowlist_with_source(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<(Option<Arc<CompiledAllowlist>>, Option<String>)> {
     let Some(raw) = load_raw(db, repo_id).await? else {

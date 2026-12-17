@@ -238,7 +238,7 @@ async fn build_local(
 ) -> Result<(), String> {
     let pattern = scope_pattern(scope);
     let in_scope = |p: &str| is_ipk(p) && scope.is_none_or(|s| split(p).0 == s);
-    let unparsed: Vec<String> = sqlx::query_scalar(
+    let unparsed: Vec<String> = arsenal_store::query_scalar(
         "SELECT a.path FROM artifacts a \
          LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND a.path LIKE $2 \
@@ -254,7 +254,7 @@ async fn build_local(
             tracing::warn!(error = %e, key = %repo.key, path, "OPKG package not parsed");
         }
     }
-    let rows: Vec<(String, Value)> = sqlx::query_as(
+    let rows: Vec<(String, Value)> = arsenal_store::query_as(
         "SELECT a.path, m.metadata -> 'compat_opkg' FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND a.path LIKE $2 \

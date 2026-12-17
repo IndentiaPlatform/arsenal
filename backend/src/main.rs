@@ -110,7 +110,7 @@ async fn shutdown_signal() {
 pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()> {
     // Install a rustls CryptoProvider before any TLS operations.
     // Required by rustls 0.23+ when multiple providers (ring, aws-lc-rs)
-    // are compiled in via transitive dependencies (object_store, reqwest, sqlx).
+    // are compiled in via transitive dependencies (object_store, reqwest).
     // Without this, IRSA/STS credential fetches panic at startup.
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -134,16 +134,14 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
     };
 
-    // Select the native registry before creating any SQL pool, running
-    // migrations or spawning the legacy scheduler. Never switch modes on
-    // a connection failure.
+    // Both modes require IndentiaDB. The full registry includes all protocols and workers.
     match std::env::var("ARSENAL_RUNTIME").as_deref() {
         Ok("indentiadb") => {
             return arsenal_indentiadb::serve(runtime_shutdown_token.cancelled_owned())
                 .await
                 .map_err(|e| arsenal_backend::error::AppError::Config(e.to_string()));
         }
-        Ok("legacy") | Err(std::env::VarError::NotPresent) => {}
+        Ok("full") | Err(std::env::VarError::NotPresent) => {}
         _ => {
             return Err(arsenal_backend::error::AppError::Config(
                 "Invalid ARSENAL_RUNTIME".into(),
@@ -216,55 +214,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let db_pool = db::create_pool(&config).await?;
     tracing::info!("Connected to database");
 
-    // Reconcile stale/diverged `_sqlx_migrations` ledgers BEFORE the
-    // SKIP_MIGRATIONS gate. These repairs each no-op on fresh and healthy
-    // databases, so running them unconditionally is safe -- and it is
-    // necessary: an operator who applies migrations out-of-band with
-    // SKIP_MIGRATIONS=true still needs the ledger renumbered, otherwise the
-    // v1.5.7/v1.5.8 -> 1.6.0 upgrade aborts (issue #2686) and any later
-    // out-of-band `sqlx migrate` hits the same VersionMismatch the repair
-    // exists to clear.
-    arsenal_backend::migration_repair::repair_legacy_073_checksum(&db_pool).await?;
-    arsenal_backend::migration_repair::repair_release_1_1_9_divergence(&db_pool).await?;
-    arsenal_backend::migration_repair::repair_release_1_5_x_divergence(&db_pool).await?;
-
-    // Run migrations (skip with SKIP_MIGRATIONS=true for pre-applied migrations)
-    let skip_migrations = std::env::var("SKIP_MIGRATIONS")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("true");
-
-    if skip_migrations {
-        tracing::info!("SKIP_MIGRATIONS=true, skipping automatic database migrations");
-    } else {
-        tracing::info!("Running database migrations...");
-        // Some migrations (e.g. CREATE INDEX on a populated `artifacts` table
-        // or backfill UPDATEs) take longer than the per-query
-        // `statement_timeout` that operators commonly set on their Postgres
-        // parameter group as an app-query safeguard (10 s on AWS RDS for many
-        // tunings). Acquire a dedicated connection and raise the timeouts
-        // session-locally so the migration runner doesn't share fate with
-        // production query limits. The SET is per-session and is wiped when
-        // the connection is dropped — global limits for normal app queries
-        // are unaffected.
-        let mut conn = db_pool.acquire().await?;
-        sqlx::query("SET statement_timeout = '30min'")
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("SET lock_timeout = '5min'")
-            .execute(&mut *conn)
-            .await?;
-        // Takes the migration lock without blocking in pg_advisory_lock (a
-        // blocked waiter deadlocks a CREATE INDEX CONCURRENTLY in the holder,
-        // #5993), repairs INVALID concurrent index leftovers under that lock
-        // (#4426, #5993), then applies pending migrations.
-        arsenal_backend::migration_repair::run_startup_migrations(
-            &mut conn,
-            &arsenal_backend::MIGRATOR,
-        )
-        .await?;
-        tracing::info!("Database migrations complete");
-    }
-
+    // The relational view and schema validation are initialized by the
+    // tenant-scoped IndentiaDB store before any user or service is provisioned.
     // Provision admin user on first boot; returns true when setup lock is needed
     let setup_required = provision_admin_user(
         &db_pool,
@@ -793,10 +744,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         });
     }
 
-    // #4461: lifecycle regexes run in PostgreSQL. Policies stored before they
-    // were compiled by PostgreSQL at create/update time can carry a pattern
-    // that fails every run or (`\b`) protects nothing; name them once per
-    // boot without changing them.
+    // Flag legacy lifecycle expressions that fail validation during startup.
+    // Leave the stored policy unchanged until an administrator updates it.
     {
         let db_pool = db_pool.clone();
         tokio::spawn(async move {
@@ -1216,14 +1165,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
     }
 
-    // Fan out authorization-cache and npm computed-packument invalidations
-    // from other replicas via Postgres LISTEN/NOTIFY (migration 142 triggers
-    // + services/cache_invalidation.rs; the packument event is emitted
-    // application-side on local npm writes, #2490). Awaited so the initial LISTEN and the
-    // conservative startup flush complete before requests are served; if the
-    // connection fails the spawned task retries with backoff while requests
-    // proceed under TTL-bound staleness.
-    // Detached deliberately: lifecycle is governed by the shutdown token.
+    // Flush stale entries at startup, then follow cache invalidations stored in
+    // the tenant revision history until shutdown.
     let _cache_invalidation_task = cache_invalidation::start_cache_invalidation_listener(
         db_pool.clone(),
         cache_invalidation::CacheInvalidationHandles {
@@ -1579,13 +1522,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         .await
         .map_err(|e| arsenal_backend::error::AppError::Config(e.to_string()))?;
 
-    // Reuse the existing pool instead of creating a second one (PgPool is Arc-backed)
+    // Reuse the existing pool instead of creating a second one (StorePool is Arc-backed)
     let sbom_server = SbomGrpcServer::new(grpc_db_pool.clone());
     let cve_history_server = CveHistoryGrpcServer::new(grpc_db_pool.clone());
     let security_policy_server = SecurityPolicyGrpcServer::new(grpc_db_pool.clone());
 
     // gRPC auth interceptor - validates JWT Bearer tokens. Pass the shared
-    // PgPool so the interceptor can consult the replica-safe credential-change
+    // StorePool so the interceptor can consult the replica-safe credential-change
     // watermark on every request (#1173 / PR #1190 review). Without the pool
     // the interceptor would only see in-memory invalidations made on this
     // replica, leaving a stale-token window equal to the JWT lifetime after a
@@ -1859,6 +1802,10 @@ async fn assert_connect_info_wired(app: Router) {
 fn run_healthcheck_subcommand_if_requested() {
     use arsenal_backend::cli::healthcheck;
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--version") {
+        println!("Arsenal {}", arsenal_backend::build_info::VERSION);
+        std::process::exit(0);
+    }
     if args.get(1).map(String::as_str) == Some(healthcheck::SUBCOMMAND) {
         std::process::exit(healthcheck::run(&args[2..]));
     }
@@ -1913,7 +1860,7 @@ fn main() -> Result<()> {
 /// and returns both the registry and the plugin service.
 async fn initialize_wasm_plugins_if_enabled(
     config: &Config,
-    db_pool: sqlx::PgPool,
+    db_pool: arsenal_store::StorePool,
     plugins_dir: PathBuf,
 ) -> Result<Option<(Arc<PluginRegistry>, Arc<WasmPluginService>)>> {
     if !config.plugins_enabled {
@@ -1935,7 +1882,7 @@ async fn initialize_wasm_plugins_if_enabled(
 }
 
 async fn initialize_wasm_plugins(
-    db_pool: sqlx::PgPool,
+    db_pool: arsenal_store::StorePool,
     plugins_dir: PathBuf,
     require_signed: bool,
     trusted_pubkey: Option<String>,
@@ -2000,10 +1947,11 @@ async fn initialize_wasm_plugins(
                         e
                     );
                     // Update plugin status to error
-                    let _ = sqlx::query("UPDATE plugins SET status = 'error' WHERE id = $1")
-                        .bind(plugin.id)
-                        .execute(&db_pool)
-                        .await;
+                    let _ =
+                        arsenal_store::query("UPDATE plugins SET status = 'error' WHERE id = $1")
+                            .bind(plugin.id)
+                            .execute(&db_pool)
+                            .await;
                     error_count += 1;
                 }
             }
@@ -2026,10 +1974,10 @@ async fn initialize_wasm_plugins(
 /// `peer_instance_identity` — not only seeded at first boot — so env changes
 /// after the initial deployment reach the Peers UI instead of it showing the
 /// stale first-boot name/endpoint forever (#2832).
-async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::Uuid> {
+async fn init_peer_identity(db: &arsenal_store::StorePool, config: &Config) -> Result<uuid::Uuid> {
     // Check if identity already exists
     let existing: Option<uuid::Uuid> =
-        sqlx::query_scalar("SELECT peer_instance_id FROM peer_instance_identity LIMIT 1")
+        arsenal_store::query_scalar("SELECT peer_instance_id FROM peer_instance_identity LIMIT 1")
             .fetch_optional(db)
             .await
             .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
@@ -2040,7 +1988,7 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
     let id = match existing {
         Some(id) => {
             // Update name/endpoint in case config changed
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE peer_instance_identity SET name = $1, endpoint_url = $2, updated_at = NOW()",
             )
             .bind(&config.peer_instance_name)
@@ -2053,7 +2001,7 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
         None => {
             // Generate new identity
             let id = uuid::Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO peer_instance_identity (peer_instance_id, name, endpoint_url) VALUES ($1, $2, $3)",
             )
             .bind(id)
@@ -2084,7 +2032,7 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
 /// The provider named by OIDC_NAME (default `default`) is reconciled on every
 /// boot. If providers already exist but none carries that name, bootstrap skips
 /// creation and warns rather than duplicating a pre-existing provider.
-async fn bootstrap_oidc_from_env(db: &sqlx::PgPool) -> Result<()> {
+async fn bootstrap_oidc_from_env(db: &arsenal_store::StorePool) -> Result<()> {
     use arsenal_backend::services::auth_config_service::{
         plan_provider_reconcile, AuthConfigService, ReconcileAction, UpdateOidcConfigRequest,
     };
@@ -2278,7 +2226,7 @@ fn build_oidc_bootstrap_request(
 /// The reconcile writes only the fields the environment owns and preserves
 /// admin-API-set values for the rest (#3904); the rule lives in
 /// `services::ldap_env_bootstrap`.
-async fn bootstrap_ldap_from_env(db: &sqlx::PgPool) -> Result<()> {
+async fn bootstrap_ldap_from_env(db: &arsenal_store::StorePool) -> Result<()> {
     use arsenal_backend::services::auth_config_service::AuthConfigService;
     use arsenal_backend::services::ldap_env_bootstrap::{
         reconcile_ldap_from_env, warn_discarded_fields, LdapEnvOutcome,
@@ -2374,11 +2322,11 @@ fn build_ldap_bootstrap_request(
 /// `INITIAL_ADMIN_PASSWORD`/`_FILE` (#2803) deliberately still returns `true`:
 /// it is a bootstrap credential, not a final one.
 ///
-/// Uses a PostgreSQL advisory lock to prevent race conditions when multiple
+/// Uses a tenant-scoped IndentiaDB lease to prevent race conditions when multiple
 /// replicas start simultaneously.  The lock is held for the duration of the
 /// check-and-create sequence so only one replica performs the initial insert.
 async fn provision_admin_user(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     storage_path: &str,
     policy: &PasswordPolicyConfig,
 ) -> Result<bool> {
@@ -2432,14 +2380,14 @@ async fn provision_admin_user(
     // Acquire a cluster-wide advisory lock so that concurrent replicas
     // serialize their admin provisioning.  The lock key is a stable hash
     // of a well-known string.  We use a transaction-scoped lock
-    // (pg_advisory_xact_lock) so it is automatically released when the
+    // (registry_tx_lease) so it is automatically released when the
     // transaction commits or rolls back.
     let mut tx = db
         .begin()
         .await
         .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('admin_password_init'))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext('admin_password_init'))")
         .execute(&mut *tx)
         .await
         .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
@@ -2451,7 +2399,7 @@ async fn provision_admin_user(
     // automatically (the original local-admin credentials were overwritten and
     // the federated user's original username is lost), so surface it loudly for
     // manual remediation. Read-only; never mutates.
-    let collided: Option<(i64,)> = sqlx::query_as(
+    let collided: Option<(i64,)> = arsenal_store::query_as(
         "SELECT COUNT(*) FROM users WHERE auth_provider = 'local' AND external_id IS NOT NULL",
     )
     .fetch_optional(&mut *tx)
@@ -2496,7 +2444,7 @@ async fn provision_admin_user(
     // `is_active` is read alongside, NOT filtered on (#3723): filtering would
     // route a deactivated built-in admin to the create branch, whose upsert
     // overwrites its hash and re-arms the gate on every boot.
-    let admin_row: Option<(bool, bool)> = sqlx::query_as(
+    let admin_row: Option<(bool, bool)> = arsenal_store::query_as(
         "SELECT must_change_password, is_active FROM users \
          WHERE username = 'admin' AND is_admin = true AND external_id IS NULL",
     )
@@ -2510,7 +2458,7 @@ async fn provision_admin_user(
     // the "an admin exists" half of the old lookup, kept as a plain existence
     // check that cannot depend on row order.
     if admin_row.is_none() {
-        let other_local_admin: bool = sqlx::query_scalar(
+        let other_local_admin: bool = arsenal_store::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM users WHERE is_admin = true AND external_id IS NULL)",
         )
         .fetch_one(&mut *tx)
@@ -2530,7 +2478,7 @@ async fn provision_admin_user(
         // Ensure existing admin user always has auth_provider = 'local' so
         // password-based login works.  This is a no-op when the column is
         // already correct but fixes installs that ended up with a wrong value.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET auth_provider = 'local' \
              WHERE username = 'admin' AND auth_provider != 'local' \
                AND external_id IS NULL",
@@ -2549,7 +2497,7 @@ async fn provision_admin_user(
             if let Some(env_pw) = admin_password.as_deref() {
                 if is_insecure_default_password(env_pw) {
                     tracing::warn!("ADMIN_PASSWORD matches a well-known default.");
-                    sqlx::query(
+                    arsenal_store::query(
                         "UPDATE users SET must_change_password = true WHERE username = 'admin'",
                     )
                     .execute(&mut *tx)
@@ -2627,7 +2575,7 @@ async fn provision_admin_user(
                     // #2875: never write the built-in admin password onto a
                     // federated row; scope strictly to the local, non-federated
                     // built-in admin.
-                    let rotated: Option<uuid::Uuid> = sqlx::query_scalar(
+                    let rotated: Option<uuid::Uuid> = arsenal_store::query_scalar(
                         "UPDATE users SET password_hash = $1 \
                          WHERE username = 'admin' AND auth_provider = 'local' \
                            AND external_id IS NULL \
@@ -2722,7 +2670,7 @@ async fn provision_admin_user(
     // update to a genuine local, non-federated row; when the conflicting row is
     // federated the update is skipped (no row returned) and we refuse to
     // provision rather than hijack the identity.
-    let provisioned: Option<uuid::Uuid> = sqlx::query_scalar(
+    let provisioned: Option<uuid::Uuid> = arsenal_store::query_scalar(
         r#"
         INSERT INTO users (username, email, password_hash, is_admin, must_change_password, auth_provider)
         VALUES ('admin', 'admin@localhost', $1, true, $2, 'local')
@@ -2804,13 +2752,13 @@ async fn provision_admin_user(
 /// account never had, and nothing said why. The value is compared, never
 /// logged.
 async fn admin_password_env_ignored(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     admin_password: Option<String>,
 ) -> Result<bool> {
     let Some(env_pw) = admin_password.filter(|p| !p.is_empty()) else {
         return Ok(false);
     };
-    let hash: Option<String> = sqlx::query_scalar(
+    let hash: Option<String> = arsenal_store::query_scalar(
         "SELECT password_hash FROM users \
          WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
            AND auth_provider = 'local'",
@@ -3191,11 +3139,11 @@ fn decide_initial_admin_credential(
 
 /// Load active plugins from the database.
 async fn load_active_plugins(
-    db_pool: &sqlx::PgPool,
+    db_pool: &arsenal_store::StorePool,
 ) -> Result<Vec<arsenal_backend::models::plugin::Plugin>> {
     use arsenal_backend::models::plugin::Plugin;
 
-    let plugins = sqlx::query_as::<_, Plugin>(
+    let plugins = arsenal_store::query_as::<_, Plugin>(
         r#"
         SELECT
             id, name, version, display_name, description, author, homepage, license,
@@ -3217,8 +3165,8 @@ async fn load_active_plugins(
 }
 
 /// Number of remote/proxy repositories configured on this instance.
-async fn count_remote_repositories(db_pool: &sqlx::PgPool) -> Result<i64> {
-    Ok(sqlx::query_scalar(
+async fn count_remote_repositories(db_pool: &arsenal_store::StorePool) -> Result<i64> {
+    Ok(arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM repositories WHERE repo_type = 'remote'::repository_type",
     )
     .fetch_one(db_pool)
@@ -3237,10 +3185,10 @@ async fn count_remote_repositories(db_pool: &sqlx::PgPool) -> Result<i64> {
 /// no silent black hole to fail closed on, and refusing to start took the
 /// whole instance down over one repository.
 async fn warn_unservable_remote_repositories(
-    db_pool: &sqlx::PgPool,
+    db_pool: &arsenal_store::StorePool,
     default_backend: &str,
 ) -> Result<()> {
-    let keys: Vec<String> = sqlx::query_scalar(
+    let keys: Vec<String> = arsenal_store::query_scalar(
         "SELECT key FROM repositories \
          WHERE repo_type = 'remote'::repository_type AND storage_backend <> 'filesystem' \
          ORDER BY key",
@@ -3284,7 +3232,7 @@ mod tests {
     /// QUARANTINED (#3796), surfaced by #3494 turning the bin-target tests on
     /// for the first time. The precondition below -- zero local admin rows in
     /// the whole `users` table -- cannot hold in the unit-test job, which runs
-    /// ~16k tests at 8 threads against ONE shared Postgres in which many of
+    /// ~16k tests at 8 threads against one shared registry tenant in which many of
     /// them create local admins (measured: 5 present by the time this runs).
     /// It passes alone against a clean database. The `db-serial` group does
     /// not help: it serializes group members, not the hundreds of admin-
@@ -3302,7 +3250,7 @@ mod tests {
         // under test has to carry that name. Clear a leftover from an aborted
         // run, then refuse to run against a DB holding a real admin.
         const MARKER_EMAIL: &str = "admin-3723@test.local";
-        sqlx::query("DELETE FROM users WHERE username = 'admin' AND email = $1")
+        arsenal_store::query("DELETE FROM users WHERE username = 'admin' AND email = $1")
             .bind(MARKER_EMAIL)
             .execute(&pool)
             .await
@@ -3310,7 +3258,7 @@ mod tests {
         // Any other local admin row (a leftover from an aborted run of another
         // DB-backed test) would change which branch runs. Say so up front
         // rather than failing a later assertion for an unrelated reason.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (username, email, password_hash, auth_provider, is_admin,                                 must_change_password, is_active)              VALUES ('admin', $1, 'seed-hash-3723', 'local', true, true, false)",
         )
         .bind(MARKER_EMAIL)
@@ -3320,8 +3268,8 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("ak-provision-3723-{}", uuid::Uuid::new_v4()));
         let password_file = dir.join("admin.password");
-        let hash_of = |pool: sqlx::PgPool| async move {
-            sqlx::query_scalar::<_, String>(
+        let hash_of = |pool: arsenal_store::StorePool| async move {
+            arsenal_store::query_scalar::<_, String>(
                 "SELECT password_hash FROM users WHERE username = 'admin'",
             )
             .fetch_one(&pool)
@@ -3352,11 +3300,13 @@ mod tests {
 
         // Control: reactivated, the same row arms the gate and regenerates
         // the missing password file exactly as before.
-        sqlx::query("UPDATE users SET is_active = true WHERE username = 'admin' AND email = $1")
-            .bind(MARKER_EMAIL)
-            .execute(&pool)
-            .await
-            .expect("reactivate admin");
+        arsenal_store::query(
+            "UPDATE users SET is_active = true WHERE username = 'admin' AND email = $1",
+        )
+        .bind(MARKER_EMAIL)
+        .execute(&pool)
+        .await
+        .expect("reactivate admin");
         let armed = provision_admin_user(
             &pool,
             dir.to_str().unwrap(),
@@ -3370,7 +3320,7 @@ mod tests {
         // Clean up BEFORE asserting: the row is now an active admin with a
         // pending change, i.e. exactly what arms the gate for every other
         // DB-backed test, and must not outlive a failed assertion.
-        let _ = sqlx::query("DELETE FROM users WHERE username = 'admin' AND email = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = 'admin' AND email = $1")
             .bind(MARKER_EMAIL)
             .execute(&pool)
             .await;
@@ -3386,11 +3336,14 @@ mod tests {
 
     /// Seed a live encrypted-password token and a live ordinary token for
     /// `user_id`; returns `(encrypted, other)` ids.
-    async fn seed_r42_tokens(pool: &sqlx::PgPool, user_id: uuid::Uuid) -> (uuid::Uuid, uuid::Uuid) {
+    async fn seed_r42_tokens(
+        pool: &arsenal_store::StorePool,
+        user_id: uuid::Uuid,
+    ) -> (uuid::Uuid, uuid::Uuid) {
         let insert = |name: &'static str, prefix: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, uuid::Uuid>(
+                arsenal_store::query_scalar::<_, uuid::Uuid>(
                     "INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes) \
                      VALUES ($1, $2, 'r42-hash', $3, ARRAY['*']) RETURNING id",
                 )
@@ -3412,12 +3365,14 @@ mod tests {
         )
     }
 
-    async fn r42_revoked(pool: &sqlx::PgPool, id: uuid::Uuid) -> bool {
-        sqlx::query_scalar::<_, bool>("SELECT revoked_at IS NOT NULL FROM api_tokens WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .expect("read token")
+    async fn r42_revoked(pool: &arsenal_store::StorePool, id: uuid::Uuid) -> bool {
+        arsenal_store::query_scalar::<_, bool>(
+            "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read token")
     }
 
     /// R42: both boot paths that replace the built-in admin's password hash
@@ -3434,11 +3389,11 @@ mod tests {
         let seed = |is_admin: bool| {
             let pool = pool.clone();
             async move {
-                sqlx::query("DELETE FROM users WHERE username = 'admin'")
+                arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
                     .execute(&pool)
                     .await
                     .expect("clear admin");
-                sqlx::query_scalar::<_, uuid::Uuid>(
+                arsenal_store::query_scalar::<_, uuid::Uuid>(
                     "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
                                         must_change_password, is_active) \
                      VALUES ('admin', $1, 'seed-hash-r42', 'local', $2, true, true) RETURNING id",
@@ -3477,7 +3432,7 @@ mod tests {
             .await
             .expect("provision (upsert)");
         let hash_after: String =
-            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+            arsenal_store::query_scalar("SELECT password_hash FROM users WHERE id = $1")
                 .bind(row_id)
                 .fetch_one(&pool)
                 .await
@@ -3488,7 +3443,7 @@ mod tests {
             r42_revoked(&pool, other2).await,
         );
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = sqlx::query("DELETE FROM users WHERE username = 'admin'")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
             .execute(&pool)
             .await;
 
@@ -3519,7 +3474,7 @@ mod tests {
             ("pending-4634", "seed-hash-pending", true),
             ("admin", "seed-hash-admin", false),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
                                     must_change_password) \
                  VALUES ($1, $2, $3, 'local', true, $4)",
@@ -3532,12 +3487,14 @@ mod tests {
             .await
             .expect("seed admin");
         }
-        async fn hash_of(pool: &sqlx::PgPool, username: &str) -> Option<String> {
-            sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE username = $1")
-                .bind(username)
-                .fetch_optional(pool)
-                .await
-                .expect("read hash")
+        async fn hash_of(pool: &arsenal_store::StorePool, username: &str) -> Option<String> {
+            arsenal_store::query_scalar::<_, String>(
+                "SELECT password_hash FROM users WHERE username = $1",
+            )
+            .bind(username)
+            .fetch_optional(pool)
+            .await
+            .expect("read hash")
         }
 
         let dir = std::env::temp_dir().join(format!("ak-provision-4634-{}", uuid::Uuid::new_v4()));
@@ -3553,7 +3510,7 @@ mod tests {
 
         // No built-in `admin` at all (renamed or removed), another admin still
         // pending: nothing is created, regenerated or armed either.
-        sqlx::query("DELETE FROM users WHERE username = 'admin'")
+        arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
             .execute(&pool)
             .await
             .expect("remove built-in admin");
@@ -3788,7 +3745,7 @@ mod tests {
         let hash = AuthService::hash_password("First-Boot-4313!")
             .await
             .expect("hash");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
              auth_provider) VALUES ('admin', 'admin@localhost', $1, true, false, 'local')",
         )
@@ -3833,7 +3790,7 @@ mod tests {
         };
         let pool = iso.pool.clone();
         const PRESET: &str = "Bootstrap-2803!x";
-        sqlx::query("DELETE FROM users WHERE username = 'admin'")
+        arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
             .execute(&pool)
             .await
             .expect("clear leftover");
@@ -3856,7 +3813,7 @@ mod tests {
             .await
             .expect("first boot");
 
-        let row: (String, bool) = sqlx::query_as(
+        let row: (String, bool) = arsenal_store::query_as(
             "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
         )
         .fetch_one(&pool)
@@ -3876,7 +3833,7 @@ mod tests {
         let armed_restart = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
             .await
             .expect("restart before rotation");
-        let unchanged: (String, bool) = sqlx::query_as(
+        let unchanged: (String, bool) = arsenal_store::query_as(
             "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
         )
         .fetch_one(&pool)
@@ -3902,7 +3859,7 @@ mod tests {
         let rotated = AuthService::hash_password("Rotated-By-The-Admin-2803!")
             .await
             .expect("hash");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET password_hash = $1, must_change_password = false \
              WHERE username = 'admin'",
         )
@@ -3913,7 +3870,7 @@ mod tests {
         let armed_again = provision_admin_user(&pool, dir.to_str().unwrap(), &policy)
             .await
             .expect("second boot");
-        let after: (String, bool) = sqlx::query_as(
+        let after: (String, bool) = arsenal_store::query_as(
             "SELECT password_hash, must_change_password FROM users WHERE username = 'admin'",
         )
         .fetch_one(&pool)
@@ -3922,7 +3879,7 @@ mod tests {
 
         // Clean up BEFORE asserting: an 'admin' row must not outlive a failed
         // assertion, it is what arms the gate for every other DB-backed test.
-        let _ = sqlx::query("DELETE FROM users WHERE username = 'admin'")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = 'admin'")
             .execute(&pool)
             .await;
         std::env::remove_var(INITIAL_ADMIN_PASSWORD_FILE_ENV);
@@ -4211,44 +4168,23 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Regression: issue #1129 -- the repair function knows where to find the
-    // current 073 migration text and computes a SHA-384 over it. We can't run
-    // the DB-touching half as a unit test, but we can assert that the file is
-    // wired into the binary and the checksum routine matches sqlx's algorithm.
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn migration_073_text_is_embedded_in_binary() {
-        // The repair function uses include_str! to embed the migration text.
-        // If someone deletes or renames 073_account_lockout.sql without
-        // updating the path, the binary won't compile, so this assertion is
-        // mostly future-proofing: confirm the embedded text is non-empty and
-        // matches the expected schema change.
-        let embedded = include_str!("../migrations/073_account_lockout.sql");
-        assert!(!embedded.is_empty());
-        assert!(embedded.contains("failed_login_attempts"));
-        assert!(embedded.contains("locked_until"));
-    }
-
-    #[test]
-    fn migration_073_checksum_matches_sqlx_algorithm() {
-        // sqlx records each migration's SHA-384 checksum in _sqlx_migrations.
-        // The repair function recomputes that hash to detect drift; verify the
-        // algorithm here so a future sqlx upgrade that switches algorithms
-        // doesn't silently break the repair path.
-        use sha2::{Digest, Sha384};
-        let embedded = include_str!("../migrations/073_account_lockout.sql");
-        let mut hasher = Sha384::new();
-        hasher.update(embedded.as_bytes());
-        let hash = hasher.finalize();
-        assert_eq!(hash.len(), 48, "SHA-384 produces 48 bytes");
+    fn registry_preserves_account_lockout_fields() {
+        let schema = include_str!("../store/src/schema.sql");
+        for name in [
+            "failed_login_attempts",
+            "locked_until",
+            "last_failed_login_at",
+        ] {
+            assert!(schema.contains(name));
+        }
     }
 
     #[tokio::test]
     async fn disabled_plugins_skip_runtime_directory_and_database_loading() {
         let temp_dir = tempfile::tempdir().unwrap();
         let plugins_dir = temp_dir.path().join("must-not-be-created");
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake").unwrap();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let config = Config {
             plugins_enabled: false,
             ..Default::default()
@@ -4281,5 +4217,4 @@ mod tests {
     }
 }
 // warm cache benchmark
-// sqlx-cli benchmark
 // coverage benchmark

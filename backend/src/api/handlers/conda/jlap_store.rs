@@ -45,9 +45,9 @@
 
 use std::sync::OnceLock;
 
+use arsenal_store::{Row, StorePool};
 use serde_json::value::RawValue;
 use serde_json::Value;
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::{blake2_256, blake2_256_keyed, escape_json_pointer, sorted_compact_json};
@@ -343,7 +343,7 @@ fn advance(
 /// `revision` (with its `.zst` encoding, the bytes stored) and return the
 /// JLAP to serve with it. See the module documentation.
 pub(crate) async fn record(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     revision: i64,
@@ -355,7 +355,7 @@ pub(crate) async fn record(
 
 /// [`record`] keeping `keep` revisions.
 pub(crate) async fn record_keeping(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     revision: i64,
@@ -370,9 +370,9 @@ pub(crate) async fn record_keeping(
             .await
             .map_err(|e| e.to_string())?
     };
-    let err = |e: sqlx::Error| e.to_string();
+    let err = |e: arsenal_store::Error| e.to_string();
     let mut tx = db.begin().await.map_err(err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO conda_repodata_jlap (repository_id, subdir) VALUES ($1, $2) \
          ON CONFLICT (repository_id, subdir) DO NOTHING",
     )
@@ -381,7 +381,7 @@ pub(crate) async fn record_keeping(
     .execute(&mut *tx)
     .await
     .map_err(err)?;
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT jlap, latest_revision, latest_hash FROM conda_repodata_jlap \
           WHERE repository_id = $1 AND subdir = $2 FOR UPDATE",
     )
@@ -398,7 +398,7 @@ pub(crate) async fn record_keeping(
         if latest_hash.as_deref() == Some(&to[..]) {
             // Same document: the stored JLAP already ends at it.
             if latest_revision.is_some_and(|r| r < revision) {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE conda_repodata_jlap SET latest_revision = $3, updated_at = NOW() \
                       WHERE repository_id = $1 AND subdir = $2",
                 )
@@ -432,7 +432,7 @@ pub(crate) async fn record_keeping(
         None => None,
     };
     let prev = if stored.is_some() {
-        sqlx::query(
+        arsenal_store::query(
             "SELECT blake2b, document FROM conda_repodata_revisions \
               WHERE repository_id = $1 AND subdir = $2 ORDER BY id DESC LIMIT 1",
         )
@@ -469,7 +469,7 @@ pub(crate) async fn record_keeping(
     .map_err(|e| e.to_string())??;
     let body = jlap.render();
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO conda_repodata_revisions (repository_id, subdir, revision, blake2b, document) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -481,7 +481,7 @@ pub(crate) async fn record_keeping(
     .execute(&mut *tx)
     .await
     .map_err(err)?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM conda_repodata_revisions \
           WHERE repository_id = $1 AND subdir = $2 \
             AND id NOT IN (SELECT id FROM conda_repodata_revisions \
@@ -494,7 +494,7 @@ pub(crate) async fn record_keeping(
     .execute(&mut *tx)
     .await
     .map_err(err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE conda_repodata_jlap \
             SET jlap = $3, latest_revision = $4, latest_hash = $5, updated_at = NOW() \
           WHERE repository_id = $1 AND subdir = $2",
@@ -705,7 +705,7 @@ mod tests {
     }
 
     async fn kept_revisions(fx: &tdh::Fixture) -> Vec<i64> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT revision FROM conda_repodata_revisions \
               WHERE repository_id = $1 AND subdir = 'noarch' ORDER BY id",
         )
@@ -747,7 +747,7 @@ mod tests {
             prev_bytes = bytes;
         }
         assert_eq!(kept_revisions(&fx).await, vec![3, 4, 5]);
-        let stored: Vec<u8> = sqlx::query_scalar(
+        let stored: Vec<u8> = arsenal_store::query_scalar(
             "SELECT jlap FROM conda_repodata_jlap WHERE repository_id = $1 AND subdir = 'noarch'",
         )
         .bind(fx.repo_id)

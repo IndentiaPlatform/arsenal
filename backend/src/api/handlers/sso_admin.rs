@@ -1508,7 +1508,7 @@ mod tests {
         ] {
             rows.push(tdh::audit_row_eventually(&pool, id, action).await);
         }
-        let _ = sqlx::query("DELETE FROM oidc_configs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM oidc_configs WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await;
@@ -1537,9 +1537,12 @@ mod tests {
         use super::*;
         use crate::api::handlers::test_db_helpers as tdh;
 
-        async fn insert_oidc_provider(pool: &sqlx::PgPool, map_groups_to_groups: bool) -> Uuid {
+        async fn insert_oidc_provider(
+            pool: &arsenal_store::StorePool,
+            map_groups_to_groups: bool,
+        ) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO oidc_configs (
                     id, name, issuer_url, client_id, client_secret_encrypted,
@@ -1618,7 +1621,7 @@ mod tests {
             assert_eq!(created.external_source, "oidc");
             assert_eq!(created.external_provider_id, provider_a);
 
-            let stored: (Uuid, String, Option<String>, Option<Uuid>) = sqlx::query_as(
+            let stored: (Uuid, String, Option<String>, Option<Uuid>) = arsenal_store::query_as(
                 "SELECT id, name, external_source, external_provider_id FROM groups WHERE id = $1",
             )
             .bind(created.id)
@@ -1629,12 +1632,13 @@ mod tests {
             assert_eq!(stored.1, name);
             assert_eq!(stored.2.as_deref(), Some("oidc"));
             assert_eq!(stored.3, Some(provider_a));
-            let initial_members: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
-                    .bind(created.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count initial group membership");
+            let initial_members: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM user_group_members WHERE group_id = $1",
+            )
+            .bind(created.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count initial group membership");
             assert_eq!(initial_members, 0);
 
             // 2. Repeating the same provider/name is idempotent.
@@ -1642,11 +1646,12 @@ mod tests {
                 .await
                 .expect("repeat preprovision");
             assert_eq!(repeated.id, created.id);
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE name = $1")
-                .bind(&name)
-                .fetch_one(&pool)
-                .await
-                .expect("count provisioned groups");
+            let count: i64 =
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM groups WHERE name = $1")
+                    .bind(&name)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count provisioned groups");
             assert_eq!(count, 1);
 
             // 3. A local/operator group is never taken over.
@@ -1655,7 +1660,7 @@ mod tests {
                 .await
                 .expect_err("local group must conflict");
             assert!(matches!(err, AppError::Conflict(_)));
-            let local_owner: (Uuid, Option<String>, Option<Uuid>) = sqlx::query_as(
+            let local_owner: (Uuid, Option<String>, Option<Uuid>) = arsenal_store::query_as(
                 "SELECT id, external_source, external_provider_id FROM groups WHERE name = $1",
             )
             .bind(&local_name)
@@ -1673,7 +1678,7 @@ mod tests {
                 .await
                 .expect_err("foreign provider group must conflict");
             assert!(matches!(err, AppError::Conflict(_)));
-            let foreign_owner: (Uuid, Option<String>, Option<Uuid>) = sqlx::query_as(
+            let foreign_owner: (Uuid, Option<String>, Option<Uuid>) = arsenal_store::query_as(
                 "SELECT id, external_source, external_provider_id FROM groups WHERE name = $1",
             )
             .bind(&foreign_name)
@@ -1687,7 +1692,7 @@ mod tests {
             // A same-named group owned by another federated source is not taken over.
             let foreign_source_id = Uuid::new_v4();
             let foreign_source_name = format!("/saml-{}", Uuid::new_v4());
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO groups (id, name, external_source, external_provider_id) \
      VALUES ($1, $2, 'saml', $3)",
             )
@@ -1703,13 +1708,14 @@ mod tests {
                 .expect_err("different-source group must conflict");
             assert!(matches!(err, AppError::Conflict(_)));
 
-            let foreign_source_owner: (Uuid, Option<String>, Option<Uuid>) = sqlx::query_as(
-                "SELECT id, external_source, external_provider_id FROM groups WHERE name = $1",
-            )
-            .bind(&foreign_source_name)
-            .fetch_one(&pool)
-            .await
-            .expect("load different-source group");
+            let foreign_source_owner: (Uuid, Option<String>, Option<Uuid>) =
+                arsenal_store::query_as(
+                    "SELECT id, external_source, external_provider_id FROM groups WHERE name = $1",
+                )
+                .bind(&foreign_source_name)
+                .fetch_one(&pool)
+                .await
+                .expect("load different-source group");
 
             assert_eq!(foreign_source_owner.0, foreign_source_id);
             assert_eq!(foreign_source_owner.1.as_deref(), Some("saml"));
@@ -1729,7 +1735,7 @@ mod tests {
                 .expect_err("mapping-disabled provider must be rejected");
             assert!(matches!(err, AppError::Validation(_)));
             let disabled_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE name = $1")
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM groups WHERE name = $1")
                     .bind(&disabled_name)
                     .fetch_one(&pool)
                     .await
@@ -1747,20 +1753,21 @@ mod tests {
             .await
             .expect("sync OIDC groups");
 
-            let synced_group_id: Uuid = sqlx::query_scalar("SELECT id FROM groups WHERE name = $1")
-                .bind(&name)
-                .fetch_one(&pool)
-                .await
-                .expect("load synced group");
+            let synced_group_id: Uuid =
+                arsenal_store::query_scalar("SELECT id FROM groups WHERE name = $1")
+                    .bind(&name)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("load synced group");
             assert_eq!(synced_group_id, created.id);
             let synced_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM groups WHERE name = $1")
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM groups WHERE name = $1")
                     .bind(&name)
                     .fetch_one(&pool)
                     .await
                     .expect("count synced groups");
             assert_eq!(synced_count, 1);
-            let is_member: bool = sqlx::query_scalar(
+            let is_member: bool = arsenal_store::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM user_group_members WHERE user_id = $1 AND group_id = $2)",
             )
             .bind(user_id)
@@ -1771,25 +1778,25 @@ mod tests {
             assert!(is_member);
 
             // Keep the shared test database clean for neighboring tests.
-            sqlx::query("DELETE FROM user_group_members WHERE user_id = $1")
+            arsenal_store::query("DELETE FROM user_group_members WHERE user_id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await
                 .expect("delete test membership");
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await
                 .expect("delete test user");
             for group_id in [created.id, local_id, foreign.id] {
-                sqlx::query("DELETE FROM groups WHERE id = $1")
+                arsenal_store::query("DELETE FROM groups WHERE id = $1")
                     .bind(group_id)
                     .execute(&pool)
                     .await
                     .expect("delete test group");
             }
             for provider_id in [provider_a, provider_b, provider_disabled] {
-                sqlx::query("DELETE FROM oidc_configs WHERE id = $1")
+                arsenal_store::query("DELETE FROM oidc_configs WHERE id = $1")
                     .bind(provider_id)
                     .execute(&pool)
                     .await

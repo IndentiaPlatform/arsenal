@@ -5,8 +5,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use arsenal_store::StorePool;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -110,21 +110,21 @@ pub fn member_errors(
     out
 }
 
-fn db_err(e: sqlx::Error) -> NexusError {
+fn db_err(e: arsenal_store::Error) -> NexusError {
     AppError::Database(e.to_string()).into()
 }
 
 /// The live repositories named in `names` with their Nexus format.
 async fn candidates(
-    db: &PgPool,
+    db: &StorePool,
     names: &[String],
-) -> Result<HashMap<String, Candidate>, sqlx::Error> {
+) -> Result<HashMap<String, Candidate>, arsenal_store::Error> {
     let rows: Vec<(
         Uuid,
         String,
         Option<String>,
         crate::models::repository::RepositoryFormat,
-    )> = sqlx::query_as(
+    )> = arsenal_store::query_as(
         "SELECT r.id, r.key, c.nexus_format, r.format FROM repositories r \
              LEFT JOIN nexus_repo_config c ON c.repository_id = r.id \
              WHERE r.key = ANY($1) AND NOT starts_with(r.key, $2)",
@@ -143,8 +143,8 @@ async fn candidates(
 }
 
 /// The whole member graph.
-async fn graph(db: &PgPool) -> Result<Graph, sqlx::Error> {
-    let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+async fn graph(db: &StorePool) -> Result<Graph, arsenal_store::Error> {
+    let rows: Vec<(Uuid, String, Uuid)> = arsenal_store::query_as(
         "SELECT v.virtual_repo_id, g.key, v.member_repo_id FROM virtual_repo_members v \
          JOIN repositories g ON g.id = v.virtual_repo_id ORDER BY v.priority",
     )
@@ -162,7 +162,7 @@ async fn graph(db: &PgPool) -> Result<Graph, sqlx::Error> {
 /// order. The errors are one `[{id, message}]` array on
 /// `<arg>.group.memberNames`.
 pub async fn resolve(
-    db: &PgPool,
+    db: &StorePool,
     arg: &str,
     group_id: Option<Uuid>,
     group_name: &str,
@@ -203,10 +203,10 @@ pub async fn store(state: &SharedState, group_id: Uuid, members: &[Uuid]) -> Nex
 /// The member names of `group` (or of every group), in order; members
 /// being deleted are already gone.
 pub async fn names(
-    db: &PgPool,
+    db: &StorePool,
     group: Option<Uuid>,
-) -> Result<HashMap<Uuid, Vec<String>>, sqlx::Error> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+) -> Result<HashMap<Uuid, Vec<String>>, arsenal_store::Error> {
+    let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT v.virtual_repo_id, m.key FROM virtual_repo_members v \
          JOIN repositories m ON m.id = v.member_repo_id \
          WHERE ($1::uuid IS NULL OR v.virtual_repo_id = $1) AND NOT starts_with(m.key, $2) \

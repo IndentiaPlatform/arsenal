@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::scan::findings::severity_rank;
@@ -51,7 +51,7 @@ impl IssueView {
 }
 
 /// One component of an artifact with its licences.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct ComponentView {
     pub component_id: String,
     pub short_id: String,
@@ -60,12 +60,12 @@ pub struct ComponentView {
     pub is_root: bool,
     /// The path below the artifact of a component found inside an archive
     /// (plan task 8.1); `None` for every other component.
-    #[sqlx(default)]
+    #[store(default)]
     pub path: Option<String>,
 }
 
 /// A finding row joined with its issue.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct FindingRow {
     pub issue_id: String,
     pub issue_key: String,
@@ -136,8 +136,8 @@ pub fn fold(rows: Vec<FindingRow>) -> Vec<IssueView> {
 }
 
 /// The issues of `artifact_id`.
-pub async fn issues(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Vec<IssueView>> {
-    let rows: Vec<FindingRow> = sqlx::query_as(
+pub async fn issues(db: &StorePool, artifact_id: Uuid) -> arsenal_store::Result<Vec<IssueView>> {
+    let rows: Vec<FindingRow> = arsenal_store::query_as(
         "SELECT i.issue_id, i.issue_key, i.aliases, i.provider, i.issue_type, \
          f.severity AS finding_severity, i.summary, i.description, i.cvss_v2_vector, \
          i.cvss_v2_score, i.cvss_v3_vector, i.cvss_v3_score, i.cvss_v4_vector, i.cwe, \
@@ -153,8 +153,11 @@ pub async fn issues(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Vec<IssueVie
 
 /// The components of `artifact_id`, the root first.
 /// Licences assigned through `licenses/assign[Bulk]` are applied.
-pub async fn components(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Vec<ComponentView>> {
-    let mut out: Vec<ComponentView> = sqlx::query_as(
+pub async fn components(
+    db: &StorePool,
+    artifact_id: Uuid,
+) -> arsenal_store::Result<Vec<ComponentView>> {
+    let mut out: Vec<ComponentView> = arsenal_store::query_as(
         "SELECT component_id, short_id, pkg_type, licenses, is_root, path FROM compat_xr_components \
          WHERE artifact_id = $1 ORDER BY is_root DESC, component_id",
     )

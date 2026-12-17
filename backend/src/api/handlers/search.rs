@@ -1,17 +1,15 @@
 //! Search handlers.
 //!
-//! Provides quick search, advanced search, checksum lookup, suggestions,
-//! trending, and recent artifact endpoints. All of them resolve against
-//! PostgreSQL except `/search/quick`, which prefers IndentiaDB when one is
-//! configured and falls back to PostgreSQL otherwise (#3670). PostgreSQL stays
-//! the authority on that path too: it resolves the caller's scope before the
-//! cluster is queried and vets every hit afterwards.
+//! All routes read the authorized catalog reconstructed from IndentiaDB.
+//! Quick search can ask the optional search index for ranked candidates.
+//! The catalog validates every hit and answers directly if the index fails.
 //!
 //! All search endpoints enforce repository visibility: unauthenticated callers
 //! only see public repos, non-admin authenticated users see public repos plus
 //! repos where they hold a role assignment or a `read`-carrying fine-grained
 //! `permissions` grant, and admins see everything.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Extension, Query, State},
     routing::get,
@@ -19,7 +17,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -131,22 +128,22 @@ pub(crate) fn clamp_positive_limit(limit: Option<i64>, default: i64, min: i64, m
 /// guarantees the five endpoints stay in lockstep when a new SearchResult
 /// field is added.
 /// Map an IndentiaDB [`ArtifactDocument`] onto the same API-facing
-/// `SearchResultItem` the PostgreSQL path produces, so a caller cannot tell
+/// `SearchResultItem` the catalog path produces, so a caller cannot tell
 /// which backend served the request (#3670).
 ///
 /// `size_bytes` and `created_at` come from the indexed document. `created_at`
 /// is stored as a Unix timestamp, so a value that cannot be represented as a
 /// `DateTime<Utc>` falls back to the epoch rather than dropping the hit.
 /// Upper bound on how long `/search/quick` waits for IndentiaDB before it
-/// answers from PostgreSQL instead.
+/// answers from the registry catalog instead.
 ///
 /// Bound interactive requests more tightly than bulk index operations.
 const INDENTIADB_SEARCH_QUICK_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Drop IndentiaDB hits that PostgreSQL does not vouch for, preserving the
+/// Drop IndentiaDB hits that the registry catalog does not vouch for, preserving the
 /// cluster's ranking order.
 ///
-/// The index is eventually consistent with PostgreSQL and drifts in both
+/// The index is eventually consistent with the registry catalog and drifts in both
 /// directions. Several soft-delete paths mark `artifacts.is_deleted` with a
 /// direct `UPDATE` instead of going through `ArtifactService::delete_artifact`
 /// (Helm chart deletes, Maven and Conan version deletes), so they never call
@@ -154,24 +151,24 @@ const INDENTIADB_SEARCH_QUICK_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 /// `delete` likewise reindex only the repository document, leaving that
 /// repository's artifact documents behind. None of that mattered while nothing
 /// read the index. Serving `/search/quick` from it turns every stale document
-/// into a wrong answer, and the PostgreSQL path this replaces filters
+/// into a wrong answer, and the catalog path this replaces filters
 /// `a.is_deleted = false` on every query.
 ///
-/// So PostgreSQL decides which hits survive: the row must still exist, must not
+/// The registry catalog decides which hits survive: the row must still exist, must not
 /// be soft-deleted, and its repository must be in the caller's scope. The
 /// `terms` clause on `repository_id` already narrows the query, but it is an
 /// optimisation — this is the gate, and it holds even if the index mapping
 /// drifts off `keyword`, the cluster rejects or truncates an oversized `terms`
 /// list, or the index is restored from another deployment's snapshot. The same
-/// two predicates the PostgreSQL path spells in its `WHERE` clause, applied to
+/// two predicates the catalog path spells in its `WHERE` clause, applied to
 /// the same authoritative scope.
 ///
 /// The same query also hydrates each surviving hit's quarantine columns
 /// (#3066). The index does not carry them, and would be stale if it did:
 /// quarantine state changes after ingest (holds lapse, admins release or
-/// reject) without a reindex, so PostgreSQL is the only honest source.
+/// reject) without a reindex, so the registry catalog is the only honest source.
 async fn retain_live_visible_hits(
-    db: &PgPool,
+    db: &StorePool,
     scope: &AccessScope,
     hidden: Option<&McpServedOnly>,
     hits: Vec<ArtifactDocument>,
@@ -188,7 +185,7 @@ async fn retain_live_visible_hits(
         return Ok(Vec::new());
     }
 
-    let rows: Vec<(Uuid, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Option<String>, Option<DateTime<Utc>>)> = arsenal_store::query_as(
         r#"
         SELECT a.id, a.quarantine_status, a.quarantine_until
         FROM artifacts a
@@ -263,7 +260,7 @@ async fn served_only(
     scope: Option<&[Uuid]>,
     shared: bool,
 ) -> Result<Option<McpServedOnly>> {
-    let repos: Vec<Uuid> = sqlx::query_scalar(
+    let repos: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM repositories WHERE format = 'mcp' \
          AND ($1::uuid[] IS NULL OR id = ANY($1))",
     )
@@ -391,7 +388,7 @@ pub(crate) async fn compute_reader_served(
     // `servers/{name}/{version}/bundles/...`, matched on `{name}/{version}`
     // in SQL and re-checked with `owning_version` below.
     let owners: Vec<String> = versions.iter().map(|(n, v)| format!("{n}/{v}")).collect();
-    let rows: Vec<(Uuid, String)> = match sqlx::query_as(
+    let rows: Vec<(Uuid, String)> = match arsenal_store::query_as(
         "SELECT a.id, a.path FROM artifacts a \
          WHERE a.repository_id = $1 AND a.is_deleted = false \
            AND left(a.path, 8) = 'servers/' \
@@ -421,7 +418,7 @@ pub(crate) async fn compute_reader_served(
 }
 
 /// `quarantine_status` / `quarantine_until` are the raw `artifacts` columns,
-/// hydrated from PostgreSQL by `retain_live_visible_hits` (#3066).
+/// hydrated from the registry catalog by `retain_live_visible_hits` (#3066).
 pub(crate) fn build_search_result_item_from_doc(
     d: ArtifactDocument,
     quarantine_status: Option<String>,
@@ -551,7 +548,7 @@ pub(crate) fn intersect_token_scope(
 }
 
 async fn resolve_accessible_repos(
-    db: &PgPool,
+    db: &StorePool,
     auth: &Option<AuthExtension>,
 ) -> Result<AccessScope> {
     let visible = resolve_visible_repos(db, auth).await?;
@@ -570,7 +567,7 @@ async fn resolve_accessible_repos(
 /// Token scope is layered on top by [`resolve_accessible_repos`] via
 /// [`intersect_token_scope`].
 async fn resolve_visible_repos(
-    db: &PgPool,
+    db: &StorePool,
     auth: &Option<AuthExtension>,
 ) -> Result<Option<Vec<Uuid>>> {
     match classify_repo_access(auth) {
@@ -633,7 +630,7 @@ async fn resolve_visible_repos(
                   AND r3.key NOT LIKE '~deleting~%'
                 "#
             );
-            let rows: Vec<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+            let rows: Vec<(Uuid,)> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(user_id)
                 .fetch_all(db)
                 .await
@@ -642,7 +639,7 @@ async fn resolve_visible_repos(
             Ok(Some(rows.into_iter().map(|(id,)| id).collect()))
         }
         RepoAccessMode::PublicOnly => {
-            let rows: Vec<(Uuid,)> = sqlx::query_as(
+            let rows: Vec<(Uuid,)> = arsenal_store::query_as(
                 r#"
                 SELECT r.id FROM repositories r WHERE r.visibility = 'public'
                   AND r.key NOT LIKE '~deleting~%'
@@ -765,15 +762,8 @@ pub async fn quick_search(
     let scope = resolve_accessible_repos(&state.db, &auth).await?;
     let hidden = mcp_served_only(&state, auth.as_ref(), scope.as_allowed_repo_ids()).await?;
 
-    // Prefer IndentiaDB when configured: it gives typo tolerance and relevance
-    // ranking the PostgreSQL tsquery path cannot (#3670). The caller's scope is
-    // passed through so the index is filtered by the same authoritative
-    // repository allowlist PostgreSQL would apply.
-    //
-    // Any IndentiaDB failure falls through to PostgreSQL rather than surfacing
-    // an error: a degraded or unreachable search cluster must not take search
-    // down, matching the graceful degradation the startup path already applies
-    // when IndentiaDB is absent entirely.
+    // Restrict the optional index to the same repositories as the catalog.
+    // The catalog remains available when only the search listener fails.
     if let Some(ref search) = state.search_service {
         // `limit` is clamped to 1..=50 by `clamp_positive_limit` above, so the
         // cast cannot lose information or change sign.
@@ -785,11 +775,7 @@ pub async fn quick_search(
 
         match queried {
             Ok(Ok(found)) => {
-                // PostgreSQL has the final say on which hits are real and
-                // visible; see `retain_live_visible_hits`. A failure here is a
-                // database failure, not a search-cluster failure, so it
-                // propagates rather than falling back — the PostgreSQL path
-                // would fail the same way.
+                // Propagate catalog errors. Index documents alone cannot grant access.
                 let results =
                     retain_live_visible_hits(&state.db, &scope, hidden.as_ref(), found.hits)
                         .await?;
@@ -799,14 +785,14 @@ pub async fn quick_search(
                 tracing::warn!(
                     target: "search",
                     error = %e,
-                    "IndentiaDB quick search failed; falling back to PostgreSQL"
+                    "IndentiaDB quick search failed; using the registry catalog"
                 );
             }
             Err(_elapsed) => {
                 tracing::warn!(
                     target: "search",
                     timeout_secs = INDENTIADB_SEARCH_QUICK_SEARCH_TIMEOUT.as_secs(),
-                    "IndentiaDB quick search timed out; falling back to PostgreSQL"
+                    "IndentiaDB quick search timed out; using the registry catalog"
                 );
             }
         }
@@ -1096,7 +1082,7 @@ pub async fn checksum_search(
     )
     .await?;
 
-    let rows: Vec<ChecksumRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let rows: Vec<ChecksumRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
         .bind(&checksum)
         .bind(accessible_repo_ids.as_allowed_repo_ids())
         .bind(McpServedOnly::repos_bind(hidden.as_ref()))
@@ -1125,7 +1111,7 @@ pub async fn checksum_search(
 }
 
 /// Internal row type for checksum query results.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ChecksumRow {
     id: Uuid,
     repository_key: String,
@@ -2071,7 +2057,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ChecksumRow struct (derive(sqlx::FromRow))
+    // ChecksumRow struct (derive(arsenal_store::FromRow))
     // -----------------------------------------------------------------------
 
     #[test]
@@ -2289,7 +2275,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // build_search_result_item_from_doc -- IndentiaDB document -> API item
-    // (#3670). The mapping must be indistinguishable from the PostgreSQL
+    // (#3670). The mapping must be indistinguishable from the catalog
     // path's output so a caller cannot tell which backend served the request.
     // -----------------------------------------------------------------------
 
@@ -2328,7 +2314,7 @@ mod tests {
         assert!(item.highlights.is_none());
     }
 
-    /// The shape must match the PostgreSQL path's, since both feed the same
+    /// The shape must match the catalog path's, since both feed the same
     /// response type and a divergence would be visible to clients.
     #[test]
     fn test_doc_and_row_mappings_agree_on_result_type() {
@@ -2656,7 +2642,7 @@ mod grant_visibility_db_tests {
     /// cases differ only in which grant (if any) is written before searching,
     /// so the seed lives here rather than in each test.
     struct SearchGrantFixture {
-        pool: PgPool,
+        pool: StorePool,
         state: SharedState,
         repo_id: Uuid,
         user_id: Uuid,
@@ -2679,7 +2665,7 @@ mod grant_visibility_db_tests {
             return;
         };
         let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -2795,7 +2781,7 @@ mod grant_visibility_db_tests {
             return;
         };
         let (group_id, _g) = tdh::create_group(&fx.pool).await;
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
             .bind(fx.user_id)
             .bind(group_id)
             .execute(&fx.pool)
@@ -2814,13 +2800,13 @@ mod grant_visibility_db_tests {
         let (status, hits) = fx.quick_hits().await;
         let can_read = fx.read_gate_allows().await;
 
-        let _ = sqlx::query("DELETE FROM user_group_members WHERE group_id = $1")
+        let _ = arsenal_store::query("DELETE FROM user_group_members WHERE group_id = $1")
             .bind(group_id)
             .execute(&fx.pool)
             .await;
         let pool = fx.pool.clone();
         fx.teardown().await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
@@ -2901,7 +2887,7 @@ mod grant_visibility_db_tests {
         let can_read = fx.read_gate_allows().await;
         let pool = fx.pool.clone();
         fx.teardown().await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
@@ -3031,7 +3017,7 @@ mod grant_visibility_db_tests {
     }
 
     struct GrantMatrix {
-        pool: PgPool,
+        pool: StorePool,
         user_id: Uuid,
         sa_id: Uuid,
         group_id: Uuid,
@@ -3049,15 +3035,17 @@ mod grant_visibility_db_tests {
             let (sa_id, _sa) = tdh::create_service_account(&pool).await;
             let (group_id, _g) = tdh::create_group(&pool).await;
             let (other_group_id, _og) = tdh::create_group(&pool).await;
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(user_id)
-                .bind(group_id)
-                .execute(&pool)
-                .await
-                .expect("add member");
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(user_id)
+            .bind(group_id)
+            .execute(&pool)
+            .await
+            .expect("add member");
 
             let key = format!("m3697-{}", Uuid::new_v4());
-            let project_id = sqlx::query_scalar::<_, Uuid>(
+            let project_id = arsenal_store::query_scalar::<_, Uuid>(
                 "INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id",
             )
             .bind(&key)
@@ -3106,7 +3094,7 @@ mod grant_visibility_db_tests {
                 ("project-write", vec!["write"], false),
             ] {
                 let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "generic").await;
-                sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+                arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
                     .bind(repo_id)
                     .bind(project_id)
                     .execute(&pool)
@@ -3123,7 +3111,7 @@ mod grant_visibility_db_tests {
             // `project-write` must not be admitted by the `project-read` grant
             // above, so give it its own project carrying only `{write}`.
             let wkey = format!("m3697w-{}", Uuid::new_v4());
-            let wproject = sqlx::query_scalar::<_, Uuid>(
+            let wproject = arsenal_store::query_scalar::<_, Uuid>(
                 "INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id",
             )
             .bind(&wkey)
@@ -3131,7 +3119,7 @@ mod grant_visibility_db_tests {
             .await
             .expect("create write project");
             let write_repo = repos.iter().find(|r| r.1 == "project-write").unwrap().0;
-            sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
                 .bind(write_repo)
                 .bind(wproject)
                 .execute(&pool)
@@ -3180,20 +3168,20 @@ mod grant_visibility_db_tests {
                 tdh::cleanup(&self.pool, *repo_id, self.user_id).await;
             }
             for g in [self.group_id, self.other_group_id] {
-                let _ = sqlx::query("DELETE FROM user_group_members WHERE group_id = $1")
+                let _ = arsenal_store::query("DELETE FROM user_group_members WHERE group_id = $1")
                     .bind(g)
                     .execute(&self.pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
                     .bind(g)
                     .execute(&self.pool)
                     .await;
             }
-            let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(self.user_id)
                 .execute(&self.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM projects WHERE id = $1")
                 .bind(self.project_id)
                 .execute(&self.pool)
                 .await;
@@ -3251,11 +3239,12 @@ mod grant_visibility_db_tests {
 
         let mut mismatches: Vec<String> = Vec::new();
         for principal in [m.user_id, m.sa_id] {
-            let rows: Vec<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(&*reference_sql))
-                .bind(principal)
-                .fetch_all(&m.pool)
-                .await
-                .expect("reference query");
+            let rows: Vec<(Uuid,)> =
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*reference_sql))
+                    .bind(principal)
+                    .fetch_all(&m.pool)
+                    .await
+                    .expect("reference query");
             let matrix = m.matrix_ids();
             let mut reference: Vec<Uuid> = rows
                 .into_iter()
@@ -3357,7 +3346,7 @@ mod grant_visibility_db_tests {
 
 // ---------------------------------------------------------------------------
 // #3670: /search/quick served from IndentiaDB must answer exactly what the
-// PostgreSQL path would have answered about visibility and liveness
+// the registry catalog path would have answered about visibility and liveness
 // ---------------------------------------------------------------------------
 
 #[cfg(ak_test_shard = "handlers-2")]
@@ -3374,7 +3363,7 @@ mod indentiadb_search_quick_search_db_tests {
     /// has been granted nothing. Each test decides what the fake cluster
     /// returns and what (if any) grant the caller holds.
     struct Fixture {
-        pool: PgPool,
+        pool: StorePool,
         state: SharedState,
         repo_id: Uuid,
         artifact_id: Uuid,
@@ -3550,7 +3539,7 @@ mod indentiadb_search_quick_search_db_tests {
     /// denormalises `is_public` at index time and nothing reindexes a
     /// repository's artifacts when its visibility changes, so a
     /// public-then-private repository leaves documents marked public behind.
-    /// Answering from the index without re-checking PostgreSQL would hand them
+    /// Answering from the index without re-checking the registry catalog would hand them
     /// to anyone.
     #[tokio::test]
     async fn indentiadb_search_quick_search_hides_repo_the_caller_cannot_read_db() {
@@ -3611,7 +3600,7 @@ mod indentiadb_search_quick_search_db_tests {
     /// A soft-deleted artifact must not come back. Helm, Maven and Conan
     /// version deletes set `artifacts.is_deleted` with a direct `UPDATE`
     /// instead of going through `ArtifactService::delete_artifact`, so the
-    /// document is never removed from the index. The PostgreSQL path filters
+    /// document is never removed from the index. The catalog path filters
     /// `a.is_deleted = false` on every query and the IndentiaDB path must not
     /// be the one place a deleted artifact reappears.
     #[tokio::test]
@@ -3620,7 +3609,7 @@ mod indentiadb_search_quick_search_db_tests {
             return;
         };
         fx.grant_read().await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(fx.artifact_id)
             .execute(&fx.pool)
             .await
@@ -3643,11 +3632,11 @@ mod indentiadb_search_quick_search_db_tests {
         );
     }
 
-    /// A cluster that answers 503 must degrade to PostgreSQL, not 500. The
-    /// caller holds a read grant, so the PostgreSQL path finds the artifact and
+    /// A cluster that answers 503 must degrade to the registry catalog, not 500. The
+    /// caller holds a read grant, so the catalog path finds the artifact and
     /// the fallback is observable in the response rather than only in a log.
     #[tokio::test]
-    async fn indentiadb_search_quick_search_falls_back_to_postgres_on_cluster_error_db() {
+    async fn indentiadb_search_quick_search_falls_back_to_catalog_on_cluster_error_db() {
         let Some(fx) = Fixture::setup().await else {
             return;
         };
@@ -3666,12 +3655,12 @@ mod indentiadb_search_quick_search_db_tests {
         assert_eq!(
             names,
             vec![needle],
-            "the PostgreSQL path must answer when IndentiaDB fails"
+            "the catalog path must answer when IndentiaDB fails"
         );
     }
 
     /// #3066: a quarantined artifact surfaces its status and hold expiry on
-    /// both search backends, hydrated from PostgreSQL on the IndentiaDB path
+    /// both search backends, hydrated from the registry catalog on the IndentiaDB path
     /// (the indexed document carries no quarantine state), and never the
     /// reason.
     #[tokio::test]
@@ -3681,7 +3670,7 @@ mod indentiadb_search_quick_search_db_tests {
         };
         fx.grant_read().await;
         let until = chrono::Utc::now() + chrono::Duration::hours(6);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = $2, \
              quarantine_reason = 'secret reason' WHERE id = $1",
         )
@@ -3701,12 +3690,12 @@ mod indentiadb_search_quick_search_db_tests {
 
         fx.server.reset().await;
         fx.cluster_returns(ResponseTemplate::new(503)).await;
-        let (pg_status, pg_results) = fx.quick_results().await;
+        let (catalog_status, catalog_results) = fx.quick_results().await;
         fx.teardown().await;
 
         for (backend, status, results) in [
             ("indentiadb_search", os_status, os_results),
-            ("postgres", pg_status, pg_results),
+            ("catalog", catalog_status, catalog_results),
         ] {
             assert_eq!(status, axum::http::StatusCode::OK, "{backend}");
             assert_eq!(results.len(), 1, "{backend}: {results:?}");
@@ -3746,7 +3735,7 @@ mod advanced_field_filter_db_tests {
     /// | b1    | sb   | `<needle>/lib/b1`   | 1.0.0   | 5    | 2025-01-10 |
     /// | c1    | sc   | `<needle>/lib/c1`   | 2.0.0   | 50   | 2024-06-10 |
     struct Fixture {
-        pool: PgPool,
+        pool: StorePool,
         state: SharedState,
         user_id: Uuid,
         username: String,
@@ -3772,7 +3761,7 @@ mod advanced_field_filter_db_tests {
                 ("c1", 2, "lib", "2.0.0", 50, "2024-06-10T12:00:00Z"),
             ];
             for (label, repo, dir, version, size, created) in rows {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key, created_at) \
                      VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7, \
@@ -3847,7 +3836,7 @@ mod advanced_field_filter_db_tests {
             for (id, _, dir) in &self.repos {
                 tdh::cleanup_member_repo(&self.pool, *id, dir).await;
             }
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(self.user_id)
                 .execute(&self.pool)
                 .await;

@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::State,
@@ -24,7 +25,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -196,11 +196,12 @@ fn validate(input: IqInput, prefix: &str, stored: &IqConfig) -> NexusResult<IqCo
     })
 }
 
-pub async fn load(db: &PgPool) -> Result<IqConfig, sqlx::Error> {
-    let row: Option<Value> = sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
-        .bind(SETTINGS_KEY)
-        .fetch_optional(db)
-        .await?;
+pub async fn load(db: &StorePool) -> Result<IqConfig, arsenal_store::Error> {
+    let row: Option<Value> =
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+            .bind(SETTINGS_KEY)
+            .fetch_optional(db)
+            .await?;
     let mut config: IqConfig = row
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_else(IqConfig::unconfigured);
@@ -208,16 +209,16 @@ pub async fn load(db: &PgPool) -> Result<IqConfig, sqlx::Error> {
     Ok(config)
 }
 
-async fn save(db: &PgPool, config: &IqConfig) -> Result<(), sqlx::Error> {
+async fn save(db: &StorePool, config: &IqConfig) -> Result<(), arsenal_store::Error> {
     store(db, config).await
 }
 
 /// Write `config`, its password sealed.
-pub(crate) async fn store(db: &PgPool, config: &IqConfig) -> Result<(), sqlx::Error> {
+pub(crate) async fn store(db: &StorePool, config: &IqConfig) -> Result<(), arsenal_store::Error> {
     let mut config = config.clone();
     config.password = crate::compat::nexus::sealed::seal_opt(config.password);
     let config = &config;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -228,7 +229,7 @@ pub(crate) async fn store(db: &PgPool, config: &IqConfig) -> Result<(), sqlx::Er
     Ok(())
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -310,7 +311,7 @@ fn unknown_host(host: &str) -> String {
 
 /// Resolve the host, judge it against the SSRF settings and list the IQ
 /// Server's applications.
-async fn probe(db: &PgPool, config: &IqConfig) -> Probe {
+async fn probe(db: &StorePool, config: &IqConfig) -> Probe {
     let Some(url) = config.url.as_deref().map(str::trim) else {
         return Probe::failed(NOT_CONFIGURED);
     };

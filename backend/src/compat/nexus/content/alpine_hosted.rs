@@ -243,7 +243,7 @@ fn unavailable() -> Response {
     NexusError::html(StatusCode::SERVICE_UNAVAILABLE).into_response()
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -331,7 +331,7 @@ async fn upload(ctx: &Ctx<'_>, path: &str, request: Request) -> Response {
     };
     let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let metadata = json!({"dir": dir, "entry": entry});
-    let saved = sqlx::query(
+    let saved = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'alpine', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -361,8 +361,12 @@ async fn delete(ctx: &Ctx<'_>, path: &str) -> Response {
     empty(StatusCode::NO_CONTENT)
 }
 
-async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
+async fn row(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Uuid>> {
+    arsenal_store::query_scalar(
         "SELECT id FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -374,11 +378,11 @@ async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result
 
 /// The `APKINDEX` text of the hosted directory `dir`, `None` without packages.
 async fn hosted_index(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     dir: &str,
-) -> sqlx::Result<Option<String>> {
-    let rows: Vec<Option<Value>> = sqlx::query_scalar(
+) -> arsenal_store::Result<Option<String>> {
+    let rows: Vec<Option<Value>> = arsenal_store::query_scalar(
         "SELECT am.metadata \
          FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false \

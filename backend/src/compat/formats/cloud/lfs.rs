@@ -390,7 +390,7 @@ async fn find(
 ) -> Result<Option<(String, i64)>, String> {
     let path = object_path(oid);
     for (id, key) in holders {
-        let size: Option<i64> = sqlx::query_scalar(
+        let size: Option<i64> = arsenal_store::query_scalar(
             "SELECT size_bytes FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false LIMIT 1",
         )

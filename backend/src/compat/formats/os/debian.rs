@@ -586,7 +586,7 @@ async fn record(
     let (Some(name), Some(version)) = (name, version) else {
         return Ok(false);
     };
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -617,7 +617,7 @@ async fn record(
         "compat_sha1": pkg.sha1,
         "compat_sha256": pkg.sha256,
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'debian', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET format = 'debian', metadata = $2",
@@ -649,7 +649,7 @@ async fn indexed(
     repo: &FmtRepo,
 ) -> Result<Vec<(Indexed, Coordinates)>, String> {
     let ddeb = flag(&repo.config, "ddebSupported");
-    let rows: Vec<(String, Value)> = sqlx::query_as(
+    let rows: Vec<(String, Value)> = arsenal_store::query_as(
         "SELECT a.path, m.metadata FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'debian' \
@@ -660,7 +660,7 @@ async fn indexed(
     .fetch_all(&state.db)
     .await
     .map_err(|e| e.to_string())?;
-    let coords: Vec<(String, String, String)> = sqlx::query_as(
+    let coords: Vec<(String, String, String)> = arsenal_store::query_as(
         "SELECT path, key, value FROM compat_properties WHERE repository_id = $1 \
            AND key IN ('deb.distribution', 'deb.component', 'deb.architecture') \
          ORDER BY path, key, value",
@@ -704,7 +704,7 @@ async fn origin_label(state: &SharedState, repo: &FmtRepo) -> (String, String) {
 
 /// Rewrite every distribution's index of a local.
 async fn build_local(state: &SharedState, repo: &FmtRepo) -> Result<(), String> {
-    let unindexed: Vec<String> = sqlx::query_scalar(
+    let unindexed: Vec<String> = arsenal_store::query_scalar(
         "SELECT a.path FROM artifacts a \
          LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false \
@@ -765,7 +765,7 @@ async fn stored_by_hash(
     algo: Algo,
     digest: &str,
 ) -> Option<(String, Bytes)> {
-    let path: Option<String> = sqlx::query_scalar(
+    let path: Option<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND starts_with(path, $2) AND strpos(substr(path, length($2) + 1), '/') = 0 \
            AND lower(trim(CASE $4 WHEN 'md5' THEN checksum_md5 \

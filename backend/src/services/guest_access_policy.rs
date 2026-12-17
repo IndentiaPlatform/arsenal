@@ -52,8 +52,8 @@
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use crate::config::Config;
@@ -209,7 +209,7 @@ struct CachedValue {
 /// behind an `Arc`; see the module docs for precedence and caching.
 #[derive(Debug)]
 pub struct GuestAccessPolicy {
-    db: Option<PgPool>,
+    db: Option<StorePool>,
     setting_key: String,
     env_pin: Option<bool>,
     default_enabled: bool,
@@ -224,7 +224,7 @@ pub struct GuestAccessPolicy {
 impl GuestAccessPolicy {
     /// Build the production handle: pin and default from `config`, stored
     /// value from `db` under [`GUEST_ACCESS_SETTING_KEY`].
-    pub fn from_config(db: Option<PgPool>, config: &Config) -> Self {
+    pub fn from_config(db: Option<StorePool>, config: &Config) -> Self {
         Self::new(
             db,
             GUEST_ACCESS_SETTING_KEY,
@@ -244,7 +244,7 @@ impl GuestAccessPolicy {
     /// Fully explicit constructor. `setting_key` is a parameter so DB-backed
     /// tests can each use a private row instead of racing on the real one.
     pub fn new(
-        db: Option<PgPool>,
+        db: Option<StorePool>,
         setting_key: impl Into<String>,
         env_pin: Option<bool>,
         default_enabled: bool,
@@ -338,7 +338,7 @@ impl GuestAccessPolicy {
     /// Like [`Self::refresh`] but surfaces a read error instead of falling
     /// back, leaving the cache untouched. For startup priming and the admin
     /// endpoints, where a stale or guessed answer would mislead.
-    pub async fn try_refresh(&self) -> Result<ResolvedGuestAccess, sqlx::Error> {
+    pub async fn try_refresh(&self) -> Result<ResolvedGuestAccess, arsenal_store::Error> {
         let _guard = self.refresh_lock.lock().await;
         let stored = self.read_stored().await?;
         let resolved = resolve(self.env_pin, stored, self.default_enabled);
@@ -371,12 +371,12 @@ impl GuestAccessPolicy {
         }
     }
 
-    async fn read_stored(&self) -> Result<StoredValue, sqlx::Error> {
+    async fn read_stored(&self) -> Result<StoredValue, arsenal_store::Error> {
         let Some(db) = &self.db else {
             return Ok(StoredValue::Absent);
         };
         let value: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+            arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
                 .bind(&self.setting_key)
                 .fetch_optional(db)
                 .await?;
@@ -395,7 +395,7 @@ impl GuestAccessPolicy {
                 "guest-access policy has no database to store into".to_string(),
             ));
         };
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO system_settings (key, value, description, updated_by)
             VALUES ($1, $2, $3, $4)
@@ -570,11 +570,11 @@ mod tests {
         assert!(!p.is_enabled().await);
     }
 
-    fn unreachable_pool() -> PgPool {
-        sqlx::postgres::PgPoolOptions::new()
+    fn unreachable_pool() -> StorePool {
+        arsenal_store::driver::PoolOptions::new()
             .max_connections(1)
             .acquire_timeout(Duration::from_millis(200))
-            .connect_lazy("postgresql://localhost:1/__guest_access_policy_unit__")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool")
     }
 
@@ -674,7 +674,7 @@ mod tests {
         );
 
         // A corrupt row fails closed.
-        sqlx::query("UPDATE system_settings SET value = $2 WHERE key = $1")
+        arsenal_store::query("UPDATE system_settings SET value = $2 WHERE key = $1")
             .bind(&key)
             .bind(serde_json::json!("nope"))
             .execute(&pool)
@@ -686,7 +686,7 @@ mod tests {
             (false, GuestAccessSource::Invalid)
         );
 
-        sqlx::query("DELETE FROM system_settings WHERE key = $1")
+        arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
             .bind(&key)
             .execute(&pool)
             .await

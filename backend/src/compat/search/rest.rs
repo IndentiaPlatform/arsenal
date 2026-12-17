@@ -540,7 +540,7 @@ pub async fn dependency(
     // see never use up the result limit (minor finding of the wave-core
     // review); the rows are streamed, not loaded at once.
     use futures::TryStreamExt as _;
-    let mut rows = sqlx::query_as::<_, (String, String, Value, Option<uuid::Uuid>)>(
+    let mut rows = arsenal_store::query_as::<_, (String, String, Value, Option<uuid::Uuid>)>(
         "SELECT name, number, body, created_by FROM compat_build_info \
          WHERE body::text ILIKE '%' || $1 || '%' ESCAPE '\\' ORDER BY name, started DESC",
     )

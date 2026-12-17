@@ -78,8 +78,11 @@ fn validate_schedule(schedule: Option<&str>) -> Result<()> {
 }
 
 impl LifecycleService {
-    async fn policy_on(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<LifecyclePolicy> {
-        sqlx::query_as(policy_select!(" WHERE p.id = $1"))
+    async fn policy_on(
+        conn: &mut arsenal_store::StoreConnection,
+        id: Uuid,
+    ) -> Result<LifecyclePolicy> {
+        arsenal_store::query_as(policy_select!(" WHERE p.id = $1"))
             .bind(id)
             .fetch_optional(conn)
             .await
@@ -87,10 +90,13 @@ impl LifecycleService {
             .ok_or_else(|| AppError::NotFound("Lifecycle policy not found".into()))
     }
 
-    async fn lock_policy(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<LifecyclePolicy> {
+    async fn lock_policy(
+        conn: &mut arsenal_store::StoreConnection,
+        id: Uuid,
+    ) -> Result<LifecyclePolicy> {
         // Read the projection in a second statement AFTER obtaining the lock;
         // a waiter must not reuse a pre-lock snapshot of the assignment rows.
-        let exists = sqlx::query_scalar::<_, Uuid>(
+        let exists = arsenal_store::query_scalar::<_, Uuid>(
             "SELECT id FROM lifecycle_policies WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
@@ -103,8 +109,11 @@ impl LifecycleService {
         Self::policy_on(conn, id).await
     }
 
-    async fn lock_repositories(conn: &mut sqlx::PgConnection, ids: &[Uuid]) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar::<_, Uuid>(
+    async fn lock_repositories(
+        conn: &mut arsenal_store::StoreConnection,
+        ids: &[Uuid],
+    ) -> Result<Vec<Uuid>> {
+        arsenal_store::query_scalar::<_, Uuid>(
             "SELECT id FROM repositories WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
         )
         .bind(ids)
@@ -126,7 +135,10 @@ impl LifecycleService {
         &self,
         id: Uuid,
         required: &[Uuid],
-    ) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, LifecyclePolicy)> {
+    ) -> Result<(
+        arsenal_store::Transaction<'_, arsenal_store::Graph>,
+        LifecyclePolicy,
+    )> {
         for _ in 0..3 {
             let mut tx = self
                 .db
@@ -156,11 +168,11 @@ impl LifecycleService {
     }
 
     async fn replace_assignments(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         id: Uuid,
         ids: &[Uuid],
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM lifecycle_policy_repositories WHERE policy_id = $1 \
              AND NOT (repository_id = ANY($2))",
         )
@@ -169,7 +181,7 @@ impl LifecycleService {
         .execute(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO lifecycle_policy_repositories (policy_id, repository_id) \
              SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
         )
@@ -193,7 +205,7 @@ impl LifecycleService {
         validate_schedule(req.cron_schedule.as_deref())?;
         // Compiled on its own connection before the write transaction takes
         // any lock (#4461).
-        validate_regexes_in_postgres(&self.db, &req.policy_type, &req.config).await?;
+        validate_registry_regexes(&self.db, &req.policy_type, &req.config).await?;
 
         let mut tx = self
             .db
@@ -203,7 +215,7 @@ impl LifecycleService {
         let found = Self::lock_repositories(&mut tx, &ids).await?;
         Self::require_repositories(&ids, &found)?;
         Self::reject_inert_remote_assignments(&mut tx, &req.policy_type, &req.config, &ids).await?;
-        let id = sqlx::query_scalar::<_, Uuid>(
+        let id = arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO lifecycle_policies \
              (applies_to_all, name, description, policy_type, config, priority, cron_schedule, \
               enabled) \
@@ -230,7 +242,7 @@ impl LifecycleService {
 
     /// List all policies, or effective global and assigned policies for a repository.
     pub async fn list_policies(&self, repository_id: Option<Uuid>) -> Result<Vec<LifecyclePolicy>> {
-        sqlx::query_as(policy_select!(
+        arsenal_store::query_as(policy_select!(
             " WHERE ($1::uuid IS NULL OR p.applies_to_all OR EXISTS \
              (SELECT 1 FROM lifecycle_policy_repositories pr \
               WHERE pr.policy_id = p.id AND pr.repository_id = $1)) \
@@ -263,7 +275,7 @@ impl LifecycleService {
         if let Some(config) = &req.config {
             let current = self.get_policy(id).await?;
             if *config != current.config {
-                validate_regexes_in_postgres(&self.db, &current.policy_type, config).await?;
+                validate_registry_regexes(&self.db, &current.policy_type, config).await?;
             }
         }
         let (mut tx, existing) = self
@@ -288,7 +300,7 @@ impl LifecycleService {
             .await?;
         let schedule = req.cron_schedule.or(existing.cron_schedule);
         validate_schedule(schedule.as_deref())?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE lifecycle_policies SET name = $2, description = $3, enabled = $4, \
              config = $5, priority = $6, cron_schedule = $7, applies_to_all = $8, \
              updated_at = NOW() WHERE id = $1",
@@ -352,7 +364,7 @@ impl LifecycleService {
 
     pub async fn delete_policy(&self, id: Uuid) -> Result<()> {
         let (mut tx, _) = self.assignment_transaction(id, &[]).await?;
-        sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+        arsenal_store::query("DELETE FROM lifecycle_policies WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await
@@ -364,7 +376,7 @@ impl LifecycleService {
     }
 
     pub(super) async fn load_enabled_policies(&self) -> Result<Vec<LifecyclePolicy>> {
-        sqlx::query_as(policy_select!(
+        arsenal_store::query_as(policy_select!(
             " WHERE p.enabled AND (p.applies_to_all OR EXISTS \
              (SELECT 1 FROM lifecycle_policy_repositories pr WHERE pr.policy_id = p.id)) \
              ORDER BY p.priority DESC, p.created_at ASC"
@@ -378,7 +390,7 @@ impl LifecycleService {
         if !policy.applies_to_all {
             return Ok(policy.repository_ids.clone());
         }
-        sqlx::query_scalar("SELECT id FROM repositories ORDER BY id")
+        arsenal_store::query_scalar("SELECT id FROM repositories ORDER BY id")
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))

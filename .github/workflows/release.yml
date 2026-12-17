@@ -943,7 +943,6 @@ jobs:
 
       - name: Build
         env:
-          SQLX_OFFLINE: true
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         # `cargo auditable build` is a thin wrapper around `cargo build`: it

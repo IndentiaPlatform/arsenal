@@ -28,11 +28,11 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -184,7 +184,7 @@ fn db_err(e: impl std::fmt::Display) -> McpError {
 ///
 /// [`fill_remote`]: crate::services::mcp_virtual_serve::fill_remote
 pub async fn fill_target(
-    db: &PgPool,
+    db: &StorePool,
     repo: &BackingRepo,
     pkg: &fmt::Package,
 ) -> Result<Option<BackingRepo>, McpError> {
@@ -288,7 +288,7 @@ pub fn pypi_file_matches(file: &str, name: &str, version: &str) -> bool {
 
 /// The proxy-cache entry of a package in `remote`, as `(path, sha256)`.
 async fn find_cached(
-    db: &PgPool,
+    db: &StorePool,
     remote: &BackingRepo,
     pkg: &fmt::Package,
 ) -> Result<Option<(String, String)>, McpError> {
@@ -338,7 +338,7 @@ fn key_names_path(key: &CacheKey, path: &str, identifier: &str, version: &str) -
 /// replica is not seen; that publish still answers `202` and the resolver
 /// pins it on its next tick.
 pub(crate) async fn cached_entry(
-    db: &PgPool,
+    db: &StorePool,
     remote_id: Uuid,
     registry_type: &str,
     identifier: &str,
@@ -364,7 +364,7 @@ pub(crate) async fn cached_entry(
 
 /// The `proxy_cache_artifacts` row `key` names, as `(path, sha256)`.
 async fn catalog_entry(
-    db: &PgPool,
+    db: &StorePool,
     remote_id: Uuid,
     key: &CacheKey,
     identifier: &str,
@@ -391,7 +391,7 @@ async fn catalog_entry(
         CacheKey::Nupkg { v2_path, .. } => Some(v2_path.as_str()),
         _ => None,
     };
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT path, checksum_sha256 FROM proxy_cache_artifacts \
          WHERE repository_id = $1 AND checksum_sha256 IS NOT NULL \
            AND (path LIKE $2 ESCAPE '\\' OR path = $3) \
@@ -423,7 +423,7 @@ async fn catalog_entry(
 /// upstream are refused ([`mcp_packages::remote_may_serve`]); the pin records
 /// [`mcp_packages::FOREIGN_COORDINATES_WARNING`] when they name it.
 pub async fn cached_pin_through(
-    db: &PgPool,
+    db: &StorePool,
     mapped: &BackingRepo,
     index: usize,
     pkg: &fmt::Package,
@@ -448,7 +448,7 @@ pub async fn cached_pin_through(
 /// each refuses a pin the mapped Virtual would not serve from `remote`
 /// (`mcp_package_shadowed`, #5456).
 async fn cached_pin(
-    db: &PgPool,
+    db: &StorePool,
     mapped: &BackingRepo,
     remote: &BackingRepo,
     index: usize,
@@ -553,7 +553,7 @@ fn bundle_pin(
 /// identifier the publisher wrote is kept as `submitted`; the served
 /// identifier is the bundle's Artifact Keeper URL.
 pub async fn resolve_bundle(
-    db: &PgPool,
+    db: &StorePool,
     settings: &McpSettings,
     target: Target<'_>,
     index: usize,
@@ -617,7 +617,7 @@ pub async fn resolve_bundle(
                 .await?
                 .map(|(id, n, v, f, facts)| (id, bundle_route(&repo.key, &n, &v, &f), facts))
         } else {
-            sqlx::query_as::<_, (Uuid, String)>(
+            arsenal_store::query_as::<_, (Uuid, String)>(
                 "SELECT id, path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
                  AND checksum_sha256 = $2 AND path LIKE '%.mcpb' ORDER BY path LIMIT 1",
             )
@@ -644,8 +644,8 @@ pub async fn resolve_bundle(
 }
 
 /// Whether `repo_id` sets `mcp_require_bundle_signature`.
-async fn require_bundle_signature(db: &PgPool, repo_id: Uuid) -> Result<bool, McpError> {
-    let v: Option<String> = sqlx::query_scalar(
+async fn require_bundle_signature(db: &StorePool, repo_id: Uuid) -> Result<bool, McpError> {
+    let v: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)
@@ -662,12 +662,12 @@ type FoundBundle = (Uuid, String, String, String, Option<serde_json::Value>);
 
 /// A live bundle of `repo_id` with `sha` (optionally of one `name@version`).
 async fn find_bundle(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     of: Option<(&str, &str)>,
     sha: &str,
 ) -> Result<Option<FoundBundle>, McpError> {
-    let row: Option<FoundBundle> = sqlx::query_as(
+    let row: Option<FoundBundle> = arsenal_store::query_as(
         "SELECT a.id, a.name, a.version, a.path, m.metadata->'signature' FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'mcpb' \
@@ -690,7 +690,7 @@ async fn find_bundle(
 /// `metadata.bundles[]` for the `mcpb` pins of a version: each bundle's facts
 /// as recorded at upload (`fileSha256`, `size`, `signature`, `manifest`).
 pub async fn bundle_facts(
-    db: &PgPool,
+    db: &StorePool,
     pins: &[PackagePin],
 ) -> Result<Vec<serde_json::Value>, McpError> {
     let mut out = Vec::new();
@@ -698,7 +698,7 @@ pub async fn bundle_facts(
         let Some(id) = pin.resolved.artifact_ids.first() else {
             continue;
         };
-        let facts: Option<serde_json::Value> = sqlx::query_scalar(
+        let facts: Option<serde_json::Value> = arsenal_store::query_scalar(
             "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1 AND format = 'mcpb'",
         )
         .bind(id)
@@ -781,7 +781,7 @@ impl RequestedScope {
 /// `bundles` and, when packages are still being filled, `resolution`
 /// (including the publishing credential's [`RequestedScope`]).
 pub async fn metadata_with_resolution(
-    db: &PgPool,
+    db: &StorePool,
     mut doc: serde_json::Value,
     res: &Resolution,
     requester: &AuthExtension,
@@ -809,12 +809,12 @@ pub async fn metadata_with_resolution(
 /// Queue the fill job of a version stored `resolving`, inside the publish's
 /// transaction.
 pub async fn enqueue(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     artifact_id: Uuid,
     repo_id: Uuid,
     requested_by: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO mcp_resolve_jobs (artifact_id, repository_id, requested_by) \
          VALUES ($1, $2, $3) ON CONFLICT (artifact_id) DO UPDATE SET \
            attempts = 0, next_attempt_at = NOW(), claim_token = NULL, claim_expires_at = NULL, \
@@ -906,8 +906,8 @@ pub fn pypi_pick_file(json: &serde_json::Value) -> Option<String> {
 
 /// The publisher as the principal of a fill, or `None` when the account is
 /// gone or disabled.
-async fn publisher(db: &PgPool, user_id: Uuid) -> Option<crate::models::user::User> {
-    sqlx::query_as::<_, crate::models::user::User>(
+async fn publisher(db: &StorePool, user_id: Uuid) -> Option<crate::models::user::User> {
+    arsenal_store::query_as::<_, crate::models::user::User>(
         "SELECT id, username, email, password_hash, display_name, auth_provider, external_id, \
                 is_admin, is_active, is_service_account, must_change_password, totp_secret, \
                 totp_enabled, totp_backup_codes, totp_verified_at, failed_login_attempts, \
@@ -1142,7 +1142,7 @@ async fn fill_oci(
 // The job loop
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct Job {
     artifact_id: Uuid,
     repository_id: Uuid,
@@ -1157,8 +1157,8 @@ pub fn backoff(attempts: i32) -> chrono::Duration {
     chrono::Duration::seconds((30i64 << exp).min(3600))
 }
 
-async fn claim(db: &PgPool, limit: i64) -> Result<Vec<Job>, sqlx::Error> {
-    sqlx::query_as::<_, Job>(
+async fn claim(db: &StorePool, limit: i64) -> Result<Vec<Job>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, Job>(
         "WITH due AS ( \
            SELECT artifact_id FROM mcp_resolve_jobs \
            WHERE next_attempt_at <= NOW() \
@@ -1196,7 +1196,7 @@ enum Step {
 /// would take first). Returns whether the job was claimed and worked.
 #[cfg(test)]
 pub(crate) async fn run_job(state: &SharedState, artifact_id: Uuid) -> bool {
-    let job = sqlx::query_as::<_, Job>(
+    let job = arsenal_store::query_as::<_, Job>(
         "UPDATE mcp_resolve_jobs j SET claim_token = gen_random_uuid(), claimed_by = $2, \
            claim_expires_at = NOW() + make_interval(secs => $3), attempts = j.attempts + 1, \
            updated_at = NOW() \
@@ -1242,10 +1242,10 @@ pub async fn run_due(state: &SharedState) -> usize {
 /// The stored resolution of a version: its metadata, server document and the
 /// pending packages.
 async fn load(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
-) -> Result<Option<(serde_json::Value, Vec<Pending>)>, sqlx::Error> {
-    let meta: Option<serde_json::Value> = sqlx::query_scalar(
+) -> Result<Option<(serde_json::Value, Vec<Pending>)>, arsenal_store::Error> {
+    let meta: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT m.metadata FROM artifact_metadata m JOIN artifacts a ON a.id = m.artifact_id \
          WHERE m.artifact_id = $1 AND m.format = 'mcp' AND a.is_deleted = false",
     )
@@ -1403,7 +1403,7 @@ async fn resolve_pending(
 
 /// Record a step: pins written and the job removed, a failure recorded, or a
 /// retry scheduled. Every write is guarded by the job's claim token.
-async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx::Error> {
+async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), arsenal_store::Error> {
     let db = &state.db;
     let step = match step {
         Step::Retry(why) if job.attempts >= MAX_ATTEMPTS => Step::Failed {
@@ -1414,7 +1414,7 @@ async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx
         s => s,
     };
     let mut tx = db.begin().await?;
-    let owned: Option<Uuid> = sqlx::query_scalar(
+    let owned: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT artifact_id FROM mcp_resolve_jobs WHERE artifact_id = $1 AND claim_token = $2 \
          FOR UPDATE",
     )
@@ -1430,7 +1430,7 @@ async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx
     match step {
         Step::Gone => {}
         Step::Retry(why) => {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE mcp_resolve_jobs SET next_attempt_at = $2, last_error = $3, \
                  claim_token = NULL, claim_expires_at = NULL, updated_at = NOW() \
                  WHERE artifact_id = $1",
@@ -1466,7 +1466,7 @@ async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx
             .await?;
         }
         Step::Resolved(new_pins) => {
-            let current: serde_json::Value = sqlx::query_scalar(
+            let current: serde_json::Value = arsenal_store::query_scalar(
                 "SELECT metadata->'packages' FROM artifact_metadata WHERE artifact_id = $1 \
                  FOR UPDATE",
             )
@@ -1477,7 +1477,7 @@ async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx
             pins.extend(new_pins.iter().cloned());
             pins.sort_by_key(|p| p.index);
             let hold_rows = mcp_packages::hold_pins(&mut tx, &new_pins).await?;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{packages}', $2) \
                  WHERE artifact_id = $1",
             )
@@ -1494,11 +1494,13 @@ async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx
             post = Some((new_pins, hold_rows));
         }
     }
-    sqlx::query("DELETE FROM mcp_resolve_jobs WHERE artifact_id = $1 AND claim_token = $2")
-        .bind(job.artifact_id)
-        .bind(job.claim_token)
-        .execute(&mut *tx)
-        .await?;
+    arsenal_store::query(
+        "DELETE FROM mcp_resolve_jobs WHERE artifact_id = $1 AND claim_token = $2",
+    )
+    .bind(job.artifact_id)
+    .bind(job.claim_token)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     if let Some((pins, hold_rows)) = post {
         after_resolved(state, job, &pins, hold_rows).await;
@@ -1508,11 +1510,11 @@ async fn conclude(state: &SharedState, job: &Job, step: Step) -> Result<(), sqlx
 
 /// Merge `patch` into `metadata.resolution`.
 async fn patch_resolution(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     artifact_id: Uuid,
     patch: serde_json::Value,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{resolution}', \
            COALESCE(metadata->'resolution', '{}'::jsonb) || $2::jsonb) \
          WHERE artifact_id = $1",
@@ -1541,7 +1543,7 @@ async fn after_resolved(
         )
         .await;
     }
-    let ident: Option<(String, String, String)> = sqlx::query_as(
+    let ident: Option<(String, String, String)> = arsenal_store::query_as(
         "SELECT a.name, a.version, r.key FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE a.id = $1",
     )
@@ -1651,7 +1653,7 @@ mod tests {
             let pool = pool.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, \
                      metadata_key, size_bytes, checksum_sha256) VALUES ($1, $2, $3, $4, 1, $5)",
                 )
@@ -1674,12 +1676,12 @@ mod tests {
         assert!(catalog_fill_wait() <= resolver_interval());
         assert!(catalog_fill_wait() >= crate::services::proxy_service::TEE_PUBLISH_WAIT_MAX);
 
-        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(remote)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote)
             .execute(&pool)
             .await

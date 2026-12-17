@@ -577,7 +577,7 @@ async fn entries(
     name: Option<&str>,
 ) -> Result<Vec<Entry>, String> {
     type Row = (String, String, Option<String>, i64, Option<Value>);
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT a.path, a.name, a.version, a.size_bytes, am.metadata \
          FROM artifacts a JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND am.format = $3 \

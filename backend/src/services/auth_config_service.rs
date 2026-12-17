@@ -4,9 +4,9 @@
 //! stored in the database, including encrypted credential storage and
 //! SSO session management for CSRF protection during auth flows.
 
+use arsenal_store::{FromRow, StorePool};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -112,8 +112,13 @@ fn validate_saml_slug(slug: &str) -> Result<()> {
 /// (`AppError::Internal`), which is the wrong status and gives the operator
 /// nothing to act on. Every other database error keeps that generic mapping,
 /// so no unrelated failure is mislabelled as a duplicate.
-fn map_saml_write_error(err: sqlx::Error, name: &str, slug: Option<&str>, op: &str) -> AppError {
-    if let sqlx::Error::Database(db_err) = &err {
+fn map_saml_write_error(
+    err: arsenal_store::Error,
+    name: &str,
+    slug: Option<&str>,
+    op: &str,
+) -> AppError {
+    if let arsenal_store::Error::Database(db_err) = &err {
         if db_err.code().as_deref() == Some(PG_UNIQUE_VIOLATION) {
             match db_err.constraint() {
                 Some(SAML_NAME_UNIQUE_CONSTRAINT) => {
@@ -695,8 +700,8 @@ impl AuthConfigService {
     // OIDC
     // -----------------------------------------------------------------------
 
-    pub async fn list_oidc(pool: &PgPool) -> Result<Vec<OidcConfigResponse>> {
-        let rows = sqlx::query_as::<_, OidcConfigRow>(
+    pub async fn list_oidc(pool: &StorePool) -> Result<Vec<OidcConfigResponse>> {
+        let rows = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             SELECT id, name, issuer_url, client_id, client_secret_encrypted,
                    scopes, attribute_mapping, is_enabled, auto_create_users,
@@ -713,8 +718,8 @@ impl AuthConfigService {
         Ok(rows.into_iter().map(Self::oidc_row_to_response).collect())
     }
 
-    pub async fn get_oidc(pool: &PgPool, id: Uuid) -> Result<OidcConfigResponse> {
-        let row = sqlx::query_as::<_, OidcConfigRow>(
+    pub async fn get_oidc(pool: &StorePool, id: Uuid) -> Result<OidcConfigResponse> {
+        let row = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             SELECT id, name, issuer_url, client_id, client_secret_encrypted,
                    scopes, attribute_mapping, is_enabled, auto_create_users,
@@ -734,8 +739,8 @@ impl AuthConfigService {
     }
 
     /// Internal helper that returns the decrypted client secret.
-    pub async fn get_oidc_decrypted(pool: &PgPool, id: Uuid) -> Result<(OidcConfigRow, String)> {
-        let row = sqlx::query_as::<_, OidcConfigRow>(
+    pub async fn get_oidc_decrypted(pool: &StorePool, id: Uuid) -> Result<(OidcConfigRow, String)> {
+        let row = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             SELECT id, name, issuer_url, client_id, client_secret_encrypted,
                    scopes, attribute_mapping, is_enabled, auto_create_users,
@@ -760,7 +765,7 @@ impl AuthConfigService {
     }
 
     pub async fn create_oidc(
-        pool: &PgPool,
+        pool: &StorePool,
         req: CreateOidcConfigRequest,
     ) -> Result<OidcConfigResponse> {
         validate_oidc_issuer(&req.issuer_url)?;
@@ -786,7 +791,7 @@ impl AuthConfigService {
         let map_groups_to_groups = req.map_groups_to_groups.unwrap_or(false);
         let allow_legacy_rsa_keys = req.allow_legacy_rsa_keys.unwrap_or(false);
 
-        let row = sqlx::query_as::<_, OidcConfigRow>(
+        let row = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             INSERT INTO oidc_configs (id, name, issuer_url, client_id, client_secret_encrypted,
                                       scopes, attribute_mapping, is_enabled, auto_create_users,
@@ -818,11 +823,11 @@ impl AuthConfigService {
     }
 
     pub async fn update_oidc(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
         req: UpdateOidcConfigRequest,
     ) -> Result<OidcConfigResponse> {
-        let existing = sqlx::query_as::<_, OidcConfigRow>(
+        let existing = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             SELECT id, name, issuer_url, client_id, client_secret_encrypted,
                    scopes, attribute_mapping, is_enabled, auto_create_users,
@@ -878,7 +883,7 @@ impl AuthConfigService {
         // so a later boot without OIDC_* env vars must not auto-disable it.
         // The env bootstrap itself re-asserts the marker via
         // `mark_oidc_env_seeded` right after calling this.
-        let row = sqlx::query_as::<_, OidcConfigRow>(
+        let row = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             UPDATE oidc_configs
             SET name = $1, issuer_url = $2, client_id = $3, client_secret_encrypted = $4,
@@ -911,8 +916,8 @@ impl AuthConfigService {
         Ok(Self::oidc_row_to_response(row))
     }
 
-    pub async fn delete_oidc(pool: &PgPool, id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM oidc_configs WHERE id = $1")
+    pub async fn delete_oidc(pool: &StorePool, id: Uuid) -> Result<()> {
+        let result = arsenal_store::query("DELETE FROM oidc_configs WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -925,14 +930,14 @@ impl AuthConfigService {
     }
 
     pub async fn toggle_oidc(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
         toggle: ToggleRequest,
     ) -> Result<OidcConfigResponse> {
         // `env_seeded = FALSE` (#2819): an explicit admin toggle takes
         // ownership of the row, so a boot without OIDC_* env vars will not
         // re-disable a provider an administrator deliberately re-enabled.
-        let row = sqlx::query_as::<_, OidcConfigRow>(
+        let row = arsenal_store::query_as::<_, OidcConfigRow>(
             r#"
             UPDATE oidc_configs SET is_enabled = $1, env_seeded = FALSE, updated_at = NOW()
             WHERE id = $2
@@ -958,8 +963,8 @@ impl AuthConfigService {
     /// vars knows the row may be auto-disabled via
     /// [`Self::disable_env_seeded_oidc`]. Admin-API updates and toggles clear
     /// the marker (they take ownership).
-    pub async fn mark_oidc_env_seeded(pool: &PgPool, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE oidc_configs SET env_seeded = TRUE WHERE id = $1")
+    pub async fn mark_oidc_env_seeded(pool: &StorePool, id: Uuid) -> Result<()> {
+        arsenal_store::query("UPDATE oidc_configs SET env_seeded = TRUE WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -981,8 +986,8 @@ impl AuthConfigService {
     /// (`env_seeded = FALSE`, the column default) are never touched.
     ///
     /// Returns the names of the providers that were disabled.
-    pub async fn disable_env_seeded_oidc(pool: &PgPool) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+    pub async fn disable_env_seeded_oidc(pool: &StorePool) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = arsenal_store::query_as(
             r#"
             UPDATE oidc_configs
             SET is_enabled = FALSE, updated_at = NOW()
@@ -1014,8 +1019,8 @@ impl AuthConfigService {
     /// reconcile never touches `is_enabled` after the create, #3904).
     ///
     /// Returns the names of the providers that were disabled.
-    pub async fn disable_env_managed_ldap(pool: &PgPool) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
+    pub async fn disable_env_managed_ldap(pool: &StorePool) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = arsenal_store::query_as(
             r#"
             UPDATE ldap_configs
             SET is_enabled = FALSE, updated_at = NOW()
@@ -1054,8 +1059,8 @@ impl AuthConfigService {
     // LDAP
     // -----------------------------------------------------------------------
 
-    pub async fn list_ldap(pool: &PgPool) -> Result<Vec<LdapConfigResponse>> {
-        let rows = sqlx::query_as::<_, LdapConfigRow>(
+    pub async fn list_ldap(pool: &StorePool) -> Result<Vec<LdapConfigResponse>> {
+        let rows = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             SELECT id, name, server_url, bind_dn, bind_password_encrypted,
                    user_base_dn, user_filter, group_base_dn, group_filter,
@@ -1074,8 +1079,8 @@ impl AuthConfigService {
         Ok(rows.into_iter().map(Self::ldap_row_to_response).collect())
     }
 
-    pub async fn get_ldap(pool: &PgPool, id: Uuid) -> Result<LdapConfigResponse> {
-        let row = sqlx::query_as::<_, LdapConfigRow>(
+    pub async fn get_ldap(pool: &StorePool, id: Uuid) -> Result<LdapConfigResponse> {
+        let row = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             SELECT id, name, server_url, bind_dn, bind_password_encrypted,
                    user_base_dn, user_filter, group_base_dn, group_filter,
@@ -1097,10 +1102,10 @@ impl AuthConfigService {
     }
 
     pub async fn get_ldap_decrypted(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
     ) -> Result<(LdapConfigRow, Option<String>)> {
-        let row = sqlx::query_as::<_, LdapConfigRow>(
+        let row = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             SELECT id, name, server_url, bind_dn, bind_password_encrypted,
                    user_base_dn, user_filter, group_base_dn, group_filter,
@@ -1136,7 +1141,7 @@ impl AuthConfigService {
     }
 
     pub async fn create_ldap(
-        pool: &PgPool,
+        pool: &StorePool,
         req: CreateLdapConfigRequest,
     ) -> Result<LdapConfigResponse> {
         let id = Uuid::new_v4();
@@ -1170,7 +1175,7 @@ impl AuthConfigService {
         let insecure_skip_verify = req.insecure_skip_verify.unwrap_or(false);
         let ca_certificate = req.ca_certificate.filter(|c| !c.is_empty());
 
-        let row = sqlx::query_as::<_, LdapConfigRow>(
+        let row = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             INSERT INTO ldap_configs (id, name, server_url, bind_dn, bind_password_encrypted,
                                       user_base_dn, user_filter, group_base_dn, group_filter,
@@ -1213,11 +1218,11 @@ impl AuthConfigService {
     }
 
     pub async fn update_ldap(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
         req: UpdateLdapConfigRequest,
     ) -> Result<LdapConfigResponse> {
-        let existing = sqlx::query_as::<_, LdapConfigRow>(
+        let existing = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             SELECT id, name, server_url, bind_dn, bind_password_encrypted,
                    user_base_dn, user_filter, group_base_dn, group_filter,
@@ -1277,7 +1282,7 @@ impl AuthConfigService {
             existing.bind_password_encrypted
         };
 
-        let row = sqlx::query_as::<_, LdapConfigRow>(
+        let row = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             UPDATE ldap_configs
             SET name = $1, server_url = $2, bind_dn = $3, bind_password_encrypted = $4,
@@ -1329,8 +1334,8 @@ impl AuthConfigService {
         Ok(Self::ldap_row_to_response(row))
     }
 
-    pub async fn delete_ldap(pool: &PgPool, id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM ldap_configs WHERE id = $1")
+    pub async fn delete_ldap(pool: &StorePool, id: Uuid) -> Result<()> {
+        let result = arsenal_store::query("DELETE FROM ldap_configs WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -1343,11 +1348,11 @@ impl AuthConfigService {
     }
 
     pub async fn toggle_ldap(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
         toggle: ToggleRequest,
     ) -> Result<LdapConfigResponse> {
-        let row = sqlx::query_as::<_, LdapConfigRow>(
+        let row = arsenal_store::query_as::<_, LdapConfigRow>(
             r#"
             UPDATE ldap_configs SET is_enabled = $1, updated_at = NOW()
             WHERE id = $2
@@ -1378,8 +1383,8 @@ impl AuthConfigService {
 
     /// Clear an LDAP provider's env-ownership record (#4857), so
     /// [`Self::disable_env_managed_ldap`] leaves it alone.
-    async fn release_ldap_env_management(pool: &PgPool, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE ldap_configs SET env_owned_fields = NULL WHERE id = $1")
+    async fn release_ldap_env_management(pool: &StorePool, id: Uuid) -> Result<()> {
+        arsenal_store::query("UPDATE ldap_configs SET env_owned_fields = NULL WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -1391,7 +1396,7 @@ impl AuthConfigService {
     /// password. The login path (`sso::ldap_login`) and `test_ldap_connection` must construct
     /// the service identically, so both call this.
     pub fn ldap_service_from_row(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         row: &LdapConfigRow,
         bind_password: Option<&str>,
     ) -> crate::services::ldap_service::LdapService {
@@ -1436,7 +1441,7 @@ impl AuthConfigService {
     /// DNS rebind between the vetted probe and the bind is a residual — the
     /// same exposure as the login path, which dials the stored URL on every
     /// login attempt.
-    pub async fn test_ldap_connection(pool: &PgPool, id: Uuid) -> Result<LdapTestResult> {
+    pub async fn test_ldap_connection(pool: &StorePool, id: Uuid) -> Result<LdapTestResult> {
         let start = std::time::Instant::now();
         let (row, bind_password) = Self::get_ldap_decrypted(pool, id).await?;
 
@@ -1623,8 +1628,8 @@ impl AuthConfigService {
     // SAML
     // -----------------------------------------------------------------------
 
-    pub async fn list_saml(pool: &PgPool) -> Result<Vec<SamlConfigResponse>> {
-        let rows = sqlx::query_as::<_, SamlConfigRow>(
+    pub async fn list_saml(pool: &StorePool) -> Result<Vec<SamlConfigResponse>> {
+        let rows = arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             SELECT id, name, slug, entity_id, sso_url, slo_url, certificate,
                    name_id_format, attribute_mapping, sp_entity_id,
@@ -1641,8 +1646,8 @@ impl AuthConfigService {
         Ok(rows.into_iter().map(Self::saml_row_to_response).collect())
     }
 
-    pub async fn get_saml(pool: &PgPool, id: Uuid) -> Result<SamlConfigResponse> {
-        let row = sqlx::query_as::<_, SamlConfigRow>(
+    pub async fn get_saml(pool: &StorePool, id: Uuid) -> Result<SamlConfigResponse> {
+        let row = arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             SELECT id, name, slug, entity_id, sso_url, slo_url, certificate,
                    name_id_format, attribute_mapping, sp_entity_id,
@@ -1661,8 +1666,8 @@ impl AuthConfigService {
         Ok(Self::saml_row_to_response(row))
     }
 
-    pub async fn get_saml_decrypted(pool: &PgPool, id: Uuid) -> Result<SamlConfigRow> {
-        sqlx::query_as::<_, SamlConfigRow>(
+    pub async fn get_saml_decrypted(pool: &StorePool, id: Uuid) -> Result<SamlConfigRow> {
+        arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             SELECT id, name, slug, entity_id, sso_url, slo_url, certificate,
                    name_id_format, attribute_mapping, sp_entity_id,
@@ -1689,8 +1694,8 @@ impl AuthConfigService {
     /// widening — two rows the UNIQUE index considers distinct could both
     /// answer to one ACS URL — so a differently-cased segment is a 404, not a
     /// fuzzy match.
-    pub async fn get_saml_decrypted_by_slug(pool: &PgPool, slug: &str) -> Result<SamlConfigRow> {
-        sqlx::query_as::<_, SamlConfigRow>(
+    pub async fn get_saml_decrypted_by_slug(pool: &StorePool, slug: &str) -> Result<SamlConfigRow> {
+        arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             SELECT id, name, slug, entity_id, sso_url, slo_url, certificate,
                    name_id_format, attribute_mapping, sp_entity_id,
@@ -1708,7 +1713,7 @@ impl AuthConfigService {
     }
 
     pub async fn create_saml(
-        pool: &PgPool,
+        pool: &StorePool,
         req: CreateSamlConfigRequest,
     ) -> Result<SamlConfigResponse> {
         let id = Uuid::new_v4();
@@ -1728,7 +1733,7 @@ impl AuthConfigService {
             validate_saml_slug(slug)?;
         }
 
-        let row = sqlx::query_as::<_, SamlConfigRow>(
+        let row = arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             INSERT INTO saml_configs (id, name, slug, entity_id, sso_url, slo_url, certificate,
                                       name_id_format, attribute_mapping, sp_entity_id,
@@ -1765,11 +1770,11 @@ impl AuthConfigService {
     }
 
     pub async fn update_saml(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
         req: UpdateSamlConfigRequest,
     ) -> Result<SamlConfigResponse> {
-        let existing = sqlx::query_as::<_, SamlConfigRow>(
+        let existing = arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             SELECT id, name, slug, entity_id, sso_url, slo_url, certificate,
                    name_id_format, attribute_mapping, sp_entity_id,
@@ -1810,7 +1815,7 @@ impl AuthConfigService {
             validate_saml_slug(slug)?;
         }
 
-        let row = sqlx::query_as::<_, SamlConfigRow>(
+        let row = arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             UPDATE saml_configs
             SET name = $1, slug = $2, entity_id = $3, sso_url = $4, slo_url = $5,
@@ -1848,8 +1853,8 @@ impl AuthConfigService {
         Ok(Self::saml_row_to_response(row))
     }
 
-    pub async fn delete_saml(pool: &PgPool, id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM saml_configs WHERE id = $1")
+    pub async fn delete_saml(pool: &StorePool, id: Uuid) -> Result<()> {
+        let result = arsenal_store::query("DELETE FROM saml_configs WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -1862,11 +1867,11 @@ impl AuthConfigService {
     }
 
     pub async fn toggle_saml(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
         toggle: ToggleRequest,
     ) -> Result<SamlConfigResponse> {
-        let row = sqlx::query_as::<_, SamlConfigRow>(
+        let row = arsenal_store::query_as::<_, SamlConfigRow>(
             r#"
             UPDATE saml_configs SET is_enabled = $1, updated_at = NOW()
             WHERE id = $2
@@ -1913,11 +1918,11 @@ impl AuthConfigService {
     // Cross-provider: list all enabled SSO providers
     // -----------------------------------------------------------------------
 
-    pub async fn list_enabled_providers(pool: &PgPool) -> Result<Vec<SsoProviderInfo>> {
+    pub async fn list_enabled_providers(pool: &StorePool) -> Result<Vec<SsoProviderInfo>> {
         let mut providers: Vec<SsoProviderInfo> = Vec::new();
 
         // OIDC providers (only fetch id and name)
-        let oidc_rows = sqlx::query_as::<_, (Uuid, String)>(
+        let oidc_rows = arsenal_store::query_as::<_, (Uuid, String)>(
             "SELECT id, name FROM oidc_configs WHERE is_enabled = true ORDER BY name",
         )
         .fetch_all(pool)
@@ -1929,7 +1934,7 @@ impl AuthConfigService {
         }
 
         // LDAP providers (only fetch id and name)
-        let ldap_rows = sqlx::query_as::<_, (Uuid, String)>(
+        let ldap_rows = arsenal_store::query_as::<_, (Uuid, String)>(
             "SELECT id, name FROM ldap_configs WHERE is_enabled = true ORDER BY priority, name",
         )
         .fetch_all(pool)
@@ -1941,7 +1946,7 @@ impl AuthConfigService {
         }
 
         // SAML providers (only fetch id and name)
-        let saml_rows = sqlx::query_as::<_, (Uuid, String)>(
+        let saml_rows = arsenal_store::query_as::<_, (Uuid, String)>(
             "SELECT id, name FROM saml_configs WHERE is_enabled = true ORDER BY name",
         )
         .fetch_all(pool)
@@ -1960,7 +1965,7 @@ impl AuthConfigService {
     // -----------------------------------------------------------------------
 
     pub async fn create_sso_session(
-        pool: &PgPool,
+        pool: &StorePool,
         provider_type: &str,
         provider_id: Uuid,
     ) -> Result<SsoSession> {
@@ -1971,7 +1976,7 @@ impl AuthConfigService {
     /// The verifier is read back during the callback so it can be sent on
     /// the token-exchange request (RFC 7636).
     pub async fn create_sso_session_with_pkce(
-        pool: &PgPool,
+        pool: &StorePool,
         provider_type: &str,
         provider_id: Uuid,
         pkce_code_verifier: Option<String>,
@@ -1990,7 +1995,7 @@ impl AuthConfigService {
     /// random `state`. A command-line login (#5486) is marked this way
     /// (`sso_binding::CLI_OIDC_STATE_PREFIX`).
     pub async fn create_sso_session_with_pkce_state_prefix(
-        pool: &PgPool,
+        pool: &StorePool,
         provider_type: &str,
         provider_id: Uuid,
         pkce_code_verifier: Option<String>,
@@ -2000,7 +2005,7 @@ impl AuthConfigService {
         let state = format!("{state_prefix}{}", Uuid::new_v4());
         let nonce = Uuid::new_v4().to_string();
 
-        let session = sqlx::query_as::<_, SsoSession>(
+        let session = arsenal_store::query_as::<_, SsoSession>(
             r#"
             INSERT INTO sso_sessions (id, provider_type, provider_id, state, nonce, pkce_code_verifier)
             VALUES ($1, $2, $3, $4, $5, $6)
@@ -2033,7 +2038,7 @@ impl AuthConfigService {
     /// expiry. A random `nonce` is still generated for parity with the other
     /// session-creation paths.
     pub async fn create_sso_session_with_state(
-        pool: &PgPool,
+        pool: &StorePool,
         provider_type: &str,
         provider_id: Uuid,
         state: &str,
@@ -2041,7 +2046,7 @@ impl AuthConfigService {
         let id = Uuid::new_v4();
         let nonce = Uuid::new_v4().to_string();
 
-        let session = sqlx::query_as::<_, SsoSession>(
+        let session = arsenal_store::query_as::<_, SsoSession>(
             r#"
             INSERT INTO sso_sessions (id, provider_type, provider_id, state, nonce, pkce_code_verifier)
             VALUES ($1, $2, $3, $4, $5, $6)
@@ -2064,8 +2069,8 @@ impl AuthConfigService {
 
     /// Validate an SSO session state: checks existence, deletes the row, and
     /// verifies it has not expired. Returns the session if valid.
-    pub async fn validate_sso_session(pool: &PgPool, state: &str) -> Result<SsoSession> {
-        let session = sqlx::query_as::<_, SsoSession>(
+    pub async fn validate_sso_session(pool: &StorePool, state: &str) -> Result<SsoSession> {
+        let session = arsenal_store::query_as::<_, SsoSession>(
             r#"
             DELETE FROM sso_sessions
             WHERE state = $1
@@ -2089,8 +2094,8 @@ impl AuthConfigService {
     }
 
     /// Remove all expired SSO sessions. Intended to be called periodically.
-    pub async fn cleanup_expired_sessions(pool: &PgPool) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM sso_sessions WHERE expires_at < NOW()")
+    pub async fn cleanup_expired_sessions(pool: &StorePool) -> Result<u64> {
+        let result = arsenal_store::query("DELETE FROM sso_sessions WHERE expires_at < NOW()")
             .execute(pool)
             .await
             .map_err(|e| AppError::Internal(format!("Failed to cleanup SSO sessions: {e}")))?;
@@ -2107,7 +2112,7 @@ impl AuthConfigService {
     /// exchange it for the real tokens over a secure channel instead of
     /// receiving raw JWTs in URL query parameters.
     pub async fn create_exchange_code(
-        pool: &PgPool,
+        pool: &StorePool,
         access_token: &str,
         refresh_token: &str,
     ) -> Result<String> {
@@ -2124,12 +2129,12 @@ impl AuthConfigService {
     /// tokens. The SSO callbacks mint a browser-bound code
     /// (`sso_binding::mint_exchange_code`, #5486) and store it here.
     pub async fn store_exchange_code(
-        pool: &PgPool,
+        pool: &StorePool,
         code: &str,
         access_token: &str,
         refresh_token: &str,
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO sso_exchange_codes (code, access_token, refresh_token)
             VALUES ($1, $2, $3)
@@ -2147,8 +2152,8 @@ impl AuthConfigService {
     /// Read the tokens behind a live exchange code without consuming it: the
     /// SAML completion step (#5486) sets the session cookies from them, and
     /// the frontend still redeems the code at `/exchange`.
-    pub async fn peek_exchange_code(pool: &PgPool, code: &str) -> Result<(String, String)> {
-        sqlx::query_as::<_, (String, String)>(
+    pub async fn peek_exchange_code(pool: &StorePool, code: &str) -> Result<(String, String)> {
+        arsenal_store::query_as::<_, (String, String)>(
             "SELECT access_token, refresh_token FROM sso_exchange_codes \
              WHERE code = $1 AND expires_at > NOW()",
         )
@@ -2161,8 +2166,8 @@ impl AuthConfigService {
 
     /// Consume a single-use exchange code and return the associated tokens.
     /// The code is deleted atomically so it cannot be replayed.
-    pub async fn exchange_code(pool: &PgPool, code: &str) -> Result<(String, String)> {
-        let row = sqlx::query_as::<_, (String, String)>(
+    pub async fn exchange_code(pool: &StorePool, code: &str) -> Result<(String, String)> {
+        let row = arsenal_store::query_as::<_, (String, String)>(
             r#"
             DELETE FROM sso_exchange_codes
             WHERE code = $1 AND expires_at > NOW()
@@ -2179,11 +2184,14 @@ impl AuthConfigService {
     }
 
     /// Remove all expired exchange codes. Intended to be called periodically.
-    pub async fn cleanup_expired_exchange_codes(pool: &PgPool) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM sso_exchange_codes WHERE expires_at < NOW()")
-            .execute(pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to cleanup exchange codes: {e}")))?;
+    pub async fn cleanup_expired_exchange_codes(pool: &StorePool) -> Result<u64> {
+        let result =
+            arsenal_store::query("DELETE FROM sso_exchange_codes WHERE expires_at < NOW()")
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(format!("Failed to cleanup exchange codes: {e}"))
+                })?;
 
         Ok(result.rows_affected())
     }
@@ -2200,7 +2208,7 @@ impl AuthConfigService {
     /// is redeemed, so a ticket never reads more than its minter could
     /// (GHSA-2mfv-xg68-gq4p).
     pub async fn create_download_ticket(
-        pool: &PgPool,
+        pool: &StorePool,
         user_id: Uuid,
         repo_scope: &AccessScope,
         purpose: &str,
@@ -2218,7 +2226,7 @@ impl AuthConfigService {
     /// which Terraform resolves out of the "list available installation
     /// packages" response. Single use is unchanged; only the expiry moves.
     pub async fn create_download_ticket_with_ttl(
-        pool: &PgPool,
+        pool: &StorePool,
         user_id: Uuid,
         repo_scope: &AccessScope,
         purpose: &str,
@@ -2237,7 +2245,7 @@ impl AuthConfigService {
     }
 
     async fn insert_download_ticket(
-        pool: &PgPool,
+        pool: &StorePool,
         user_id: Uuid,
         repo_scope: &AccessScope,
         purpose: &str,
@@ -2253,7 +2261,7 @@ impl AuthConfigService {
         // `NULL` for `$5` keeps the column's own 30-second default, so the
         // historical call shape is byte-for-byte unchanged. `$6` is NULL for
         // an unrestricted minter and its allowlist otherwise.
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO download_tickets
                    (ticket, user_id, purpose, resource_path, expires_at,
                     scope_recorded, allowed_repo_ids)
@@ -2275,14 +2283,17 @@ impl AuthConfigService {
     }
 
     /// Validate and consume a download ticket (single-use).
-    pub async fn validate_download_ticket(pool: &PgPool, ticket: &str) -> Result<DownloadTicket> {
+    pub async fn validate_download_ticket(
+        pool: &StorePool,
+        ticket: &str,
+    ) -> Result<DownloadTicket> {
         let (user_id, purpose, resource_path, scope_recorded, allowed_repo_ids): (
             Uuid,
             String,
             Option<String>,
             bool,
             Option<Vec<Uuid>>,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             r#"DELETE FROM download_tickets
                WHERE ticket = $1 AND expires_at > NOW()
                RETURNING user_id, purpose, resource_path, scope_recorded, allowed_repo_ids"#,
@@ -2302,8 +2313,8 @@ impl AuthConfigService {
     }
 
     /// Clean up expired download tickets. Intended to be called periodically.
-    pub async fn cleanup_expired_download_tickets(pool: &PgPool) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM download_tickets WHERE expires_at < NOW()")
+    pub async fn cleanup_expired_download_tickets(pool: &StorePool) -> Result<u64> {
+        let result = arsenal_store::query("DELETE FROM download_tickets WHERE expires_at < NOW()")
             .execute(pool)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3384,7 +3395,7 @@ mod tests {
     // DB-backed tests for OIDC config CRUD + SSO session lifecycle.
     //
     // These opt into a real Postgres via test_db_helpers::try_pool(): when
-    // DATABASE_URL is unset they no-op so `cargo test --lib` stays usable
+    // INDENTIADB_URL is unset they no-op so `cargo test --lib` stays usable
     // without a database. The coverage CI job provisions Postgres and runs
     // migrations, so these tests execute there and instrument the SQL paths
     // touched by the OIDC enhancements bundle (PKCE columns, map_groups_to_
@@ -3451,7 +3462,7 @@ mod tests {
     /// Postgres in `mod db` below, where the constraint names are real.)
     #[test]
     fn test_map_saml_write_error_passes_through_non_unique_errors() {
-        let err = map_saml_write_error(sqlx::Error::RowNotFound, "okta", None, "create");
+        let err = map_saml_write_error(arsenal_store::Error::RowNotFound, "okta", None, "create");
         assert!(
             matches!(err, AppError::Internal(_)),
             "a non-unique-violation must keep the generic mapping, got {err:?}"
@@ -3498,8 +3509,8 @@ mod tests {
                 || crate::config::secret_env_present("JWT_SECRET")
         }
 
-        async fn cleanup_oidc(pool: &PgPool, id: Uuid) {
-            let _ = sqlx::query("DELETE FROM oidc_configs WHERE id = $1")
+        async fn cleanup_oidc(pool: &StorePool, id: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM oidc_configs WHERE id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
@@ -3932,16 +3943,16 @@ mod tests {
         // while admin-owned providers are never touched.
         // -------------------------------------------------------------------
 
-        async fn env_seeded_of(pool: &PgPool, id: Uuid) -> bool {
-            sqlx::query_scalar("SELECT env_seeded FROM oidc_configs WHERE id = $1")
+        async fn env_seeded_of(pool: &StorePool, id: Uuid) -> bool {
+            arsenal_store::query_scalar("SELECT env_seeded FROM oidc_configs WHERE id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
                 .expect("read env_seeded")
         }
 
-        async fn is_enabled_of(pool: &PgPool, id: Uuid) -> bool {
-            sqlx::query_scalar("SELECT is_enabled FROM oidc_configs WHERE id = $1")
+        async fn is_enabled_of(pool: &StorePool, id: Uuid) -> bool {
+            arsenal_store::query_scalar("SELECT is_enabled FROM oidc_configs WHERE id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -4214,8 +4225,8 @@ mod tests {
             }
         }
 
-        async fn cleanup_saml(pool: &PgPool, id: Uuid) {
-            let _ = sqlx::query("DELETE FROM saml_configs WHERE id = $1")
+        async fn cleanup_saml(pool: &StorePool, id: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM saml_configs WHERE id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
@@ -4470,8 +4481,8 @@ mod tests {
             cleanup_saml(&pool, created.id).await;
         }
 
-        async fn cleanup_ldap(pool: &PgPool, id: Uuid) {
-            let _ = sqlx::query("DELETE FROM ldap_configs WHERE id = $1")
+        async fn cleanup_ldap(pool: &StorePool, id: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM ldap_configs WHERE id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;

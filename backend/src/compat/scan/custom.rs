@@ -21,10 +21,10 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::compat::error::XrayError;
 use crate::compat::scan::findings::{name_version, pypi_name, scheme_of, ComponentId, Hit};
@@ -261,7 +261,7 @@ impl CustomIssue {
 }
 
 /// A custom issue row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct Row {
     pub issue_id: String,
     pub issue_type: String,
@@ -472,8 +472,8 @@ pub fn hits_of(issues: &[CustomIssue], components: &[&ComponentId]) -> Vec<Hit> 
 // ---------------------------------------------------------------------------
 
 /// Every custom issue.
-pub async fn all(db: &PgPool) -> sqlx::Result<Vec<CustomIssue>> {
-    let rows: Vec<Row> = sqlx::query_as(
+pub async fn all(db: &StorePool) -> arsenal_store::Result<Vec<CustomIssue>> {
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT issue_id, issue_type, severity, summary, description, custom, created_at, \
          updated_at FROM compat_xr_issues WHERE provider = 'Custom' AND custom IS NOT NULL",
     )
@@ -483,13 +483,13 @@ pub async fn all(db: &PgPool) -> sqlx::Result<Vec<CustomIssue>> {
 }
 
 /// The findings the custom issues add to an artifact with `components`.
-pub async fn hits(db: &PgPool, components: &[&ComponentId]) -> sqlx::Result<Vec<Hit>> {
+pub async fn hits(db: &StorePool, components: &[&ComponentId]) -> arsenal_store::Result<Vec<Hit>> {
     Ok(hits_of(&all(db).await?, components))
 }
 
 /// Custom issue `id`.
-pub async fn get(db: &PgPool, id: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+pub async fn get(db: &StorePool, id: &str) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT issue_id, issue_type, severity, summary, description, custom, created_at, \
          updated_at FROM compat_xr_issues WHERE issue_id = $1 AND provider = 'Custom'",
     )
@@ -499,8 +499,8 @@ pub async fn get(db: &PgPool, id: &str) -> sqlx::Result<Option<Row>> {
 }
 
 /// Whether issue id `id` is taken (by any provider).
-pub async fn exists(db: &PgPool, id: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
+pub async fn exists(db: &StorePool, id: &str) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_xr_issues WHERE issue_id = $1 OR issue_key = $2)",
     )
     .bind(id)
@@ -510,8 +510,8 @@ pub async fn exists(db: &PgPool, id: &str) -> sqlx::Result<bool> {
 }
 
 /// Adds `issue`; `false` when its id is taken.
-pub async fn create(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<bool> {
-    let n = sqlx::query(
+pub async fn create(db: &StorePool, issue: &CustomIssue) -> arsenal_store::Result<bool> {
+    let n = arsenal_store::query(
         "INSERT INTO compat_xr_issues (issue_id, issue_key, aliases, provider, issue_type, \
          severity, summary, source_summary, description, cvss_v3_score, custom, osv_at, nvd_at) \
          VALUES ($1, $2, $3, 'Custom', $4, $5, $6, true, $7, $8, $9, now(), now()) \
@@ -536,9 +536,9 @@ pub async fn create(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<bool> {
 }
 
 /// Replaces custom issue `issue.id`; `false` when there is none.
-pub async fn update(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<bool> {
+pub async fn update(db: &StorePool, issue: &CustomIssue) -> arsenal_store::Result<bool> {
     let before = get(db, &issue.id).await?;
-    let n = sqlx::query(
+    let n = arsenal_store::query(
         "UPDATE compat_xr_issues SET aliases = $2, issue_type = $3, severity = $4, summary = $5, \
          description = $6, cvss_v3_score = $7, custom = $8, updated_at = now() \
          WHERE issue_id = $1 AND provider = 'Custom'",
@@ -561,7 +561,7 @@ pub async fn update(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<bool> {
     if let Some(b) = before {
         touch(db, &CustomIssue::from_row(&b)).await?;
     }
-    sqlx::query("UPDATE compat_xr_findings SET severity = $2 WHERE issue_id = $1")
+    arsenal_store::query("UPDATE compat_xr_findings SET severity = $2 WHERE issue_id = $1")
         .bind(&issue.id)
         .bind(&issue.severity)
         .execute(db)
@@ -572,12 +572,14 @@ pub async fn update(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<bool> {
 
 /// Removes custom issue `id` (its findings go with it); `false` when there
 /// is none.
-pub async fn delete(db: &PgPool, id: &str) -> sqlx::Result<bool> {
-    let n = sqlx::query("DELETE FROM compat_xr_issues WHERE issue_id = $1 AND provider = 'Custom'")
-        .bind(id)
-        .execute(db)
-        .await?
-        .rows_affected();
+pub async fn delete(db: &StorePool, id: &str) -> arsenal_store::Result<bool> {
+    let n = arsenal_store::query(
+        "DELETE FROM compat_xr_issues WHERE issue_id = $1 AND provider = 'Custom'",
+    )
+    .bind(id)
+    .execute(db)
+    .await?
+    .rows_affected();
     Ok(n > 0)
 }
 
@@ -599,8 +601,8 @@ pub fn component_patterns(issue: &CustomIssue) -> Vec<String> {
 
 /// Marks the artifacts holding a package of `issue` stale, so their
 /// findings are derived again on the next read.
-pub async fn touch(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn touch(db: &StorePool, issue: &CustomIssue) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "UPDATE compat_xr_artifacts SET findings_at = NULL, updated_at = now() \
          WHERE artifact_id IN (SELECT artifact_id FROM compat_xr_components \
                                WHERE component_id LIKE ANY($1))",

@@ -7,6 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Query, State},
@@ -17,7 +18,6 @@ use axum::{
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -413,8 +413,11 @@ pub fn preview_csv(format: &str, selected: &[&Candidate]) -> String {
 }
 
 /// The live assets of a repository.
-pub async fn candidates(db: &PgPool, repository_id: Uuid) -> sqlx::Result<Vec<Candidate>> {
-    let rows: Vec<AssetRow> = sqlx::query_as(
+pub async fn candidates(
+    db: &StorePool,
+    repository_id: Uuid,
+) -> arsenal_store::Result<Vec<Candidate>> {
+    let rows: Vec<AssetRow> = arsenal_store::query_as(
         "SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.created_at, \
                     (SELECT MAX(ds.downloaded_at) FROM download_statistics ds \
                       WHERE ds.artifact_id = a.id) \

@@ -34,9 +34,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -736,8 +736,8 @@ impl<'a> RunCtx<'a> {
 /// of the catalog that is not blocked (approved, pending or in review) and
 /// every name with stored versions. Pending names count too, so which of a
 /// squat and its target the sync saw first does not decide which is flagged.
-async fn protected_names(db: &PgPool, repo_id: Uuid) -> Result<Vec<String>, String> {
-    sqlx::query_scalar(
+async fn protected_names(db: &StorePool, repo_id: Uuid) -> Result<Vec<String>, String> {
+    arsenal_store::query_scalar(
         "SELECT package_name FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND version = '*' \
            AND status IN ('approved', 'pending', 'review') \
@@ -755,7 +755,7 @@ async fn protected_names(db: &PgPool, repo_id: Uuid) -> Result<Vec<String>, Stri
 
 /// One MCP curation audit row (`MCP_SERVER_*`, `MCP_MIRROR_SYNCED`).
 pub fn audit(
-    db: &PgPool,
+    db: &StorePool,
     action: AuditAction,
     repo: &RepoInfo,
     server: Option<&str>,
@@ -791,7 +791,7 @@ pub fn audit(
 // ---------------------------------------------------------------------------
 
 /// One stored MCP curation row with its metadata.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct StoredRow {
     pub id: Uuid,
     pub package_name: String,
@@ -813,11 +813,11 @@ impl StoredRow {
 
 /// Every MCP curation row of `names` in `repo_id`.
 pub async fn rows_of(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     names: &[String],
 ) -> Result<HashMap<String, Vec<StoredRow>>, String> {
-    let rows: Vec<StoredRow> = sqlx::query_as(
+    let rows: Vec<StoredRow> = arsenal_store::query_as(
         "SELECT id, package_name, version, status, metadata FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND package_name = ANY($2)",
     )
@@ -838,7 +838,7 @@ pub async fn rows_of(
 /// when the row is created or `set_status` is given. Returns the row.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_row(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
@@ -853,7 +853,7 @@ pub async fn upsert_row(
     } else {
         version_path(name, version)
     };
-    sqlx::query_as(
+    arsenal_store::query_as(
         "INSERT INTO curation_packages \
            (staging_repo_id, remote_repo_id, format, package_name, version, upstream_path, \
             status, evaluation_reason, metadata, checksum_sha256, upstream_updated_at, evaluated_at) \
@@ -886,8 +886,8 @@ pub async fn upsert_row(
 
 /// Clear `metadata.needsIngest` (and the backfill attempt record) on a row
 /// once its versions are in.
-async fn clear_needs_ingest(db: &PgPool, id: Uuid) -> Result<(), String> {
-    sqlx::query(
+async fn clear_needs_ingest(db: &StorePool, id: Uuid) -> Result<(), String> {
+    arsenal_store::query(
         "UPDATE curation_packages SET metadata = metadata - 'needsIngest' \
          - 'backfillAttempts' - 'backfillAttemptedAt' WHERE id = $1",
     )
@@ -936,11 +936,11 @@ impl SyncSummary {
 type ExistingRow = (Uuid, String, bool, Option<serde_json::Value>);
 
 async fn existing_version(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     path: &str,
 ) -> Result<Option<ExistingRow>, String> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT a.id, a.checksum_sha256, a.is_deleted, m.metadata->'registry' FROM artifacts a \
          LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.path = $2 ORDER BY a.is_deleted LIMIT 1",
@@ -1132,7 +1132,7 @@ async fn insert_version(
         crate::api::handlers::publish_quota::begin_admitted_publish(db, repo.id, &path, size)
             .await
             .map_err(|r| format!("quota: {}", r.status()))?;
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
                                 content_type, storage_key, uploaded_by) \
          VALUES ($1, $2, $3, $4, $5, $6, 'application/json', $7, NULL) RETURNING id",
@@ -1147,7 +1147,7 @@ async fn insert_version(
     .fetch_one(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'mcp', $2)",
     )
     .bind(id)
@@ -1230,7 +1230,7 @@ async fn mirror_status(
     registry: &RegistryState,
 ) -> Result<(), String> {
     let mut tx = run.state.db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{registry}', $2) \
          WHERE artifact_id = $1",
     )
@@ -1323,8 +1323,8 @@ async fn record_drift(
 
 /// `metadata.upstream.drifted = true`: the upstream bytes of this ingested
 /// version changed after ingest (it is no longer `upstreamVerified`).
-async fn mark_drifted(db: &PgPool, id: Uuid) -> Result<(), String> {
-    sqlx::query(
+async fn mark_drifted(db: &StorePool, id: Uuid) -> Result<(), String> {
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{upstream,drifted}', 'true') \
          WHERE artifact_id = $1 AND metadata ? 'upstream' \
            AND (metadata->'upstream'->'drifted') IS DISTINCT FROM 'true'::jsonb",
@@ -1494,12 +1494,12 @@ pub async fn ingest_name(run: &RunCtx<'_>, name: &str) -> Result<SyncSummary, In
 /// The versions of `name` its catalog summary records that are not in
 /// `listed`.
 async fn unlisted_versions(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     listed: &[&str],
 ) -> Result<Vec<String>, String> {
-    let versions: Option<serde_json::Value> = sqlx::query_scalar(
+    let versions: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT metadata->'versions' FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND package_name = $2 AND version = '*'",
     )
@@ -1726,12 +1726,12 @@ pub async fn record_name_from_upstream(
 /// Move the PENDING name row `target` to review, flagged as a lookalike of
 /// `similar_to`; whether it moved.
 async fn flag_pending_lookalike(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     target: &str,
     similar_to: &str,
 ) -> Result<bool, String> {
-    let moved = sqlx::query(
+    let moved = arsenal_store::query(
         "UPDATE curation_packages SET status = 'review', \
                 evaluation_reason = 'lookalike of ' || $3 || '; review before approving', \
                 metadata = jsonb_set(metadata, '{flags}', \
@@ -1752,8 +1752,8 @@ async fn flag_pending_lookalike(
 
 /// Set `metadata.needsIngest` on a row: the next sync's [`backfill`] ingests
 /// it (an approved row).
-async fn mark_needs_ingest(db: &PgPool, id: Uuid) -> Result<(), String> {
-    sqlx::query(
+async fn mark_needs_ingest(db: &StorePool, id: Uuid) -> Result<(), String> {
+    arsenal_store::query(
         "UPDATE curation_packages SET metadata = metadata || '{\"needsIngest\": true}' \
          WHERE id = $1",
     )
@@ -1780,7 +1780,7 @@ async fn promote_matching(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result
     if globs.is_empty() {
         return Ok(());
     }
-    let pending: Vec<(Uuid, String)> = sqlx::query_as(
+    let pending: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT id, package_name FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND version = '*' \
            AND status = 'pending' ORDER BY package_name",
@@ -1797,7 +1797,7 @@ async fn promote_matching(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result
     if ids.is_empty() {
         return Ok(());
     }
-    let promoted: Vec<(Uuid, String)> = sqlx::query_as(
+    let promoted: Vec<(Uuid, String)> = arsenal_store::query_as(
         "UPDATE curation_packages SET status = 'approved', \
                 evaluation_reason = 'auto-approved namespace', \
                 evaluated_by = NULL, evaluated_at = now(), \
@@ -1872,11 +1872,11 @@ async fn backfill(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), Str
 /// [`MAX_BACKFILL_ATTEMPTS`] times is picked again only a day after its last
 /// attempt.
 async fn backfill_candidates(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     limit: i64,
 ) -> Result<Vec<StoredRow>, String> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, package_name, version, status, metadata FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND status = 'approved' \
            AND metadata ? 'needsIngest' \
@@ -1895,8 +1895,8 @@ async fn backfill_candidates(
 }
 
 /// Count a failed backfill attempt of a row and stamp when it was made.
-async fn record_backfill_failure(db: &PgPool, id: Uuid) -> Result<(), String> {
-    sqlx::query(
+async fn record_backfill_failure(db: &StorePool, id: Uuid) -> Result<(), String> {
+    arsenal_store::query(
         "UPDATE curation_packages SET metadata = metadata || jsonb_build_object( \
            'backfillAttempts', COALESCE((metadata->>'backfillAttempts')::bigint, 0) + 1, \
            'backfillAttemptedAt', now()) \
@@ -1918,7 +1918,7 @@ async fn re_resolve(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), S
     // `unresolved` list, as `open` ingested every package before #5452.
     // Least recently attempted first, so versions that keep failing do not
     // starve the rest of the batch.
-    let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, serde_json::Value)> = arsenal_store::query_as(
         "SELECT a.id, m.metadata FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'mcp' \
            AND (jsonb_array_length(COALESCE(m.metadata->'ingest'->'unresolved', '[]'::jsonb)) > 0 \
@@ -1946,7 +1946,7 @@ async fn re_resolve(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), S
             // pass tries the versions not attempted yet first. A version
             // stored without `ingest` gets one, so it cannot sort first
             // forever.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{ingest}', \
                  COALESCE(metadata->'ingest', '{}'::jsonb) || jsonb_build_object( \
                    'unresolved', $2::jsonb, 'reResolveAttemptedAt', now()::text)) \
@@ -1963,7 +1963,7 @@ async fn re_resolve(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), S
         pins.extend(new_pins);
         pins.sort_by_key(|p| p.index);
         let mut tx = run.state.db.begin().await.map_err(db_err)?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = \
              jsonb_set(jsonb_set(metadata, '{packages}', $2), '{ingest,unresolved}', $3) \
              WHERE artifact_id = $1",
@@ -1989,7 +1989,7 @@ async fn re_resolve(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), S
 // ---------------------------------------------------------------------------
 
 /// The stored sync state of one repository (`mcp_remote_sync_state`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, arsenal_store::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncState {
     pub updated_since: Option<DateTime<Utc>>,
@@ -2002,8 +2002,8 @@ pub struct SyncState {
     pub last_summary: serde_json::Value,
 }
 
-pub async fn load_state(db: &PgPool, repo_id: Uuid) -> Result<SyncState, String> {
-    let row: Option<SyncState> = sqlx::query_as(
+pub async fn load_state(db: &StorePool, repo_id: Uuid) -> Result<SyncState, String> {
+    let row: Option<SyncState> = arsenal_store::query_as(
         "SELECT updated_since, resume_cursor, resume_since, last_started_at, last_finished_at, \
                 last_succeeded_at, last_error, last_summary \
          FROM mcp_remote_sync_state WHERE repository_id = $1",
@@ -2018,8 +2018,8 @@ pub async fn load_state(db: &PgPool, repo_id: Uuid) -> Result<SyncState, String>
     }))
 }
 
-async fn mark_started(db: &PgPool, repo_id: Uuid) -> Result<(), String> {
-    sqlx::query(
+async fn mark_started(db: &StorePool, repo_id: Uuid) -> Result<(), String> {
+    arsenal_store::query(
         "INSERT INTO mcp_remote_sync_state (repository_id, last_started_at) VALUES ($1, now()) \
          ON CONFLICT (repository_id) DO UPDATE SET last_started_at = now()",
     )
@@ -2030,8 +2030,8 @@ async fn mark_started(db: &PgPool, repo_id: Uuid) -> Result<(), String> {
     Ok(())
 }
 
-async fn save_state(db: &PgPool, repo_id: Uuid, s: &SyncState, ok: bool) -> Result<(), String> {
-    sqlx::query(
+async fn save_state(db: &StorePool, repo_id: Uuid, s: &SyncState, ok: bool) -> Result<(), String> {
+    arsenal_store::query(
         "UPDATE mcp_remote_sync_state SET updated_since = $2, resume_cursor = $3, \
              resume_since = $4, last_finished_at = now(), \
              last_succeeded_at = CASE WHEN $5 THEN now() ELSE last_succeeded_at END, \
@@ -2058,11 +2058,11 @@ fn lock_object_id(repo_id: Uuid) -> i32 {
 
 /// Hold the per-repository sync lock (cluster-wide) for the rest of the run.
 async fn lock_repo(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<crate::services::cluster_lock::ClusterLease, SyncError> {
-    use crate::services::cluster_lock::{ClusterLock, PgAdvisoryLock};
-    PgAdvisoryLock::new(db.clone())
+    use crate::services::cluster_lock::{ClusterLock, RegistryLock};
+    RegistryLock::new(db.clone())
         .try_acquire(SYNC_LOCK_CLASS, lock_object_id(repo_id))
         .await
         .map_err(|e| SyncError::Database(e.to_string()))?
@@ -2072,27 +2072,21 @@ async fn lock_repo(
 /// Whether any replica runs a sync of the repository right now: its sync
 /// lock is held (read from `pg_locks`, so the check never takes the lock and
 /// cannot make a starting pass answer [`SyncError::Busy`]).
-pub async fn sync_running(db: &PgPool, repo_id: Uuid) -> Result<bool, String> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
-             AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 2 AND granted)",
-    )
-    .bind(i64::from(SYNC_LOCK_CLASS))
-    .bind(i64::from(lock_object_id(repo_id) as u32))
-    .fetch_one(db)
-    .await
-    .map_err(db_err)
+pub async fn sync_running(db: &StorePool, repo_id: Uuid) -> Result<bool, String> {
+    db.lease_held(SYNC_LOCK_CLASS, lock_object_id(repo_id))
+        .await
+        .map_err(db_err)
 }
 
 /// Record a background pass that ended before it stored its own outcome
 /// (a database error, or the repository changed under it), so its poller
 /// sees it end instead of an unchanged state. An unreadable first page is
 /// already stored by the pass itself.
-async fn record_failure(db: &PgPool, repo_id: Uuid, e: &SyncError) {
+async fn record_failure(db: &StorePool, repo_id: Uuid, e: &SyncError) {
     if matches!(e, SyncError::Upstream(_)) {
         return;
     }
-    let stored = sqlx::query(
+    let stored = arsenal_store::query(
         "INSERT INTO mcp_remote_sync_state (repository_id, last_started_at, last_finished_at, last_error) \
          VALUES ($1, now(), now(), $2) \
          ON CONFLICT (repository_id) DO UPDATE SET \
@@ -2308,8 +2302,8 @@ pub fn sync_interval_secs(raw: Option<&str>) -> i64 {
 /// Remote MCP repositories due for a sync: never synced (and older than
 /// [`FIRST_SYNC_GRACE_SECS`]), past the interval, or with an unfinished pass
 /// to resume. A Remote with `mcp_remote_sync_paused` is never due (#5402).
-pub async fn due_repositories(db: &PgPool, interval_secs: i64) -> Result<Vec<String>, String> {
-    sqlx::query_scalar(
+pub async fn due_repositories(db: &StorePool, interval_secs: i64) -> Result<Vec<String>, String> {
+    arsenal_store::query_scalar(
         "SELECT r.key FROM repositories r \
          LEFT JOIN mcp_remote_sync_state s ON s.repository_id = r.id \
          WHERE r.format = 'mcp' AND r.repo_type = 'remote' AND r.upstream_url IS NOT NULL \
@@ -2519,7 +2513,7 @@ mod tests {
         let (repo, _key, dir) = tdh::create_repo(&pool, "remote", "mcp").await;
         let mut ids = std::collections::HashMap::new();
         for name in ["io.a/fails", "io.b/once", "io.c/fresh"] {
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO curation_packages (staging_repo_id, remote_repo_id, format, \
                  package_name, version, upstream_path, status, metadata) \
                  VALUES ($1, $1, 'mcp', $2, '1.0.0', $2, 'approved', '{\"needsIngest\": true}') \
@@ -2555,7 +2549,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let attempts: i64 = sqlx::query_scalar(
+        let attempts: i64 = arsenal_store::query_scalar(
             "SELECT (metadata->>'backfillAttempts')::bigint FROM curation_packages WHERE id = $1",
         )
         .bind(ids["io.a/fails"])
@@ -2568,7 +2562,7 @@ mod tests {
             ["io.c/fresh", "io.b/once"],
             "capped row waits"
         );
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE curation_packages SET metadata = jsonb_set(metadata, '{backfillAttemptedAt}', \
              to_jsonb(now() - interval '2 days')) WHERE id = $1",
         )
@@ -2583,7 +2577,7 @@ mod tests {
         );
         clear_needs_ingest(&pool, ids["io.b/once"]).await.unwrap();
         let meta: serde_json::Value =
-            sqlx::query_scalar("SELECT metadata FROM curation_packages WHERE id = $1")
+            arsenal_store::query_scalar("SELECT metadata FROM curation_packages WHERE id = $1")
                 .bind(ids["io.b/once"])
                 .fetch_one(&pool)
                 .await
@@ -2592,7 +2586,7 @@ mod tests {
             meta.get("needsIngest").is_none() && meta.get("backfillAttempts").is_none(),
             "{meta}"
         );
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await

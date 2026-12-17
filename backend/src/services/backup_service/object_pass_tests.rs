@@ -121,7 +121,7 @@ async fn a_restore_whose_object_pass_stops_restores_no_row_and_can_be_rerun_5857
         let key = format!("restore-5857/{}/{i}", Uuid::new_v4());
         let bytes = format!("object {i} of the #5857 archive").into_bytes();
         storage.put(&key, Bytes::from(bytes.clone())).await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, $2, $3, $4, 'text/plain', $5)",
         )
@@ -159,21 +159,22 @@ async fn a_restore_whose_object_pass_stops_restores_no_row_and_can_be_rerun_5857
         &contents,
     )
     .await;
-    let archive_key: String = sqlx::query_scalar("SELECT storage_path FROM backups WHERE id = $1")
-        .bind(backup)
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let archive_key: String =
+        arsenal_store::query_scalar("SELECT storage_path FROM backups WHERE id = $1")
+            .bind(backup)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     let archive = archives.inner.get(&archive_key).await.unwrap();
 
     // The repository and its bytes are gone; the archive will change after
     // the restore has verified it.
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(f.repo_id)
         .execute(pool)
         .await
@@ -189,13 +190,13 @@ async fn a_restore_whose_object_pass_stops_restores_no_row_and_can_be_rerun_5857
 
     let stopped = service.restore(backup, options()).await;
     let rows_after_stop: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT count(*) FROM repositories WHERE id = $1")
             .bind(f.repo_id)
             .fetch_one(pool)
             .await
             .unwrap();
     let artifact_rows_after_stop: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
             .bind(f.repo_id)
             .fetch_one(pool)
             .await
@@ -205,7 +206,7 @@ async fn a_restore_whose_object_pass_stops_restores_no_row_and_can_be_rerun_5857
     *archives.swap.lock().unwrap() = None;
     let rerun = service.restore(backup, options()).await;
     let rows_after_rerun: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
             .bind(f.repo_id)
             .fetch_one(pool)
             .await

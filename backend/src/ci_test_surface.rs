@@ -445,7 +445,7 @@ fn plain() {}
 #[ignore] // requires PostgreSQL
 async fn db_backed() {}
 
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 #[tokio::test]
 // a comment between attrs and fn
 async fn db_backed_reversed_attrs() {}

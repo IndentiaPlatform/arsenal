@@ -242,7 +242,7 @@ fn empty(status: StatusCode) -> Response {
     with_version(resp)
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -445,7 +445,7 @@ async fn delete(ctx: &Ctx<'_>, paths: &[String]) -> Response {
 
 // ----------------------------------------------------------------- hosted ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     id: Uuid,
     checksum_sha256: String,
@@ -453,8 +453,12 @@ struct Row {
     storage_key: String,
 }
 
-async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+async fn row(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT id, checksum_sha256, size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -466,11 +470,11 @@ async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result
 
 /// The released versions of `pkg` on the hosted repository, oldest first.
 async fn hosted_versions(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     pkg: &Package,
-) -> sqlx::Result<Vec<String>> {
-    let rows: Vec<(Option<String>,)> = sqlx::query_as(
+) -> arsenal_store::Result<Vec<String>> {
+    let rows: Vec<(Option<String>,)> = arsenal_store::query_as(
         "SELECT version FROM artifacts \
          WHERE repository_id = $1 AND name = $2 AND is_deleted = false AND path LIKE '%.zip' \
          ORDER BY created_at ASC",

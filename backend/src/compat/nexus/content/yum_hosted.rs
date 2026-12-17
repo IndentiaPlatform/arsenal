@@ -188,7 +188,7 @@ pub(crate) fn finish_read(
 // ------------------------------------------------------------------ rows ----
 
 /// A live artifact row of a yum repository.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct Row {
     id: Uuid,
     path: String,
@@ -209,9 +209,13 @@ macro_rules! row_select {
     };
 }
 
-async fn row_at(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Row>> {
+async fn row_at(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Row>> {
     let bare = path.trim_start_matches('/');
-    sqlx::query_as(row_select!(
+    arsenal_store::query_as(row_select!(
         "AND path IN ($2, '/' || $2) ORDER BY updated_at DESC LIMIT 1"
     ))
     .bind(repository_id)
@@ -220,8 +224,11 @@ async fn row_at(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Res
     .await
 }
 
-async fn rpm_rows(db: &sqlx::PgPool, repository_id: Uuid) -> sqlx::Result<Vec<Row>> {
-    sqlx::query_as(row_select!(
+async fn rpm_rows(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+) -> arsenal_store::Result<Vec<Row>> {
+    arsenal_store::query_as(row_select!(
         "AND lower(path) LIKE '%.rpm' ORDER BY ltrim(path, '/'), id"
     ))
     .bind(repository_id)
@@ -242,8 +249,8 @@ impl Entry {
 }
 
 /// The kept header fields of `ids`, by artifact, as of the sha256 kept.
-async fn kept(db: &sqlx::PgPool, ids: &[Uuid]) -> HashMap<Uuid, (String, Rpm)> {
-    sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
+async fn kept(db: &arsenal_store::StorePool, ids: &[Uuid]) -> HashMap<Uuid, (String, Rpm)> {
+    arsenal_store::query_as::<_, (Uuid, String, serde_json::Value)>(
         "SELECT artifact_id, sha256, rpm FROM nexus_yum_rpms WHERE artifact_id = ANY($1)",
     )
     .bind(ids)
@@ -299,8 +306,8 @@ async fn read_stored(state: &SharedState, repo: &Resolved, row: &Row) -> Option<
     Some(rpm)
 }
 
-async fn keep(db: &sqlx::PgPool, artifact_id: Uuid, sha256: &str, rpm: &Rpm) {
-    let r = sqlx::query(
+async fn keep(db: &arsenal_store::StorePool, artifact_id: Uuid, sha256: &str, rpm: &Rpm) {
+    let r = arsenal_store::query(
         "INSERT INTO nexus_yum_rpms (artifact_id, sha256, rpm) VALUES ($1, $2, $3) \
          ON CONFLICT (artifact_id) DO UPDATE SET sha256 = EXCLUDED.sha256, rpm = EXCLUDED.rpm",
     )
@@ -644,7 +651,10 @@ async fn delete(ctx: &Ctx<'_>, path: &str) -> Response {
 
 /// Hosted yum rows with their RPM's name, `<version>-<release>` and
 /// architecture (in `search_attributes`), for the component model.
-pub(crate) async fn asset_rows(db: &sqlx::PgPool, mut rows: Vec<AssetRow>) -> Vec<AssetRow> {
+pub(crate) async fn asset_rows(
+    db: &arsenal_store::StorePool,
+    mut rows: Vec<AssetRow>,
+) -> Vec<AssetRow> {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     if ids.is_empty() {
         return rows;

@@ -17,6 +17,7 @@
 //! live in `compat_user_config` / `compat_group_config`. Every endpoint is
 //! admin-only (REQ-SECURITY-005).
 
+use arsenal_store::StorePool;
 use axum::{
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -24,7 +25,6 @@ use axum::{
     Router,
 };
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -156,7 +156,7 @@ pub(crate) fn text_ok(status: StatusCode, message: String) -> Response {
         .into_response()
 }
 
-pub(crate) fn db_err(e: sqlx::Error) -> ArtifactoryError {
+pub(crate) fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -164,14 +164,14 @@ pub(crate) fn db_err(e: sqlx::Error) -> ArtifactoryError {
 /// Every name must exist: the first unknown one is a `400`, before anything
 /// is written.
 async fn ids_by_name(
-    db: &PgPool,
+    db: &StorePool,
     names: &[String],
     query: &'static str,
     kind: &str,
 ) -> ApiResult<Vec<Uuid>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
-        let id: Option<Uuid> = sqlx::query_scalar(query)
+        let id: Option<Uuid> = arsenal_store::query_scalar(query)
             .bind(name)
             .fetch_optional(db)
             .await
@@ -186,11 +186,11 @@ async fn ids_by_name(
     Ok(ids)
 }
 
-pub(crate) async fn group_ids(db: &PgPool, names: &[String]) -> ApiResult<Vec<Uuid>> {
+pub(crate) async fn group_ids(db: &StorePool, names: &[String]) -> ApiResult<Vec<Uuid>> {
     ids_by_name(db, names, "SELECT id FROM groups WHERE name = $1", "Group").await
 }
 
-pub(crate) async fn user_ids(db: &PgPool, names: &[String]) -> ApiResult<Vec<Uuid>> {
+pub(crate) async fn user_ids(db: &StorePool, names: &[String]) -> ApiResult<Vec<Uuid>> {
     ids_by_name(
         db,
         names,
@@ -204,7 +204,7 @@ pub(crate) async fn user_ids(db: &PgPool, names: &[String]) -> ApiResult<Vec<Uui
 /// provider manages are skipped, as the native member API refuses them.
 pub(crate) async fn add_memberships(state: &SharedState, pairs: &[(Uuid, Uuid)]) -> ApiResult<()> {
     for &(user_id, group_id) in pairs {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO user_group_members (user_id, group_id) \
              SELECT $1, g.id FROM groups g WHERE g.id = $2 AND g.external_source IS NULL \
              ON CONFLICT DO NOTHING",
@@ -226,7 +226,7 @@ pub(crate) async fn replace_user_groups(
     user_id: Uuid,
     group_ids: &[Uuid],
 ) -> ApiResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM user_group_members m USING groups g \
          WHERE m.group_id = g.id AND m.user_id = $1 AND g.external_source IS NULL \
            AND NOT (g.id = ANY($2))",

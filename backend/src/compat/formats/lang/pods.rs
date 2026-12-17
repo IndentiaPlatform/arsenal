@@ -211,7 +211,7 @@ async fn package_path(
     name: &str,
     version: &str,
 ) -> Result<Option<String>, String> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT a.path FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND a.name = $2 \
            AND a.version = $3 AND m.format = 'cocoapods' \
@@ -763,7 +763,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
     if !native::is_indexable_pod(name, version) {
         return Ok(false);
     }
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -782,7 +782,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         "filename": store::file_name(path),
         "podspec_file": file,
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'cocoapods', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2, format = 'cocoapods'",
@@ -846,7 +846,7 @@ pub fn cdn_files(pods: &[PodVersion]) -> Vec<(String, String)> {
 /// Rewrite the CDN of the repository from its indexed pods, and prune what
 /// is no longer produced (a deleted version's podspecs included).
 async fn write_cdn(state: &SharedState, repo: &FmtRepo) -> Result<(), String> {
-    let rows: Vec<(String, Option<String>, Value)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Value)> = arsenal_store::query_as(
         "SELECT a.name, a.version, m.metadata FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'cocoapods' \
@@ -932,7 +932,7 @@ impl FormatHooks for PodsHooks {
         if !hosted(&repo.rclass) {
             return Ok(());
         }
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.is_deleted = false \

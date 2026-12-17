@@ -159,7 +159,7 @@ impl FailurePolicy {
 
     /// Read the policy for `virtual_repo_id`. A failed read is strict: the
     /// lookup failing must not loosen the guarantee.
-    pub(super) async fn load(db: &sqlx::PgPool, virtual_repo_id: uuid::Uuid) -> Self {
+    pub(super) async fn load(db: &arsenal_store::StorePool, virtual_repo_id: uuid::Uuid) -> Self {
         if proxy_helpers::virtual_metadata_partial_allowed(db, virtual_repo_id).await {
             Self::AllowPartial
         } else {

@@ -475,7 +475,7 @@ async fn check_service_health(
     )
 )]
 pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match sqlx::query("SELECT 1").fetch_one(&state.db).await {
+    let db_check = match arsenal_store::query("SELECT 1").fetch_one(&state.db).await {
         Ok(_) => CheckStatus {
             status: STATUS_HEALTHY.to_string(),
             message: None,
@@ -610,7 +610,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
     )
 )]
 pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match sqlx::query("SELECT 1").fetch_one(&state.db).await {
+    let db_check = match arsenal_store::query("SELECT 1").fetch_one(&state.db).await {
         Ok(_) => CheckStatus {
             status: STATUS_HEALTHY.to_string(),
             message: None,
@@ -621,8 +621,8 @@ pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoRespo
         },
     };
 
-    let migrations_check = match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE success = true)",
+    let migrations_check = match arsenal_store::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='users')",
     )
     .fetch_one(&state.db)
     .await
@@ -989,7 +989,10 @@ async fn probe_indentiadb_search_health(
 /// connection limits or interacting badly with the directory's own lockout and
 /// throttling counters. Caching turns it into one bind per TTL window no
 /// matter the request rate.
-async fn check_ldap_health(db: &sqlx::PgPool, config: &crate::config::Config) -> CheckStatus {
+async fn check_ldap_health(
+    db: &arsenal_store::StorePool,
+    config: &crate::config::Config,
+) -> CheckStatus {
     cached_check(&LDAP_HEALTH_CACHE, DEPENDENCY_HEALTH_TTL, || {
         probe_ldap_health(db, config)
     })
@@ -997,7 +1000,10 @@ async fn check_ldap_health(db: &sqlx::PgPool, config: &crate::config::Config) ->
 }
 
 /// Perform the actual LDAP service-account bind (uncached).
-async fn probe_ldap_health(db: &sqlx::PgPool, config: &crate::config::Config) -> CheckStatus {
+async fn probe_ldap_health(
+    db: &arsenal_store::StorePool,
+    config: &crate::config::Config,
+) -> CheckStatus {
     match crate::services::ldap_service::LdapService::new(
         db.clone(),
         std::sync::Arc::new(config.clone()),
@@ -2758,7 +2764,7 @@ mod tests {
     /// Build a real `SharedState` whose Trivy, IndentiaDB and LDAP legs all
     /// point at the given loopback stub ports.
     fn fanout_state(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         dir: &std::path::Path,
         trivy_port: u16,
         indentiadb_search_port: u16,
@@ -3389,7 +3395,7 @@ mod tests {
     }
 
     fn readyz_state(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         dir: &std::path::Path,
         indentiadb_search_port: u16,
         require_search: bool,
@@ -3448,10 +3454,10 @@ mod tests {
     }
 
     /// A pool whose every query fails fast: nothing listens on port 1.
-    fn unreachable_pool() -> sqlx::PgPool {
-        sqlx::postgres::PgPoolOptions::new()
+    fn unreachable_pool() -> arsenal_store::StorePool {
+        arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(Duration::from_millis(500))
-            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .unwrap()
     }
 

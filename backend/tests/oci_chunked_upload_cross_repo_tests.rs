@@ -9,10 +9,10 @@
 //! the OCI v2 `handle_patch_upload` and `handle_complete_upload` branches
 //! had no equivalent. This file covers them.
 //!
-//! Requires a PostgreSQL database with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test oci_chunked_upload_cross_repo_tests -- --ignored
 //! ```
 
@@ -22,9 +22,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -38,7 +38,7 @@ use arsenal_backend::config::Config;
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -53,10 +53,10 @@ fn basic_auth_header(username: &str, password: &str) -> String {
     format!("Basic {}", encoded)
 }
 
-async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+async fn create_test_user(pool: &StorePool, username: &str, password: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash(password, 4).expect("bcrypt hash failed");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
         VALUES ($1, $2, $3, $4, 'local', true, true)
@@ -73,12 +73,12 @@ async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid
 }
 
 /// Create a docker-format local repo. Returns (repo_id, key, storage_path).
-async fn create_docker_repo(pool: &PgPool, label: &str) -> (Uuid, String, PathBuf) {
+async fn create_docker_repo(pool: &StorePool, label: &str) -> (Uuid, String, PathBuf) {
     let id = Uuid::new_v4();
     let key = format!("oci1317-{}-{}", label, &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("oci1317-{}", id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
     )
@@ -91,7 +91,7 @@ async fn create_docker_repo(pool: &PgPool, label: &str) -> (Uuid, String, PathBu
     (id, key, storage_path)
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -106,25 +106,25 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
     ))
 }
 
-async fn cleanup(pool: &PgPool, repo_ids: &[Uuid], user_id: Uuid) {
+async fn cleanup(pool: &StorePool, repo_ids: &[Uuid], user_id: Uuid) {
     for id in repo_ids {
-        sqlx::query("DELETE FROM oci_upload_sessions WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_upload_sessions WHERE repository_id = $1")
             .bind(id)
             .execute(pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1")
             .bind(id)
             .execute(pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
             .ok();
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
@@ -149,9 +149,9 @@ fn sha256_hex(data: &[u8]) -> String {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_oci_chunked_upload_cross_repo_session_rejected() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("oci1317-{}", &Uuid::new_v4().to_string()[..8]);
@@ -188,7 +188,7 @@ async fn test_oci_chunked_upload_cross_repo_session_rejected() {
     // server also emits `Docker-Upload-UUID: {uuid}`. We re-issue a GET
     // on the most recent session row so the test does not depend on
     // exact header propagation order.
-    let session_id: Uuid = sqlx::query_scalar(
+    let session_id: Uuid = arsenal_store::query_scalar(
         "SELECT id FROM oci_upload_sessions WHERE repository_id = $1 ORDER BY created_at DESC LIMIT 1",
     )
     .bind(repo_a_id)
@@ -256,7 +256,7 @@ async fn test_oci_chunked_upload_cross_repo_session_rejected() {
     // Session row must still exist under repo A: cross-repo attempts
     // must not have side-effected (deleted or mutated) the original row.
     let still_there: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM oci_upload_sessions WHERE id = $1")
+        arsenal_store::query_scalar("SELECT count(*) FROM oci_upload_sessions WHERE id = $1")
             .bind(session_id)
             .fetch_one(&pool)
             .await

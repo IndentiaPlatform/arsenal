@@ -11,7 +11,6 @@
 
 use axum::{extract::State, routing::get, Extension, Json, Router};
 use serde::Serialize;
-use sqlx;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::api::middleware::auth::AuthExtension;
@@ -361,7 +360,7 @@ pub async fn get_system_config(
     // permissions table is created by migration 018 and may not exist on
     // very old schema versions, so we fall back to false on any error.
     let rules_exist: bool =
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM permissions LIMIT 1)")
+        arsenal_store::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM permissions LIMIT 1)")
             .fetch_one(&state.db)
             .await
             .unwrap_or(false);
@@ -835,8 +834,8 @@ mod tests {
     // auth state so the handler's own tiering logic (the `is_admin` decision,
     // the anonymous/non-admin early return, and the admin branch that builds
     // the full posture) is exercised. They use the in-crate DB scaffolding and
-    // no-op when `DATABASE_URL` is unset, so they run in CI (which seeds
-    // Postgres) without being `#[ignore]`d.
+    // no-op when `INDENTIADB_URL` is unset, so they run in CI (which seeds
+    // Graph) without being `#[ignore]`d.
 
     use crate::api::handlers::test_db_helpers as tdh;
     use crate::api::middleware::auth::AuthExtension;
@@ -917,15 +916,17 @@ mod tests {
             .await
             .expect("store");
         let stored = call_handler(state.clone(), None).await;
-        sqlx::query("UPDATE system_settings SET value = '{\"not\": \"a list\"}' WHERE key = $1")
-            .bind(hidden_nav_items::HIDDEN_NAV_ITEMS_SETTING_KEY)
-            .execute(&pool)
-            .await
-            .expect("corrupt setting");
+        arsenal_store::query(
+            "UPDATE system_settings SET value = '{\"not\": \"a list\"}' WHERE key = $1",
+        )
+        .bind(hidden_nav_items::HIDDEN_NAV_ITEMS_SETTING_KEY)
+        .execute(&pool)
+        .await
+        .expect("corrupt setting");
         let malformed = call_handler(state, None).await;
 
         if before.is_empty() {
-            sqlx::query("DELETE FROM system_settings WHERE key = $1")
+            arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
                 .bind(hidden_nav_items::HIDDEN_NAV_ITEMS_SETTING_KEY)
                 .execute(&pool)
                 .await
@@ -1219,7 +1220,7 @@ mod tests {
 
         // Enable one provider (LDAP row keeps the seed minimal; the gate and
         // this endpoint treat any enabled provider type identically).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
              VALUES ($1, 'ldap://test.invalid', 'dc=test', true)",
         )
@@ -1276,7 +1277,7 @@ mod tests {
             "strict SSO-only (#2018) must not advertise the admin break-glass button"
         );
 
-        let _ = sqlx::query("DELETE FROM ldap_configs WHERE name = $1")
+        let _ = arsenal_store::query("DELETE FROM ldap_configs WHERE name = $1")
             .bind(&provider)
             .execute(&pool)
             .await;

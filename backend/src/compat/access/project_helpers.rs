@@ -16,6 +16,7 @@
 //! An unknown project answers `404` "Could not find project `<k>`" before
 //! anything else. Admin-only like the other project routes.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -23,7 +24,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -42,7 +42,7 @@ type AccessResult<T> = Result<T, AccessError>;
 /// The built-in role that makes a member a project admin.
 pub const PROJECT_ADMIN_ROLE: &str = "Project Admin";
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -83,7 +83,7 @@ pub fn environment_refusal(env: &str, known: bool) -> Option<AccessError> {
 
 /// The member's roles, `None` when not a member.
 async fn member_roles(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project: Uuid,
     principal: Uuid,
@@ -96,7 +96,7 @@ async fn member_roles(
             "SELECT roles FROM compat_ax_project_members WHERE project_id = $1 AND group_id = $2"
         }
     };
-    sqlx::query_scalar(sql)
+    arsenal_store::query_scalar(sql)
         .bind(project)
         .bind(principal)
         .fetch_optional(db)
@@ -106,25 +106,25 @@ async fn member_roles(
 
 /// Store the member's roles; no role left removes the membership.
 async fn store_roles(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project: Uuid,
     principal: Uuid,
     roles: &[String],
 ) -> AccessResult<()> {
     let query = match (kind, roles.is_empty()) {
-        (MemberKind::User, true) => sqlx::query(
+        (MemberKind::User, true) => arsenal_store::query(
             "DELETE FROM compat_ax_project_members WHERE project_id = $1 AND user_id = $2",
         ),
-        (MemberKind::Group, true) => sqlx::query(
+        (MemberKind::Group, true) => arsenal_store::query(
             "DELETE FROM compat_ax_project_members WHERE project_id = $1 AND group_id = $2",
         ),
-        (MemberKind::User, false) => sqlx::query(
+        (MemberKind::User, false) => arsenal_store::query(
             "INSERT INTO compat_ax_project_members (project_id, user_id, roles) VALUES ($1, $2, $3) \
              ON CONFLICT (project_id, user_id) WHERE user_id IS NOT NULL \
              DO UPDATE SET roles = EXCLUDED.roles, updated_at = now()",
         ),
-        (MemberKind::Group, false) => sqlx::query(
+        (MemberKind::Group, false) => arsenal_store::query(
             "INSERT INTO compat_ax_project_members (project_id, group_id, roles) VALUES ($1, $2, $3) \
              ON CONFLICT (project_id, group_id) WHERE group_id IS NOT NULL \
              DO UPDATE SET roles = EXCLUDED.roles, updated_at = now()",
@@ -141,7 +141,7 @@ async fn store_roles(
 /// Read, or set to `set`, the admin flag of a member. Unknown project first
 /// (`404` project), then unknown principal (`404`).
 async fn admin_flag(
-    db: &PgPool,
+    db: &StorePool,
     kind: MemberKind,
     project_key: &str,
     name: &str,
@@ -301,7 +301,7 @@ pub async fn set_repository_environment(
 ) -> AccessResult<StatusCode> {
     let db = &state.db;
     // Outer `None`: no such repository; inner: the holding project.
-    let holder: Option<Option<Uuid>> = sqlx::query_scalar(
+    let holder: Option<Option<Uuid>> = arsenal_store::query_scalar(
         "SELECT project_id FROM repositories WHERE key = $1 AND key NOT LIKE '~%'",
     )
     .bind(&repo)

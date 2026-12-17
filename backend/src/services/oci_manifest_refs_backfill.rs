@@ -22,7 +22,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use arsenal_store::{Row, StorePool};
 use uuid::Uuid;
 
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
@@ -46,7 +46,7 @@ pub struct BackfillStats {
 /// the function boundary (backfill failures are logged and counted in
 /// `candidates_failed`). Server startup must not be blocked by a single
 /// corrupted manifest.
-pub async fn run_backfill(db: &PgPool, registry: Arc<StorageRegistry>) -> BackfillStats {
+pub async fn run_backfill(db: &StorePool, registry: Arc<StorageRegistry>) -> BackfillStats {
     let candidates = match select_unbackfilled_indexes(db).await {
         Ok(v) => v,
         Err(e) => {
@@ -114,8 +114,10 @@ struct BackfillCandidate {
 /// under multiple tag names in the same repository. The first row wins;
 /// since all rows for the same (digest, repo) point at the same
 /// manifest body, that's fine.
-async fn select_unbackfilled_indexes(db: &PgPool) -> sqlx::Result<Vec<BackfillCandidate>> {
-    let rows = sqlx::query(
+async fn select_unbackfilled_indexes(
+    db: &StorePool,
+) -> arsenal_store::Result<Vec<BackfillCandidate>> {
+    let rows = arsenal_store::query(
         r#"
         SELECT DISTINCT ON (ot.manifest_digest, ot.repository_id)
             ot.manifest_digest AS parent_digest,
@@ -163,7 +165,7 @@ pub(crate) const MAX_INDEX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 /// Load one index manifest from storage, parse it, and insert the
 /// resulting (parent, child, repo) edges into `oci_manifest_refs`.
 async fn process_candidate(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     candidate: &BackfillCandidate,
 ) -> Result<usize, String> {

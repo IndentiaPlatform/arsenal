@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::{Method, StatusCode, Uri},
@@ -11,7 +12,6 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{record_json, RecordRow};
@@ -27,16 +27,16 @@ use crate::compat::lifecycle::repo::bundle_repo_key;
 use crate::error::AppError;
 
 /// One promotion with the ids that tie it to its version and its files.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct PromoRow {
     pub id: Uuid,
     pub bundle_id: Uuid,
-    #[sqlx(flatten)]
+    #[store(flatten)]
     pub record: RecordRow,
 }
 
 /// One file a promotion placed.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct PlacedFile {
     pub repository_key: String,
     pub path: String,
@@ -57,13 +57,13 @@ macro_rules! select_promos {
     };
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
 /// The promotions of every live version of bundle `name` in `repo_key`.
-async fn by_name(db: &PgPool, repo_key: &str, name: &str) -> Result<Vec<PromoRow>, AppError> {
-    sqlx::query_as(select_promos!(
+async fn by_name(db: &StorePool, repo_key: &str, name: &str) -> Result<Vec<PromoRow>, AppError> {
+    arsenal_store::query_as(select_promos!(
         "b.repository_key = $1 AND b.name = $2 ORDER BY p.created_millis DESC"
     ))
     .bind(repo_key)
@@ -75,11 +75,11 @@ async fn by_name(db: &PgPool, repo_key: &str, name: &str) -> Result<Vec<PromoRow
 
 /// The promotion of version `bundle_id` made at `millis`.
 async fn by_millis(
-    db: &PgPool,
+    db: &StorePool,
     bundle_id: Uuid,
     millis: i64,
 ) -> Result<Option<PromoRow>, AppError> {
-    sqlx::query_as(select_promos!(
+    arsenal_store::query_as(select_promos!(
         "p.bundle_id = $1 AND p.created_millis = $2 ORDER BY p.created_at DESC LIMIT 1"
     ))
     .bind(bundle_id)
@@ -92,11 +92,11 @@ async fn by_millis(
 /// The completed promotions into `stage` (ignoring case), in `repo_key` when
 /// given, newest first.
 async fn by_stage(
-    db: &PgPool,
+    db: &StorePool,
     stage: &str,
     repo_key: Option<&str>,
 ) -> Result<Vec<PromoRow>, AppError> {
-    sqlx::query_as(select_promos!(
+    arsenal_store::query_as(select_promos!(
         "lower(p.environment) = lower($1) AND p.status = 'COMPLETED' \
          AND ($2::text IS NULL OR b.repository_key = $2) ORDER BY p.created_millis DESC"
     ))
@@ -108,8 +108,8 @@ async fn by_stage(
 }
 
 /// The promotions that placed `<repo_key>/<path>`, newest first.
-async fn by_file(db: &PgPool, repo_key: &str, path: &str) -> Result<Vec<PromoRow>, AppError> {
-    sqlx::query_as(select_promos!(
+async fn by_file(db: &StorePool, repo_key: &str, path: &str) -> Result<Vec<PromoRow>, AppError> {
+    arsenal_store::query_as(select_promos!(
         "p.id IN (SELECT promotion_id FROM compat_lc_promoted_files \
                   WHERE repository_key = $1 AND path = $2) \
          ORDER BY p.created_millis DESC"
@@ -122,8 +122,8 @@ async fn by_file(db: &PgPool, repo_key: &str, path: &str) -> Result<Vec<PromoRow
 }
 
 /// The files promotion `id` placed.
-async fn placed_files(db: &PgPool, id: Uuid) -> Result<Vec<PlacedFile>, AppError> {
-    sqlx::query_as(
+async fn placed_files(db: &StorePool, id: Uuid) -> Result<Vec<PlacedFile>, AppError> {
+    arsenal_store::query_as(
         "SELECT repository_key, path, sha256 FROM compat_lc_promoted_files \
          WHERE promotion_id = $1 ORDER BY repository_key, path",
     )
@@ -195,7 +195,7 @@ fn decode_path(path: &str) -> String {
 }
 
 async fn with_versions(
-    db: &PgPool,
+    db: &StorePool,
     rows: Vec<PromoRow>,
     q: &ReadQuery,
 ) -> Result<(StatusCode, Value), ArtifactoryError> {

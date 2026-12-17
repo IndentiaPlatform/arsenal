@@ -2,6 +2,7 @@
 //!
 //! Handles full and incremental backups of the registry data and artifacts.
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
@@ -11,7 +12,6 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use tar::{Archive, Builder};
@@ -28,8 +28,8 @@ use crate::storage::{StorageLocation, StorageRegistry};
 use crate::util::bounded_archive;
 
 /// Backup status
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type, Serialize, Deserialize)]
-#[sqlx(type_name = "backup_status", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type, Serialize, Deserialize)]
+#[store(type_name = "backup_status", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum BackupStatus {
     Pending,
@@ -52,8 +52,8 @@ impl std::fmt::Display for BackupStatus {
 }
 
 /// Backup type
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type, Serialize, Deserialize)]
-#[sqlx(type_name = "backup_type", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type, Serialize, Deserialize)]
+#[store(type_name = "backup_type", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum BackupType {
     Full,
@@ -378,7 +378,7 @@ struct ArtifactObject {
 
 /// Backup service
 pub struct BackupService {
-    db: PgPool,
+    db: StorePool,
     /// Primary storage: where source artifacts are read from during a backup
     /// and restored to during a restore. Always the deployment's main storage
     /// bucket.
@@ -418,21 +418,19 @@ const ALLOWED_EXPORT_TABLES: &[&str] = &[
 /// added, and only when positive. It lives in a checksum-covered payload, not
 /// the mutable manifest.
 const REPOSITORIES_EXPORT_SQL: &str =
-    "SELECT to_jsonb(t) || CASE WHEN ak_rpm_repodata_depth(id) > 0 \
-     THEN jsonb_build_object('repodata_depth', ak_rpm_repodata_depth(id)) \
-     ELSE '{}'::jsonb END FROM repositories t";
+    "SELECT json_patch(row_to_json(t), CASE WHEN ak_rpm_repodata_depth(t.id) > 0 \
+     THEN jsonb_build_object('repodata_depth', ak_rpm_repodata_depth(t.id)) \
+     ELSE '{}'::jsonb END) FROM repositories t";
 
 /// The scoped `repositories` export (#5884): [`REPOSITORIES_EXPORT_SQL`] with
 /// a curation source or target outside the scope (`$1`) written as NULL, as
 /// `virtual_repo_members` leaves out a membership whose member is out of
 /// scope. The caller appends the `WHERE` clause.
 const REPOSITORIES_SCOPED_EXPORT_SQL: &str =
-    "SELECT to_jsonb(t) || CASE WHEN ak_rpm_repodata_depth(id) > 0 \
-     THEN jsonb_build_object('repodata_depth', ak_rpm_repodata_depth(id)) \
-     ELSE '{}'::jsonb END || jsonb_build_object( \
-       'curation_source_repo_id', \
+    "SELECT json_set(json_patch(row_to_json(t), CASE WHEN ak_rpm_repodata_depth(t.id) > 0 THEN jsonb_build_object('repodata_depth', ak_rpm_repodata_depth(t.id)) ELSE '{}' END), \
+       '$.curation_source_repo_id', \
        CASE WHEN t.curation_source_repo_id = ANY($1) THEN t.curation_source_repo_id END, \
-       'curation_target_repo_id', \
+       '$.curation_target_repo_id', \
        CASE WHEN t.curation_target_repo_id = ANY($1) THEN t.curation_target_repo_id END) \
      FROM repositories t";
 
@@ -1576,14 +1574,14 @@ fn validate_archived_location(
 }
 
 async fn validate_restore_layouts(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     layouts: &std::collections::BTreeMap<Uuid, u32>,
     lock: bool,
 ) -> Result<()> {
     if lock {
         for id in layouts.keys() {
-            let acquired: bool = sqlx::query_scalar(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended('rpm-depth:' || $1::text, 0))",
+            let acquired: bool = arsenal_store::query_scalar(
+                "SELECT registry_try_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))",
             )
             .bind(id)
             .fetch_one(&mut *conn)
@@ -1596,11 +1594,12 @@ async fn validate_restore_layouts(
         }
     }
     let ids: Vec<Uuid> = layouts.keys().copied().collect();
-    let existing: Vec<(Uuid, i32)> =
-        sqlx::query_as("SELECT id, ak_rpm_repodata_depth(id) FROM repositories WHERE id=ANY($1)")
-            .bind(ids)
-            .fetch_all(conn)
-            .await?;
+    let existing: Vec<(Uuid, i32)> = arsenal_store::query_as(
+        "SELECT id, ak_rpm_repodata_depth(id) FROM repositories WHERE id=ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
     for (id, current) in existing {
         if i64::from(current) != i64::from(layouts[&id]) {
             return Err(AppError::Conflict(format!(
@@ -1635,17 +1634,15 @@ struct TableRestore {
 
 /// The primary key columns of `table`, empty when it has none or the catalog
 /// cannot be read (the row is then named by its position).
-async fn primary_key_columns(conn: &mut sqlx::PgConnection, table: &str) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT a.attname::text FROM pg_index i \
-         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
-         WHERE i.indrelid = to_regclass($1) AND i.indisprimary \
-         ORDER BY array_position(i.indkey::int2[], a.attnum)",
-    )
-    .bind(table)
-    .fetch_all(conn)
-    .await
-    .unwrap_or_default()
+async fn primary_key_columns(
+    conn: &mut arsenal_store::StoreConnection,
+    table: &str,
+) -> Vec<String> {
+    arsenal_store::query_scalar("SELECT name FROM pragma_table_info($1) WHERE pk > 0 ORDER BY pk")
+        .bind(table)
+        .fetch_all(conn)
+        .await
+        .unwrap_or_default()
 }
 
 /// Name an archived row by its primary key, never by its contents (#5856).
@@ -1672,9 +1669,9 @@ fn row_label(row: &serde_json::Value, primary_key: &[String], index: usize) -> S
 /// Why a row failed, without the values PostgreSQL quotes for a data
 /// exception (`invalid input syntax for type uuid: "..."`), which could be
 /// the row's secret (#5856). Integrity violations name only the constraint.
-fn row_error(error: &sqlx::Error) -> String {
+fn row_error(error: &arsenal_store::Error) -> String {
     match error {
-        sqlx::Error::Database(db) => match db.code() {
+        arsenal_store::Error::Database(db) => match db.code() {
             Some(code) if code.starts_with("22") => {
                 format!("a value does not fit its column (SQLSTATE {code})")
             }
@@ -1725,7 +1722,7 @@ async fn open_sized_stream(
 }
 
 impl BackupService {
-    pub fn new(db: PgPool, storage: Arc<StorageService>) -> Self {
+    pub fn new(db: StorePool, storage: Arc<StorageService>) -> Self {
         // Default: backup archives live in the same bucket as artifacts, so
         // the archive handle is just a clone of primary storage. This keeps
         // behavior byte-identical when `BACKUP_S3_BUCKET` is unset (#2507).
@@ -1761,7 +1758,7 @@ impl BackupService {
     /// is unset it is a clone of `storage`, so this is equivalent to
     /// [`BackupService::new`].
     pub fn with_archive_storage(
-        db: PgPool,
+        db: StorePool,
         storage: Arc<StorageService>,
         archive_storage: Arc<StorageService>,
     ) -> Self {
@@ -1785,7 +1782,7 @@ impl BackupService {
             &format!("backups/{}/{}", Utc::now().format("%Y/%m/%d"), filename),
         );
 
-        let backup = sqlx::query_as!(
+        let backup = arsenal_store::query_as!(
             Backup,
             r#"
             INSERT INTO backups (backup_type, storage_path, created_by, metadata)
@@ -1816,7 +1813,7 @@ impl BackupService {
 
     /// Get backup by ID
     pub async fn get_by_id(&self, id: Uuid) -> Result<Backup> {
-        let backup = sqlx::query_as!(
+        let backup = arsenal_store::query_as!(
             Backup,
             r#"
             SELECT
@@ -1846,7 +1843,7 @@ impl BackupService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<Backup>, i64)> {
-        let backups = sqlx::query_as!(
+        let backups = arsenal_store::query_as!(
             Backup,
             r#"
             SELECT
@@ -1871,7 +1868,7 @@ impl BackupService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar!(
+        let total = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!"
             FROM backups
@@ -2168,7 +2165,7 @@ impl BackupService {
         // manifest — cannot reach this column. `size_bytes` is the archive's
         // own length and is checked the same way, before a byte is
         // decompressed.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE backups
             SET size_bytes = $2, artifact_count = $3, payload_checksum = $4,
@@ -2215,11 +2212,11 @@ impl BackupService {
     /// migrations add tables. The OCI repositories are those in scope holding
     /// tags, blobs or manifest rows.
     async fn backup_contents(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         backup_type: BackupType,
         repository_filter: Option<&[Uuid]>,
     ) -> Result<BackupContents> {
-        let catalog: Vec<String> = sqlx::query_scalar(
+        let catalog: Vec<String> = arsenal_store::query_scalar(
             "SELECT table_name::text FROM information_schema.tables \
              WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
              ORDER BY 1",
@@ -2229,7 +2226,7 @@ impl BackupService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         let repo_ids: Option<Vec<Uuid>> = repository_filter.map(|r| r.to_vec());
-        let oci_repositories: Vec<String> = sqlx::query_scalar(
+        let oci_repositories: Vec<String> = arsenal_store::query_scalar(
             r#"
             SELECT r.key FROM repositories r
             WHERE ($1::uuid[] IS NULL OR r.id = ANY($1))
@@ -2361,7 +2358,7 @@ impl BackupService {
     /// referenced repository, so restoring the reference would fail its
     /// foreign key once that repository is gone.
     async fn export_core_table(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         table: &str,
         repository_filter: Option<&[Uuid]>,
         since: Option<DateTime<Utc>>,
@@ -2384,16 +2381,20 @@ impl BackupService {
             ),
             _ => return Self::export_table(conn, table).await,
         };
-        let rows: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*query))
-            .bind(repo_ids)
-            .bind(since)
-            .fetch_all(conn)
-            .await
-            .map_err(|e| AppError::Database(format!("export {table}: {e}")))?;
+        let rows: Vec<serde_json::Value> =
+            arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*query))
+                .bind(repo_ids)
+                .bind(since)
+                .fetch_all(conn)
+                .await
+                .map_err(|e| AppError::Database(format!("export {table}: {e}")))?;
         Ok(serde_json::Value::Array(rows))
     }
 
-    async fn export_table(conn: &mut sqlx::PgConnection, table: &str) -> Result<serde_json::Value> {
+    async fn export_table(
+        conn: &mut arsenal_store::StoreConnection,
+        table: &str,
+    ) -> Result<serde_json::Value> {
         validate_export_table(table)?;
 
         // Export table data as JSON array
@@ -2402,10 +2403,11 @@ impl BackupService {
         } else {
             format!("SELECT row_to_json(t) FROM {} t", table)
         };
-        let rows: Vec<serde_json::Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*query))
-            .fetch_all(conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let rows: Vec<serde_json::Value> =
+            arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*query))
+                .fetch_all(conn)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(serde_json::Value::Array(rows))
     }
@@ -2424,22 +2426,20 @@ impl BackupService {
     /// lists exactly the repositories the snapshot's rows are read from. The
     /// filter's query, when it runs, is the snapshot's first.
     async fn open_export_snapshot(
-        db: &PgPool,
+        db: &StorePool,
         metadata: Option<&serde_json::Value>,
     ) -> Result<(
-        sqlx::Transaction<'static, sqlx::Postgres>,
+        arsenal_store::Transaction<'static, arsenal_store::Graph>,
         Option<Vec<Uuid>>,
     )> {
         let mut snapshot = db.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *snapshot)
-            .await?;
+        snapshot.read_only();
         let repository_filter = Self::effective_repository_filter(&mut snapshot, metadata).await?;
         Ok((snapshot, repository_filter))
     }
 
     async fn effective_repository_filter(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         metadata: Option<&serde_json::Value>,
     ) -> Result<Option<Vec<Uuid>>> {
         let include_filter: Option<Vec<Uuid>> = metadata
@@ -2454,7 +2454,7 @@ impl BackupService {
                 .as_ref()
                 .is_some_and(|ex: &Vec<Uuid>| !ex.is_empty());
         let all_repository_ids: Vec<Uuid> = if needs_all_repositories {
-            sqlx::query_scalar("SELECT id FROM repositories")
+            arsenal_store::query_scalar("SELECT id FROM repositories")
                 .fetch_all(conn)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?
@@ -2484,7 +2484,7 @@ impl BackupService {
     /// content-addressed object is read and archived once and the manifest's
     /// `artifact_count` counts objects, not references.
     async fn artifact_objects(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         repository_filter: Option<&[Uuid]>,
         since: Option<DateTime<Utc>>,
     ) -> Result<Vec<ArtifactObject>> {
@@ -2503,12 +2503,13 @@ impl BackupService {
             "#,
             content_tables::OCI_BLOB_OBJECTS_SQL
         );
-        let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*query))
-            .bind(repo_ids)
-            .bind(since)
-            .fetch_all(conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let rows: Vec<(String, String, String)> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
+                .bind(repo_ids)
+                .bind(since)
+                .fetch_all(conn)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Rows arrive sorted by key, so each key's locations are adjacent.
         let mut objects: Vec<ArtifactObject> = Vec::new();
@@ -2594,7 +2595,7 @@ impl BackupService {
         let mut repository_ids: Vec<Uuid> = owners.owners.values().flatten().copied().collect();
         repository_ids.sort_unstable();
         repository_ids.dedup();
-        let live: Vec<(Uuid, String, String)> = sqlx::query_as(
+        let live: Vec<(Uuid, String, String)> = arsenal_store::query_as(
             "SELECT id, storage_backend, storage_path FROM repositories WHERE id = ANY($1)",
         )
         .bind(&repository_ids)
@@ -2613,7 +2614,7 @@ impl BackupService {
             .filter_map(|id| owners.archived_keys.get(id).map(String::as_str))
             .collect();
         let taken_keys: HashSet<String> = if restores_rows && !wanted_keys.is_empty() {
-            sqlx::query_scalar("SELECT key FROM repositories WHERE key = ANY($1)")
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE key = ANY($1)")
                 .bind(&wanted_keys)
                 .fetch_all(&self.db)
                 .await
@@ -2688,14 +2689,14 @@ impl BackupService {
     /// cutoff keeps only rows with `updated_at >= since`, so an incremental
     /// backup dumps just the metadata changed after the given timestamp.
     async fn export_artifacts(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         repository_filter: Option<&[Uuid]>,
         since: Option<DateTime<Utc>>,
     ) -> Result<serde_json::Value> {
         // Runtime (non-macro) query so no offline `.sqlx` prepare is needed and
         // both optional predicates live in a single statement.
         let repo_ids: Option<Vec<Uuid>> = repository_filter.map(|r| r.to_vec());
-        let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        let rows: Vec<serde_json::Value> = arsenal_store::query_scalar(
             r#"
             SELECT row_to_json(t) FROM artifacts t
             WHERE ($1::uuid[] IS NULL OR repository_id = ANY($1))
@@ -2732,7 +2733,7 @@ impl BackupService {
             None
         };
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE backups
             SET
@@ -3317,7 +3318,7 @@ impl BackupService {
     /// server with its own bootstrap admin and seeded roles keeps the rows
     /// that refer to them.
     async fn restore_tables(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         entries: &[(std::path::PathBuf, Vec<u8>)],
         layouts: &std::collections::BTreeMap<Uuid, u32>,
         strict: bool,
@@ -3392,7 +3393,7 @@ impl BackupService {
     }
 
     async fn restore_table_in(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         table: &str,
         content: &[u8],
         strict: bool,
@@ -3406,13 +3407,10 @@ impl BackupService {
         // Read only once a row fails, to name it by its key.
         let mut primary_key: Option<Vec<String>> = None;
 
-        // Use jsonb_populate_record to let Postgres handle type coercion
-        let query = format!(
-            "INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, $1) ON CONFLICT DO NOTHING"
-        );
         for (index, row) in rows.iter_mut().enumerate() {
             remap.apply(table, row);
-            let insert = sqlx::query(sqlx::AssertSqlSafe(&*query)).bind(&*row);
+            let query = arsenal_store::archive::insert(table, row, true)?;
+            let insert = arsenal_store::query(arsenal_store::AssertSqlSafe(&*query)).bind(&*row);
             if strict {
                 // `conn` is the restore's one transaction and any failure
                 // aborts all of it, so a per-row savepoint would only add a
@@ -3457,7 +3455,7 @@ impl BackupService {
         }
 
         // Delete from database
-        sqlx::query("DELETE FROM backups WHERE id = $1")
+        arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&self.db)
             .await
@@ -3500,7 +3498,7 @@ impl BackupService {
     pub async fn cleanup(&self, keep_count: i32, keep_days: i32) -> Result<u64> {
         // Keep the most recent N completed backups; among the rest, remove those
         // older than the retention window.
-        let doomed: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        let doomed: Vec<(Uuid, Option<String>)> = arsenal_store::query_as(
             r#"
             SELECT id, storage_path FROM backups
             WHERE id NOT IN (
@@ -3550,7 +3548,7 @@ impl BackupService {
                 }
             }
 
-            sqlx::query("DELETE FROM backups WHERE id = $1")
+            arsenal_store::query("DELETE FROM backups WHERE id = $1")
                 .bind(id)
                 .execute(&self.db)
                 .await
@@ -4953,7 +4951,7 @@ mod tests {
     /// database access, so a lazy pool (which never connects) is enough.
     #[tokio::test]
     async fn test_restore_table_rejects_non_allowlisted_tables() {
-        let pool = PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not contact the database");
         let service = service_for(pool);
 
@@ -4987,7 +4985,7 @@ mod tests {
     /// `database/audit_log.json` entry (`audit_log` is a real table, but not
     /// in the export allowlist) must be skipped entirely — never attempted,
     /// never reported restored, no rows inserted. Skips cleanly when
-    /// `DATABASE_URL` is unset, like the other DB-backed tests.
+    /// `INDENTIADB_URL` is unset, like the other DB-backed tests.
     #[tokio::test]
     async fn test_restore_skips_non_allowlisted_table_entries() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -5033,7 +5031,7 @@ mod tests {
             .await
             .expect("write archive to storage");
 
-        let backup_id: Uuid = sqlx::query_scalar(
+        let backup_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO backups (backup_type, status, storage_path, completed_at, \
              payload_checksum, size_bytes) \
              VALUES ('full', 'completed', $1, now(), $2, $3) RETURNING id",
@@ -5078,7 +5076,7 @@ mod tests {
             result.errors
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&pool)
             .await;
@@ -5244,15 +5242,15 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // #2789: end-to-end "changes since" filtering against a real database.
-    // Skips cleanly when `DATABASE_URL` is unset (the CI coverage job seeds
-    // Postgres, so it is exercised there). Everything is scoped to a unique
+    // Skips cleanly when `INDENTIADB_URL` is unset (the CI coverage job seeds
+    // Graph, so it is exercised there). Everything is scoped to a unique
     // repository id so parallel test processes never see each other's rows.
     // -----------------------------------------------------------------------
 
     /// Build a backup service backed by `pool` with a throwaway filesystem
     /// storage handle (the artifact-enumeration paths under test never read
     /// bytes, so the backend is only needed to satisfy the constructor).
-    fn service_for(pool: PgPool) -> BackupService {
+    fn service_for(pool: StorePool) -> BackupService {
         use crate::services::storage_service::FilesystemBackend;
         let dir = std::env::temp_dir().join(format!("bk-since-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp storage dir");
@@ -5263,13 +5261,13 @@ mod tests {
 
     /// Insert an artifact row with an explicit `updated_at` and return its key.
     async fn insert_artifact_at(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         label: &str,
         updated_at: DateTime<Utc>,
     ) -> String {
         let key = format!("since-test/{}-{}", label, Uuid::new_v4());
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (repository_id, path, name, size_bytes, checksum_sha256,
@@ -5362,7 +5360,7 @@ mod tests {
         assert_eq!(keys_all.len(), 3, "unset since includes every artifact");
 
         // Cleanup: dropping the repo cascades to its artifacts.
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -5389,7 +5387,7 @@ mod tests {
     /// is the in-process stand-in for the real-world condition in #3170/#3171:
     /// the row says the bytes exist, the handle the backup reads through
     /// cannot find them.
-    fn service_with_empty_storage(pool: PgPool) -> (BackupService, std::path::PathBuf) {
+    fn service_with_empty_storage(pool: StorePool) -> (BackupService, std::path::PathBuf) {
         use crate::services::storage_service::FilesystemBackend;
         let dir = std::env::temp_dir().join(format!("bk-3170-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp storage dir");
@@ -5554,7 +5552,7 @@ mod tests {
     /// Well above a streamed run's few chunks, well below the 16 MiB a buffering run holds
     const METERED_PEAK_LIMIT: u64 = 4 * 1024 * 1024;
 
-    async fn metered_backup(pool: &PgPool) -> (Uuid, Backup, Arc<Meter>, Arc<MeteredStorage>) {
+    async fn metered_backup(pool: &StorePool) -> (Uuid, Backup, Arc<Meter>, Arc<MeteredStorage>) {
         use crate::api::handlers::test_db_helpers as tdh;
         use rand08::RngCore;
 
@@ -5612,11 +5610,11 @@ mod tests {
             METERED_ARTIFACTS as i64
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -5660,11 +5658,11 @@ mod tests {
             }
         }
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -5715,7 +5713,7 @@ mod tests {
             "no row is ingested"
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&pool)
             .await;
@@ -5765,7 +5763,7 @@ mod tests {
 
     /// Back up one random 1 MiB artifact with a broken source or a broken
     /// archive store, returning the run's failure and whether an archive landed
-    async fn backup_with_a_fault(pool: &PgPool, broken_source: bool) -> (String, bool) {
+    async fn backup_with_a_fault(pool: &StorePool, broken_source: bool) -> (String, bool) {
         use crate::api::handlers::test_db_helpers as tdh;
         let (repo_id, _, repo_dir) = tdh::create_repo(pool, "local", "generic").await;
         let _ = std::fs::remove_dir_all(repo_dir);
@@ -5795,11 +5793,11 @@ mod tests {
             .expect("create backup job");
         let run = service.execute_run(job.id).await.expect("execute backup");
         let published = !archive.objects.lock().unwrap().is_empty();
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(job.id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -5875,7 +5873,7 @@ mod tests {
             "test setup must keep the bytes only under the repository root"
         );
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (repository_id, path, name, size_bytes, checksum_sha256,
@@ -5925,11 +5923,11 @@ mod tests {
             .expect("archive must carry the repository-rooted artifact");
         assert_eq!(captured, content);
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -6016,7 +6014,7 @@ mod tests {
             .put(job.storage_path.as_ref().unwrap(), Bytes::from(archive))
             .await
             .expect("write archive");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE backups SET status = 'completed', size_bytes = $2, payload_checksum = $3 \
              WHERE id = $1",
         )
@@ -6061,11 +6059,11 @@ mod tests {
             "restore must not deposit the artifact at the deployment-global root"
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(job.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -6075,12 +6073,12 @@ mod tests {
 
     /// Insert an artifact row for `repo_id` under an explicit `storage_key`.
     async fn insert_artifact_with_key(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         storage_key: &str,
         size: usize,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (repository_id, path, name, size_bytes, checksum_sha256,
@@ -6216,11 +6214,11 @@ mod tests {
             "nothing is deposited at the deployment-global root"
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(job.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![repo_a, repo_b])
             .execute(&pool)
             .await;
@@ -6346,7 +6344,7 @@ mod tests {
             .put(job.storage_path.as_ref().unwrap(), Bytes::from(archive))
             .await
             .expect("write archive");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE backups SET status = 'completed', size_bytes = $2, payload_checksum = $3 \
              WHERE id = $1",
         )
@@ -6396,11 +6394,11 @@ mod tests {
             result.errors
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(job.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -6505,7 +6503,7 @@ mod tests {
             "restore must refuse an archive whose backup did not complete cleanly"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -6529,7 +6527,7 @@ mod tests {
             .expect("create backup job");
 
         // Operators who genuinely want a best-effort archive opt in explicitly.
-        sqlx::query("UPDATE backups SET metadata = metadata || $2::jsonb WHERE id = $1")
+        arsenal_store::query("UPDATE backups SET metadata = metadata || $2::jsonb WHERE id = $1")
             .bind(backup.id)
             .bind(serde_json::json!({ "allow_partial_artifacts": true }))
             .execute(&pool)
@@ -6585,7 +6583,7 @@ mod tests {
             restore.errors
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -6858,7 +6856,7 @@ mod tests {
             result.errors
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&pool)
             .await;
@@ -7374,7 +7372,7 @@ mod tests {
 
     /// Register a crafted archive as a completed backup and return its id.
     async fn seed_archive_as_backup(
-        pool: &PgPool,
+        pool: &StorePool,
         service: &BackupService,
         archive: Vec<u8>,
         payload_checksum: Option<&str>,
@@ -7387,7 +7385,7 @@ mod tests {
             .put(&storage_path, Bytes::from(archive))
             .await
             .expect("write archive to storage");
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO backups (backup_type, status, storage_path, completed_at, \
              payload_checksum, size_bytes) \
              VALUES ('full', 'completed', $1, now(), $2, $3) RETURNING id",
@@ -7400,8 +7398,8 @@ mod tests {
         .expect("insert completed backup row")
     }
 
-    async fn user_rows_named(pool: &PgPool, username: &str) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
+    async fn user_rows_named(pool: &StorePool, username: &str) -> i64 {
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM users WHERE username = $1")
             .bind(username)
             .fetch_one(pool)
             .await
@@ -7495,11 +7493,11 @@ mod tests {
         );
         assert_eq!(user_rows_named(&pool, &username).await, 1);
 
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(&username)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&pool)
             .await;
@@ -7606,12 +7604,12 @@ mod tests {
         assert_eq!(result.integrity_anchor, IntegrityAnchor::Recorded);
         assert!(result.tables_restored.iter().any(|t| t == "users"));
 
-        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE username = $1")
             .bind(&username)
             .execute(&pool)
             .await;
         for id in [backup_id, honest_id] {
-            let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -7650,7 +7648,7 @@ mod tests {
 
         // Someone swaps the object at rest for a longer one.
         let storage_path: String =
-            sqlx::query_scalar("SELECT storage_path FROM backups WHERE id = $1")
+            arsenal_store::query_scalar("SELECT storage_path FROM backups WHERE id = $1")
                 .bind(backup_id)
                 .fetch_one(&pool)
                 .await
@@ -7682,7 +7680,7 @@ mod tests {
             "got: {err}"
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&pool)
             .await;
@@ -7738,7 +7736,7 @@ mod tests {
             "the row's digest, not the manifest's, must be the anchor used"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -7808,7 +7806,7 @@ mod tests {
             .await
             .expect("omitting the field restores normally");
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup_id)
             .execute(&pool)
             .await;
@@ -7962,18 +7960,18 @@ mod tests {
         // A group with a member and a permission, a webhook, an admin setting.
         let group_name = format!("bk-5654-{}", Uuid::new_v4());
         let group_id: Uuid =
-            sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
+            arsenal_store::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
                 .bind(&group_name)
                 .fetch_one(&pool)
                 .await
                 .expect("insert group");
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
             .bind(fx.user_id)
             .bind(group_id)
             .execute(&pool)
             .await
             .expect("insert member");
-        let permission_id: Uuid = sqlx::query_scalar(
+        let permission_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ('group', $1, 'repository', $2, ARRAY['read']) RETURNING id",
         )
@@ -7982,7 +7980,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("insert permission");
-        let webhook_id: Uuid = sqlx::query_scalar(
+        let webhook_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO webhooks (name, url, events, repository_id) \
              VALUES ('bk-5654', 'https://example.invalid/hook', ARRAY['artifact.uploaded'], $1) \
              RETURNING id",
@@ -7992,11 +7990,13 @@ mod tests {
         .await
         .expect("insert webhook");
         let setting_key = format!("bk_5654_{}", Uuid::new_v4().simple());
-        sqlx::query("INSERT INTO system_settings (key, value) VALUES ($1, '\"kept\"'::jsonb)")
-            .bind(&setting_key)
-            .execute(&pool)
-            .await
-            .expect("insert setting");
+        arsenal_store::query(
+            "INSERT INTO system_settings (key, value) VALUES ($1, '\"kept\"'::jsonb)",
+        )
+        .bind(&setting_key)
+        .execute(&pool)
+        .await
+        .expect("insert setting");
 
         let archive_root = std::env::temp_dir().join(format!("bk-5654-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&archive_root).expect("create archive dir");
@@ -8055,29 +8055,29 @@ mod tests {
 
         // Lose it all: the repository (its rows cascade), its bytes, the group,
         // the permission, the webhook and the setting.
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&pool)
             .await
             .expect("delete repository");
         let _ = std::fs::remove_dir_all(&fx.storage_dir);
         std::fs::create_dir_all(&fx.storage_dir).expect("recreate storage dir");
-        sqlx::query("DELETE FROM groups WHERE id = $1")
+        arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await
             .expect("delete group");
-        sqlx::query("DELETE FROM permissions WHERE id = $1")
+        arsenal_store::query("DELETE FROM permissions WHERE id = $1")
             .bind(permission_id)
             .execute(&pool)
             .await
             .expect("delete permission");
-        sqlx::query("DELETE FROM system_settings WHERE key = $1")
+        arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
             .bind(&setting_key)
             .execute(&pool)
             .await
             .expect("delete setting");
-        let gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhooks WHERE id = $1")
+        let gone: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM webhooks WHERE id = $1")
             .bind(webhook_id)
             .fetch_one(&pool)
             .await
@@ -8116,7 +8116,7 @@ mod tests {
         let count = |sql: &'static str, id: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(sql)
+                arsenal_store::query_scalar::<_, i64>(sql)
                     .bind(id)
                     .fetch_one(&pool)
                     .await
@@ -8146,25 +8146,25 @@ mod tests {
         )
         .await;
         let setting: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+            arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
                 .bind(&setting_key)
                 .fetch_optional(&pool)
                 .await
                 .expect("read setting");
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM permissions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE id = $1")
             .bind(permission_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM system_settings WHERE key = $1")
+        let _ = arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
             .bind(&setting_key)
             .execute(&pool)
             .await;
@@ -8280,11 +8280,11 @@ mod tests {
             result.excluded
         );
 
-        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM backups WHERE id = $1")
             .bind(backup.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;

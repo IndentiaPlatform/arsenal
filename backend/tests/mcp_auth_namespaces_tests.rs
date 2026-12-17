@@ -10,7 +10,7 @@
 //! `io.github.{repository_owner}/*`.
 //!
 //! ```sh
-//! DATABASE_URL=... AK_TESTS_REQUIRE_DB=1 \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test mcp_auth_namespaces_tests
 //! ```
 
@@ -31,7 +31,7 @@ const AUDIENCE: &str = "https://ak.mcp.test";
 
 async fn audit_rows(h: &McpHarness, action: &str, rule: Uuid) -> i64 {
     for _ in 0..50 {
-        let n: i64 = sqlx::query_scalar(
+        let n: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE action = $1 AND details->>'rule_id' = $2",
         )
         .bind(action)
@@ -93,7 +93,7 @@ async fn github_oidc_login_then_namespace_conditioned_publish() {
     // namespace. Granting it is audited as MCP_NAMESPACE_GRANTED. A CI
     // account is a `users` row with `is_service_account = false`, so the
     // rule names it as a `user` principal.
-    let repo_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+    let repo_id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(&repo)
         .fetch_one(&h.pool)
         .await
@@ -196,16 +196,16 @@ async fn github_oidc_login_then_namespace_conditioned_publish() {
         "DELETE FROM mcp_ci_sessions WHERE user_id = $1",
         "DELETE FROM user_group_members WHERE user_id = $1",
     ] {
-        let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
             .bind(account)
             .execute(&h.pool)
             .await;
     }
-    let _ = sqlx::query("DELETE FROM ci_oidc_providers WHERE id = $1::uuid")
+    let _ = arsenal_store::query("DELETE FROM ci_oidc_providers WHERE id = $1::uuid")
         .bind(&provider_id)
         .execute(&h.pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(account)
         .execute(&h.pool)
         .await;

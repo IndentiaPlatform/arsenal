@@ -41,7 +41,7 @@ use super::{
 pub const ANONYMOUS: &str = "anonymous";
 
 /// A user row with what the Artifactory document needs.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct UserRow {
     pub id: Uuid,
     pub username: String,
@@ -188,7 +188,7 @@ const USER_SELECT: &str = "SELECT u.id, u.username, u.email, u.is_admin, \
      WHERE u.username = $1";
 
 pub(crate) async fn find_user(state: &SharedState, name: &str) -> ApiResult<Option<UserRow>> {
-    sqlx::query_as::<_, UserRow>(USER_SELECT)
+    arsenal_store::query_as::<_, UserRow>(USER_SELECT)
         .bind(name)
         .fetch_optional(&state.db)
         .await
@@ -200,7 +200,7 @@ pub(crate) fn unknown_user(name: &str) -> ArtifactoryError {
 }
 
 pub(super) async fn group_names_of(state: &SharedState, user_id: Uuid) -> ApiResult<Vec<String>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT g.name FROM user_group_members m JOIN groups g ON g.id = m.group_id \
          WHERE m.user_id = $1 ORDER BY g.name",
     )
@@ -211,7 +211,7 @@ pub(super) async fn group_names_of(state: &SharedState, user_id: Uuid) -> ApiRes
 }
 
 async fn save_flags(state: &SharedState, user_id: Uuid, flags: Flags) -> ApiResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_user_config \
            (user_id, profile_updatable, disable_ui_access, internal_password_disabled) \
          VALUES ($1, $2, $3, $4) \
@@ -230,7 +230,7 @@ async fn save_flags(state: &SharedState, user_id: Uuid, flags: Flags) -> ApiResu
 
 /// Every `autoJoin` group (REQ-SECURITY-009).
 async fn auto_join_groups(state: &SharedState) -> ApiResult<Vec<Uuid>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT group_id FROM compat_group_config \
          WHERE auto_join AND NOT admin_privileges",
     )
@@ -307,7 +307,7 @@ pub async fn list(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult<Json<Value>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT username, auth_provider::text FROM users \
          WHERE NOT is_service_account ORDER BY username",
     )

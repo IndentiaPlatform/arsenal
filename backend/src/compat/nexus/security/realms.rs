@@ -7,6 +7,7 @@
 //! Realms are recorded only; [`is_active`] lets the package token realms
 //! (N4.10) switch their bearer paths off while their realm is inactive.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::State,
     http::StatusCode,
@@ -15,7 +16,6 @@ use axum::{
     Json, Router,
 };
 use serde::Serialize;
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -90,9 +90,9 @@ fn unknown_error(unknown: &[&str]) -> NexusError {
 }
 
 /// The stored active list (the install default when no row exists).
-pub async fn load_active(db: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+pub async fn load_active(db: &StorePool) -> Result<Vec<String>, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(ACTIVE_KEY)
             .fetch_optional(db)
             .await?;
@@ -102,7 +102,7 @@ pub async fn load_active(db: &PgPool) -> Result<Vec<String>, sqlx::Error> {
 }
 
 /// Whether `realm` is in the active list. A failed read counts as inactive.
-pub async fn is_active(db: &PgPool, realm: &str) -> bool {
+pub async fn is_active(db: &StorePool, realm: &str) -> bool {
     match load_active(db).await {
         Ok(list) => list.iter().any(|r| r == realm),
         Err(err) => {
@@ -127,7 +127,11 @@ fn with_member(mut list: Vec<String>, realm: &str, present: bool) -> Vec<String>
 
 /// Add `realm` to (or remove it from) the active list, as a capability that
 /// owns a realm does when it activates (or goes away).
-pub async fn set_member(db: &PgPool, realm: &str, present: bool) -> Result<(), sqlx::Error> {
+pub async fn set_member(
+    db: &StorePool,
+    realm: &str,
+    present: bool,
+) -> Result<(), arsenal_store::Error> {
     let before = load_active(db).await?;
     let after = with_member(before.clone(), realm, present);
     if after != before {
@@ -136,9 +140,9 @@ pub async fn set_member(db: &PgPool, realm: &str, present: bool) -> Result<(), s
     Ok(())
 }
 
-async fn save_active(db: &PgPool, active: &[String]) -> Result<(), sqlx::Error> {
+async fn save_active(db: &StorePool, active: &[String]) -> Result<(), arsenal_store::Error> {
     let value = serde_json::to_value(active).unwrap_or_default();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -175,7 +179,7 @@ async fn put_active(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 

@@ -164,11 +164,11 @@ pub(crate) fn write_target(method: &Method, path: &str) -> Option<WriteTarget> {
 /// repository (or project) quota cannot take them. Repositories without a
 /// quota cost one indexed lookup.
 async fn repository_refusal(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_key: &str,
     declared: u64,
 ) -> crate::error::Result<Option<QuotaRefusal>> {
-    let row: Option<(uuid::Uuid, bool)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, bool)> = arsenal_store::query_as(
         "SELECT r.id, (COALESCE(r.quota_bytes, 0) > 0 OR COALESCE(p.quota_bytes, 0) > 0) \
            FROM repositories r LEFT JOIN projects p ON p.id = r.project_id \
           WHERE r.key = $1",
@@ -717,9 +717,9 @@ mod tests {
         ));
     }
 
-    fn lazy_pool() -> sqlx::PgPool {
-        sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/unused")
+    fn lazy_pool() -> arsenal_store::StorePool {
+        arsenal_store::driver::PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool")
     }
 

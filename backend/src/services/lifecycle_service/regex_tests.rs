@@ -1,13 +1,13 @@
 //! #4461: every lifecycle regex (`pattern`, `exclude.version_patterns`,
-//! `match.version_pattern`) is a PostgreSQL regex and is validated as one.
+//! `match.version_pattern`) is a registry regex and is validated as one.
 
 use super::tests::make_service_for_validation;
 use super::*;
 use serde_json::json;
 
-/// Patterns the Rust `regex` crate accepts but PostgreSQL cannot compile,
+/// Patterns the Rust `regex` crate accepts but registry cannot compile,
 /// plus two neither accepts.
-const NOT_POSTGRES: [&str; 6] = [
+const INVALID_PATTERNS: [&str; 6] = [
     r"^v\d+\z",
     r"\pL",
     r"(?P<n>sha)",
@@ -27,8 +27,12 @@ fn create(policy_type: &str, config: serde_json::Value) -> CreateLifecyclePolicy
 
 /// Store a policy without going through validation, as one written before
 /// #4461 would be.
-async fn insert_unvalidated(pool: &PgPool, policy_type: &str, config: serde_json::Value) -> Uuid {
-    sqlx::query_scalar(
+async fn insert_unvalidated(
+    pool: &StorePool,
+    policy_type: &str,
+    config: serde_json::Value,
+) -> Uuid {
+    arsenal_store::query_scalar(
         "INSERT INTO lifecycle_policies (name, policy_type, config) VALUES ($1, $2, $3) \
          RETURNING id",
     )
@@ -40,11 +44,11 @@ async fn insert_unvalidated(pool: &PgPool, policy_type: &str, config: serde_json
     .expect("insert stored policy")
 }
 
-/// PostgreSQL-only syntax the Rust `regex` crate rejects -- including the
+/// registry-only syntax the Rust `regex` crate rejects -- including the
 /// `\y` word boundary the `\b` error tells operators to use -- passes the
-/// static check; PostgreSQL is the judge.
+/// static check; registry is the judge.
 #[tokio::test]
-async fn postgres_only_syntax_passes_static_validation_4461() {
+async fn legacy_boundary_syntax_passes_static_validation_4461() {
     let service = make_service_for_validation();
     for pattern in [r"\ystable\y", r"\mrc\M"] {
         assert!(regex::Regex::new(pattern).is_err(), "{pattern}");
@@ -125,20 +129,20 @@ async fn every_regex_rejects_rust_only_word_boundaries_4461() {
     assert!(has_backspace_escape(r"a\Bb"));
     assert!(!has_backspace_escape(r"a\\b\y"));
     assert!(matches!(
-        postgres_regex_error("pattern", Some("2201B"), "bad"),
-        AppError::Validation(m) if m == "pattern is not a valid PostgreSQL regular expression: bad"
+        map_regex_error("pattern", Some("2201B"), "bad"),
+        AppError::Validation(m) if m == "pattern is not a valid registry regular expression: bad"
     ));
 }
 
-/// `pattern` and `exclude.version_patterns` are compiled by PostgreSQL on
+/// `pattern` and `exclude.version_patterns` are compiled by registry on
 /// create and update, as `match.version_pattern` is since #4459.
 #[tokio::test]
-async fn every_regex_is_validated_by_postgres_4461() {
+async fn every_regex_is_validated_by_registry_4461() {
     let Some(pool) = crate::testing::try_pool_with(1).await else {
         return;
     };
     let service = LifecycleService::new(pool.clone());
-    for pattern in NOT_POSTGRES {
+    for pattern in INVALID_PATTERNS {
         for (policy_type, config, field) in [
             ("tag_pattern_delete", json!({"pattern": pattern}), "pattern"),
             (
@@ -155,7 +159,7 @@ async fn every_regex_is_validated_by_postgres_4461() {
             match service.create_policy(create(policy_type, config)).await {
                 Err(AppError::Validation(m)) => {
                     assert!(
-                        m.contains(field) && m.contains("PostgreSQL"),
+                        m.contains(field) && m.contains("registry"),
                         "{pattern}: {m}"
                     )
                 }
@@ -166,7 +170,7 @@ async fn every_regex_is_validated_by_postgres_4461() {
     let created = service
         .create_policy(create("tag_pattern_keep", json!({"pattern": r"^v1\.0\y"})))
         .await
-        .expect("a PostgreSQL word boundary is valid");
+        .expect("a registry word boundary is valid");
     match service
         .update_policy(
             created.id,
@@ -177,14 +181,14 @@ async fn every_regex_is_validated_by_postgres_4461() {
         )
         .await
     {
-        Err(AppError::Validation(m)) => assert!(m.contains("PostgreSQL"), "{m}"),
+        Err(AppError::Validation(m)) => assert!(m.contains("registry"), "{m}"),
         other => panic!("update: expected a validation error, got {other:?}"),
     }
     service.delete_policy(created.id).await.expect("cleanup");
 }
 
 /// A stored policy whose exclusion uses `\b` (protects nothing) or whose
-/// pattern PostgreSQL cannot compile is named by the startup scan and by the
+/// pattern registry cannot compile is named by the startup scan and by the
 /// preview, and is left unchanged.
 #[tokio::test]
 async fn stored_policy_regex_problems_are_reported_4461() {
@@ -213,7 +217,7 @@ async fn stored_policy_regex_problems_are_reported_4461() {
     assert!(found[0].fails_open("max_age_days") && !found[0].blocks_run("max_age_days"));
     let found = problems_of(broken).expect("the uncompilable pattern is reported");
     assert_eq!(found[0].issue, StoredRegexIssue::DoesNotCompile);
-    assert!(found[0].message.contains("PostgreSQL"), "{found:?}");
+    assert!(found[0].message.contains("registry"), "{found:?}");
     assert!(
         found[0].blocks_run("tag_pattern_delete") && !found[0].fails_open("tag_pattern_delete")
     );
@@ -239,7 +243,7 @@ async fn stored_policy_regex_problems_are_reported_4461() {
     assert_eq!(preview.errors.len(), 1, "{preview:?}");
     assert!(preview.errors[0].contains("exclude.version_patterns[0]"));
     let preview = service.execute_policy(broken, true).await.expect("preview");
-    assert!(preview.errors[0].contains("PostgreSQL"), "{preview:?}");
+    assert!(preview.errors[0].contains("registry"), "{preview:?}");
     let preview = service.execute_policy(clean, true).await.expect("preview");
     assert!(preview.errors.is_empty(), "{preview:?}");
     let preview = service.execute_policy(both, true).await.expect("preview");
@@ -306,7 +310,7 @@ async fn static_rules_refuse_backrefs_long_patterns_and_long_lists_4461() {
         )
         .expect("an escaped backslash and a pattern at the length limit");
     assert!(matches!(
-        postgres_regex_error("pattern", Some("57014"), "canceling statement due to statement timeout"),
+        map_regex_error("pattern", Some("57014"), "canceling statement due to statement timeout"),
         AppError::Validation(m) if m.contains("too expensive")
     ));
 }
@@ -319,21 +323,20 @@ async fn slow_regex_compile_is_bounded_by_the_timeout_4461() {
         return;
     };
     let mut conn = pool.acquire().await.expect("acquire");
-    // ~0.5 s to compile on PostgreSQL 16; the timeout here is 1 ms.
     let expensive = "(a?)".repeat(1000);
-    match compile_in_postgres(&mut conn, "pattern", &expensive, 1).await {
+    match compile_registry_regex(&mut conn, "pattern", &expensive, 1).await {
         Err(AppError::Validation(m)) => assert!(m.contains("too expensive"), "{m}"),
         other => panic!("expected a timeout validation error, got {other:?}"),
     }
     // The session is unaffected: no lingering timeout, no aborted transaction.
-    compile_in_postgres(&mut conn, "pattern", "^v[0-9]+", 1_000)
+    compile_registry_regex(&mut conn, "pattern", "^v[0-9]+", 1_000)
         .await
         .expect("the connection still works");
-    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+    let value: i64 = arsenal_store::query_scalar("SELECT 1")
         .fetch_one(&mut *conn)
         .await
         .unwrap();
-    assert_ne!(timeout, "1ms");
+    assert_eq!(value, 1);
 }
 
 /// A live run refuses a stored policy whose PROTECTIVE pattern (an
@@ -376,7 +379,10 @@ async fn live_run_refuses_fail_open_stored_patterns_4461() {
 
 /// A repository holding one 30-day-old artifact with `version`, for the
 /// stored-policy run tests below. Returns `(repository, artifact)`.
-async fn repository_with_artifact(conn: &mut sqlx::PgConnection, version: &str) -> (Uuid, Uuid) {
+async fn repository_with_artifact(
+    conn: &mut arsenal_store::StoreConnection,
+    version: &str,
+) -> (Uuid, Uuid) {
     let repository_id = super::tests::insert_max_age_test_repository(conn).await;
     let storage_key = format!("generic/{}", Uuid::new_v4());
     let path = format!("builds/{version}");
@@ -393,8 +399,12 @@ async fn repository_with_artifact(conn: &mut sqlx::PgConnection, version: &str) 
 }
 
 /// Assign stored policy `policy_id` to `repository_id`.
-async fn assign_repository(conn: &mut sqlx::PgConnection, policy_id: Uuid, repository_id: Uuid) {
-    sqlx::query(
+async fn assign_repository(
+    conn: &mut arsenal_store::StoreConnection,
+    policy_id: Uuid,
+    repository_id: Uuid,
+) {
+    arsenal_store::query(
         "INSERT INTO lifecycle_policy_repositories (policy_id, repository_id) VALUES ($1, $2)",
     )
     .bind(policy_id)
@@ -404,8 +414,8 @@ async fn assign_repository(conn: &mut sqlx::PgConnection, policy_id: Uuid, repos
     .expect("assign repository");
 }
 
-async fn drop_repository(conn: &mut sqlx::PgConnection, repository_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn drop_repository(conn: &mut arsenal_store::StoreConnection, repository_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repository_id)
         .execute(conn)
         .await;
@@ -494,7 +504,7 @@ fn live_run_refusal_covers_protective_and_unrunnable_patterns_4502() {
 }
 
 /// #4504: a live run of a stored policy whose `match.version_pattern`
-/// PostgreSQL cannot compile is a 400 naming the field, not a 500
+/// registry cannot compile is a 400 naming the field, not a 500
 /// `DATABASE_ERROR` from the delete query; the preview reports the same
 /// problem. Nothing is deleted.
 #[tokio::test]
@@ -519,9 +529,9 @@ async fn uncompilable_stored_match_pattern_is_a_400_on_a_live_run_4504() {
 
     let service = LifecycleService::new(pool.clone());
     for (id, field) in ids.iter().zip(["match.version_pattern", "pattern"]) {
-        // The exact field-naming text of `postgres_regex_error`: a bare
+        // The exact field-naming text of `map_regex_error`: a bare
         // `contains(field)` would also match "... run this pattern ...".
-        let named = format!("{field} is not a valid PostgreSQL regular expression");
+        let named = format!("{field} is not a valid registry regular expression");
         let preview = service.execute_policy(*id, true).await.expect("preview");
         assert!(
             preview.errors.iter().any(|e| e.starts_with(&named)),

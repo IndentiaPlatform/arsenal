@@ -433,7 +433,7 @@ async fn identifiers(state: &SharedState, repo: &FmtRepo, url: &str) -> Response
             "Missing required 'url' query parameter",
         );
     }
-    let ids: Result<Vec<String>, _> = sqlx::query_scalar(
+    let ids: Result<Vec<String>, _> = arsenal_store::query_scalar(
         "SELECT DISTINCT a.name FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'swift' \
@@ -511,7 +511,7 @@ async fn release_exists(
     id: &str,
     version: &str,
 ) -> Result<bool, String> {
-    sqlx::query_scalar::<_, i64>(
+    arsenal_store::query_scalar::<_, i64>(
         "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND LOWER(name) = LOWER($2) AND version = $3",
     )
@@ -588,7 +588,7 @@ async fn record_metadata(
         "swift_metadata": metadata,
         "repository_url": repository_urls(metadata).first(),
     });
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifact_metadata m SET metadata = m.metadata || $3 \
          FROM artifacts a WHERE a.id = m.artifact_id AND a.repository_id = $1 \
            AND a.path = $2 AND a.is_deleted = false AND m.format = 'swift'",
@@ -622,7 +622,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         .await
         .map_err(|e| e.to_string())?;
     let id = package_id(scope, name);
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -644,7 +644,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         "manifest": manifest,
     });
     // Keep a publish's `swift_metadata` / `repository_url` on a reindex.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'swift', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = \
@@ -668,7 +668,7 @@ async fn write_index(
     scope: &str,
     name: &str,
 ) -> Result<(), String> {
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<String>)> = arsenal_store::query_as(
         "SELECT a.path, a.version, btrim(a.checksum_sha256::text) \
          FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND LOWER(a.name) = LOWER($2) \
@@ -751,7 +751,7 @@ impl FormatHooks for SwiftHooks {
         repo: &FmtRepo,
         _scope: &str,
     ) -> Result<(), String> {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE '%.zip' AND a.is_deleted = false \
