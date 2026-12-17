@@ -1,7 +1,11 @@
 //! Rebuildable in-process query evaluator. No file, network endpoint, or
 //! fallback persistence. Only IndentiaDB can acknowledge a write.
 use crate::{graph::Remote, plan, Cell, Error, Record, Response, Result};
-use rusqlite::{config::DbConfig, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{
+    config::DbConfig,
+    hooks::{AuthAction, AuthContext, Authorization},
+    params_from_iter, Connection, OptionalExtension,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -84,6 +88,13 @@ impl View {
             move |_| Ok(marker.load(std::sync::atomic::Ordering::Relaxed)),
         )?;
         let sink = dirty.clone();
+        // SQLite's fast path for DELETE without a predicate skips update_hook.
+        // SQLITE_IGNORE for SQLITE_DELETE still permits the delete, but makes
+        // SQLite visit each row so the revision includes every removal.
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Delete { .. } if ctx.database_name == Some("main") => Authorization::Ignore,
+            _ => Authorization::Allow,
+        }))?;
         db.update_hook(Some(
             move |action: rusqlite::hooks::Action, db: &str, table: &str, id: i64| {
                 if db != "main" {

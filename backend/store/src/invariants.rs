@@ -11,6 +11,40 @@ fn package(v: &mut View, repo: &str, path: &str) -> Result<String> {
     Ok(v.run("INSERT INTO artifacts (repository_id,path,name,size_bytes,checksum_sha256,storage_key,content_type) VALUES($1,$2,'test',100,$3,$4,'application/octet-stream') RETURNING id", vec![repo.encode(),path.encode(),digest.clone().encode(),format!("aa/aa/{digest}").encode()])?.rows[0].get(0))
 }
 
+#[tokio::test]
+#[ignore = "requires a running IndentiaDB tenant"]
+async fn durable_registry_whole_table_delete_survives_reopen() {
+    let url = std::env::var("INDENTIADB_URL").unwrap();
+    let opts = PoolOptions::new().isolated(&uuid::Uuid::new_v4().to_string());
+    let writer = opts.clone().connect(&url).await.unwrap();
+    query("INSERT INTO advisory_deltas (ecosystem, name) VALUES ('npm','one'),('npm','two')")
+        .execute(&writer)
+        .await
+        .unwrap();
+    let replica = opts.clone().connect(&url).await.unwrap();
+    let count = || query_scalar::<Graph, i64>("SELECT count(*) FROM advisory_deltas");
+    assert_eq!(count().fetch_one(&replica).await.unwrap(), 2);
+
+    let mut tx = writer.begin().await.unwrap();
+    query("DELETE FROM advisory_deltas")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(count().fetch_one(&writer).await.unwrap(), 2);
+
+    let removed = query("DELETE FROM advisory_deltas")
+        .execute(&writer)
+        .await
+        .unwrap();
+    assert_eq!(removed.rows_affected(), 2);
+    assert_eq!(count().fetch_one(&writer).await.unwrap(), 0);
+    drop(writer);
+    assert_eq!(count().fetch_one(&replica).await.unwrap(), 0);
+    let fresh = opts.connect(&url).await.unwrap();
+    assert_eq!(count().fetch_one(&fresh).await.unwrap(), 0);
+}
+
 #[test]
 fn repository_cleanup_journals_and_returns_the_deleted_batch_atomically() {
     let mut view = View::new().unwrap();
