@@ -247,6 +247,17 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
                 .map_or(0, |i| s[..i].chars().count() + 1)
                 .encode()
         }
+        #[cfg(feature = "test-support")]
+        "printf" => {
+            let pattern = v.text()?;
+            let width = pattern
+                .strip_prefix("%0")
+                .and_then(|p| p.strip_suffix('d'))
+                .and_then(|p| p.parse::<usize>().ok())
+                .filter(|w| *w <= 128)
+                .ok_or_else(|| invalid("number format"))?;
+            format!("{:0width$}", i64::decode(get(1)?)?).encode()
+        }
         "repeat" => {
             let text = v.text()?;
             let count = usize::decode(get(1)?)?;

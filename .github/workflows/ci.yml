@@ -871,9 +871,8 @@ jobs:
       # 2026-11-18/19: 20 of 66 runs hit the ceiling in it, none in the check
       # (azure.archive runs fetch it in 20 s). x86_64 posix gcc and g++ are
       # ~80 MB and all a check needs: build scripts compile C (openssl-src,
-      # aws-lc-sys, ring, libgit2-sys, zstd-sys, lzma-sys, libz-sys,
-      # libsqlite3-sys) with x86_64-w64-mingw32-gcc; g++ in case a
-      # cmake-driven one enables CXX.
+      # aws-lc-sys, ring, libgit2-sys, zstd-sys, lzma-sys, libz-sys)
+      # with x86_64-w64-mingw32-gcc. g++ covers CMake projects that enable CXX.
       #
       # Only the DOWNLOAD is capped: each attempt runs `apt-get update` and
       # `apt-get install --download-only` under ONE 6-minute timeout, so a

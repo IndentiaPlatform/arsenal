@@ -14,6 +14,7 @@ mod scalar;
 mod write;
 use catalog::*;
 type Data = Arc<Vec<Cell>>;
+type KeyMaps = Vec<HashMap<Vec<u8>, i64>>;
 type Names = Arc<Vec<String>>;
 type Rows = BTreeMap<i64, Data>;
 type Events = Arc<Mutex<Vec<(String, String)>>>;
@@ -23,8 +24,89 @@ fn invalid(detail: impl std::fmt::Display) -> Error {
 fn name(v: impl ToString) -> String {
     v.to_string().trim_matches('"').to_ascii_lowercase()
 }
+// sqlparser 0.62 consumes the entire expression to the right of DISTINCT
+// FROM. Keep a following boolean predicate outside the comparison. Explicit
+// parentheses are represented by Nested and must be left intact.
+fn split_distinct(lhs: Box<Expr>, rhs: Box<Expr>, negated: bool) -> Expr {
+    if let Expr::BinaryOp {
+        left,
+        op: op @ (BinaryOperator::And | BinaryOperator::Or),
+        right,
+    } = *rhs
+    {
+        return Expr::BinaryOp {
+            left: Box::new(split_distinct(lhs, left, negated)),
+            op,
+            right,
+        };
+    }
+    if negated {
+        Expr::IsNotDistinctFrom(lhs, rhs)
+    } else {
+        Expr::IsDistinctFrom(lhs, rhs)
+    }
+}
+// A JSON selector binds more tightly than a filter in registry queries.
+// GenericDialect gives arrows lower precedence than comparisons. Move the
+// selector onto the predicate's first operand, keeping explicit Nested intact.
+fn split_selector(expr: &mut Expr) {
+    let Expr::BinaryOp {
+        left,
+        op: op @ (BinaryOperator::Arrow | BinaryOperator::LongArrow),
+        right,
+    } = expr
+    else {
+        return;
+    };
+    let operand = match right.as_mut() {
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq,
+            ..
+        }
+        | Expr::IsDistinctFrom(left, _)
+        | Expr::IsNotDistinctFrom(left, _)
+        | Expr::IsNull(left)
+        | Expr::IsNotNull(left)
+        | Expr::InList { expr: left, .. }
+        | Expr::InSubquery { expr: left, .. }
+        | Expr::Between { expr: left, .. }
+        | Expr::Like { expr: left, .. }
+        | Expr::ILike { expr: left, .. } => left,
+        _ => return,
+    };
+    **operand = Expr::BinaryOp {
+        left: left.clone(),
+        op: op.clone(),
+        right: operand.clone(),
+    };
+    *expr = *right.clone();
+}
 fn parse(sql: &str) -> Result<Vec<Statement>> {
-    Parser::parse_sql(&GenericDialect, sql).map_err(invalid)
+    let mut statements = Parser::parse_sql(&GenericDialect, sql).map_err(invalid)?;
+    let _ = visit_expressions_mut(&mut statements, |expr| {
+        split_selector(expr);
+        if let Expr::IsDistinctFrom(lhs, rhs) | Expr::IsNotDistinctFrom(lhs, rhs) = expr
+            && matches!(
+                rhs.as_ref(),
+                Expr::BinaryOp {
+                    op: BinaryOperator::And | BinaryOperator::Or,
+                    ..
+                }
+            )
+        {
+            let (a, b) = (lhs.clone(), rhs.clone());
+            *expr = split_distinct(a, b, matches!(expr, Expr::IsNotDistinctFrom(..)));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    Ok(statements)
 }
 fn one(sql: &str) -> Result<Statement> {
     let mut s = parse(sql)?;
@@ -131,10 +213,12 @@ impl Context {
 pub(crate) struct Engine {
     pub state: Snapshot,
     pub stack: Vec<Snapshot>,
+    named: Vec<(usize, String, Snapshot, usize)>,
     functions: plan::Functions,
     events: Events,
     args: Vec<Cell>,
     ctes: HashMap<String, Relation>,
+    keys: HashMap<String, KeyMaps>,
     active: Vec<String>,
     inserted: bool,
     pub replay: bool,
@@ -162,8 +246,10 @@ impl Engine {
             events,
             functions,
             stack: vec![],
+            named: vec![],
             args: vec![],
             ctes: HashMap::new(),
+            keys: HashMap::new(),
             active: vec![],
             inserted: false,
             replay: true,
@@ -179,18 +265,55 @@ impl Engine {
             db.statement(stmt, &Context::default())?;
         }
         db.replay = false;
+        db.keys.clear();
         db.state.dirty.clear();
         Ok(db)
+    }
+
+    fn savepoint(&mut self, sql: &str) -> Result<bool> {
+        let words = sql
+            .trim_end_matches(';')
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        let parts = words.iter().map(String::as_str).collect::<Vec<_>>();
+        let (restore, k) = match parts.as_slice() {
+            ["savepoint", key] => {
+                self.named.push((
+                    self.stack.len(),
+                    key.to_string(),
+                    self.state.clone(),
+                    self.events.lock().unwrap().len(),
+                ));
+                return Ok(true);
+            }
+            ["release", "savepoint", key] | ["release", key] => (false, key),
+            ["rollback", "to", "savepoint", key] | ["rollback", "to", key] => (true, key),
+            _ => return Ok(false),
+        };
+        let idx = self
+            .named
+            .iter()
+            .rposition(|(depth, key, ..)| *depth == self.stack.len() && key == k)
+            .ok_or(Error::InvalidSavePointStatement)?;
+        if restore {
+            self.state = self.named[idx].2.clone();
+            self.events.lock().unwrap().truncate(self.named[idx].3);
+        }
+        self.named.truncate(idx + usize::from(restore));
+        Ok(true)
     }
     pub fn begin(&mut self) {
         self.stack.push(self.state.clone());
     }
     pub fn release(&mut self) -> Result<()> {
         self.stack.pop().ok_or(Error::InvalidSavePointStatement)?;
+        self.named.retain(|(d, ..)| *d <= self.stack.len());
         Ok(())
     }
     pub fn rollback(&mut self) {
         if let Some(state) = self.stack.pop() {
+            self.named.retain(|(d, ..)| *d <= self.stack.len());
             self.state = state;
         }
     }
@@ -198,6 +321,7 @@ impl Engine {
         if let Some(state) = self.stack.drain(..).next() {
             self.state = state;
         }
+        self.named.clear();
         self.readonly = false;
         self.state.deferred = false;
         self.state.dirty.clear();
@@ -225,6 +349,31 @@ impl Engine {
         n
     }
     pub fn run(&mut self, sql: &str, args: Vec<Cell>) -> Result<Response> {
+        stacker::maybe_grow(1536 * 1024, 8 * 1024 * 1024, || self.run_inner(sql, args))
+    }
+    fn run_inner(&mut self, sql: &str, args: Vec<Cell>) -> Result<Response> {
+        #[cfg(feature = "test-support")]
+        if sql
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("CREATE TEMP TRIGGER ")
+            || sql
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("DROP TRIGGER ")
+        {
+            self.fixture(sql)?;
+            return Ok(Response {
+                rows: vec![],
+                changes: 0,
+            });
+        }
+        if args.is_empty() && self.savepoint(sql)? {
+            return Ok(Response {
+                rows: vec![],
+                changes: 0,
+            });
+        }
         let stmt = one(sql)?;
         let n = Self::arity(&stmt);
         if n != args.len() {
@@ -237,8 +386,15 @@ impl Engine {
         let before = self.state.clone();
         let events = self.events.lock().unwrap().len();
         self.args = args;
-        let result = self.statement(&stmt, &Context::default());
+        let result = self.statement(&stmt, &Context::default()).and_then(|r| {
+            if self.state.deferred {
+                self.verify(false)?;
+                self.state.deferred = false;
+            }
+            Ok(r)
+        });
         self.args.clear();
+        self.keys.clear();
         self.ctes.clear();
         self.active.clear();
         match result {

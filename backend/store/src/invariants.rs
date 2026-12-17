@@ -763,3 +763,163 @@ fn replacing_and_removing_a_tag_does_not_corrupt_other_metadata() {
     );
     assert_eq!(row.get::<String, _>("literal"), "{}{}");
 }
+
+#[test]
+fn compound_comparisons_and_json_selectors_preserve_predicates() {
+    let mut view = View::new().unwrap();
+    let row=&view.run("SELECT (1,2)<(1,3), (2,NULL)<(3,0), (1,NULL)=(1,3), FALSE OR 'x' IS DISTINCT FROM 'x' OR 'y' IS DISTINCT FROM 'y' OR FALSE,
+ '{\"rule_id\":\"expected\"}'->>'rule_id' = $1",vec!["expected".encode()]).unwrap().rows[0];
+    assert!(row.get::<bool, _>(0));
+    assert!(row.get::<bool, _>(1));
+    assert_eq!(row.get::<Option<bool>, _>(2), None);
+    assert!(!row.get::<bool, _>(3));
+    assert!(row.get::<bool, _>(4));
+}
+#[test]
+fn explicit_savepoint_and_repository_delete_are_atomic() {
+    let mut view = View::new().unwrap();
+    view.db.begin();
+    let repo = repository(&mut view, "generic");
+    view.run("SAVEPOINT audit_emit", vec![]).unwrap();
+    package(&mut view, &repo, "one.bin").unwrap();
+    view.run("ROLLBACK TO SAVEPOINT audit_emit", vec![])
+        .unwrap();
+    view.run("RELEASE SAVEPOINT audit_emit", vec![]).unwrap();
+    assert!(
+        view.run("SELECT * FROM artifacts", vec![])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    package(&mut view, &repo, "two.bin").unwrap();
+    view.run("DELETE FROM repositories WHERE id=$1", vec![repo.encode()])
+        .unwrap();
+    for t in ["artifacts", "repository_usage_ledger", "repositories"] {
+        assert!(
+            view.run(&format!("SELECT * FROM {t}"), vec![])
+                .unwrap()
+                .rows
+                .is_empty()
+        )
+    }
+}
+#[cfg(feature = "test-support")]
+#[test]
+fn large_recursive_batch_and_correlated_key_lookup() {
+    let mut view = View::new().unwrap();
+    let repo = repository(&mut view, "docker");
+    let sql="INSERT INTO artifacts (repository_id,path,name,size_bytes,checksum_sha256,storage_key,content_type)
+ SELECT $1,'v2/app/manifests/t'||printf('%06d',i),'app',100+i,printf('%064d',i),'test/'||i,'application/octet-stream'
+ FROM (WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<$2) SELECT i FROM nums) g";
+    let n = 10001_i64;
+    let r = view.run(sql, vec![repo.encode(), n.encode()]).unwrap();
+    assert_eq!(r.changes, n as u64);
+    let query = "SELECT count(*) FROM artifacts t WHERE EXISTS (SELECT 1 FROM artifacts la WHERE la.repository_id=t.repository_id AND la.path=t.path AND la.is_deleted=false)";
+    assert_eq!(view.run(query, vec![]).unwrap().rows[0].get::<i64, _>(0), n);
+}
+
+#[test]
+fn incus_staged_chunks_preserve_offsets_and_json_across_updates() {
+    let mut view = View::new().unwrap();
+    let repo = repository(&mut view, "incus");
+    let user = view.run("INSERT INTO users (username,email) VALUES ('uploader','uploader@example.invalid') RETURNING id", vec![]).unwrap().rows[0].get::<String, _>(0);
+    let id = uuid::Uuid::new_v4().to_string();
+    view.run(
+        "INSERT INTO incus_upload_sessions
+        (id, repository_id, user_id, artifact_path, product, version, filename,
+         bytes_received, storage_temp_path, staged_parts)
+        VALUES ($1,$2,$3,'p/1/f','p','1','f',0,'temp','[]')",
+        vec![id.encode(), repo.encode(), user.encode()],
+    )
+    .unwrap();
+    let append = "UPDATE incus_upload_sessions SET
+        staged_parts = CASE WHEN $2 > 0 THEN staged_parts || jsonb_build_array(
+            jsonb_build_object('key', $3::text, 'offset', bytes_received, 'size', $2))
+            ELSE staged_parts END,
+        bytes_received = bytes_received + $2, updated_at = NOW()
+        WHERE id = $1 AND status = 'receiving' AND staged_parts IS NOT NULL
+        RETURNING bytes_received, staged_parts";
+    for (size, key, total) in [(12, "first", 12), (0, "empty", 12), (9, "last", 21)] {
+        let row = &view
+            .run(append, vec![id.encode(), size.encode(), key.encode()])
+            .unwrap()
+            .rows[0];
+        assert_eq!(row.get::<i32, _>(0), total);
+    }
+    let parts = view
+        .run(
+            "SELECT staged_parts FROM incus_upload_sessions WHERE id=$1",
+            vec![id.encode()],
+        )
+        .unwrap()
+        .rows[0]
+        .get::<serde_json::Value, _>(0);
+    assert_eq!(
+        parts,
+        serde_json::json!([{"key":"first","offset":0,"size":12},{"key":"last","offset":12,"size":9}])
+    );
+    view.run(
+        "UPDATE incus_upload_sessions SET status='finalizing' WHERE id=$1",
+        vec![id.encode()],
+    )
+    .unwrap();
+    assert!(
+        view.run(append, vec![id.encode(), 5.encode(), "late".encode()])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn catalog_winner_is_independent_of_upload_order() {
+    // Exercise the same conditional upsert used by package ingestion.
+    let cte = include_str!("../../src/services/package_service.rs")
+        .split_once("const VERSION_UPSERT_CTE: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#")
+        .unwrap()
+        .0;
+    let query = format!("{cte} SELECT size_bytes FROM upserted");
+    let mut view = View::new().unwrap();
+    let repo = repository(&mut view, "npm");
+    let pkg = view
+        .run(
+            "INSERT INTO packages (repository_id,name,version)
+             VALUES ($1,'library','1') RETURNING id",
+            vec![repo.encode()],
+        )
+        .unwrap()
+        .rows[0]
+        .get::<String, _>(0);
+    for (version, attempts) in [
+        ("1", [("b", 20, true), ("a", 30, true), ("a", 10, true)]),
+        ("2", [("a", 10, true), ("a", 30, false), ("b", 20, false)]),
+    ] {
+        for (sum, size, applied) in attempts {
+            let rows = view
+                .run(
+                    &query,
+                    vec![pkg.encode(), version.encode(), size.encode(), sum.encode()],
+                )
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), usize::from(applied));
+            if applied {
+                assert_eq!(rows[0].get::<i32, _>(0), size);
+            }
+        }
+    }
+    let winners = view
+        .run(
+            "SELECT checksum_sha256, size_bytes FROM package_versions WHERE package_id=$1",
+            vec![pkg.encode()],
+        )
+        .unwrap();
+    assert_eq!(winners.rows.len(), 2);
+    for winner in winners.rows {
+        assert_eq!(winner.get::<String, _>(0), "a");
+        assert_eq!(winner.get::<i32, _>(1), 10);
+    }
+}

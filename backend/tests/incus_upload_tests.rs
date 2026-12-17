@@ -294,16 +294,19 @@ async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
         .ok();
 }
 
-/// Build the `AuthService` used by the optional-auth middleware so the routers
-/// resolve the `Authorization: Basic ...` header into an `AuthExtension`
-/// exactly as they do in production. Without this layer the handlers'
-/// mandatory `Extension<Option<AuthExtension>>` extractor is missing and every
-/// request 500s ("Missing request extension").
-fn auth_service(state: &SharedState, storage_path: &str) -> Arc<AuthService> {
-    Arc::new(AuthService::new(
+/// Use the same Basic authorization middleware as the mounted Incus routes.
+/// Upload handlers require the auth extension even on an anonymous request.
+fn upload_router(state: SharedState) -> axum::Router {
+    let service = Arc::new(AuthService::new(
         state.db.clone(),
-        Arc::new(test_config(storage_path)),
-    ))
+        Arc::new(state.config.clone()),
+    ));
+    incus::router()
+        .layer(axum::middleware::from_fn_with_state(
+            service,
+            optional_auth_middleware,
+        ))
+        .with_state(state)
 }
 
 /// Build a SharedState for the incus router.
@@ -342,7 +345,7 @@ fn sha256_hex(data: &[u8]) -> String {
 /// task, so artifact-row / download assertions must wait for this first.
 async fn await_finalize(state: &SharedState, key: &str, session_id: &str) -> serde_json::Value {
     for _ in 0..400 {
-        let app = incus::router().with_state(state.clone());
+        let app = upload_router(state.clone());
         let req = Request::builder()
             .method("GET")
             .uri(format!("/{}/uploads/{}", key, session_id))
@@ -390,7 +393,7 @@ async fn test_monolithic_streaming_upload() {
         .await
         .unwrap();
 
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/images/ubuntu/24.04/rootfs.tar.xz", key))
@@ -465,7 +468,7 @@ async fn test_chunked_upload_happy_path() {
     let auth = basic_auth_header(&username, "chunkpass");
 
     // POST — start chunked upload (with first chunk as body)
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/debian/12/rootfs.tar.gz/uploads", key))
@@ -487,7 +490,7 @@ async fn test_chunked_upload_happy_path() {
     assert_eq!(json["bytes_received"].as_i64().unwrap(), 1024 * 100);
 
     // PATCH — upload second chunk
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -502,7 +505,7 @@ async fn test_chunked_upload_happy_path() {
     );
 
     // PATCH — upload third chunk
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -517,7 +520,7 @@ async fn test_chunked_upload_happy_path() {
     );
 
     // PUT — complete upload
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -588,7 +591,7 @@ async fn test_chunked_upload_cancel() {
     let auth = basic_auth_header(&username, "cancelpass");
 
     // POST — start upload with some data
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/alpine/3.19/rootfs.tar.xz/uploads", key))
@@ -619,7 +622,7 @@ async fn test_chunked_upload_cancel() {
     );
 
     // DELETE — cancel
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("DELETE")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -672,7 +675,7 @@ async fn test_upload_progress_check() {
     let auth = basic_auth_header(&username, "progpass");
 
     // POST — start with 10 KB
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/centos/9/rootfs.tar.xz/uploads", key))
@@ -687,7 +690,7 @@ async fn test_upload_progress_check() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // PATCH — add 20 KB
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -698,7 +701,7 @@ async fn test_upload_progress_check() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
     // GET — check progress
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("GET")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -722,7 +725,7 @@ async fn test_upload_progress_check() {
     );
 
     // Cleanup (cancel the session first)
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("DELETE")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -752,7 +755,7 @@ async fn test_checksum_mismatch_rejection() {
     let auth = basic_auth_header(&username, "cksumpass");
 
     // POST — start upload
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/fedora/40/rootfs.tar.xz/uploads", key))
@@ -777,7 +780,7 @@ async fn test_checksum_mismatch_rejection() {
     let temp_path: String = session_row.get("storage_temp_path");
 
     // PUT — complete with wrong checksum
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -840,7 +843,7 @@ async fn test_resume_after_partial_upload() {
     let expected_sha = sha256_hex(&full_data);
 
     // POST — start with first 80 KB
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/arch/2024/rootfs.tar.xz/uploads", key))
@@ -855,7 +858,7 @@ async fn test_resume_after_partial_upload() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // GET — check progress to simulate resume
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("GET")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -870,7 +873,7 @@ async fn test_resume_after_partial_upload() {
     assert_eq!(received, 1024 * 80, "should have received 80 KB");
 
     // PATCH — resume with remaining data
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -881,7 +884,7 @@ async fn test_resume_after_partial_upload() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
     // PUT — complete with checksum verification
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -931,7 +934,7 @@ async fn test_duplicate_upload_upserts() {
     // First upload — 50 KB
     let data1 = test_data(1024 * 50);
     let sha1 = sha256_hex(&data1);
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/images/ubuntu/22.04/rootfs.tar.xz", key))
@@ -953,7 +956,7 @@ async fn test_duplicate_upload_upserts() {
     // Second upload — 75 KB to same path (different content)
     let data2: Vec<u8> = (0..1024 * 75).map(|i| ((i + 7) % 251) as u8).collect();
     let sha2 = sha256_hex(&data2);
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/images/ubuntu/22.04/rootfs.tar.xz", key))
@@ -1018,7 +1021,7 @@ async fn test_stale_session_cleanup() {
     let auth = basic_auth_header(&username, "stalepass");
 
     // POST — start an upload session
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/void/latest/rootfs.tar.xz/uploads", key))
@@ -1103,17 +1106,9 @@ async fn test_chunked_upload_cross_repo_session_rejected() {
     let key_a = repo_key(&pool, repo_a_id).await;
     let key_b = repo_key(&pool, repo_b_id).await;
     let state = build_state(pool.clone(), storage_path.to_str().unwrap());
-    let auth_svc = auth_service(&state, storage_path.to_str().unwrap());
     let auth = basic_auth_header(&username, "crosspass");
 
-    let make_app = || {
-        incus::router()
-            .layer(axum::middleware::from_fn_with_state(
-                auth_svc.clone(),
-                optional_auth_middleware,
-            ))
-            .with_state(state.clone())
-    };
+    let make_app = || upload_router(state.clone());
 
     // POST start under repo A.
     let req = Request::builder()

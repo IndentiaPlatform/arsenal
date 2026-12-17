@@ -171,6 +171,9 @@ impl Engine {
         es.iter().map(|e| self.eval(c, e)).collect()
     }
     pub(super) fn eval(&mut self, c: &Context, e: &Expr) -> Result<Cell> {
+        stacker::maybe_grow(384 * 1024, 4 * 1024 * 1024, || self.expression(c, e))
+    }
+    fn expression(&mut self, c: &Context, e: &Expr) -> Result<Cell> {
         use Expr as E;
         Ok(match e {
             E::Identifier(k) => c.resolve(None, &k.value)?,
@@ -226,6 +229,34 @@ impl Engine {
                 (self.eval(c, a)?.cmp_value(&self.eval(c, b)?).is_eq()
                     ^ matches!(e, E::IsDistinctFrom(..)))
                 .encode()
+            }
+            E::BinaryOp { left, op, right }
+                if matches!(left.as_ref(), E::Tuple(_))
+                    && matches!(right.as_ref(), E::Tuple(_)) =>
+            {
+                let (E::Tuple(a), E::Tuple(b)) = (left.as_ref(), right.as_ref()) else {
+                    unreachable!()
+                };
+                if a.len() != b.len() {
+                    return Err(invalid("tuple arity"));
+                }
+                let mut nil = false;
+                for (x, y) in a.iter().zip(b) {
+                    let (x, y) = (self.eval(c, x)?, self.eval(c, y)?);
+                    if x.null() || y.null() {
+                        if !matches!(op, Op::Eq | Op::NotEq) {
+                            return Ok(Cell::Null);
+                        }
+                        nil = true;
+                    } else if !x.same(&y) {
+                        return binary(x, op, y);
+                    }
+                }
+                if nil {
+                    Cell::Null
+                } else {
+                    binary(0.encode(), op, 0.encode())?
+                }
             }
             E::BinaryOp { left, op, right } => {
                 let v = self.eval(c, left)?;

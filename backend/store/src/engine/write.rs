@@ -116,26 +116,65 @@ impl Engine {
         }
         Ok(Some(vs))
     }
+    // These indexes are scoped to one statement, including its rules.
+    // They never outlive a rollback, refresh or transaction boundary.
+    pub(super) fn build_keys(&mut self, table: &str) -> Result<()> {
+        if self.keys.contains_key(table) {
+            return Ok(());
+        }
+        let mut maps = vec![HashMap::new(); CAT.tables[table].keys.len()];
+        let rows = self.state.tables[table].clone();
+        for (&id, row) in rows.iter() {
+            let b = record(table, id, row.clone());
+            for (i, key) in CAT.tables[table].keys.iter().enumerate() {
+                if let Some(value) = self.key(&b, key)?
+                    && maps[i].insert(read::tuple_key(&value)?, id).is_some()
+                {
+                    return Err(violation(key, table));
+                }
+            }
+        }
+        self.keys.insert(table.into(), maps);
+        Ok(())
+    }
     fn conflict(
         &mut self,
         table: &str,
         b: &Binding,
         skip: Option<i64>,
     ) -> Result<Option<(&'static Key, i64)>> {
-        let rows = self.state.tables[table].clone();
-        for k in &CAT.tables[table].keys {
-            let Some(values) = self.key(b, k)? else {
-                continue;
-            };
-            for (&id, row) in rows.iter() {
-                if Some(id) != skip
-                    && self.key(&record(table, id, row.clone()), k)?.as_ref() == Some(&values)
-                {
-                    return Ok(Some((k, id)));
-                }
+        self.build_keys(table)?;
+        for (i, key) in CAT.tables[table].keys.iter().enumerate() {
+            if let Some(values) = self.key(b, key)?
+                && let Some(&id) = self.keys[table][i].get(&read::tuple_key(&values)?)
+                && Some(id) != skip
+            {
+                return Ok(Some((key, id)));
             }
         }
         Ok(None)
+    }
+    fn write_row(&mut self, table: &str, id: i64, next: Option<&Binding>) -> Result<()> {
+        if self.keys.contains_key(table) {
+            let old = self
+                .state
+                .rows(table)?
+                .get(&id)
+                .map(|row| record(table, id, row.clone()));
+            for (i, key) in CAT.tables[table].keys.iter().enumerate() {
+                if let Some(ref b) = old
+                    && let Some(v) = self.key(b, key)?
+                {
+                    self.keys.get_mut(table).unwrap()[i].remove(&read::tuple_key(&v)?);
+                }
+                if let Some(b) = next
+                    && let Some(v) = self.key(b, key)?
+                {
+                    self.keys.get_mut(table).unwrap()[i].insert(read::tuple_key(&v)?, id);
+                }
+            }
+        }
+        self.state.put(table, id, next.map(|b| b.row.clone()))
     }
     fn references(&self, table: &str, b: &Binding) -> Result<()> {
         for fk in &CAT.tables[table].refs {
@@ -364,7 +403,11 @@ impl Engine {
         let mut result = Relation::default();
         let view = CAT.views.get(t);
         let names = if let Some(v) = view {
-            self.query(v, &Context::default())?.names
+            if let SetExpr::Select(select) = v.body.as_ref() {
+                read::headings(&Context::default(), &select.projection)?
+            } else {
+                return Err(invalid("non-writable view"));
+            }
         } else {
             CAT.tables
                 .get(t)
@@ -428,7 +471,7 @@ impl Engine {
                 self.inserted = false;
                 self.returning(&mut result, i.returning.as_deref(), &updated)?;
             } else {
-                self.state.put(t, id, Some(b.row.clone()))?;
+                self.write_row(t, id, Some(&b))?;
                 if !self.replay && !self.state.deferred {
                     self.references(t, &b)?
                 }
@@ -473,7 +516,7 @@ impl Engine {
         if let Some((key, _)) = self.conflict(t, next, old.id)? {
             return Err(violation(key, t));
         }
-        self.state.put(t, old.id.unwrap(), Some(next.row.clone()))?;
+        self.write_row(t, old.id.unwrap(), Some(next))?;
         if !self.state.deferred {
             self.references(t, next)?
         }
@@ -544,8 +587,11 @@ impl Engine {
         if !self.state.rows(t)?.contains_key(&id) {
             return Ok(());
         }
+        // A child rule can update another child before both are removed. Check
+        // references after the complete cascade and before publishing the statement.
+        self.state.deferred = true;
         self.fire(t, "BEFORE", "DELETE", Some(b), None, &[])?;
-        self.state.put(t, id, None)?;
+        self.write_row(t, id, None)?;
         self.cascade(t, b, None)?;
         self.fire(t, "AFTER", "DELETE", Some(b), None, &[])
     }
@@ -558,20 +604,48 @@ impl Engine {
             None => &[],
         };
         let mut result = Relation::default();
-        let rows = self
-            .state
-            .tables
-            .get(&t)
-            .ok_or_else(|| invalid(format!("unknown table {t}")))?
-            .clone();
+        // Normalization rules update the row they have just inserted.
+        // Narrow that common case without scanning or cloning the whole table.
+        let candidates = if let Some(Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        }) = &u.selection
+            && let Expr::Identifier(field) = left.as_ref()
+            && field.value == "id"
+            && let Expr::CompoundIdentifier(ids) = right.as_ref()
+            && ids.len() == 2
+            && ids[0].value.eq_ignore_ascii_case("new")
+            && ids[1].value == "id"
+            && let Some(b) = outer.bindings.iter().rev().find(|b| b.alias == "new")
+            && Arc::ptr_eq(&b.names, &CAT.tables[&t].fields)
+            && let Some(id) = b.id
+            && CAT.tables[&t]
+                .keys
+                .iter()
+                .any(|key| key.primary && key.columns.len() == 1 && name(&key.columns[0]) == "id")
+        {
+            self.state
+                .rows(&t)?
+                .get(&id)
+                .map(|v| vec![(id, v.clone())])
+                .unwrap_or_default()
+        } else {
+            self.state
+                .rows(&t)?
+                .iter()
+                .map(|(&id, v)| (id, v.clone()))
+                .collect()
+        };
+
         if let Some(p) = &u.returning {
             result.names = read::headings(
                 &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
                 p,
             )?
         }
-        for (&id, row) in rows.iter() {
-            let mut old = record(&t, id, row.clone());
+        for (id, row) in candidates {
+            let mut old = record(&t, id, row);
             old.alias = alias.clone();
             let mut c = outer.child();
             c.bindings.push(old.clone());

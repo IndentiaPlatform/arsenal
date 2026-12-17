@@ -153,7 +153,7 @@ impl Engine {
                     let mut value = self.set(left, outer, &[])?;
                     rename(&mut value, &c.alias)?;
                     let mut frontier = value.clone();
-                    for _ in 0..1024 {
+                    for _ in 0..65536 {
                         if frontier.rows.is_empty() {
                             break;
                         }
@@ -269,12 +269,17 @@ impl Engine {
             _ => Err(invalid("unsupported set expression")),
         }
     }
-    fn source(&mut self, src: &TableFactor, c: &Context) -> Result<Batch> {
+    fn source(
+        &mut self,
+        src: &TableFactor,
+        c: &Context,
+        condition: Option<&Expr>,
+    ) -> Result<Batch> {
         let mut ids = vec![];
         let (base, alias, mut r) = match src {
             TableFactor::NestedJoin {
                 table_with_joins, ..
-            } => return self.join((c.clone(), vec![c.clone()]), table_with_joins),
+            } => return self.join((c.clone(), vec![c.clone()]), table_with_joins, None),
             TableFactor::Derived {
                 subquery, alias, ..
             } => ("".into(), alias, self.query(subquery, c)?),
@@ -299,12 +304,31 @@ impl Engine {
                 } else if let Some(q) = CAT.views.get(&key) {
                     self.query(q, &Context::default())?
                 } else {
-                    let rows = self.state.rows(&key)?;
-                    ids.extend(rows.keys().copied());
-                    Relation {
-                        names: CAT.tables[&key].fields.clone(),
-                        rows: rows.values().cloned().collect(),
-                        changes: 0,
+                    if let Some(expr) = condition
+                        && let Some(matches) = self.lookup(
+                            &key,
+                            &alias
+                                .as_ref()
+                                .map_or_else(|| key.clone(), |a| name(&a.name)),
+                            expr,
+                            c,
+                        )?
+                    {
+                        ids = matches;
+                        let rows = self.state.rows(&key)?;
+                        Relation {
+                            names: CAT.tables[&key].fields.clone(),
+                            rows: ids.iter().map(|id| rows[id].clone()).collect(),
+                            changes: 0,
+                        }
+                    } else {
+                        let rows = self.state.rows(&key)?;
+                        ids.extend(rows.keys().copied());
+                        Relation {
+                            names: CAT.tables[&key].fields.clone(),
+                            rows: rows.values().cloned().collect(),
+                            changes: 0,
+                        }
                     }
                 };
                 (key, alias, rel)
@@ -396,7 +420,12 @@ impl Engine {
             changes: 0,
         })
     }
-    fn join(&mut self, mut batch: Batch, table: &TableWithJoins) -> Result<Batch> {
+    fn join(
+        &mut self,
+        mut batch: Batch,
+        table: &TableWithJoins,
+        filter: Option<&Expr>,
+    ) -> Result<Batch> {
         for (src, op) in std::iter::once((&table.relation, None)).chain(
             table
                 .joins
@@ -413,7 +442,15 @@ impl Engine {
             let mut result = vec![];
             let mut shape = None;
             for ctx in batch.1 {
-                let (empty, candidates) = self.source(src, &ctx)?;
+                let (empty, candidates) = self.source(
+                    src,
+                    &ctx,
+                    match constraint {
+                        Some(JoinConstraint::On(e)) => Some(e),
+                        None if table.joins.is_empty() => filter,
+                        _ => None,
+                    },
+                )?;
                 let mut found = false;
                 for row in candidates {
                     let ok = match constraint {
@@ -444,7 +481,7 @@ impl Engine {
             let shape = if let Some(s) = shape {
                 s
             } else {
-                self.source(src, &batch.0)?.0
+                self.source(src, &batch.0, None)?.0
             };
             batch = (shape, result)
         }
@@ -453,7 +490,7 @@ impl Engine {
     pub(super) fn join_tables(&mut self, c: &Context, tables: &[TableWithJoins]) -> Result<Batch> {
         let mut b = (c.clone(), vec![c.clone()]);
         for t in tables {
-            b = self.join(b, t)?
+            b = self.join(b, t, None)?
         }
         Ok(b)
     }
@@ -494,7 +531,15 @@ impl Engine {
             .collect()
     }
     fn select(&mut self, s: &Select, outer: &Context, order: &[OrderByExpr]) -> Result<Relation> {
-        let (shape, rows) = self.join_tables(&outer.child(), &s.from)?;
+        let (shape, rows) = if let [src] = s.from.as_slice() {
+            self.join(
+                (outer.child(), vec![outer.child()]),
+                src,
+                s.selection.as_ref(),
+            )?
+        } else {
+            self.join_tables(&outer.child(), &s.from)?
+        };
         let names = headings(&shape, &s.projection)?;
         let mut filtered = vec![];
         for c in rows {
@@ -698,5 +743,101 @@ impl Engine {
             sum = (sum.number()? / pairs.len() as f64).encode()
         }
         Ok(sum)
+    }
+}
+
+// Resolve simple equality terms against already-bound relations. The full
+// predicate is still evaluated for the candidate, including all ACL filters.
+fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<&'a Expr> {
+    fn bound(e: &Expr, alias: &str) -> bool {
+        match e {
+            Expr::Value(_) => true,
+            Expr::CompoundIdentifier(ids) => {
+                ids.len() == 2 && !ids[0].value.eq_ignore_ascii_case(alias)
+            }
+            Expr::Nested(e) => bound(e, alias),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::StringConcat,
+                right,
+            } => bound(left, alias) && bound(right, alias),
+            _ => false,
+        }
+    }
+    match filter {
+        Expr::Nested(e) => equality(e, alias, col),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => equality(left, alias, col).or_else(|| equality(right, alias, col)),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            for (a, b) in [(left, right), (right, left)] {
+                if let Expr::CompoundIdentifier(ids) = a.as_ref()
+                    && ids.len() == 2
+                    && ids[0].value.eq_ignore_ascii_case(alias)
+                    && ids[1].value.eq_ignore_ascii_case(col)
+                    && bound(b, alias)
+                {
+                    return Some(b);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+impl Engine {
+    fn lookup(
+        &mut self,
+        table: &str,
+        alias: &str,
+        filter: &Expr,
+        c: &Context,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(t) = CAT.tables.get(table) else {
+            return Ok(None);
+        };
+        for (i, key) in t.keys.iter().enumerate() {
+            if key.filter.is_some() {
+                continue;
+            }
+            let Some(args) = key
+                .columns
+                .iter()
+                .map(|e| {
+                    if let Expr::Identifier(id) = e {
+                        equality(filter, alias, &id.value)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let values = args
+                .iter()
+                .map(|arg| self.eval(c, arg))
+                .collect::<Result<Vec<_>>>()?;
+            // Numeric comparisons permit cross-type equality. Only use the index
+            // for exact text keys so the optimization cannot exclude a valid match.
+            if !values.iter().all(|v| matches!(v, Cell::Text(_))) {
+                continue;
+            }
+            self.build_keys(table)?;
+            return Ok(Some(
+                self.keys[table][i]
+                    .get(&tuple_key(&values)?)
+                    .copied()
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        Ok(None)
     }
 }

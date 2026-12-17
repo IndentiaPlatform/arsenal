@@ -1510,21 +1510,19 @@ mod xrepo_authz_2443 {
 
     async fn cleanup(pool: &StorePool, repos: &[Uuid], users: &[Uuid]) {
         for r in repos {
-            for tbl in [
-                "promotion_approvals",
-                "promotion_rules",
-                "curation_packages",
-                "curation_rules",
-                "role_assignments",
-                "artifacts",
+            for sql in [
+                "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
+                "DELETE FROM promotion_rules WHERE source_repo_id = $1 OR target_repo_id = $1",
+                "DELETE FROM curation_packages WHERE staging_repo_id = $1 OR remote_repo_id = $1",
+                "DELETE FROM curation_rules WHERE staging_repo_id = $1",
+                "DELETE FROM role_assignments WHERE repository_id = $1",
+                "DELETE FROM artifacts WHERE repository_id = $1",
             ] {
-                let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-                    "DELETE FROM {tbl} WHERE staging_repo_id = $1 OR source_repo_id = $1 \
-                     OR repository_id = $1 OR remote_repo_id = $1 OR target_repo_id = $1"
-                )))
-                .bind(r)
-                .execute(pool)
-                .await;
+                arsenal_store::query(sql)
+                    .bind(r)
+                    .execute(pool)
+                    .await
+                    .expect("clean repository fixture");
             }
         }
         for r in repos {
