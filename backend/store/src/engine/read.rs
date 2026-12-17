@@ -5,7 +5,7 @@ type Batch = (Context, Vec<Context>);
 struct Aggregates {
     depth: usize,
     group: bool,
-    windows: Vec<(String, WindowSpec)>,
+    windows: Vec<(String, Function, WindowSpec)>,
 }
 impl Visitor for Aggregates {
     type Break = ();
@@ -22,7 +22,7 @@ impl Visitor for Aggregates {
             && let Expr::Function(f) = e
         {
             if let Some(WindowType::WindowSpec(w)) = &f.over {
-                self.windows.push((f.to_string(), w.clone()))
+                self.windows.push((f.to_string(), f.clone(), w.clone()))
             } else {
                 self.group |= eval::aggregate(f)
             }
@@ -596,27 +596,8 @@ impl Engine {
                 }
             }
         }
-        for (label, spec) in ag.windows {
-            let mut buckets = BTreeMap::new();
-            for (i, c) in filtered.iter().enumerate() {
-                let key = tuple_key(&self.values(c, &spec.partition_by)?)?;
-                buckets
-                    .entry(key)
-                    .or_insert_with(Vec::new)
-                    .push((i, self.order_keys(c, &spec.order_by, None)?));
-            }
-            for mut bucket in buckets.into_values() {
-                bucket.sort_by(|a, b| by(&a.1, &b.1, &spec.order_by));
-                let size = bucket.len();
-                for (n, (i, _)) in bucket.into_iter().enumerate() {
-                    let value = if label.to_ascii_lowercase().starts_with("count(*)") {
-                        size
-                    } else {
-                        n + 1
-                    };
-                    filtered[i].rank.insert(label.clone(), value as i64);
-                }
-            }
+        for (label, f, spec) in ag.windows {
+            self.window(&mut filtered, &label, &f, &spec)?
         }
         let mut result = vec![];
         for mut c in filtered {
@@ -646,6 +627,87 @@ impl Engine {
             rows,
             changes: 0,
         })
+    }
+    /// Evaluate one window function over `rows`, storing each row's value
+    /// under `label`. Ranking functions number the ordered partition;
+    /// aggregates use SQL's default frame: the whole partition without
+    /// ORDER BY, else every row up to and including the current row's peers.
+    fn window(
+        &mut self,
+        rows: &mut [Context],
+        label: &str,
+        f: &Function,
+        spec: &WindowSpec,
+    ) -> Result<()> {
+        if spec.window_frame.is_some() {
+            return Err(invalid(format!("unsupported window frame in {f}")));
+        }
+        let key = name(&f.name);
+        let input = eval::args(f)?;
+        let ranking = matches!(key.as_str(), "row_number" | "rank" | "dense_rank");
+        if !ranking && !eval::aggregate(f) {
+            return Err(invalid(format!("unsupported window function {f}")));
+        }
+        let mut buckets = BTreeMap::new();
+        for (i, c) in rows.iter().enumerate() {
+            let key = tuple_key(&self.values(c, &spec.partition_by)?)?;
+            buckets
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push((i, self.order_keys(c, &spec.order_by, None)?));
+        }
+        for mut bucket in buckets.into_values() {
+            bucket.sort_by(|a, b| by(&a.1, &b.1, &spec.order_by));
+            // Index one past the last peer of each row (rows whose ORDER BY
+            // keys compare equal share a frame end and a rank).
+            let mut ends = vec![bucket.len(); bucket.len()];
+            let mut starts = vec![0; bucket.len()];
+            let mut dense = vec![1; bucket.len()];
+            let mut start = 0;
+            for n in 1..=bucket.len() {
+                if n == bucket.len()
+                    || by(&bucket[n - 1].1, &bucket[n].1, &spec.order_by) != Ordering::Equal
+                {
+                    let level = if start == 0 { 1 } else { dense[start - 1] + 1 };
+                    for m in start..n {
+                        ends[m] = n;
+                        starts[m] = start;
+                        dense[m] = level;
+                    }
+                    start = n;
+                }
+            }
+            let members: Vec<Context> = bucket.iter().map(|(i, _)| rows[*i].clone()).collect();
+            let mut cache: Option<(usize, Cell)> = None;
+            for (n, (i, _)) in bucket.iter().enumerate() {
+                let value = match key.as_str() {
+                    "row_number" => ((n + 1) as i64).encode(),
+                    "rank" => ((starts[n] + 1) as i64).encode(),
+                    "dense_rank" => (dense[n] as i64).encode(),
+                    _ => {
+                        let end = if spec.order_by.is_empty() {
+                            members.len()
+                        } else {
+                            ends[n]
+                        };
+                        match &cache {
+                            Some((e, v)) if *e == end => v.clone(),
+                            _ => {
+                                let frame = Context {
+                                    group: Some(Arc::new(members[..end].to_vec())),
+                                    ..rows[*i].clone()
+                                };
+                                let v = self.aggregate(&frame, f, &key, &input)?;
+                                cache = Some((end, v.clone()));
+                                v
+                            }
+                        }
+                    }
+                };
+                rows[*i].rank.insert(label.to_owned(), value);
+            }
+        }
+        Ok(())
     }
     pub(super) fn aggregate(
         &mut self,

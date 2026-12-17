@@ -612,6 +612,39 @@ fn task_windows_and_tuple_filters_preserve_the_filtered_count() {
 }
 
 #[test]
+fn ranking_and_aggregate_windows_follow_sql_frames() {
+    let mut v = View::new().unwrap();
+    let rows = v.run("WITH sample(g,ver,at,size) AS (VALUES ('a','1',1,10),('a','1',3,20),('a','2',2,30),('a','3',2,40),('b','9',5,50)) SELECT g,ver,at,max(at) OVER (PARTITION BY g,ver) AS ver_at,rank() OVER (PARTITION BY g ORDER BY at DESC) AS rk,dense_rank() OVER (PARTITION BY g ORDER BY at DESC) AS drk,sum(size) OVER (PARTITION BY g ORDER BY at) AS running FROM sample ORDER BY g,at,ver", vec![]).unwrap().rows;
+    let got = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<String, _>("ver"),
+                r.get::<i64, _>("ver_at"),
+                r.get::<i64, _>("rk"),
+                r.get::<i64, _>("drk"),
+                r.get::<i64, _>("running"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let row = |ver: &str, at, rk, drk, run| (ver.to_owned(), at, rk, drk, run);
+    assert_eq!(
+        got,
+        [
+            row("1", 3, 4, 3, 10),
+            row("2", 2, 2, 2, 80),
+            row("3", 2, 2, 2, 80),
+            row("1", 3, 1, 1, 100),
+            row("9", 5, 1, 1, 50),
+        ]
+    );
+    // The lifecycle preview shape: aggregates over a windowed derived table.
+    let total = v.run("WITH sample(g,ver,at,size) AS (VALUES ('a','1',1,10),('a','1',3,20),('a','2',2,30),('a','3',2,40)), ranked AS (SELECT size, dense_rank() OVER (PARTITION BY g ORDER BY ver_at DESC, ver DESC) AS rn FROM (SELECT sample.*, max(at) OVER (PARTITION BY g, ver) AS ver_at FROM sample) s) SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS bytes FROM ranked WHERE rn > 1", vec![]).unwrap().rows;
+    assert_eq!(total[0].get::<i64, _>("count"), 2);
+    assert_eq!(total[0].get::<i64, _>("bytes"), 70);
+}
+
+#[test]
 fn recursive_path_expansion_evaluates_non_recursive_union_once() {
     let mut view = View::new().unwrap();
     let rows=view.run("WITH RECURSIVE roots AS (SELECT 1 AS depth UNION ALL SELECT 2), paths(n) AS (SELECT depth FROM roots UNION ALL SELECT n+1 FROM paths WHERE n<3) SELECT n, count(*) AS hits FROM paths GROUP BY n ORDER BY n",vec![]).unwrap().rows;

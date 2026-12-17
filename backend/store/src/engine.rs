@@ -176,7 +176,7 @@ struct Context {
     bindings: Vec<Binding>,
     outer: usize,
     group: Option<Arc<Vec<Context>>>,
-    rank: HashMap<String, i64>,
+    rank: HashMap<String, Cell>,
 }
 impl Context {
     fn child(&self) -> Self {

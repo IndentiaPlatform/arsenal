@@ -459,12 +459,11 @@ impl Engine {
     fn function(&mut self, c: &Context, f: &Function) -> Result<Cell> {
         let key = name(&f.name);
         let input = args(f)?;
-        if f.over.is_some() && (key == "row_number" || key == "count" && input.is_empty()) {
+        if f.over.is_some() {
             return c
                 .rank
                 .get(&f.to_string())
-                .copied()
-                .map(|n| n.encode())
+                .cloned()
                 .ok_or_else(|| invalid("missing window"));
         }
         if aggregate(f) {
