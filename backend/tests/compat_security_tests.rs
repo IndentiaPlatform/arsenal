@@ -855,7 +855,7 @@ async fn delegated_permission_updates_preserve_the_target_and_token_scope() {
         "name": name,
         "repo": {
             "repositories": [repo], "include-patterns": ["public/**"], "exclude-patterns": ["public/private/**"],
-            "actions": { "groups": { group.clone(): ["manage", "read"] } }
+            "actions": { "groups": { group.clone(): ["read", "manage"] } }
         },
         "build": { "repositories": ["ANY"], "actions": { "groups": { group.clone(): ["manage"] } } }
     });
@@ -2227,16 +2227,20 @@ async fn a_self_minted_refresh_chain_cannot_outlive_the_callers_token() {
         )
         .await;
     assert_eq!(minted.status, StatusCode::OK);
+    // Rotation revokes the first access token, so validate its expiry before exchanging it.
+    let first = minted.body["access_token"].as_str().unwrap();
+    assert!(auth.validate_access_token(first).unwrap().exp <= exp);
     let rotated =
         exchange_compat_refresh(&fx, minted.body["refresh_token"].as_str().unwrap()).await;
     assert_eq!(rotated.status, StatusCode::OK);
+    assert!(auth.validate_access_token(first).is_err());
+    let current = rotated.body["access_token"].as_str().unwrap();
+    assert!(auth.validate_access_token(current).unwrap().exp <= exp);
     for reply in [&minted, &rotated] {
         let id: Uuid = reply.body["token_id"].as_str().unwrap().parse().unwrap();
         let limit: i64 = sqlx::query_scalar("SELECT extract(epoch FROM cap_at)::bigint FROM compat_access_tokens WHERE token_id = $1 AND user_id = $2")
             .bind(id).bind(user.id).fetch_one(&fx.pool).await.unwrap();
         assert_eq!(limit, exp);
-        let token = reply.body["access_token"].as_str().unwrap();
-        assert!(auth.validate_access_token(token).unwrap().exp <= exp);
     }
     sqlx::query(
         "UPDATE compat_access_tokens SET cap_at = now() - interval '1 second' WHERE user_id = $1",
