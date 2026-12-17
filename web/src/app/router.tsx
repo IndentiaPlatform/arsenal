@@ -11,6 +11,7 @@ import { NotServed, Served } from "../components/State";
 import { LoginPage } from "../pages/LoginPage";
 import { AuthCallbackPage } from "../pages/AuthCallbackPage";
 import { GovernancePage } from "../governance/GovernancePage";
+import { ModelsPage } from "../models/ModelsPage";
 import { DistributionPage } from "../distribution/DistributionPage";
 import { RuntimeSecurityPage } from "../runtime/RuntimeSecurityPage";
 import { LogoutPage } from "../pages/LogoutPage";
@@ -79,7 +80,7 @@ function needs(calls: Call[], page: ReactNode): ReactNode {
   );
 }
 
-const BUILT = new Set(["/", "/artifacts", "/packages", "/search", "/builds", "/release-bundles", "/governance", "/distribution", "/runtime"]);
+const BUILT = new Set(["/", "/artifacts", "/packages", "/search", "/builds", "/release-bundles", "/governance", "/distribution", "/admin/models", "/runtime"]);
 
 /** Navigation targets whose page comes in a later PLAN.md task. */
 const planned: RouteObject[] = NAV_SECTIONS.flatMap((s) =>
@@ -163,6 +164,7 @@ export const routes: RouteObject[] = [
       { path: "release-bundles/:name", element: <BundleRoute /> },
       { path: "release-bundles/:name/:version", element: <VersionRoute /> },
       { path: "governance", element: <AdminRoute><GovernancePage /></AdminRoute> },
+      { path: "admin/models", element: <AdminRoute><ModelsPage /></AdminRoute> },
       { path: "distribution", element: <AdminRoute><DistributionPage /></AdminRoute> },
       { path: "runtime", element: <AdminRoute><RuntimeSecurityPage /></AdminRoute> },
       { path: "release-lifecycle/*", element: <ToReleaseBundles /> },

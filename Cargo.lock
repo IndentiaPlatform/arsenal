@@ -243,6 +243,7 @@ version = "1.12.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "arsenal-indentiadb",
  "async-stream",
  "async-trait",
  "axum 0.7.9",
@@ -361,6 +362,31 @@ dependencies = [
  "zip 9.1.2",
  "zstd 0.14.3",
  "zxcvbn",
+]
+
+[[package]]
+name = "arsenal-indentiadb"
+version = "1.12.3"
+dependencies = [
+ "anyhow",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "hex",
+ "object_store",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "urlencoding",
+ "uuid",
 ]
 
 [[package]]

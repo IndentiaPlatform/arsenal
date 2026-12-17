@@ -1,0 +1,11 @@
+SELECT DISTINCT ?supplier ?digest ?package ?issue WHERE {
+  GRAPH $graph {
+    ?img a:digest ?digest .
+    ?img a:dependsOn ?direct .
+    ?direct a:dependsOn+ ?component .
+    ?component a:package ?package .
+    FILTER NOT EXISTS { ?img a:dependsOn ?component }
+    ?component a:supplier ?supplier ; a:affectedBy ?issue .
+    $filter
+  }
+}

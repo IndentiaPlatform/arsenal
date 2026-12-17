@@ -1,0 +1,9 @@
+SELECT DISTINCT ?build ?digest ?base ?issue WHERE {
+  GRAPH $graph {
+    ?b a:build ?build ; a:produced ?img .
+    ?img a:digest ?digest ; a:basedOn+ ?parent .
+    ?parent a:digest ?base .
+    ?parent a:dependsOn*/a:affectedBy ?issue .
+    $filter
+  }
+}

@@ -1,0 +1,7 @@
+SELECT DISTINCT ?workload ?image ?digest WHERE {
+  GRAPH $graph { ?w a:state "running" ; a:workload ?workload ; a:uses ?img .
+    ?img a:image ?image ; a:digest ?digest .
+    ?img a:status "rejected" .
+    $filter
+  }
+}

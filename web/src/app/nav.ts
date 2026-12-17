@@ -32,6 +32,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { id: "admin-repositories", to: "/admin/repositories", key: "nav.admin.repositories" },
       { id: "governance", to: "/governance", key: "nav.governance" },
+      { id: "models", to: "/admin/models", key: "nav.models" },
       { id: "distribution", to: "/distribution", key: "nav.distribution" },
       { id: "runtime", to: "/runtime", key: "nav.runtime" },
       { id: "admin-replications", to: "/admin/replications", key: "nav.admin.replications" },

@@ -33,6 +33,73 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
 - **Artifact Signing** - GPG and RSA signing integrated into Debian, RPM, Alpine, Pacman, and Conda handlers
 
+## Run Arsenal on IndentiaDB
+
+The native Rust registry stores accounts, permissions, browser sessions,
+artifact metadata, search data, jobs and the software supply chain knowledge
+graph in **IndentiaDB**. It uses one SPARQL endpoint and a private filesystem
+for registry bytes. Model payloads can use SeaweedFS. The native service
+runs with PostgreSQL and OpenSearch offline. The standalone Rust dependency
+tree excludes SQLx and database drivers for the old stack.
+
+Build the API with `cargo build --locked --release -p arsenal-indentiadb`.
+Use Node.js 22+ for the operator CLI and worker. Set `ARSENAL_TENANT`,
+`INDENTIADB_URL` and an absolute `ARSENAL_BLOB_ROOT`. Supply the database
+token through BWS. For one-time administrator setup, inject a separate
+`ARSENAL_ACCOUNT_KEY` containing 32 random bytes encoded as unpadded
+base64url. Keep this key out of the API and worker environments.
+
+```sh
+bws run -- node registry/cli.mjs account admin operator
+bws run -- ./target/release/arsenal-indentiadb
+# In another terminal, with the same tenant and storage
+bws run -- node registry/cli.mjs worker
+```
+
+The HTTP service binds to loopback on port 8080. Send a bearer key as
+`Authorization: Bearer operator:<key>` or sign in with the account name and
+its new key through the same-origin HTTPS login route. The fast search
+route and the web client's artifact name search both enforce repository
+permissions. The [migration guide](docs/indentiadb.md) covers verified
+downloads, account activation, inherited grants, queued scans and rollback.
+[Package the Rust runtime](registry/package-native.sh) to deploy the API,
+CLI and worker together.
+
+**Migration boundary.** The same native service can run inside the combined
+`arsenal` binary with `ARSENAL_RUNTIME=indentiadb`. This selects the generic
+registry, search, sessions, reports and jobs described here. The combined
+binary defaults to legacy mode. Its full set of package protocols, SSO,
+legacy package replication, other queues and the original Compose deployment
+still depend on PostgreSQL. Retain the source for any workflows that have
+not been migrated.
+
+## Model hub, MatrixHub and SeaweedFS
+
+Arsenal can host private models on the native IndentiaDB runtime. Open
+**Administration → Model hub** at `/admin/models` to import a pinned model
+from a MatrixHub or Hugging Face-compatible source, inspect its files and
+checksums, and release or revoke a snapshot. Uploaded and replicated versions
+start in review. Only an administrator can release them.
+
+- **Hugging Face clients** can create a private model, upload a folder or
+  file, browse revisions and download a released snapshot. Set
+  `HF_ENDPOINT=https://arsenal.example.org/huggingface/models` for the
+  repository named `models`. Inject `HF_TOKEN` through BWS.
+- **SeaweedFS** stores model bytes through its S3 gateway. Set
+  `ARSENAL_MODEL_STORAGE=seaweedfs`, configure the bucket and endpoint, and
+  supply tenant credentials through BWS. IndentiaDB holds manifests,
+  permissions, decisions, report digests and synchronization state.
+- **Scheduled replication** imports from an approved HF source or synchronizes
+  a dedicated Git branch in either or both directions, including Git LFS.
+  Only released content leaves Arsenal. Conflicting edits stop the sync.
+- **Fabrica** can read released manifests and attach report digests through
+  the API. Arsenal operates independently of Fabrica and PostgreSQL in this
+  runtime.
+
+See the [model hub guide](docs/model-hub.md) for the upload URL, BWS keys,
+SeaweedFS setup, worker configuration, protocol limits and reproducible
+integration checks with real model weights.
+
 ## System Architecture
 
 ```mermaid

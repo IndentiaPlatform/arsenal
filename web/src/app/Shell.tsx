@@ -103,7 +103,7 @@ export function Shell() {
       homeHref={withBase(withScope("/", project))}
       nav={nav}
       center={<GlobalSearch />}
-      actions={[<ProjectSelector key="project" />]}
+      actions={pathname === "/admin/models" ? [] : [<ProjectSelector key="project" />]}
       sidebar={<SideNav isAdmin={isAdmin} />}
       userMenuExtra={userMenu}
       locale={locale}
