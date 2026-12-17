@@ -187,7 +187,12 @@ export type DistributionJobTarget = {
 
 export type DistributionJobDetail = DistributionJob & { targets: DistributionJobTarget[] };
 
+export type PreheatJob = { id: number; type: "preheat"; state: string };
+
 export const distribution = {
+  preheat: (body: { image: string; reference: string }) =>
+    request<PreheatJob>("/api/v1/dragonfly/preheat", { method: "POST", body }),
+  preheatStatus: (id: number) => request<PreheatJob>(`/api/v1/dragonfly/preheat/${id}`),
   listEdges: () => request<EdgeNode[]>("/api/v1/distribution/edges"),
   createEdge: (body: { name: string; display_name?: string; url: string; region?: string; zone?: string }) =>
     request<EdgeNode>("/api/v1/distribution/edges", { method: "POST", body }),

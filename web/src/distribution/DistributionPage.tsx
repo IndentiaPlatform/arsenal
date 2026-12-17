@@ -1,6 +1,6 @@
 /**
  * Distribution & Edge Nodes UI (`/distribution`):
- * Register & health-check Edge Nodes, distribute Release Bundles v2, track jobs.
+ * Register & health-check Edge Nodes, preview Release Bundle distribution, track jobs.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Plus, Send, Server, Trash2 } from "lucide-react";
@@ -76,6 +76,8 @@ export function DistributionPage() {
   if (edges.isPending || jobs.isPending) return <Loading />;
   if (edges.isError) return <ErrorState error={edges.error} onRetry={() => void edges.refetch()} />;
 
+  if (jobs.isError) return <ErrorState error={jobs.error} onRetry={() => void jobs.refetch()} />;
+
   const edgeList = edges.data ?? [];
   const jobList = jobs.data ?? [];
   const onlineCount = edgeList.filter((e) => e.status === "online").length;
@@ -98,7 +100,7 @@ export function DistributionPage() {
     <section className="flex flex-col gap-4">
       <PageHeading
         title="Distribution & Edge Nodes"
-        description="Distribute signed Release Bundles v2 to remote Arsenal Edge Nodes and monitor sync status."
+        description="Check edge connectivity, preview bundle distribution and preheat OCI images."
       />
       {statusMsg ? (
         <Alert role="status">
@@ -119,7 +121,9 @@ export function DistributionPage() {
         <TabsList>
           <TabsTrigger value="edges">Edge Nodes ({edgeList.length})</TabsTrigger>
           <TabsTrigger value="jobs">Distribution Jobs ({jobList.length})</TabsTrigger>
+          {isAdmin ? <TabsTrigger value="preheat">Dragonfly preheat</TabsTrigger> : null}
         </TabsList>
+        {isAdmin ? <TabsContent value="preheat" className="pt-2"><PreheatPanel /></TabsContent> : null}
 
         <TabsContent value="edges" className="flex flex-col gap-4 pt-2">
           {isAdmin ? (
@@ -227,5 +231,48 @@ export function DistributionPage() {
         </TabsContent>
       </Tabs>
     </section>
+  );
+}
+
+function PreheatPanel() {
+  const [image, setImage] = useState("");
+  const [reference, setReference] = useState("");
+  const submit = useMutation({ mutationFn: distribution.preheat, retry: false });
+  const refresh = useMutation({ mutationFn: distribution.preheatStatus, retry: false });
+  const job = refresh.data ?? submit.data;
+  const error = submit.error ?? refresh.error;
+  const busy = submit.isPending || refresh.isPending;
+  function start(event: FormEvent) {
+    event.preventDefault();
+    refresh.reset();
+    submit.mutate({ image: image.trim(), reference: reference.trim() });
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Preheat an OCI image</CardTitle>
+        <CardDescription>Send an image from the configured registry to a Dragonfly seed peer. Use a digest to pin an exact version.</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <form onSubmit={start} className="grid items-end gap-3 md:grid-cols-[1fr_1fr_auto]">
+          <Field>
+            <FieldLabel htmlFor="preheat-image">Image path</FieldLabel>
+            <Input id="preheat-image" required maxLength={255} placeholder="local/team/app" value={image} onChange={(e) => setImage(e.target.value)} />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="preheat-reference">Tag or digest</FieldLabel>
+            <Input id="preheat-reference" required maxLength={128} placeholder="v1.0.0" value={reference} onChange={(e) => setReference(e.target.value)} />
+          </Field>
+          <Button type="submit" disabled={busy || !image.trim() || !reference.trim()}>Start preheat</Button>
+        </form>
+        {error ? <Alert role="alert" variant="destructive"><AlertTitle>Dragonfly request failed</AlertTitle><AlertDescription>{error.message}</AlertDescription></Alert> : null}
+        {job ? (
+          <div className="flex flex-wrap items-center gap-3 text-sm">
+            <span role="status">Job #{job.id} · {submit.variables?.image} · {submit.variables?.reference} · {job.state}</span>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => refresh.mutate(job.id)}>Refresh status</Button>
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
   );
 }
