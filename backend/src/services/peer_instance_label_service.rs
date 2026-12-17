@@ -3,16 +3,16 @@
 //! Provides CRUD operations for key:value labels on peer instances,
 //! used for sync policy matching and organizational grouping.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::services::repository_label_service::LabelEntry;
 
 /// A label attached to a peer instance.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, arsenal_store::FromRow)]
 pub struct PeerInstanceLabel {
     pub id: Uuid,
     pub peer_instance_id: Uuid,
@@ -23,17 +23,17 @@ pub struct PeerInstanceLabel {
 
 /// Service for managing peer instance labels.
 pub struct PeerInstanceLabelService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PeerInstanceLabelService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Get all labels for a peer instance, ordered by key.
     pub async fn get_labels(&self, peer_instance_id: Uuid) -> Result<Vec<PeerInstanceLabel>> {
-        let labels: Vec<PeerInstanceLabel> = sqlx::query_as(
+        let labels: Vec<PeerInstanceLabel> = arsenal_store::query_as(
             r#"
             SELECT id, peer_instance_id, label_key, label_value, created_at
             FROM peer_instance_labels
@@ -57,14 +57,14 @@ impl PeerInstanceLabelService {
     ) -> Result<Vec<PeerInstanceLabel>> {
         let mut tx = self.db.begin().await?;
 
-        sqlx::query("DELETE FROM peer_instance_labels WHERE peer_instance_id = $1")
+        arsenal_store::query("DELETE FROM peer_instance_labels WHERE peer_instance_id = $1")
             .bind(peer_instance_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         for label in labels {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO peer_instance_labels (peer_instance_id, label_key, label_value)
                 VALUES ($1, $2, $3)
@@ -90,7 +90,7 @@ impl PeerInstanceLabelService {
         key: &str,
         value: &str,
     ) -> Result<PeerInstanceLabel> {
-        let label: PeerInstanceLabel = sqlx::query_as(
+        let label: PeerInstanceLabel = arsenal_store::query_as(
             r#"
             INSERT INTO peer_instance_labels (peer_instance_id, label_key, label_value)
             VALUES ($1, $2, $3)
@@ -110,7 +110,7 @@ impl PeerInstanceLabelService {
 
     /// Remove a label by key. Returns true if a label was deleted.
     pub async fn remove_label(&self, peer_instance_id: Uuid, key: &str) -> Result<bool> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM peer_instance_labels WHERE peer_instance_id = $1 AND label_key = $2",
         )
         .bind(peer_instance_id)
@@ -136,7 +136,7 @@ impl PeerInstanceLabelService {
 
         for selector in selectors {
             let ids: Vec<Uuid> = if selector.value.is_empty() {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT peer_instance_id FROM peer_instance_labels WHERE label_key = $1",
                 )
                 .bind(&selector.key)
@@ -144,7 +144,7 @@ impl PeerInstanceLabelService {
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?
             } else {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT peer_instance_id FROM peer_instance_labels WHERE label_key = $1 AND label_value = $2",
                 )
                 .bind(&selector.key)
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn test_service_new() {
-        fn _assert_constructor_exists(_db: sqlx::PgPool) {
+        fn _assert_constructor_exists(_db: arsenal_store::StorePool) {
             let _svc = PeerInstanceLabelService::new(_db);
         }
     }

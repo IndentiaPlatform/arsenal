@@ -8,6 +8,7 @@ use crate::models::signing_key::{
     RepositorySigningConfig, SigningKey, SigningKeyPublic, SigningKeyTrustAttestation,
 };
 use crate::services::encryption::CredentialEncryption;
+use arsenal_store::StorePool;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use pgp::composed::cleartext::CleartextSignedMessage;
 use pgp::composed::key::{KeyType, SecretKeyParamsBuilder};
@@ -23,7 +24,6 @@ use rsa::signature::{SignatureEncoding, Signer};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use sqlx::PgPool;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -38,7 +38,7 @@ pub const HEX_REGISTRY_KEY_NAME: &str = "hex-registry";
 /// fast.
 pub const HEX_REGISTRY_KEY_ALGORITHM: &str = "rsa2048";
 
-/// Second key (lock *class*) for the two-key `pg_advisory_xact_lock(int4,
+/// Second key (lock *class*) for the two-key `registry_tx_lease(int4,
 /// int4)` that serializes hex registry key provisioning per repository. The
 /// first key is the entity — `hashtext(repository_id)` — matching the
 /// key-order convention of the other two-key advisory-lock users
@@ -972,7 +972,7 @@ where
 
 /// Service for managing signing keys and signing operations.
 pub struct SigningService {
-    db: PgPool,
+    db: StorePool,
     encryption: CredentialEncryption,
     /// Validity window stamped onto every OpenPGP signature this service mints
     /// (#1327), in seconds. `0` disables the expiration subpacket.
@@ -1049,7 +1049,7 @@ struct GeneratedKeyMaterial {
 }
 
 impl SigningService {
-    pub fn new(db: PgPool, encryption_key: &str) -> Self {
+    pub fn new(db: StorePool, encryption_key: &str) -> Self {
         Self {
             db,
             encryption: CredentialEncryption::from_passphrase(encryption_key),
@@ -1170,9 +1170,9 @@ impl SigningService {
         now: chrono::DateTime<Utc>,
     ) -> Result<()>
     where
-        E: sqlx::PgExecutor<'e>,
+        E: arsenal_store::GraphExecutor<'e>,
     {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO signing_keys (id, repository_id, name, key_type, fingerprint, key_id,
                 public_key_pem, private_key_enc, algorithm, uid_name, uid_email, is_active,
@@ -1249,7 +1249,7 @@ impl SigningService {
 
     /// Get a signing key by ID (public info only).
     pub async fn get_key(&self, key_id: Uuid) -> Result<SigningKeyPublic> {
-        let key = sqlx::query_as!(
+        let key = arsenal_store::query_as!(
             SigningKey,
             "SELECT * FROM signing_keys WHERE id = $1",
             key_id,
@@ -1283,11 +1283,12 @@ created_at:{created_at}\n",
     }
 
     async fn get_signing_key_full(&self, key_id: Uuid) -> Result<SigningKey> {
-        let key = sqlx::query_as::<_, SigningKey>("SELECT * FROM signing_keys WHERE id = $1")
-            .bind(key_id)
-            .fetch_optional(&self.db)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
+        let key =
+            arsenal_store::query_as::<_, SigningKey>("SELECT * FROM signing_keys WHERE id = $1")
+                .bind(key_id)
+                .fetch_optional(&self.db)
+                .await?
+                .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
         Ok(key)
     }
 
@@ -1321,7 +1322,7 @@ created_at:{created_at}\n",
         &self,
         req: VerifyTrustAttestationRequest,
     ) -> Result<SigningKeyTrustAttestation> {
-        use sqlx::Row;
+        use arsenal_store::Row;
         let key = self.get_signing_key_full(req.signing_key_id).await?;
         if !key.is_active {
             return Err(AppError::Validation(
@@ -1374,7 +1375,7 @@ created_at:{created_at}\n",
         }
         let now = Utc::now();
 
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             r#"
             INSERT INTO signing_key_trust_attestations
                 (signing_key_id, issuer_name, issuer_public_key_armored,
@@ -1447,7 +1448,7 @@ created_at:{created_at}\n",
         &self,
         key_id: Uuid,
     ) -> Result<Option<SigningKeyTrustAttestation>> {
-        sqlx::query_as::<_, SigningKeyTrustAttestation>(
+        arsenal_store::query_as::<_, SigningKeyTrustAttestation>(
             r#"
             SELECT
                 id, signing_key_id, issuer_name, issuer_public_key_armored,
@@ -1465,7 +1466,7 @@ created_at:{created_at}\n",
 
     /// Get the active signing key for a repository.
     pub async fn get_active_key_for_repo(&self, repo_id: Uuid) -> Result<Option<SigningKey>> {
-        let key = sqlx::query_as!(
+        let key = arsenal_store::query_as!(
             SigningKey,
             r#"
             SELECT sk.* FROM signing_keys sk
@@ -1491,7 +1492,7 @@ created_at:{created_at}\n",
         &self,
         repo_id: Uuid,
     ) -> Result<Option<SigningKey>> {
-        sqlx::query_as::<_, SigningKey>(
+        arsenal_store::query_as::<_, SigningKey>(
             r#"
             SELECT sk.* FROM signing_keys sk
             JOIN repository_signing_config rsc ON rsc.signing_key_id = sk.id
@@ -1512,13 +1513,13 @@ created_at:{created_at}\n",
     pub async fn content_signing_unavailable_reason(&self, repo_id: Uuid) -> Result<String> {
         let config = self.get_signing_config(repo_id).await?;
         let key_active = match config.as_ref().and_then(|c| c.signing_key_id) {
-            Some(key_id) => {
-                sqlx::query_scalar::<_, bool>("SELECT is_active FROM signing_keys WHERE id = $1")
-                    .bind(key_id)
-                    .fetch_optional(&self.db)
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?
-            }
+            Some(key_id) => arsenal_store::query_scalar::<_, bool>(
+                "SELECT is_active FROM signing_keys WHERE id = $1",
+            )
+            .bind(key_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?,
             None => None,
         };
         Ok(describe_content_signing_gap(config.as_ref(), key_active))
@@ -1527,7 +1528,7 @@ created_at:{created_at}\n",
     /// List signing keys, optionally filtered by repository.
     pub async fn list_keys(&self, repo_id: Option<Uuid>) -> Result<Vec<SigningKeyPublic>> {
         let keys = if let Some(rid) = repo_id {
-            sqlx::query_as!(
+            arsenal_store::query_as!(
                 SigningKey,
                 "SELECT * FROM signing_keys WHERE repository_id = $1 ORDER BY created_at DESC",
                 rid,
@@ -1535,7 +1536,7 @@ created_at:{created_at}\n",
             .fetch_all(&self.db)
             .await?
         } else {
-            sqlx::query_as!(
+            arsenal_store::query_as!(
                 SigningKey,
                 "SELECT * FROM signing_keys ORDER BY created_at DESC",
             )
@@ -1551,7 +1552,7 @@ created_at:{created_at}\n",
         // Also pull `expires_at` in to now: a revoked rotation predecessor must
         // stop co-signing immediately rather than at the end of its overlap
         // window (#1329). An already-past expiry is left as it was.
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             r#"
             UPDATE signing_keys
             SET is_active = false,
@@ -1575,7 +1576,7 @@ created_at:{created_at}\n",
 
     /// Delete a signing key permanently.
     pub async fn delete_key(&self, key_id: Uuid) -> Result<()> {
-        sqlx::query!("DELETE FROM signing_keys WHERE id = $1", key_id)
+        arsenal_store::query!("DELETE FROM signing_keys WHERE id = $1", key_id)
             .execute(&self.db)
             .await?;
         Ok(())
@@ -1626,7 +1627,7 @@ created_at:{created_at}\n",
         let signature = self.sign_with_key_digest(&key, data, digest)?;
 
         // Update last_used_at
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE signing_keys SET last_used_at = NOW() WHERE id = $1",
             key.id,
         )
@@ -1708,7 +1709,7 @@ created_at:{created_at}\n",
         algorithm: &str,
         signature_sha256: &str,
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO signing_key_audit (signing_key_id, action, performed_by, details)
             SELECT $1, 'used_for_signing', $2,
@@ -1812,9 +1813,9 @@ created_at:{created_at}\n",
     /// against a row this lookup cannot see (see that migration's note).
     async fn find_hex_registry_key_exec<'e, E>(exec: E, repo_id: Uuid) -> Result<Option<SigningKey>>
     where
-        E: sqlx::PgExecutor<'e>,
+        E: arsenal_store::GraphExecutor<'e>,
     {
-        let key = sqlx::query_as!(
+        let key = arsenal_store::query_as!(
             SigningKey,
             r#"
             SELECT * FROM signing_keys
@@ -1877,7 +1878,7 @@ created_at:{created_at}\n",
         // entity (repository) first, lock class second, like the other
         // two-key users — with the class keeping it distinct from them
         // (`cluster_lock`, `repository_service`, the admin-password init).
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), $2)")
+        arsenal_store::query("SELECT registry_tx_lease(hashtext($1), $2)")
             .bind(repo_id.to_string())
             .bind(HEX_REGISTRY_KEY_LOCK_CLASS)
             .execute(&mut *tx)
@@ -1900,7 +1901,7 @@ created_at:{created_at}\n",
         };
         let material = self.generate_key_material(&req).await?;
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO signing_keys (id, repository_id, name, key_type, fingerprint, key_id,
                 public_key_pem, private_key_enc, algorithm, is_active, created_at)
@@ -2096,7 +2097,7 @@ created_at:{created_at}\n",
     /// Stamp the `last_used_at` column for `key_id`. Public so callers
     /// that sign through the `_with_key` path can still record usage.
     pub async fn mark_key_used(&self, key_id: Uuid) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE signing_keys SET last_used_at = NOW() WHERE id = $1",
             key_id,
         )
@@ -2130,7 +2131,7 @@ created_at:{created_at}\n",
         }
         // Walk the rotated_from chain: rotating twice inside one window must
         // keep the oldest still-trusted key co-signing as well.
-        let chain = sqlx::query_as::<_, SigningKey>(
+        let chain = arsenal_store::query_as::<_, SigningKey>(
             r#"
             WITH RECURSIVE chain AS (
                 SELECT id, rotated_from, 1 AS depth FROM signing_keys
@@ -2193,7 +2194,7 @@ created_at:{created_at}\n",
         &self,
         repo_id: Uuid,
     ) -> Result<Option<RepositorySigningConfig>> {
-        let config = sqlx::query_as!(
+        let config = arsenal_store::query_as!(
             RepositorySigningConfig,
             "SELECT * FROM repository_signing_config WHERE repository_id = $1",
             repo_id,
@@ -2212,7 +2213,7 @@ created_at:{created_at}\n",
         sign_packages: bool,
         require_signatures: bool,
     ) -> Result<RepositorySigningConfig> {
-        let config = sqlx::query_as!(
+        let config = arsenal_store::query_as!(
             RepositorySigningConfig,
             r#"
             INSERT INTO repository_signing_config
@@ -2276,7 +2277,7 @@ created_at:{created_at}\n",
         // Read the old key (off the pool) to derive the successor's params.
         // The authoritative active-state check happens on the locked row
         // inside the transaction below.
-        let old_key = sqlx::query_as!(
+        let old_key = arsenal_store::query_as!(
             SigningKey,
             "SELECT * FROM signing_keys WHERE id = $1",
             old_key_id,
@@ -2325,7 +2326,7 @@ created_at:{created_at}\n",
         // Serialize per-key: lock the old key row, then re-assert it is still
         // active. Concurrent rotations block here until the winner commits,
         // then observe is_active=false and bail out (idempotency guard).
-        let locked = sqlx::query_as!(
+        let locked = arsenal_store::query_as!(
             SigningKey,
             "SELECT * FROM signing_keys WHERE id = $1 FOR UPDATE",
             old_key_id,
@@ -2361,7 +2362,7 @@ created_at:{created_at}\n",
         //     Release.gpg / repomd.xml.asc request 404s (#4416). Guarded on
         //     the old id so a concurrent winner's repoint is never clobbered.
         //     The repointed repositories are recorded in the `rotated` audit.
-        let repointed = sqlx::query_scalar!(
+        let repointed = arsenal_store::query_scalar!(
             "UPDATE repository_signing_config SET signing_key_id = $1, updated_at = NOW() WHERE signing_key_id = $2 RETURNING repository_id",
             new_id,
             old_key_id,
@@ -2377,7 +2378,7 @@ created_at:{created_at}\n",
             self.rotation_overlap_seconds
         };
         let overlap_ends_at = rotation_overlap_end(now, overlap_seconds);
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE signing_keys SET is_active = false, expires_at = $2 WHERE id = $1",
             old_key_id,
             overlap_ends_at,
@@ -2425,7 +2426,7 @@ created_at:{created_at}\n",
     /// Active keys bound (`sign_metadata = true`) to a Debian/RPM repository
     /// that cannot produce the OpenPGP signatures those formats need (#1331).
     pub async fn find_legacy_metadata_keys(&self) -> Result<Vec<LegacyMetadataKey>> {
-        let bindings = sqlx::query_as::<_, (Uuid, String)>(
+        let bindings = arsenal_store::query_as::<_, (Uuid, String)>(
             r#"
             SELECT rsc.signing_key_id, r.key
             FROM repository_signing_config rsc
@@ -2443,7 +2444,7 @@ created_at:{created_at}\n",
             repos_by_key.entry(key_id).or_default().push(repo_key);
         }
         let ids: Vec<Uuid> = repos_by_key.keys().copied().collect();
-        let keys = sqlx::query_as::<_, SigningKey>(
+        let keys = arsenal_store::query_as::<_, SigningKey>(
             "SELECT * FROM signing_keys WHERE id = ANY($1) ORDER BY created_at",
         )
         .bind(&ids)
@@ -2501,16 +2502,17 @@ created_at:{created_at}\n",
         let now = Utc::now();
 
         let mut tx = self.db.begin().await?;
-        let still_active: Option<bool> =
-            sqlx::query_scalar("SELECT is_active FROM signing_keys WHERE id = $1 FOR UPDATE")
-                .bind(old.id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let still_active: Option<bool> = arsenal_store::query_scalar(
+            "SELECT is_active FROM signing_keys WHERE id = $1 FOR UPDATE",
+        )
+        .bind(old.id)
+        .fetch_optional(&mut *tx)
+        .await?;
         if still_active != Some(true) {
             return Ok(None);
         }
         Self::insert_key_row(&mut *tx, new_id, &req, &material, true, Some(old.id), now).await?;
-        let repointed: Vec<Uuid> = sqlx::query_scalar(
+        let repointed: Vec<Uuid> = arsenal_store::query_scalar(
             r#"
             UPDATE repository_signing_config rsc
             SET signing_key_id = $1, updated_at = NOW()
@@ -2529,7 +2531,7 @@ created_at:{created_at}\n",
             // Dropping the transaction rolls the successor insert back.
             return Ok(None);
         }
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE signing_keys SET is_active = false, expires_at = $2
             WHERE id = $1
@@ -2636,9 +2638,9 @@ created_at:{created_at}\n",
         details: Option<serde_json::Value>,
     ) -> Result<()>
     where
-        E: sqlx::PgExecutor<'e>,
+        E: arsenal_store::GraphExecutor<'e>,
     {
-        sqlx::query!(
+        arsenal_store::query!(
             "INSERT INTO signing_key_audit (signing_key_id, action, performed_by, details) VALUES ($1, $2, $3, $4)",
             key_id,
             action,
@@ -2800,7 +2802,7 @@ mod signature_expiry_tests {
     #[test]
     fn expiry_is_opt_in_not_the_constructor_default() {
         // Exercised through the same pure helper the service uses, so this
-        // needs no PgPool.
+        // needs no StorePool.
         assert_eq!(signature_expiry_duration(0), None);
     }
 
@@ -2889,7 +2891,7 @@ mod tests {
 
     async fn generate_test_openpgp_signing_key(passphrase: &str) -> SigningKey {
         let service = SigningService {
-            db: PgPool::connect_lazy("postgresql://example.invalid/test").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
@@ -2936,7 +2938,7 @@ mod tests {
             .starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"));
 
         let service = SigningService {
-            db: PgPool::connect_lazy("postgresql://example.invalid/test").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
@@ -2974,7 +2976,7 @@ mod tests {
         let passphrase = "detached-verify-passphrase";
         let key = generate_test_openpgp_signing_key(passphrase).await;
         let service = SigningService {
-            db: PgPool::connect_lazy("postgresql://example.invalid/test").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
@@ -3012,7 +3014,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // sign_with_key: roundtrip test (sign then verify)
     //
-    // NOTE: SigningService::sign_with_key requires &self (which needs PgPool).
+    // NOTE: SigningService::sign_with_key requires &self (which needs StorePool).
     // This is a testability blocker. The crypto logic (decrypt -> parse ->
     // sign) should be extracted into a free function that takes
     // (&CredentialEncryption, &SigningKey, &[u8]) -> Result<Vec<u8>>.
@@ -3895,7 +3897,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // rotate_key atomicity / serialization (#2534)
     //
-    // DB-backed: require a live Postgres via DATABASE_URL (a throwaway,
+    // DB-backed: require a live Postgres via INDENTIADB_URL (a throwaway,
     // migrated instance — NOT the rig DB). Each test scopes its assertions to
     // a freshly-created repository, so they are safe to run against a shared
     // test database without cross-test interference.
@@ -3903,11 +3905,11 @@ mod tests {
 
     const TEST_PASSPHRASE: &str = "signing-rotation-atomic-test-passphrase";
 
-    async fn rotation_test_pool() -> Option<sqlx::PgPool> {
+    async fn rotation_test_pool() -> Option<arsenal_store::StorePool> {
         crate::testing::try_pool_with(8).await
     }
 
-    fn rotation_test_service(pool: sqlx::PgPool) -> SigningService {
+    fn rotation_test_service(pool: arsenal_store::StorePool) -> SigningService {
         SigningService {
             db: pool,
             encryption: CredentialEncryption::from_passphrase(TEST_PASSPHRASE),
@@ -3916,7 +3918,7 @@ mod tests {
         }
     }
 
-    async fn seed_repo(pool: &sqlx::PgPool) -> Uuid {
+    async fn seed_repo(pool: &arsenal_store::StorePool) -> Uuid {
         seed_repo_of_format(pool, "debian").await
     }
 
@@ -3926,8 +3928,8 @@ mod tests {
     }
 
     /// Count `is_active=true` keys for a repository.
-    async fn active_key_ids(pool: &sqlx::PgPool, repo: Uuid) -> Vec<Uuid> {
-        sqlx::query_scalar::<_, Uuid>(
+    async fn active_key_ids(pool: &arsenal_store::StorePool, repo: Uuid) -> Vec<Uuid> {
+        arsenal_store::query_scalar::<_, Uuid>(
             "SELECT id FROM signing_keys WHERE repository_id = $1 AND is_active = true",
         )
         .bind(repo)
@@ -3941,7 +3943,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_concurrent_yields_single_active_key() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = std::sync::Arc::new(rotation_test_service(pool.clone()));
@@ -3977,7 +3979,7 @@ mod tests {
         assert_ne!(active[0], key_a, "the old key must not be the active one");
 
         // Exactly one successor points back at A (only the winner inserted).
-        let successors: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
+        let successors: Vec<Uuid> = arsenal_store::query_scalar::<_, Uuid>(
             "SELECT id FROM signing_keys WHERE repository_id = $1 AND rotated_from = $2",
         )
         .bind(repo)
@@ -4005,7 +4007,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_leaves_no_none_window_under_concurrent_poll() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = std::sync::Arc::new(rotation_test_service(pool.clone()));
@@ -4058,7 +4060,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_rollback_leaves_state_unchanged() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4101,7 +4103,7 @@ mod tests {
             )
             .await
             .expect("insert_key_row failed");
-            sqlx::query!(
+            arsenal_store::query!(
                 "UPDATE repository_signing_config SET signing_key_id = $1 WHERE repository_id = $2 AND signing_key_id = $3",
                 new_id,
                 repo,
@@ -4110,7 +4112,7 @@ mod tests {
             .execute(&mut *tx)
             .await
             .expect("repoint failed");
-            sqlx::query!(
+            arsenal_store::query!(
                 "UPDATE signing_keys SET is_active = false WHERE id = $1",
                 key_a,
             )
@@ -4140,7 +4142,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_single_produces_expected_end_state() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4157,7 +4159,7 @@ mod tests {
         assert!(new_key.is_active);
 
         // Successor recorded rotated_from = A.
-        let rotated_from: Option<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
+        let rotated_from: Option<Uuid> = arsenal_store::query_scalar::<_, Option<Uuid>>(
             "SELECT rotated_from FROM signing_keys WHERE id = $1",
         )
         .bind(new_key.id)
@@ -4171,7 +4173,7 @@ mod tests {
         assert_eq!(cfg.signing_key_id, Some(new_key.id));
 
         // Audit rows: created (for successor) + rotated (for old) present.
-        let created: i64 = sqlx::query_scalar::<_, i64>(
+        let created: i64 = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_key_audit WHERE signing_key_id = $1 AND action = 'created'",
         )
         .bind(new_key.id)
@@ -4179,7 +4181,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(created, 1, "successor should have a 'created' audit row");
-        let rotated: i64 = sqlx::query_scalar::<_, i64>(
+        let rotated: i64 = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_key_audit WHERE signing_key_id = $1 AND action = 'rotated'",
         )
         .bind(key_a)
@@ -4194,7 +4196,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_already_rotated_key_returns_conflict() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4206,7 +4208,7 @@ mod tests {
             .rotate_key(key_a, None)
             .await
             .expect("first rotate failed");
-        let total_after_first: i64 = sqlx::query_scalar::<_, i64>(
+        let total_after_first: i64 = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_keys WHERE repository_id = $1",
         )
         .bind(repo)
@@ -4224,7 +4226,7 @@ mod tests {
             "expected 409 Conflict, got {err:?}"
         );
 
-        let total_after_second: i64 = sqlx::query_scalar::<_, i64>(
+        let total_after_second: i64 = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_keys WHERE repository_id = $1",
         )
         .bind(repo)
@@ -4246,7 +4248,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_many_times_never_overflows_name_column() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4290,8 +4292,8 @@ mod tests {
     // `sign_artifact_content` path — never by metadata signing (`sign_data`).
     // -----------------------------------------------------------------------
 
-    async fn seed_artifact(pool: &sqlx::PgPool, repo: Uuid) -> Uuid {
-        sqlx::query_scalar::<_, Uuid>(
+    async fn seed_artifact(pool: &arsenal_store::StorePool, repo: Uuid) -> Uuid {
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts \
                 (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $2, 1, repeat('a', 64), 'application/octet-stream', $2) \
@@ -4305,8 +4307,12 @@ mod tests {
     }
 
     /// Count `used_for_signing` rows for a (key, artifact) pair.
-    async fn used_for_signing_count(pool: &sqlx::PgPool, key_id: Uuid, artifact_id: Uuid) -> i64 {
-        sqlx::query_scalar::<_, i64>(
+    async fn used_for_signing_count(
+        pool: &arsenal_store::StorePool,
+        key_id: Uuid,
+        artifact_id: Uuid,
+    ) -> i64 {
+        arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_key_audit \
              WHERE signing_key_id = $1 AND action = 'used_for_signing' \
                AND details->>'artifact_id' = $2::text",
@@ -4323,7 +4329,7 @@ mod tests {
     #[tokio::test]
     async fn sign_artifact_content_writes_single_idempotent_marker() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4368,7 +4374,7 @@ mod tests {
     #[tokio::test]
     async fn sign_artifact_content_without_active_key_returns_none() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4382,7 +4388,7 @@ mod tests {
         assert!(out.is_none(), "no active key -> None (fail-closed)");
 
         // No marker exists for the artifact under ANY key.
-        let markers: i64 = sqlx::query_scalar::<_, i64>(
+        let markers: i64 = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_key_audit \
              WHERE action = 'used_for_signing' AND details->>'artifact_id' = $1::text",
         )
@@ -4399,7 +4405,7 @@ mod tests {
     #[tokio::test]
     async fn sign_artifact_content_accepts_sign_packages_without_sign_metadata() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4436,7 +4442,7 @@ mod tests {
     #[tokio::test]
     async fn sign_artifact_content_still_accepts_sign_metadata_only() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4463,7 +4469,7 @@ mod tests {
     #[tokio::test]
     async fn content_signing_reason_names_the_missing_setting() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4536,7 +4542,7 @@ mod tests {
     #[tokio::test]
     async fn sign_data_writes_no_used_for_signing_marker() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4559,7 +4565,7 @@ mod tests {
             0,
             "sign_data must not write a used_for_signing marker (anon-read attestation bypass)"
         );
-        let total: i64 = sqlx::query_scalar::<_, i64>(
+        let total: i64 = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM signing_key_audit \
              WHERE signing_key_id = $1 AND action = 'used_for_signing'",
         )
@@ -4574,9 +4580,9 @@ mod tests {
     // Hex registry key lifecycle (#2641)
     // -----------------------------------------------------------------------
 
-    async fn seed_hex_repo(pool: &sqlx::PgPool) -> Uuid {
+    async fn seed_hex_repo(pool: &arsenal_store::StorePool) -> Uuid {
         let key = format!("hex-key-test-{}", Uuid::new_v4().as_simple());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'hex', 'local', '/tmp/test') RETURNING id",
         )
@@ -4601,7 +4607,7 @@ mod tests {
     #[tokio::test]
     async fn hex_registry_key_reprovisions_after_revoke() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4635,7 +4641,7 @@ mod tests {
         );
 
         // The revoked row survives as an audit record rather than being deleted.
-        let revoked_still_present: bool = sqlx::query_scalar::<_, bool>(
+        let revoked_still_present: bool = arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM signing_keys WHERE id = $1 AND is_active = false)",
         )
         .bind(first.id)
@@ -4664,7 +4670,7 @@ mod tests {
     #[tokio::test]
     async fn hex_registry_key_is_stable_across_fetches() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4688,7 +4694,7 @@ mod tests {
     #[tokio::test]
     async fn hex_registry_key_concurrent_provisioning_yields_one_key() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4728,7 +4734,7 @@ mod tests {
     #[tokio::test]
     async fn hex_registry_key_cannot_be_rotated() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4758,7 +4764,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_still_works_for_non_hex_keys() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -4781,7 +4787,7 @@ mod tests {
 
     fn offline_service(passphrase: &str) -> SigningService {
         SigningService {
-            db: PgPool::connect_lazy("postgresql://example.invalid/test").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
@@ -5290,13 +5296,13 @@ mod tests {
 
     // ---- DB-backed --------------------------------------------------------
 
-    async fn overlap_pool() -> Option<sqlx::PgPool> {
+    async fn overlap_pool() -> Option<arsenal_store::StorePool> {
         crate::testing::try_pool_with(4).await
     }
 
-    async fn seed_repo_of_format(pool: &sqlx::PgPool, format: &str) -> Uuid {
+    async fn seed_repo_of_format(pool: &arsenal_store::StorePool, format: &str) -> Uuid {
         let key = format!("rotate-test-{}", Uuid::new_v4().as_simple());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, $2::repository_format, 'local', '/tmp/test') RETURNING id",
         )
@@ -5332,16 +5338,20 @@ mod tests {
         key.id
     }
 
-    async fn load_key(pool: &sqlx::PgPool, id: Uuid) -> SigningKey {
-        sqlx::query_as::<_, SigningKey>("SELECT * FROM signing_keys WHERE id = $1")
+    async fn load_key(pool: &arsenal_store::StorePool, id: Uuid) -> SigningKey {
+        arsenal_store::query_as::<_, SigningKey>("SELECT * FROM signing_keys WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
             .unwrap()
     }
 
-    async fn audit_details(pool: &sqlx::PgPool, key: Uuid, action: &str) -> Vec<serde_json::Value> {
-        sqlx::query_scalar::<_, Option<serde_json::Value>>(
+    async fn audit_details(
+        pool: &arsenal_store::StorePool,
+        key: Uuid,
+        action: &str,
+    ) -> Vec<serde_json::Value> {
+        arsenal_store::query_scalar::<_, Option<serde_json::Value>>(
             "SELECT details FROM signing_key_audit WHERE signing_key_id = $1 AND action = $2",
         )
         .bind(key)
@@ -5628,7 +5638,7 @@ mod tests {
         let repo = seed_repo_of_format(&pool, "debian").await;
         // A pre-#1236 row: key_type='gpg' holding PKCS#8 / SPKI PEM material.
         let legacy = bound_key(&service, repo, "rsa", "rsa2048").await;
-        sqlx::query("UPDATE signing_keys SET key_type = 'gpg' WHERE id = $1")
+        arsenal_store::query("UPDATE signing_keys SET key_type = 'gpg' WHERE id = $1")
             .bind(legacy)
             .execute(&pool)
             .await
@@ -5686,11 +5696,13 @@ mod tests {
         let rsa = bound_key(&service, deb, "rsa", "rsa2048").await;
         let rpm = seed_repo_of_format(&pool, "rpm").await;
         let unreadable = bound_key(&service, rpm, "gpg", ED25519_ALGORITHM).await;
-        sqlx::query("UPDATE signing_keys SET private_key_enc = '\\x00'::bytea WHERE id = $1")
-            .bind(unreadable)
-            .execute(&pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE signing_keys SET private_key_enc = '\\x00'::bytea WHERE id = $1",
+        )
+        .bind(unreadable)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let mut items = Vec::new();
         for id in [rsa, unreadable] {
@@ -5739,7 +5751,7 @@ mod tests {
     #[tokio::test]
     async fn trust_attestation_is_signature_valid_and_refuses_a_second_issuer() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());
@@ -5818,7 +5830,7 @@ mod tests {
     #[tokio::test]
     async fn trust_attestation_rejects_revoked_keys_and_bad_signatures() {
         let Some(pool) = rotation_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let service = rotation_test_service(pool.clone());

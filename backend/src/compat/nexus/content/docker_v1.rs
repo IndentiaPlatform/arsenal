@@ -8,6 +8,7 @@
 //! repository's native storage. `search` also reads the v2 tags (`oci_tags`),
 //! so images pushed with a v2 client are found.
 
+use arsenal_store::StorePool;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -17,7 +18,6 @@ use axum::{
 use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -191,7 +191,7 @@ fn ok_empty() -> Response {
     json_response(StatusCode::OK, &json!(""))
 }
 
-fn db_failure(e: sqlx::Error) -> Response {
+fn db_failure(e: arsenal_store::Error) -> Response {
     tracing::warn!(error = %e, "nexus docker v1: database error");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
@@ -211,8 +211,8 @@ fn query_param(query: Option<&str>, key: &str) -> String {
 }
 
 /// The repository and, for a group, its members.
-async fn scope(db: &PgPool, repository: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar::<_, Uuid>(
+async fn scope(db: &StorePool, repository: Uuid) -> Result<Vec<Uuid>, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, Uuid>(
         "SELECT $1::uuid UNION \
          SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1",
     )
@@ -293,9 +293,13 @@ pub(crate) async fn handle(
 }
 
 /// `<image>:<tag>` of every v2 and v1 tag in `ids` whose image contains `q`.
-async fn search(db: &PgPool, ids: &[Uuid], q: &str) -> Result<Vec<String>, sqlx::Error> {
+async fn search(
+    db: &StorePool,
+    ids: &[Uuid],
+    q: &str,
+) -> Result<Vec<String>, arsenal_store::Error> {
     let like = format!("%{}%", crate::api::handlers::escape_like_literal(q));
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         "SELECT DISTINCT n FROM ( \
            SELECT name || ':' || tag AS n, name FROM oci_tags \
             WHERE repository_id = ANY($1) AND name <> '' AND tag <> '' \
@@ -314,7 +318,7 @@ async fn search(db: &PgPool, ids: &[Uuid], q: &str) -> Result<Vec<String>, sqlx:
 }
 
 async fn put_index(
-    db: &PgPool,
+    db: &StorePool,
     repository: Uuid,
     n: &Name,
     list: Option<Value>,
@@ -324,7 +328,7 @@ async fn put_index(
     let Some(list) = list else {
         return text(StatusCode::BAD_REQUEST, INVALID_DATA);
     };
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         "INSERT INTO nexus_docker_v1_repos (repository_id, namespace, name, images) \
          VALUES ($1, $2, $3, $4) \
          ON CONFLICT (repository_id, namespace, name) DO UPDATE \
@@ -362,8 +366,8 @@ fn endpoints(resp: &mut Response, host: &str) {
     }
 }
 
-async fn get_index(db: &PgPool, ids: &[Uuid], n: &Name, host: &str) -> Response {
-    let found = sqlx::query_scalar::<_, Value>(
+async fn get_index(db: &StorePool, ids: &[Uuid], n: &Name, host: &str) -> Response {
+    let found = arsenal_store::query_scalar::<_, Value>(
         "SELECT images FROM nexus_docker_v1_repos \
          WHERE repository_id = ANY($1) AND namespace = $2 AND name = $3 \
          ORDER BY updated_at DESC LIMIT 1",
@@ -384,8 +388,8 @@ async fn get_index(db: &PgPool, ids: &[Uuid], n: &Name, host: &str) -> Response 
     }
 }
 
-async fn get_tags(db: &PgPool, ids: &[Uuid], n: &Name) -> Response {
-    let rows = sqlx::query_as::<_, (String, String)>(
+async fn get_tags(db: &StorePool, ids: &[Uuid], n: &Name) -> Response {
+    let rows = arsenal_store::query_as::<_, (String, String)>(
         "SELECT DISTINCT ON (tag) tag, image_id FROM nexus_docker_v1_tags \
          WHERE repository_id = ANY($1) AND namespace = $2 AND name = $3 ORDER BY tag",
     )
@@ -408,12 +412,12 @@ async fn get_tags(db: &PgPool, ids: &[Uuid], n: &Name) -> Response {
 }
 
 async fn tag_image(
-    db: &PgPool,
+    db: &StorePool,
     ids: &[Uuid],
     n: &Name,
     tag: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
+) -> Result<Option<String>, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, String>(
         "SELECT image_id FROM nexus_docker_v1_tags \
          WHERE repository_id = ANY($1) AND namespace = $2 AND name = $3 AND tag = $4 LIMIT 1",
     )
@@ -425,7 +429,7 @@ async fn tag_image(
     .await
 }
 
-async fn get_tag(db: &PgPool, ids: &[Uuid], n: &Name, tag: &str) -> Response {
+async fn get_tag(db: &StorePool, ids: &[Uuid], n: &Name, tag: &str) -> Response {
     match tag_image(db, ids, n, tag).await {
         Ok(Some(i)) => json_response(StatusCode::OK, &Value::String(i)),
         Ok(None) => text(StatusCode::NOT_FOUND, TAG_NOT_FOUND),
@@ -444,12 +448,12 @@ pub fn tag_body(body: &[u8]) -> Result<String, Response> {
     Ok(id)
 }
 
-async fn put_tag(db: &PgPool, repository: Uuid, n: &Name, tag: &str, body: &[u8]) -> Response {
+async fn put_tag(db: &StorePool, repository: Uuid, n: &Name, tag: &str, body: &[u8]) -> Response {
     let image = match tag_body(body) {
         Ok(i) => i,
         Err(r) => return r,
     };
-    let complete = sqlx::query_scalar::<_, i64>(
+    let complete = arsenal_store::query_scalar::<_, i64>(
         "SELECT 1::bigint FROM nexus_docker_v1_images \
          WHERE repository_id = $1 AND image_id = $2 AND checksum IS NOT NULL",
     )
@@ -462,7 +466,7 @@ async fn put_tag(db: &PgPool, repository: Uuid, n: &Name, tag: &str, body: &[u8]
         Ok(None) => return text(StatusCode::NOT_FOUND, IMAGE_NOT_FOUND),
         Err(e) => return db_failure(e),
     }
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         "INSERT INTO nexus_docker_v1_tags (repository_id, namespace, name, tag, image_id) \
          VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (repository_id, namespace, name, tag) \
@@ -481,8 +485,8 @@ async fn put_tag(db: &PgPool, repository: Uuid, n: &Name, tag: &str, body: &[u8]
     }
 }
 
-async fn delete_tag(db: &PgPool, repository: Uuid, n: &Name, tag: &str) -> Response {
-    let res = sqlx::query(
+async fn delete_tag(db: &StorePool, repository: Uuid, n: &Name, tag: &str) -> Response {
+    let res = arsenal_store::query(
         "DELETE FROM nexus_docker_v1_tags \
          WHERE repository_id = $1 AND namespace = $2 AND name = $3 AND tag = $4",
     )
@@ -499,7 +503,7 @@ async fn delete_tag(db: &PgPool, repository: Uuid, n: &Name, tag: &str) -> Respo
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ImageRow {
     repository_id: Uuid,
     json: String,
@@ -510,8 +514,12 @@ struct ImageRow {
     checksum: Option<String>,
 }
 
-async fn image(db: &PgPool, ids: &[Uuid], i: &str) -> Result<Option<ImageRow>, sqlx::Error> {
-    sqlx::query_as::<_, ImageRow>(
+async fn image(
+    db: &StorePool,
+    ids: &[Uuid],
+    i: &str,
+) -> Result<Option<ImageRow>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, ImageRow>(
         "SELECT repository_id, json, parent, layer_key, layer_size, payload_checksum, checksum \
          FROM nexus_docker_v1_images WHERE repository_id = ANY($1) AND image_id = $2 \
          ORDER BY created_at LIMIT 1",
@@ -604,11 +612,11 @@ async fn get_image(
 
 /// `[id, parent, grandparent, ...]` (stops at an unknown or repeated id).
 async fn ancestry(
-    db: &PgPool,
+    db: &StorePool,
     ids: &[Uuid],
     i: &str,
     mut parent: Option<String>,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<String>, arsenal_store::Error> {
     let mut list = vec![i.to_string()];
     while let Some(p) = parent.take() {
         if list.contains(&p) || list.len() > 256 {
@@ -649,7 +657,7 @@ async fn put_image(
         if !doc.is_object() {
             return text(StatusCode::BAD_REQUEST, INVALID_DATA);
         }
-        let res = sqlx::query(
+        let res = arsenal_store::query(
             "INSERT INTO nexus_docker_v1_images (repository_id, image_id, json, parent) \
              VALUES ($1, $2, $3, $4) ON CONFLICT (repository_id, image_id) DO UPDATE \
              SET json = $3, parent = $4, payload_checksum = NULL, checksum = NULL",
@@ -697,7 +705,7 @@ async fn put_image(
                 Ok(h) => format!("sha256:{}", hex::encode(h.clone().finalize())),
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
-            let res = sqlx::query(
+            let res = arsenal_store::query(
                 "UPDATE nexus_docker_v1_images SET layer_key = $3, layer_size = $4, \
                  payload_checksum = $5, checksum = NULL \
                  WHERE repository_id = $1 AND image_id = $2",
@@ -721,7 +729,7 @@ async fn put_image(
             if checksum.as_deref() != Some(expected.as_str()) {
                 return text(StatusCode::BAD_REQUEST, CHECKSUM_MISMATCH);
             }
-            let res = sqlx::query(
+            let res = arsenal_store::query(
                 "UPDATE nexus_docker_v1_images SET checksum = payload_checksum \
                  WHERE repository_id = $1 AND image_id = $2",
             )

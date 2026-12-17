@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     async fn row(f: &tdh::Fixture, path: &str) -> (Uuid, String, Option<String>, String) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT id, name, version, content_type FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -1229,7 +1229,7 @@ mod tests {
     }
 
     async fn catalog_version(f: &tdh::Fixture, name: &str) -> Option<String> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT pv.version FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1 AND p.name = $2",
         )
@@ -1291,7 +1291,7 @@ mod tests {
         assert_eq!(version.as_deref(), Some("1.4.2"));
         assert_eq!(content_type, "application/java-archive");
         let (pom_id, ..) = row(&f, &format!("{base}/demo-1.4.2.pom")).await;
-        let metadata: serde_json::Value = sqlx::query_scalar(
+        let metadata: serde_json::Value = arsenal_store::query_scalar(
             "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1 AND format = 'maven'",
         )
         .bind(pom_id)
@@ -1379,7 +1379,7 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -1451,7 +1451,7 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -1663,7 +1663,7 @@ mod tests {
         let (user_id, username) = tdh::create_user(&pool).await;
         let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "local", format).await;
         tdh::grant_repo_access(&pool, repo_id, user_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = '' WHERE id = $1",
         )
         .bind(repo_id)
@@ -1723,7 +1723,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
-        let session_id: Uuid = sqlx::query_scalar(
+        let session_id: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM upload_sessions WHERE repository_id = $1 AND artifact_path = $2",
         )
         .bind(f.repo_id)
@@ -1762,7 +1762,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let (pom_id, name, ..) = row(&f, pom_path).await;
         assert_eq!(name, "lib");
-        let description: Option<String> = sqlx::query_scalar(
+        let description: Option<String> = arsenal_store::query_scalar(
             "SELECT metadata->>'description' FROM artifact_metadata \
              WHERE artifact_id = $1 AND format = 'maven'",
         )
@@ -1802,7 +1802,7 @@ mod tests {
             .unwrap();
         storage.put(&key, Bytes::from(bytes.clone())).await.unwrap();
         let path = "com/acme/old/old/1.0/old-1.0.jar";
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'old-1.0.jar', '1.0', $3, $4, 'application/octet-stream', $5)",
@@ -2001,7 +2001,7 @@ mod tests {
 
     /// The `artifact_metadata` row (format, document) at `path`, if any.
     async fn metadata_at(f: &tdh::Fixture, path: &str) -> Option<(String, serde_json::Value)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT am.format, am.metadata FROM artifact_metadata am \
              JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",
@@ -2014,7 +2014,7 @@ mod tests {
     }
 
     async fn artifact_count(f: &tdh::Fixture) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
             .bind(f.repo_id)
             .fetch_one(&f.pool)
             .await
@@ -2801,7 +2801,7 @@ mod tests {
             let Some(mut f) = tdh::Fixture::setup("local", format).await else {
                 return;
             };
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
             )
             .bind(f.repo_id)

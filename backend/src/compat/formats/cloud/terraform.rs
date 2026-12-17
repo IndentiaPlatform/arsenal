@@ -530,7 +530,7 @@ async fn hosted_ids(state: &SharedState, repo: &FmtRepo) -> Vec<Uuid> {
 
 /// `(path, sha256)` of the live files of `ids` below `prefix`.
 async fn files_under(state: &SharedState, ids: &[Uuid], prefix: &str) -> Vec<(String, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT path, checksum_sha256 FROM artifacts \
          WHERE repository_id = ANY($1) AND is_deleted = false \
            AND left(path, length($2)) = $2 \

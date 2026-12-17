@@ -10,11 +10,11 @@
 
 use std::collections::BTreeMap;
 
+use arsenal_store::StorePool;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::error::ArtifactoryError;
@@ -207,8 +207,8 @@ fn cache_path_of(file: &str) -> Option<String> {
 
 /// The remotes a read of `key` may be served from: `key` itself when it is a
 /// remote, else a virtual's remote members in resolution order.
-async fn remote_keys(db: &PgPool, key: &str) -> Vec<String> {
-    sqlx::query_scalar::<_, String>(
+async fn remote_keys(db: &StorePool, key: &str) -> Vec<String> {
+    arsenal_store::query_scalar::<_, String>(
         r#"SELECT r.key FROM repositories r
            LEFT JOIN virtual_repo_members m ON m.member_repo_id = r.id
            LEFT JOIN repositories v ON v.id = m.virtual_repo_id
@@ -225,7 +225,7 @@ async fn remote_keys(db: &PgPool, key: &str) -> Vec<String> {
 /// cached body's `X-Checksum-Sha256` (from the cache sidecar). Anything that
 /// already has the header, or is not a file read, passes through.
 pub async fn add_cache_checksum(
-    db: &PgPool,
+    db: &StorePool,
     proxy: Option<&crate::services::proxy_service::ProxyService>,
     method: &Method,
     key: &str,
@@ -324,8 +324,8 @@ type Checksums = (String, Option<String>, Option<String>);
 
 /// Look a distribution up by file name in the repository `key` names or,
 /// for a virtual, in its members (the virtual's own copy first).
-async fn file_checksums(db: &PgPool, key: &str, file: &str) -> Option<Checksums> {
-    sqlx::query_as::<_, Checksums>(
+async fn file_checksums(db: &StorePool, key: &str, file: &str) -> Option<Checksums> {
+    arsenal_store::query_as::<_, Checksums>(
         r#"SELECT a.checksum_sha256, a.checksum_sha1, a.checksum_md5
            FROM artifacts a
            JOIN repositories r ON r.id = a.repository_id
@@ -348,23 +348,22 @@ async fn file_checksums(db: &PgPool, key: &str, file: &str) -> Option<Checksums>
 
 /// The stored md5 of each of `files`, by file name, in the repository `key`
 /// names or its members (the virtual's own copy first).
-async fn file_md5s(db: &PgPool, key: &str, files: &[String]) -> BTreeMap<String, String> {
+async fn file_md5s(db: &StorePool, key: &str, files: &[String]) -> BTreeMap<String, String> {
     if files.is_empty() {
         return BTreeMap::new();
     }
-    sqlx::query_as::<_, (String, String)>(
-        r#"SELECT DISTINCT ON (f.name) f.name, a.checksum_md5
+    arsenal_store::query_as::<_, (String, String)>(
+        r#"SELECT DISTINCT ON (registry_match(a.path,'[^/]+$')) registry_match(a.path,'[^/]+$'), a.checksum_md5
            FROM artifacts a
            JOIN repositories r ON r.id = a.repository_id
-           CROSS JOIN LATERAL (SELECT substring(a.path from '[^/]+$') AS name) f
            WHERE NOT a.is_deleted
              AND a.checksum_md5 IS NOT NULL
-             AND f.name = ANY($2)
+             AND registry_match(a.path,'[^/]+$') = ANY($2)
              AND (r.key = $1 OR r.id IN (
                    SELECT m.member_repo_id FROM virtual_repo_members m
                    JOIN repositories v ON v.id = m.virtual_repo_id
                    WHERE v.key = $1))
-           ORDER BY f.name, (r.key = $1) DESC"#,
+           ORDER BY registry_match(a.path,'[^/]+$'), (r.key = $1) DESC"#,
     )
     .bind(key)
     .bind(files)
@@ -465,7 +464,7 @@ fn set_checksum_headers(headers: &mut HeaderMap, (sha256, sha1, md5): Checksums)
 /// page gets relative hrefs, a file download its checksum headers. Anything
 /// else passes through unchanged.
 pub async fn finish_read(
-    db: &PgPool,
+    db: &StorePool,
     method: &Method,
     key: &str,
     rest: &str,
@@ -859,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn failed_and_non_read_responses_pass_through() {
         // No database is touched for these: the pool is never connected.
-        let db = PgPool::connect_lazy("postgres://u:p@127.0.0.1:1/x").unwrap();
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let resp = finish_read(
             &db,
             &Method::POST,

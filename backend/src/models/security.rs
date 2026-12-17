@@ -1,8 +1,8 @@
 //! Security scanning models: configs, results, findings, scores, and policies.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -10,8 +10,8 @@ use uuid::Uuid;
 // ---------------------------------------------------------------------------
 
 /// Type of scan performed on an artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "VARCHAR", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "VARCHAR", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum ScanType {
     Dependency,
@@ -21,8 +21,8 @@ pub enum ScanType {
 }
 
 /// Current status of a scan execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "VARCHAR", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "VARCHAR", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum ScanStatus {
     Pending,
@@ -41,9 +41,19 @@ pub enum ScanStatus {
 
 /// Severity of a finding. Ordered from most severe to least.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, sqlx::Type,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    arsenal_store::Type,
 )]
-#[sqlx(type_name = "VARCHAR", rename_all = "lowercase")]
+#[store(type_name = "VARCHAR", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Critical = 0,
@@ -180,8 +190,8 @@ impl Severity {
 }
 
 /// Quarantine status for artifacts fetched via proxy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "VARCHAR", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "VARCHAR", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum QuarantineStatus {
     Unscanned,
@@ -633,7 +643,7 @@ pub struct ScanFinding {
     /// After a revoke: how many copies of the decision stay effective in
     /// repositories the caller has no authority over. `None` on any other read.
     #[serde(default)]
-    #[sqlx(default)]
+    #[store(default)]
     pub acknowledgements_left_effective: Option<i64>,
     pub created_at: DateTime<Utc>,
     /// `vulnerability`, `malicious` or `policy` (#3013). See [`FindingClass`].
@@ -675,30 +685,30 @@ pub struct RepoSecurityScore {
     /// `rated`, `incomplete` or `unrated` (#4336, migration 303). `None` on a
     /// row last written by a 1.11 replica; read it through
     /// [`RepoSecurityScore::status`].
-    #[sqlx(default)]
+    #[store(default)]
     pub grade_status: Option<String>,
     /// The grade letter over the assessed artifacts, never floored; `None`
     /// when `unrated` and on a row a 1.11 replica wrote (#4336).
-    #[sqlx(default)]
+    #[store(default)]
     pub rated_grade: Option<String>,
     /// Coverage counts (#4336); `None` on a row a 1.11 replica wrote. See
     /// [`ScoreCoverage`].
-    #[sqlx(default)]
+    #[store(default)]
     pub artifact_count: Option<i32>,
-    #[sqlx(default)]
+    #[store(default)]
     pub scanned_count: Option<i32>,
-    #[sqlx(default)]
+    #[store(default)]
     pub cataloged_count: Option<i32>,
-    #[sqlx(default)]
+    #[store(default)]
     pub partial_count: Option<i32>,
-    #[sqlx(default)]
+    #[store(default)]
     pub failed_count: Option<i32>,
-    #[sqlx(default)]
+    #[store(default)]
     pub uncataloged_count: Option<i32>,
     /// The `calculated_at` the status and coverage above were computed with
     /// (#4336). A 1.11 replica's recalculation moves `calculated_at` without
     /// touching them, so a mismatch means they are stale.
-    #[sqlx(default)]
+    #[store(default)]
     pub status_calculated_at: Option<DateTime<Utc>>,
 }
 

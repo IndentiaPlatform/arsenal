@@ -8,9 +8,9 @@
 //! negative entry); repositories created outside the Nexus API keep the
 //! native default.
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 /// What the proxy holds for a path when a request for it arrives.
@@ -132,8 +132,8 @@ pub fn ttl_from_document(document: &Map<String, Value>) -> i64 {
 /// applies. The native service asks this right before it writes the
 /// negative entry of `path`, so a remembered path is recorded for
 /// [`invalidate`].
-pub async fn negative_cache_ttl(db: &PgPool, repository_id: Uuid, path: &str) -> Option<i64> {
-    let row: Option<(String, Value)> = sqlx::query_as(
+pub async fn negative_cache_ttl(db: &StorePool, repository_id: Uuid, path: &str) -> Option<i64> {
+    let row: Option<(String, Value)> = arsenal_store::query_as(
         "SELECT nexus_format, document FROM nexus_repo_config \
          WHERE repository_id = $1 AND nexus_type = 'proxy'",
     )
@@ -149,7 +149,7 @@ pub async fn negative_cache_ttl(db: &PgPool, repository_id: Uuid, path: &str) ->
         0
     };
     if ttl > 0 {
-        let recorded = sqlx::query(
+        let recorded = arsenal_store::query(
             "INSERT INTO nexus_negative_cache (repository_id, path) VALUES ($1, $2) \
              ON CONFLICT (repository_id, path) DO UPDATE SET cached_at = NOW()",
         )
@@ -167,11 +167,11 @@ pub async fn negative_cache_ttl(db: &PgPool, repository_id: Uuid, path: &str) ->
 /// Drop every remembered upstream `404` of the proxy `repo` (the Nexus
 /// invalidate-cache). Best effort: a failing entry is logged and kept.
 pub async fn invalidate(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &crate::services::proxy_service::ProxyService,
     repo: &crate::models::repository::Repository,
 ) {
-    let paths: Vec<String> = match sqlx::query_scalar(
+    let paths: Vec<String> = match arsenal_store::query_scalar(
         "SELECT path FROM nexus_negative_cache WHERE repository_id = $1",
     )
     .bind(repo.id)
@@ -189,12 +189,13 @@ pub async fn invalidate(
             tracing::warn!(repo = %repo.key, %path, error = %e, "nexus invalidate-cache: negative entry kept");
             continue;
         }
-        let _ =
-            sqlx::query("DELETE FROM nexus_negative_cache WHERE repository_id = $1 AND path = $2")
-                .bind(repo.id)
-                .bind(&path)
-                .execute(db)
-                .await;
+        let _ = arsenal_store::query(
+            "DELETE FROM nexus_negative_cache WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo.id)
+        .bind(&path)
+        .execute(db)
+        .await;
     }
 }
 
@@ -203,8 +204,8 @@ pub async fn invalidate(
 /// the cached blob (nothing is copied; the origin trigger stamps it as a
 /// proxied fetch). Entries still filling (no sha256 yet) wait for the next
 /// read. A no-op for hosted and group repositories, which have no catalog.
-pub async fn mirror_cached(db: &PgPool, repository_id: Uuid) {
-    let mirrored = sqlx::query(
+pub async fn mirror_cached(db: &StorePool, repository_id: Uuid) {
+    let mirrored = arsenal_store::query(
         "INSERT INTO artifacts \
            (id, repository_id, path, name, size_bytes, checksum_sha256, content_type, \
             storage_key, created_at, updated_at) \

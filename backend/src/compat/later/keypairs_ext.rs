@@ -92,11 +92,13 @@ pub fn check_material(body: &Map<String, Value>) -> Result<(String, String), Str
 pub type StoredRow = (String, String, String, String);
 
 pub async fn exists(state: &SharedState, name: &str) -> ApiResult<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM compat_lt_keypairs WHERE pair_name = $1)")
-        .bind(name)
-        .fetch_one(&state.db)
-        .await
-        .map_err(db_err)
+    arsenal_store::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM compat_lt_keypairs WHERE pair_name = $1)",
+    )
+    .bind(name)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)
 }
 
 /// Store pair `name` of type `pair_type`; `false` when the name is taken.
@@ -113,7 +115,7 @@ pub async fn create(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let enc = CredentialEncryption::from_passphrase(&state.config.jwt_secret);
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "INSERT INTO compat_lt_keypairs \
              (pair_name, pair_type, alias, public_key, private_key_enc, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (pair_name) DO NOTHING",
@@ -131,7 +133,7 @@ pub async fn create(
 }
 
 pub async fn get(state: &SharedState, name: &str) -> ApiResult<Option<StoredRow>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT pair_name, pair_type, alias, public_key FROM compat_lt_keypairs \
          WHERE pair_name = $1",
     )
@@ -142,7 +144,7 @@ pub async fn get(state: &SharedState, name: &str) -> ApiResult<Option<StoredRow>
 }
 
 pub async fn list(state: &SharedState) -> ApiResult<Vec<StoredRow>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT pair_name, pair_type, alias, public_key FROM compat_lt_keypairs \
          ORDER BY pair_name",
     )
@@ -152,7 +154,7 @@ pub async fn list(state: &SharedState) -> ApiResult<Vec<StoredRow>> {
 }
 
 pub async fn names(state: &SharedState) -> ApiResult<Vec<String>> {
-    sqlx::query_scalar("SELECT pair_name FROM compat_lt_keypairs")
+    arsenal_store::query_scalar("SELECT pair_name FROM compat_lt_keypairs")
         .fetch_all(&state.db)
         .await
         .map_err(db_err)
@@ -160,7 +162,7 @@ pub async fn names(state: &SharedState) -> ApiResult<Vec<String>> {
 
 /// Delete stored pair `name`; whether it existed.
 pub async fn delete(state: &SharedState, name: &str) -> ApiResult<bool> {
-    let done = sqlx::query("DELETE FROM compat_lt_keypairs WHERE pair_name = $1")
+    let done = arsenal_store::query("DELETE FROM compat_lt_keypairs WHERE pair_name = $1")
         .bind(name)
         .execute(&state.db)
         .await
@@ -212,7 +214,7 @@ async fn repo_config(
     state: &SharedState,
     key: &str,
 ) -> ApiResult<(uuid::Uuid, Option<Map<String, Value>>)> {
-    let row: Option<(uuid::Uuid, Option<Value>)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, Option<Value>)> = arsenal_store::query_as(
         "SELECT r.id, c.config FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id WHERE r.key = $1",
     )
@@ -236,7 +238,7 @@ async fn store_primary(state: &SharedState, key: &str, pair: Option<&str>) -> Ap
     let before = config.clone().unwrap_or_default();
     let after = with_primary(&before, pair);
     if config.is_some() {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE compat_repo_config SET config = $2, updated_at = now() \
              WHERE repository_id = $1",
         )

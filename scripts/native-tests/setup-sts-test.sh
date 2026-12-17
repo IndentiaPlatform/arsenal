@@ -15,14 +15,14 @@
 # Prerequisites:
 #   - AWS CLI v2 configured with admin/root credentials
 #   - Backend binary built (cargo build)
-#   - PostgreSQL running locally (or via Docker)
+#   - Disposable IndentiaDB tenant
 #
 # Optional environment variables:
 #   S3_BUCKET          - Use existing bucket instead of creating one
 #   S3_REGION          - AWS region (default: us-east-1)
 #   WAIT_FOR_EXPIRY    - Set to "true" for definitive expiry proof (~16 min)
 #   KEEP_RESOURCES     - Set to "true" to skip teardown (for debugging)
-#   DATABASE_URL       - PostgreSQL URL
+#   INDENTIADB_URL     - IndentiaDB URL
 #
 # Usage:
 #   ./setup-sts-test.sh                               # Quick IAM role test (~30s)
@@ -38,7 +38,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 S3_REGION="${S3_REGION:-us-east-1}"
 KEEP_RESOURCES="${KEEP_RESOURCES:-false}"
-DATABASE_URL="${DATABASE_URL:-postgresql://registry:registry@localhost:30432/artifact_registry}"
+: "${INDENTIADB_URL:?Supply an isolated IndentiaDB URL}" "${ARSENAL_TENANT:?Set a disposable tenant}" "${INDENTIADB_TOKEN:?Supply a tenant token}"
 
 # Capture the caller's original AWS credentials BEFORE we override them
 # for the temp user. These are needed for IAM admin operations (key rotation test).
@@ -379,7 +379,7 @@ echo -e "${CYAN}=== Running STS Credential Rotation Test ===${NC}"
 echo ""
 
 # Export common vars
-export S3_BUCKET S3_REGION DATABASE_URL
+export S3_BUCKET S3_REGION INDENTIADB_URL INDENTIADB_TOKEN ARSENAL_TENANT
 export STS_ROLE_ARN="$ROLE_ARN"
 export SKIP_CLEANUP=true
 export WAIT_FOR_EXPIRY="${WAIT_FOR_EXPIRY:-false}"

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -24,7 +25,6 @@ use axum::{
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -74,12 +74,12 @@ fn window_start(today: NaiveDate) -> NaiveDate {
     months_back(today, MONTHS - 1)
 }
 
-async fn load(db: &PgPool, today: NaiveDate) -> Result<Facts, sqlx::Error> {
+async fn load(db: &StorePool, today: NaiveDate) -> Result<Facts, arsenal_store::Error> {
     let since: DateTime<Utc> = window_start(today)
         .and_hms_opt(0, 0, 0)
         .expect("midnight")
         .and_utc();
-    let downloads: Vec<(NaiveDate, i64, i64)> = sqlx::query_as(
+    let downloads: Vec<(NaiveDate, i64, i64)> = arsenal_store::query_as(
         "SELECT (ds.downloaded_at AT TIME ZONE 'UTC')::date, COUNT(*)::bigint,
                 COALESCE(SUM(a.size_bytes), 0)::bigint
            FROM download_statistics ds JOIN artifacts a ON a.id = ds.artifact_id
@@ -88,7 +88,7 @@ async fn load(db: &PgPool, today: NaiveDate) -> Result<Facts, sqlx::Error> {
     .bind(since)
     .fetch_all(db)
     .await?;
-    let created: Vec<(NaiveDate, i64, i64)> = sqlx::query_as(
+    let created: Vec<(NaiveDate, i64, i64)> = arsenal_store::query_as(
         "SELECT (created_at AT TIME ZONE 'UTC')::date, COUNT(*)::bigint,
                 COALESCE(SUM(size_bytes), 0)::bigint
            FROM artifacts WHERE NOT is_deleted AND created_at >= $1 GROUP BY 1",
@@ -96,7 +96,7 @@ async fn load(db: &PgPool, today: NaiveDate) -> Result<Facts, sqlx::Error> {
     .bind(since)
     .fetch_all(db)
     .await?;
-    let (stored_before,): (i64,) = sqlx::query_as(
+    let (stored_before,): (i64,) = arsenal_store::query_as(
         "SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM artifacts
           WHERE NOT is_deleted AND created_at < $1",
     )
@@ -283,7 +283,7 @@ fn history_body(facts: &Facts, today: NaiveDate, metric: Metric, period: Period)
     })
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 

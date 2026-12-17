@@ -14,7 +14,7 @@ use serde_json::json;
 /// Insert a 123-byte artifact at `path`, `days_ago` old, with `name` as its
 /// retention-group key (the shared helper gives every row a unique name).
 pub(super) async fn artifact_named(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repository_id: Uuid,
     name: &str,
     path: &str,
@@ -25,7 +25,7 @@ pub(super) async fn artifact_named(
     let id =
         insert_max_age_test_artifact(conn, repository_id, path, version, &storage_key, days_ago)
             .await;
-    sqlx::query("UPDATE artifacts SET name = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET name = $2 WHERE id = $1")
         .bind(id)
         .bind(name)
         .execute(&mut *conn)
@@ -48,7 +48,7 @@ pub(super) fn policy(
 /// Run a dry run then a live run of `policy` and assert the live run removed
 /// exactly what the preview matched. Returns the preview.
 pub(super) async fn preview_then_run(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     policy: &LifecyclePolicy,
 ) -> PolicyExecutionResult {
     let preview = LifecycleService::dispatch_execute(conn, policy, true)
@@ -447,7 +447,7 @@ async fn match_format_limits_execution_to_matching_repositories_2024() {
         let pool = pool.clone();
         async move {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
                  VALUES ($1, $2, $2, $2, 'local', $3::repository_format)",
             )
@@ -464,7 +464,7 @@ async fn match_format_limits_execution_to_matching_repositories_2024() {
         let pool = pool.clone();
         async move {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, created_at) \
                  VALUES ($1, $2, 'package', $3, '1', 100, $4, 'application/octet-stream', $3, \
@@ -483,7 +483,7 @@ async fn match_format_limits_execution_to_matching_repositories_2024() {
     let deleted = |id: Uuid| {
         let pool = pool.clone();
         async move {
-            sqlx::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
                 .bind(id)
                 .fetch_one(&pool)
                 .await
@@ -560,13 +560,13 @@ async fn match_format_limits_execution_to_matching_repositories_2024() {
     );
 
     for id in [policy.id, global.id] {
-        sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+        arsenal_store::query("DELETE FROM lifecycle_policies WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await
             .expect("delete policy");
     }
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(vec![npm, generic])
         .execute(&pool)
         .await

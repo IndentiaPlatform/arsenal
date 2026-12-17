@@ -279,7 +279,7 @@ pub fn undetermined(path: &str) -> String {
     )
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -394,7 +394,7 @@ async fn upload(ctx: &Ctx<'_>, dir: &str, file: &str, request: Request) -> Respo
         Err(resp) => return resp,
     };
     let metadata = json!({"dir": dir, "fields": fields});
-    let saved = sqlx::query(
+    let saved = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'cran', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -409,14 +409,18 @@ async fn upload(ctx: &Ctx<'_>, dir: &str, file: &str, request: Request) -> Respo
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     size_bytes: i64,
     storage_key: String,
 }
 
-async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+async fn row(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -426,7 +430,7 @@ async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result
     .await
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct PackageRow {
     name: String,
     version: Option<String>,
@@ -435,11 +439,11 @@ struct PackageRow {
 
 /// The `PACKAGES` text of the hosted directory `dir`, `None` without packages.
 async fn hosted_packages(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     dir: &str,
-) -> sqlx::Result<Option<String>> {
-    let rows: Vec<PackageRow> = sqlx::query_as(
+) -> arsenal_store::Result<Option<String>> {
+    let rows: Vec<PackageRow> = arsenal_store::query_as(
         "SELECT a.name, a.version, am.metadata \
          FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false \

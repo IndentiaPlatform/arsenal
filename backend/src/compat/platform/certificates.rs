@@ -20,6 +20,7 @@
 //! outbound HTTP client does not present it as a client certificate, and the
 //! key is not checked against the certificate. Writes are audited.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -31,7 +32,6 @@ use base64::Engine;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatAdmin;
@@ -256,9 +256,9 @@ async fn list(_a: CompatAdmin, State(state): State<SharedState>) -> ApiResult<Js
     Ok(Json(Value::Array(listed(&state.db).await?)))
 }
 
-async fn listed(db: &PgPool) -> ApiResult<Vec<Value>> {
+async fn listed(db: &StorePool) -> ApiResult<Vec<Value>> {
     type Row = (String, String, String, DateTime<Utc>, DateTime<Utc>, String);
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT alias, issued_to, issued_by, issued_on, valid_until, fingerprint \
          FROM compat_pf_certificates ORDER BY alias",
     )
@@ -295,7 +295,7 @@ async fn install(
     let key =
         encryption::encrypt_credentials(&upload.key_pem, &auth_config_service::encryption_key());
     let info = &upload.info;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_pf_certificates \
            (alias, certificate_pem, key_encrypted, issued_to, issued_by, issued_on, valid_until, \
             fingerprint, created_by) \
@@ -337,7 +337,7 @@ async fn remove(
     State(state): State<SharedState>,
     Path(alias): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let deleted = sqlx::query("DELETE FROM compat_pf_certificates WHERE alias = $1")
+    let deleted = arsenal_store::query("DELETE FROM compat_pf_certificates WHERE alias = $1")
         .bind(&alias)
         .execute(&state.db)
         .await

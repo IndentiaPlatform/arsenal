@@ -418,7 +418,7 @@ pub(super) async fn resolve(
     let not_found = || ArtifactoryError::not_found(format!("Repository {key} does not exist"));
     type Row = (Uuid, String, Option<String>, String);
     let lookup = |k: String| async move {
-        sqlx::query_as::<_, Row>(
+        arsenal_store::query_as::<_, Row>(
             "SELECT id, repo_type::text, upstream_url, format::text FROM repositories \
              WHERE key = $1 AND key NOT LIKE '~deleting~%'",
         )
@@ -480,7 +480,7 @@ pub(super) async fn require_annotate(
     }
 }
 
-pub(super) fn db_err(e: sqlx::Error) -> ArtifactoryError {
+pub(super) fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -506,7 +506,7 @@ async fn hosted_paths(state: &SharedState, t: &Target, folder: &str) -> ApiResul
     } else {
         folder
     };
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND starts_with(path, $2) ORDER BY path LIMIT $3",
     )
@@ -759,13 +759,13 @@ pub(super) async fn find_node(
         return Ok(None);
     }
     let created: Option<chrono::DateTime<chrono::Utc>> = if path.is_empty() {
-        sqlx::query_scalar("SELECT created_at FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT created_at FROM repositories WHERE id = $1")
             .bind(t.repo_id)
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?
     } else {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT min(created_at) FROM artifacts WHERE repository_id = $1 \
              AND is_deleted = false AND starts_with(path, $2)",
         )
@@ -848,7 +848,7 @@ async fn list_items(state: &SharedState, t: &Target, files: &[String]) -> BTreeM
         String,
         chrono::DateTime<chrono::Utc>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT path, size_bytes, checksum_sha1::text, checksum_md5::text, \
                 checksum_sha256::text, content_type, updated_at \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false AND path = ANY($2)",
@@ -1015,7 +1015,7 @@ async fn load_properties(
     repo_id: Uuid,
     path: &str,
 ) -> ApiResult<BTreeMap<String, Vec<String>>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT key, value FROM compat_properties WHERE repository_id = $1 AND path = $2 \
          ORDER BY key, created_at, value",
     )
@@ -1033,7 +1033,7 @@ async fn load_properties(
 
 /// The fork's stored `pypi` metadata of a hosted file, if any.
 async fn pypi_metadata(state: &SharedState, repo_id: Uuid, path: &str) -> ApiResult<Option<Value>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT m.metadata FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false \
          AND m.format = 'pypi' LIMIT 1",
@@ -1060,7 +1060,7 @@ pub(super) async fn set_properties(
         }
     }
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_properties WHERE repository_id = $1 \
          AND path = ANY($2) AND key = ANY($3)",
     )
@@ -1070,7 +1070,7 @@ pub(super) async fn set_properties(
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_properties (repository_id, path, key, value) \
          SELECT $1, p, kv.k, kv.v FROM unnest($2::text[]) AS p \
          CROSS JOIN unnest($3::text[], $4::text[]) AS kv(k, v) \
@@ -1094,7 +1094,7 @@ pub(super) async fn delete_properties(
     paths: &[String],
     keys: &[String],
 ) -> ApiResult<Vec<super::events::property::Change>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "WITH d AS (DELETE FROM compat_properties WHERE repository_id = $1 \
            AND path = ANY($2) AND key = ANY($3) RETURNING path, key, value, created_at) \
          SELECT path, key, array_agg(value ORDER BY created_at, value) FROM d \

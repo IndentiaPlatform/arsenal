@@ -345,7 +345,7 @@ pub fn summary_doc(artifacts: Vec<Value>, errors: Vec<Value>) -> Value {
 // ---------------------------------------------------------------------------
 
 /// The artifact row a summary reads.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct Located {
     pub id: Uuid,
     pub repo_key: String,
@@ -457,7 +457,7 @@ pub async fn by_path(
 ) -> Result<Option<Located>, XrayError> {
     let mut keys = vec![repo.to_string()];
     keys.extend(state::stored_key(repo).map(str::to_string));
-    let found: Option<Located> = sqlx::query_as(locate_sql!(
+    let found: Option<Located> = arsenal_store::query_as(locate_sql!(
         "AND r.key = ANY($1) AND a.path = ANY($2) \
              ORDER BY array_position($2, a.path::text) LIMIT 1"
     ))
@@ -471,7 +471,7 @@ pub async fn by_path(
 
 /// Every live artifact with checksum `sha256`.
 async fn by_checksum(state: &SharedState, sha256: &str) -> Result<Vec<Located>, XrayError> {
-    sqlx::query_as(locate_sql!(
+    arsenal_store::query_as(locate_sql!(
         "AND a.checksum_sha256::text = $1 ORDER BY r.key, a.path LIMIT 100"
     ))
     .bind(sha256.to_ascii_lowercase())

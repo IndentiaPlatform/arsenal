@@ -323,7 +323,7 @@ async fn user_subject(
 
 /// The display name of a stored Nexus role.
 async fn role_names(state: &SharedState) -> Vec<(String, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT r.name, c.name FROM roles r JOIN nexus_role_config c ON c.role_id = r.id",
     )
     .fetch_all(&state.db)

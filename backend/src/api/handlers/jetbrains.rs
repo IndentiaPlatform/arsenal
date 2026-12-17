@@ -9,6 +9,7 @@
 //!   POST /jetbrains/{repo_key}/plugin/uploadPlugin                 - Upload plugin (multipart)
 //!   GET  /jetbrains/{repo_key}/plugin/details/{name}               - Plugin details (JSON)
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -17,7 +18,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::Router;
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -50,7 +50,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_jetbrains_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_jetbrains_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["jetbrains"], "a JetBrains").await
 }
 
@@ -64,7 +64,7 @@ async fn list_plugins(
 ) -> Result<Response, Response> {
     let repo = resolve_jetbrains_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.name, a.version, a.size_bytes,
                am.metadata as "metadata?"
@@ -150,7 +150,7 @@ async fn download_plugin(
 ) -> Result<Response, Response> {
     let repo = resolve_jetbrains_repo(&state.db, &repo_key).await?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, path, storage_key, size_bytes, name
         FROM artifacts
@@ -286,7 +286,7 @@ async fn plugin_updates(
 ) -> Result<Response, Response> {
     let repo = resolve_jetbrains_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.name, a.version, a.size_bytes,
                am.metadata as "metadata?"
@@ -419,7 +419,7 @@ async fn upload_plugin(
     let computed_sha256 = digests.sha256.clone();
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -470,7 +470,7 @@ async fn upload_plugin(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -505,7 +505,7 @@ async fn upload_plugin(
     .await;
 
     // Store metadata
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'jetbrains', $2)
@@ -535,7 +535,7 @@ async fn upload_plugin(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -575,7 +575,7 @@ async fn plugin_details(
 ) -> Result<Response, Response> {
     let repo = resolve_jetbrains_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256, a.created_at,
                am.metadata as "metadata?"
@@ -614,7 +614,7 @@ async fn plugin_details(
         .to_string();
 
     // Get total download count
-    let download_count: i64 = sqlx::query_scalar!(
+    let download_count: i64 = arsenal_store::query_scalar!(
         r#"
         SELECT COUNT(*) FROM download_statistics
         WHERE artifact_id = ANY(
@@ -921,7 +921,7 @@ mod tests {
         )
         .await;
 
-        let stored_sha: Option<String> = sqlx::query_scalar(
+        let stored_sha: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -1029,7 +1029,7 @@ mod tests {
         }
 
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(fx.repo_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -1416,7 +1416,7 @@ mod tests {
     /// The binary round trip without a database: the parser alone, fed the
     /// same invalid-UTF-8 fixture the router test uses, must stage bytes
     /// identical to the file part. The router-level check needs
-    /// `DATABASE_URL`, so this is the one that runs without a database.
+    /// `INDENTIADB_URL`, so this is the one that runs without a database.
     #[tokio::test]
     async fn test_stage_plugin_from_multipart_stages_binary_zip_verbatim() {
         use sha2::Digest;
@@ -1540,7 +1540,7 @@ mod tests {
             )),
         )
         .await;
-        let stored: Option<(String, i64)> = sqlx::query_as(
+        let stored: Option<(String, i64)> = arsenal_store::query_as(
             "SELECT checksum_sha256, size_bytes FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false",
         )

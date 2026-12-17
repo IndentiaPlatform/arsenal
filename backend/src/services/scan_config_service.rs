@@ -1,6 +1,6 @@
 //! Service for managing per-repository scan configurations.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -97,17 +97,17 @@ fn normalize_severity_threshold(raw: &str) -> Result<String> {
 }
 
 pub struct ScanConfigService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl ScanConfigService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Get scan configuration for a repository, if one exists.
     pub async fn get_config(&self, repository_id: Uuid) -> Result<Option<ScanConfig>> {
-        let config = sqlx::query_as!(
+        let config = arsenal_store::query_as!(
             ScanConfig,
             r#"
             SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
@@ -205,16 +205,16 @@ impl ScanConfigService {
         as_tier: Option<(crate::services::age_gate_service::ActorTier, Option<bool>)>,
     ) -> Result<ScanConfigWrite> {
         use crate::services::age_gate_service::ActorTier;
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let mut tx = self.db.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('scan_configs:' || $1::text, 0))",
+        arsenal_store::query(
+            "SELECT registry_tx_lease(hashtextextended('scan_configs:' || $1::text, 0))",
         )
         .bind(repository_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        let existing: Option<ScanConfig> = sqlx::query_as(
+        let existing: Option<ScanConfig> = arsenal_store::query_as(
             r#"
             SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
                    block_on_policy_violation, severity_threshold, proxy_scan_action,
@@ -231,7 +231,7 @@ impl ScanConfigService {
 
         let m = merge_scan_config(req, existing.as_ref())?;
 
-        let was_locked: bool = sqlx::query_scalar(
+        let was_locked: bool = arsenal_store::query_scalar(
             "SELECT proxy_scan_instance_locked FROM scan_configs WHERE repository_id = $1",
         )
         .bind(repository_id)
@@ -260,7 +260,7 @@ impl ScanConfigService {
             }
         }
 
-        let current: ScanConfig = sqlx::query_as(
+        let current: ScanConfig = arsenal_store::query_as(
             r#"
             INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
                                       block_on_policy_violation, severity_threshold,
@@ -291,7 +291,7 @@ impl ScanConfigService {
         .await
         .map_err(db_err)?;
         if now_locked != was_locked {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE scan_configs SET proxy_scan_instance_locked = $2 WHERE repository_id = $1",
             )
             .bind(repository_id)
@@ -313,7 +313,7 @@ impl ScanConfigService {
     /// Whether an instance administrator's lock holds this repository's
     /// proxy scan policy (#4363). `false` when the repository has no config.
     pub async fn instance_locked(&self, repository_id: Uuid) -> Result<bool> {
-        Ok(sqlx::query_scalar(
+        Ok(arsenal_store::query_scalar(
             "SELECT proxy_scan_instance_locked FROM scan_configs WHERE repository_id = $1",
         )
         .bind(repository_id)
@@ -326,7 +326,7 @@ impl ScanConfigService {
     /// The repositories whose proxy scan policy is instance-locked (#4363),
     /// for listings that show the lock beside each config.
     pub async fn instance_locked_repositories(&self) -> Result<std::collections::HashSet<Uuid>> {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        let ids: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT repository_id FROM scan_configs WHERE proxy_scan_instance_locked",
         )
         .fetch_all(&self.db)
@@ -337,7 +337,7 @@ impl ScanConfigService {
 
     /// List all scan configurations (for admin overview / filtering).
     pub async fn list_configs(&self) -> Result<Vec<ScanConfig>> {
-        let configs = sqlx::query_as!(
+        let configs = arsenal_store::query_as!(
             ScanConfig,
             r#"
             SELECT id, repository_id, scan_enabled, scan_on_upload, scan_on_proxy,
@@ -357,7 +357,7 @@ impl ScanConfigService {
 
     /// Quick check: is scanning enabled for this repository?
     pub async fn is_scan_enabled(&self, repository_id: Uuid) -> Result<bool> {
-        let result = sqlx::query_scalar!(
+        let result = arsenal_store::query_scalar!(
             r#"SELECT scan_enabled FROM scan_configs WHERE repository_id = $1"#,
             repository_id
         )
@@ -370,7 +370,7 @@ impl ScanConfigService {
 
     /// Quick check: is scan-on-proxy enabled for this repository?
     pub async fn is_proxy_scan_enabled(&self, repository_id: Uuid) -> Result<bool> {
-        let result = sqlx::query_scalar!(
+        let result = arsenal_store::query_scalar!(
             r#"SELECT scan_on_proxy FROM scan_configs WHERE repository_id = $1"#,
             repository_id
         )
@@ -385,7 +385,7 @@ impl ScanConfigService {
     /// (#2954). Defaults to fail-open when no config row exists, matching the
     /// column default and preserving today's availability-first behavior.
     pub async fn proxy_scan_action(&self, repository_id: Uuid) -> Result<ProxyScanAction> {
-        let result = sqlx::query_scalar!(
+        let result = arsenal_store::query_scalar!(
             r#"SELECT proxy_scan_action FROM scan_configs WHERE repository_id = $1"#,
             repository_id
         )
@@ -415,7 +415,7 @@ impl ScanConfigService {
         &self,
         repository_id: Uuid,
     ) -> Result<crate::services::proxy_scan_service::ProxySeverityGate> {
-        let row: Option<(bool, String, String)> = sqlx::query_as(
+        let row: Option<(bool, String, String)> = arsenal_store::query_as(
             r#"SELECT block_on_policy_violation, severity_threshold, proxy_scan_action
                FROM scan_configs WHERE repository_id = $1"#,
         )
@@ -801,7 +801,7 @@ mod tests {
     // Merge semantics: every provided field overrides; every omitted field
     // falls back to the existing row (or the documented default on first
     // insert). This is the pure-function core of the partial upsert; it does
-    // not touch the database, so it runs without DATABASE_URL.
+    // not touch the database, so it runs without INDENTIADB_URL.
     // -----------------------------------------------------------------------
 
     /// Re-implements the merge logic in `upsert_config` against an optional
@@ -997,12 +997,12 @@ mod tests {
     // -----------------------------------------------------------------------
     // severity_threshold validation / normalization (#2953)
     //
-    // The handler used to pass the raw string straight to Postgres, so a
+    // The handler used to pass the raw string straight to Graph, so a
     // non-lowercase casing ("High") or a bogus value ("yolo") tripped the
     // `scan_configs_severity_threshold_check` CHECK constraint and leaked as an
     // HTTP 500. normalize_severity_threshold now canonicalizes valid input and
     // rejects invalid input with a Validation error (HTTP 400) before the DB
-    // write. These tests are pure and need no DATABASE_URL.
+    // write. These tests are pure and need no INDENTIADB_URL.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1061,7 +1061,7 @@ mod tests {
     /// when no config row exists, persist via `upsert_config`, read back via
     /// `proxy_scan_action` / `is_proxy_scan_enabled`, and preserve the stored
     /// value when a later patch omits the field (#1374 B11 semantics).
-    /// Skips cleanly when DATABASE_URL is unset.
+    /// Skips cleanly when INDENTIADB_URL is unset.
     #[tokio::test]
     async fn test_proxy_scan_action_db_default_upsert_and_patch_preserve() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1127,7 +1127,7 @@ mod tests {
     /// DB-backed round trip for the #3243/#3246 severity gate: absent row is
     /// block-on-any; the DEFAULT `severity_threshold = 'high'` stays inert
     /// while `block_on_policy_violation` (DEFAULT false) is off; opting in
-    /// makes the stored threshold live. Skips cleanly when DATABASE_URL is
+    /// makes the stored threshold live. Skips cleanly when INDENTIADB_URL is
     /// unset.
     #[tokio::test]
     async fn test_proxy_severity_gate_db_requires_opt_in() {

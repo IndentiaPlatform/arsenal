@@ -679,7 +679,7 @@ mod tests {
     // any session is created; an admin passes the gate. Before the guard a
     // non-admin was let straight through to the service layer.
     //
-    // Runtime-skips when no `DATABASE_URL` is set (NOT `#[ignore]`).
+    // Runtime-skips when no `INDENTIADB_URL` is set (NOT `#[ignore]`).
     // -----------------------------------------------------------------------
     mod authz {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -731,7 +731,7 @@ mod tests {
                  transfer session is created"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;
@@ -762,7 +762,7 @@ mod tests {
                 "admin reaches the service layer; unknown artifact -> 404"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;

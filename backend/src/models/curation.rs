@@ -1,8 +1,8 @@
 //! Curation models for package vetting through staging repos.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// Recognized `rule_type` values for [`CurationRule`] (#2947).

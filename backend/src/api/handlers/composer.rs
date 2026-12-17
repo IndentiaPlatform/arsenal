@@ -13,6 +13,7 @@
 //!   POST /composer/{repo_key}/api/packages                            - Upload/register package
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -23,7 +24,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
@@ -61,7 +61,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_composer_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_composer_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["composer", "php"], "a Composer").await
 }
 
@@ -163,11 +163,11 @@ struct ComposerArtifactRow {
 /// (rather than a built response) lets callers decide between the v1 and v2
 /// wire shapes from the same query.
 async fn fetch_composer_artifacts(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     full_name: &str,
 ) -> Result<Vec<ComposerArtifactRow>, Response> {
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT a.version, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -209,10 +209,10 @@ struct PackageIndexRow {
 /// `packages_json` fan-out aggregate rows from several members before
 /// rendering (#1781).
 async fn fetch_package_index_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<Vec<PackageIndexRow>, Response> {
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT DISTINCT a.name, a.version,
                a.checksum_sha256,
@@ -1328,7 +1328,7 @@ async fn download_archive(
     )?;
 
     // Find the artifact by name, version, and sha256 reference
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, path, name, size_bytes, checksum_sha256, storage_key
         FROM artifacts
@@ -1915,7 +1915,7 @@ fn search_hit(repo_key: &str, name: &str, description: &str) -> serde_json::Valu
 /// first of `repo_ids` holding it, so a Virtual passes its members in priority
 /// order (#6285).
 async fn search_hosted(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[uuid::Uuid],
     url_repo_key: &str,
     params: &SearchParams<'_>,
@@ -1932,7 +1932,7 @@ async fn search_hosted(
     // that pagination LIMIT/OFFSET and the total count both see the same
     // filtered row set (#1781). `$3::text IS NULL` short-circuits the
     // predicate when no type is requested.
-    let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<serde_json::Value>)> = arsenal_store::query_as(
         r#"
         SELECT DISTINCT ON (a.name) a.name, am.metadata
         FROM artifacts a
@@ -1956,7 +1956,7 @@ async fn search_hosted(
 
     // Count total results for pagination — must honor the same `type`
     // predicate as the page query (#1781).
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COUNT(DISTINCT a.name)
         FROM artifacts a
@@ -1998,7 +1998,7 @@ async fn search_hosted(
 /// them: only members this caller may read (#3323), in priority order (#6285).
 /// Remote members contribute nothing, as before.
 async fn search_repo_ids(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
 ) -> Result<Vec<uuid::Uuid>, Response> {
@@ -2128,7 +2128,7 @@ async fn upload(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false",
         repo.id,
         full_name,
@@ -2195,7 +2195,7 @@ async fn upload(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -2236,7 +2236,7 @@ async fn upload(
         "composer": serde_json::to_value(&composer_json).unwrap_or_default(),
     });
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'composer', $2)
@@ -2249,7 +2249,7 @@ async fn upload(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -3932,7 +3932,7 @@ mod tests {
 // not `artifacts`). Before this fix, Composer was the only publishing
 // handler that did not populate `packages` / `package_versions`.
 //
-// These tests rely on `DATABASE_URL` being set. CI seeds + migrates a
+// These tests rely on `INDENTIADB_URL` being set. CI seeds + migrates a
 // Postgres before running `cargo llvm-cov --lib`, so they execute there
 // and cover the new lib lines in `upload`. In local environments without
 // a database they no-op cleanly via `tdh::Fixture::setup` returning None.
@@ -4024,7 +4024,7 @@ mod upload_db_tests {
         );
 
         // The artifact row was already correct pre-fix.
-        let artifact_count: (i64,) = sqlx::query_as(
+        let artifact_count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM artifacts \
              WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false",
         )
@@ -4042,16 +4042,17 @@ mod upload_db_tests {
         // The regression assertion: the packages row must exist with the
         // description folded from composer.json and the format-tag metadata
         // the handler passes to PackageService.
-        let row: Option<(String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
-            "SELECT name, description, metadata FROM packages \
+        let row: Option<(String, Option<String>, Option<serde_json::Value>)> =
+            arsenal_store::query_as(
+                "SELECT name, description, metadata FROM packages \
              WHERE repository_id = $1 AND name = $2 AND version = $3",
-        )
-        .bind(f.repo_id)
-        .bind(name)
-        .bind(version)
-        .fetch_optional(&f.pool)
-        .await
-        .expect("query packages");
+            )
+            .bind(f.repo_id)
+            .bind(name)
+            .bind(version)
+            .fetch_optional(&f.pool)
+            .await
+            .expect("query packages");
 
         let (pkg_name, desc, meta) = row.expect("packages row must exist after Composer upload");
         assert_eq!(pkg_name, name);
@@ -4067,7 +4068,7 @@ mod upload_db_tests {
         );
 
         // package_versions UPSERTed by PackageService.
-        let version_count: (i64,) = sqlx::query_as(
+        let version_count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 AND p.name = $2 AND pv.version = $3",
@@ -4127,7 +4128,7 @@ mod upload_db_tests {
             String::from_utf8_lossy(&body[..])
         );
 
-        let row: Option<(Option<String>,)> = sqlx::query_as(
+        let row: Option<(Option<String>,)> = arsenal_store::query_as(
             "SELECT description FROM packages \
              WHERE repository_id = $1 AND name = $2 AND version = $3",
         )
@@ -4185,7 +4186,7 @@ mod upload_db_tests {
         let (status, _) = tdh::send(app, req).await;
         assert!(status.is_success(), "upload must succeed: {}", status);
 
-        let row: Option<(String,)> = sqlx::query_as(
+        let row: Option<(String,)> = arsenal_store::query_as(
             "SELECT version FROM packages \
              WHERE repository_id = $1 AND name = $2",
         )
@@ -4203,7 +4204,7 @@ mod upload_db_tests {
 
         // And the matching package_versions row carries the resolved
         // `&sha256` checksum (non-empty hex string) the handler passed.
-        let checksum: (String,) = sqlx::query_as(
+        let checksum: (String,) = arsenal_store::query_as(
             "SELECT pv.checksum_sha256 FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 AND p.name = $2 AND pv.version = $3",
@@ -4254,7 +4255,7 @@ mod upload_db_tests {
             String::from_utf8_lossy(&body[..])
         );
 
-        let row: Option<(String, i64)> = sqlx::query_as(
+        let row: Option<(String, i64)> = arsenal_store::query_as(
             "SELECT name, size_bytes FROM packages \
              WHERE repository_id = $1 AND name = $2 AND version = $3",
         )
@@ -4418,7 +4419,7 @@ mod upload_db_tests {
 // These exercise the local-repo lookup path (`fetch_composer_artifacts` +
 // `build_metadata_v{1,2}_response`) and the virtual fan-out
 // (`resolve_virtual_composer_metadata`) against a real Postgres. They no-op
-// gracefully when `DATABASE_URL` is unset (CI provides one).
+// gracefully when `INDENTIADB_URL` is unset (CI provides one).
 // ---------------------------------------------------------------------------
 
 #[cfg(ak_test_shard = "handlers-1")]
@@ -4431,7 +4432,7 @@ mod metadata_db_tests {
     /// Insert a composer artifact row (+ optional metadata) directly so the
     /// metadata endpoints have something to resolve without a full upload.
     async fn insert_artifact(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         name: &str,
         version: &str,
@@ -4441,7 +4442,7 @@ mod metadata_db_tests {
         let artifact_id = Uuid::new_v4();
         let path = format!("{}/{}/{}.zip", name, version, sha256);
         let storage_key = format!("composer/{}", path);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (id, repository_id, name, version, path, storage_key, size_bytes, \
               checksum_sha256, content_type, is_deleted) \
@@ -4460,7 +4461,7 @@ mod metadata_db_tests {
         .expect("insert artifact");
 
         if let Some(meta) = metadata {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'composer', $2)",
             )
@@ -4474,12 +4475,12 @@ mod metadata_db_tests {
 
     /// Link `member_repo_id` into `virtual_repo_id` at the given priority.
     async fn add_member(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         virtual_repo_id: Uuid,
         member_repo_id: Uuid,
         priority: i32,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, $3)",
         )
@@ -5377,7 +5378,7 @@ mod metadata_db_tests {
 
         let (member_id, _member_key, member_dir) =
             tdh::create_repo(&vf.pool, "remote", "composer").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/composer", server.uri()))
             .bind(member_id)
             .execute(&vf.pool)

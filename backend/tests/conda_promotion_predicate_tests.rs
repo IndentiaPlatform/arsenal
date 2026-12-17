@@ -12,12 +12,12 @@
 //! predicate logic is right" was never the thing in doubt; "this gate
 //! reaches the predicate logic at all" was.
 //!
-//! DB-gated: run under `--run-ignored ignored-only` with `DATABASE_URL` and
+//! DB-gated: run under `--run-ignored ignored-only` with `INDENTIADB_URL` and
 //! `AK_TESTS_REQUIRE_DB=1`.
 
 mod common;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::models::sbom::PolicyAction;
@@ -25,10 +25,10 @@ use arsenal_backend::services::promotion_policy_service::PromotionPolicyService;
 use common::conda_support as cs;
 
 /// A conda-format repository.
-async fn seed_conda_repo(pool: &PgPool) -> (Uuid, String) {
+async fn seed_conda_repo(pool: &StorePool) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("conda-promo-{}", &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'conda')",
     )
@@ -45,21 +45,22 @@ async fn seed_conda_repo(pool: &PgPool) -> (Uuid, String) {
 /// A conda artifact plus the `artifact_metadata` row ingest writes. `channel`
 /// is the `channel` qualifier of the identity purl; `None` records no
 /// identity block at all, i.e. an unknown channel of origin.
-async fn seed_conda_artifact(pool: &PgPool, repo: Uuid, channel: Option<&str>) -> Uuid {
+async fn seed_conda_artifact(pool: &StorePool, repo: Uuid, channel: Option<&str>) -> Uuid {
     let path = format!(
         "linux-64/pkg-{}-1.0.0-py311_0.conda",
         Uuid::new_v4().as_simple()
     );
-    let artifact = sqlx::query_scalar::<_, Uuid>(
+    let artifact = arsenal_store::query_scalar::<_, Uuid>(
         "INSERT INTO artifacts \
             (repository_id, path, name, version, size_bytes, checksum_sha256, \
              content_type, storage_key) \
-         VALUES ($1, $2, $2, '1.0.0', 1, repeat('a', 64), \
+         VALUES ($1, $2, $2, '1.0.0', 1, $3, \
                  'application/octet-stream', $2) \
          RETURNING id",
     )
     .bind(repo)
     .bind(&path)
+    .bind("a".repeat(64))
     .fetch_one(pool)
     .await
     .expect("insert conda artifact");
@@ -75,7 +76,7 @@ async fn seed_conda_artifact(pool: &PgPool, repo: Uuid, channel: Option<&str>) -
         }),
         None => serde_json::json!({ "license": "MIT" }),
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'conda', $2)",
     )
     .bind(artifact)
@@ -89,8 +90,8 @@ async fn seed_conda_artifact(pool: &PgPool, repo: Uuid, channel: Option<&str>) -
 /// A repository-scoped, enabled policy carrying only a predicate document.
 /// `max_severity` is `critical` and every legacy gate is off, so anything
 /// this policy reports can only have come from `predicates`.
-async fn seed_predicate_policy(pool: &PgPool, repo: Uuid, predicates: serde_json::Value) {
-    sqlx::query(
+async fn seed_predicate_policy(pool: &StorePool, repo: Uuid, predicates: serde_json::Value) {
+    arsenal_store::query(
         "INSERT INTO scan_policies \
             (name, repository_id, max_severity, block_unscanned, block_on_fail, \
              is_enabled, require_signature, predicates) \

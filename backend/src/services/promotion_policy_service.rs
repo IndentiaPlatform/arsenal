@@ -2,8 +2,8 @@
 //!
 //! Evaluates artifacts against security policies before promotion from staging to release.
 
+use arsenal_store::StorePool;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -115,10 +115,10 @@ pub fn predicate_pass_gate_results(
 /// Such an attestation is a signature over these exact bytes by a trusted
 /// publisher identity or key, so it satisfies `require_signature`.
 pub(crate) async fn verified_attestation_reason(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<Option<String>> {
-    let record: Option<serde_json::Value> = sqlx::query_scalar(
+    let record: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT metadata -> 'attestation_verification' FROM artifact_metadata \
          WHERE artifact_id = $1",
     )
@@ -164,7 +164,7 @@ pub struct LicenseSummary {
 /// assemble a [`CveSummary`]. Lifted to module scope (out of the DB-bound
 /// `get_cve_summary` body) so the row -> summary assembly is unit-testable
 /// without a database.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ScanRow {
     critical_count: i32,
     high_count: i32,
@@ -615,11 +615,11 @@ fn evaluate_licenses_against_policy(
 }
 
 pub struct PromotionPolicyService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PromotionPolicyService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -911,7 +911,7 @@ impl PromotionPolicyService {
     /// Fetch all `scan_results` rows for an artifact and classify the overall
     /// scan state. Thin DB wrapper around the pure [`classify_scan_state`].
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
-        let rows: Vec<ScanStateRow> = sqlx::query_as(SCAN_STATE_SQL)
+        let rows: Vec<ScanStateRow> = arsenal_store::query_as(SCAN_STATE_SQL)
             .bind(artifact_id)
             .fetch_all(&self.db)
             .await?;
@@ -931,7 +931,7 @@ impl PromotionPolicyService {
     ) -> Result<Option<CveSummary>> {
         let target = gate.map(|g| g.target_repository_id);
         let may_acknowledge = gate.is_some_and(|g| g.promoter_may_acknowledge);
-        let scan: Option<ScanRow> = sqlx::query_as(OPEN_FINDING_COUNTS_SQL)
+        let scan: Option<ScanRow> = arsenal_store::query_as(OPEN_FINDING_COUNTS_SQL)
             .bind(artifact_id)
             .bind(target)
             .bind(may_acknowledge)
@@ -942,7 +942,7 @@ impl PromotionPolicyService {
             return Ok(None);
         };
 
-        let open_cves: Vec<String> = sqlx::query_scalar(OPEN_CVES_SQL)
+        let open_cves: Vec<String> = arsenal_store::query_scalar(OPEN_CVES_SQL)
             .bind(artifact_id)
             .bind(target)
             .bind(may_acknowledge)
@@ -953,12 +953,12 @@ impl PromotionPolicyService {
     }
 
     async fn get_license_summary(&self, artifact_id: Uuid) -> Result<Option<LicenseSummary>> {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct SbomRow {
             licenses: Option<Vec<String>>,
         }
 
-        let sbom: Option<SbomRow> = sqlx::query_as(
+        let sbom: Option<SbomRow> = arsenal_store::query_as(
             r#"
             SELECT licenses
             FROM sbom_documents
@@ -983,7 +983,7 @@ impl PromotionPolicyService {
         artifact_id: Uuid,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
         Ok(
-            sqlx::query_scalar(r#"SELECT created_at FROM artifacts WHERE id = $1"#)
+            arsenal_store::query_scalar(r#"SELECT created_at FROM artifacts WHERE id = $1"#)
                 .bind(artifact_id)
                 .fetch_optional(&self.db)
                 .await?,
@@ -996,7 +996,7 @@ impl PromotionPolicyService {
         repository_id: Uuid,
     ) -> Result<bool> {
         // Check if the repository has a signing config with active signing
-        let has_sig: bool = sqlx::query_scalar(
+        let has_sig: bool = arsenal_store::query_scalar(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM repository_signing_config rsc
@@ -1017,7 +1017,7 @@ impl PromotionPolicyService {
         // Check if the artifact has been signed (has a signing audit entry).
         // #2535: require the signing key to still be active so a signature from
         // a revoked or rotated-away key does not satisfy the gate.
-        let signed: bool = sqlx::query_scalar(
+        let signed: bool = arsenal_store::query_scalar(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM signing_key_audit ska
@@ -1038,7 +1038,7 @@ impl PromotionPolicyService {
     }
 
     async fn get_scan_policy(&self, repository_id: Uuid) -> Result<Option<ScanPolicyConfig>> {
-        let policy: Option<ScanPolicyConfig> = sqlx::query_as(
+        let policy: Option<ScanPolicyConfig> = arsenal_store::query_as(
             r#"
             SELECT max_severity, block_unscanned, block_on_fail, block_uncataloged,
                    min_staging_hours, max_artifact_age_days, require_signature
@@ -1056,7 +1056,7 @@ impl PromotionPolicyService {
     }
 
     async fn get_license_policy(&self, repository_id: Uuid) -> Result<Option<LicensePolicyConfig>> {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct LicensePolicyRow {
             name: String,
             allowed_licenses: Option<Vec<String>>,
@@ -1065,7 +1065,7 @@ impl PromotionPolicyService {
             action: String,
         }
 
-        let policy: Option<LicensePolicyRow> = sqlx::query_as(
+        let policy: Option<LicensePolicyRow> = arsenal_store::query_as(
             r#"
             SELECT name, allowed_licenses, denied_licenses, allow_unknown, action
             FROM license_policies
@@ -1088,7 +1088,7 @@ impl PromotionPolicyService {
     }
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ScanPolicyConfig {
     max_severity: String,
     block_unscanned: bool,
@@ -2576,18 +2576,18 @@ mod tests {
     // =======================================================================
     // check_artifact_signature: revocation re-gate (#2535)
     //
-    // DB-backed: requires a live Postgres via DATABASE_URL (a throwaway,
+    // DB-backed: requires a live Postgres via INDENTIADB_URL (a throwaway,
     // migrated instance — NOT the rig DB). Each test scopes its rows to a
     // freshly-created repository so it is safe against a shared test database.
     // =======================================================================
 
-    async fn sig_test_pool() -> Option<PgPool> {
+    async fn sig_test_pool() -> Option<StorePool> {
         crate::testing::try_pool_with(4).await
     }
 
-    async fn seed_repo(pool: &PgPool) -> Uuid {
+    async fn seed_repo(pool: &StorePool) -> Uuid {
         let key = format!("sig-gate-test-{}", Uuid::new_v4().as_simple());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'rpm', 'local', '/tmp/test') RETURNING id",
         )
@@ -2597,8 +2597,8 @@ mod tests {
         .expect("failed to create test repository")
     }
 
-    async fn seed_artifact(pool: &PgPool, repo: Uuid) -> Uuid {
-        sqlx::query_scalar::<_, Uuid>(
+    async fn seed_artifact(pool: &StorePool, repo: Uuid) -> Uuid {
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts \
                 (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $2, 1, repeat('a', 64), 'application/octet-stream', $2) \
@@ -2615,7 +2615,7 @@ mod tests {
     /// unacknowledged finding with `cve`. `age_seconds` orders the rows.
     #[allow(clippy::too_many_arguments)]
     async fn seed_scan_with_counts(
-        pool: &PgPool,
+        pool: &StorePool,
         artifact: Uuid,
         repo: Uuid,
         scan_type: &str,
@@ -2624,7 +2624,7 @@ mod tests {
         cve: Option<&str>,
         age_seconds: i64,
     ) -> Uuid {
-        let scan_id = sqlx::query_scalar::<_, Uuid>(
+        let scan_id = arsenal_store::query_scalar::<_, Uuid>(
             r#"
             INSERT INTO scan_results (
                 artifact_id, repository_id, scan_type, status,
@@ -2649,7 +2649,7 @@ mod tests {
         .expect("failed to insert scan_result");
 
         if let Some(cve) = cve {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings \
                  (scan_result_id, artifact_id, severity, title, cve_id, source, is_acknowledged) \
                  VALUES ($1, $2, 'critical', 'seeded', $3, 'test', false)",
@@ -2663,7 +2663,7 @@ mod tests {
         }
         // The counts come from open findings (#5153), so seed the highs as rows.
         for i in 0..high {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
                  VALUES ($1, $2, 'high', $3, 'test')",
             )
@@ -2689,7 +2689,7 @@ mod tests {
     #[tokio::test]
     async fn cve_summary_spans_every_scanner_not_just_the_last_to_finish() {
         let Some(pool) = sig_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let svc = PromotionPolicyService::new(pool.clone());
@@ -2740,7 +2740,7 @@ mod tests {
             "an artifact with no completed scan must yield None, not a zeroed summary"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
@@ -2748,8 +2748,8 @@ mod tests {
 
     /// Insert a minimal signing_keys row (no real key material is needed: the
     /// gate never decrypts the key, it only reads `is_active`).
-    async fn seed_key(pool: &PgPool, repo: Uuid, is_active: bool) -> Uuid {
-        sqlx::query_scalar::<_, Uuid>(
+    async fn seed_key(pool: &StorePool, repo: Uuid, is_active: bool) -> Uuid {
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO signing_keys \
                 (repository_id, name, key_type, public_key_pem, private_key_enc, is_active) \
              VALUES ($1, 'gate-test-key', 'rsa', 'pub', '\\x00', $2) RETURNING id",
@@ -2761,8 +2761,8 @@ mod tests {
         .expect("failed to create test signing key")
     }
 
-    async fn seed_signing_config(pool: &PgPool, repo: Uuid, key_id: Uuid) {
-        sqlx::query(
+    async fn seed_signing_config(pool: &StorePool, repo: Uuid, key_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO repository_signing_config (repository_id, signing_key_id, sign_metadata) \
              VALUES ($1, $2, true)",
         )
@@ -2773,8 +2773,8 @@ mod tests {
         .expect("failed to create signing config");
     }
 
-    async fn seed_used_for_signing(pool: &PgPool, key_id: Uuid, artifact_id: Uuid) {
-        sqlx::query(
+    async fn seed_used_for_signing(pool: &StorePool, key_id: Uuid, artifact_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO signing_key_audit (signing_key_id, action, details) \
              VALUES ($1, 'used_for_signing', jsonb_build_object('artifact_id', $2::text))",
         )
@@ -2795,7 +2795,7 @@ mod tests {
     #[tokio::test]
     async fn check_artifact_signature_requires_active_key() {
         let Some(pool) = sig_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let svc = PromotionPolicyService::new(pool.clone());
@@ -2855,9 +2855,9 @@ mod tests {
     // was.
     // -----------------------------------------------------------------------
 
-    async fn seed_conda_repo_4147(pool: &PgPool) -> Uuid {
+    async fn seed_conda_repo_4147(pool: &StorePool) -> Uuid {
         let key = format!("pred-gate-4147-{}", Uuid::new_v4().as_simple());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'conda', 'local', '/tmp/test') RETURNING id",
         )
@@ -2870,12 +2870,12 @@ mod tests {
     /// A conda artifact plus the `artifact_metadata` row ingest writes.
     /// `channel` is the `channel` qualifier of the identity purl; `None`
     /// records no identity block at all, i.e. an unknown channel of origin.
-    async fn seed_conda_artifact_4147(pool: &PgPool, repo: Uuid, channel: Option<&str>) -> Uuid {
+    async fn seed_conda_artifact_4147(pool: &StorePool, repo: Uuid, channel: Option<&str>) -> Uuid {
         let path = format!(
             "linux-64/pkg-{}-1.0.0-py311_0.conda",
             Uuid::new_v4().as_simple()
         );
-        let artifact = sqlx::query_scalar::<_, Uuid>(
+        let artifact = arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts \
                 (repository_id, path, name, version, size_bytes, checksum_sha256, \
                  content_type, storage_key) \
@@ -2900,7 +2900,7 @@ mod tests {
             }),
             None => serde_json::json!({ "license": "MIT" }),
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'conda', $2)",
         )
@@ -2915,8 +2915,12 @@ mod tests {
     /// A repository-scoped, enabled policy carrying only a predicate document.
     /// `max_severity` is `critical` and every legacy gate is off, so anything
     /// this policy reports can only have come from `predicates`.
-    async fn seed_predicate_policy_4147(pool: &PgPool, repo: Uuid, predicates: serde_json::Value) {
-        sqlx::query(
+    async fn seed_predicate_policy_4147(
+        pool: &StorePool,
+        repo: Uuid,
+        predicates: serde_json::Value,
+    ) {
+        arsenal_store::query(
             "INSERT INTO scan_policies \
                 (name, repository_id, max_severity, block_unscanned, block_on_fail, \
                  is_enabled, require_signature, predicates) \
@@ -2930,8 +2934,8 @@ mod tests {
         .expect("failed to seed predicate policy");
     }
 
-    async fn delete_repo_policies_4147(pool: &PgPool, repo: Uuid) {
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+    async fn delete_repo_policies_4147(pool: &StorePool, repo: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(repo)
             .execute(pool)
             .await;
@@ -2940,7 +2944,7 @@ mod tests {
     #[tokio::test]
     async fn promotion_gate_enforces_conda_channel_predicates_4147() {
         let Some(pool) = sig_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let svc = PromotionPolicyService::new(pool.clone());
@@ -3018,7 +3022,7 @@ mod tests {
     #[tokio::test]
     async fn promotion_gate_enforces_conda_denylist_predicates_4147() {
         let Some(pool) = sig_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let svc = PromotionPolicyService::new(pool.clone());
@@ -3071,7 +3075,7 @@ mod tests {
     #[tokio::test]
     async fn promotion_gate_is_unchanged_without_predicates_4147() {
         let Some(pool) = sig_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let svc = PromotionPolicyService::new(pool.clone());
@@ -3186,12 +3190,12 @@ mod tests {
     #[tokio::test]
     async fn verified_attestation_satisfies_require_signature() {
         let Some(pool) = sig_test_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let svc = PromotionPolicyService::new(pool.clone());
         let repo = seed_conda_repo_4147(&pool).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies \
                 (name, repository_id, max_severity, block_unscanned, block_on_fail, \
                  is_enabled, require_signature) \
@@ -3204,7 +3208,7 @@ mod tests {
         .expect("seed require_signature policy");
 
         let attested = seed_conda_artifact_4147(&pool, repo, Some("ch")).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata || $2::jsonb WHERE artifact_id = $1",
         )
         .bind(attested)

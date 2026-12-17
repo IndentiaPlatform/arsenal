@@ -23,12 +23,12 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -132,7 +132,7 @@ pub struct CacheSeedAcceptedResponse {
 }
 
 /// One inventory row of a seed job.
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct CacheSeedItem {
     /// 0-based position in the request (duplicates dropped).
     pub position: i32,
@@ -149,7 +149,7 @@ pub struct CacheSeedItem {
 }
 
 /// Item counts of a seed job.
-#[derive(Debug, Default, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Default, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct CacheSeedSummary {
     pub pending: i64,
     pub cached: i64,
@@ -183,7 +183,7 @@ fn status_url(repo_key: &str, job_id: Uuid) -> String {
     format!("/api/v1/repositories/{repo_key}/cache/seed/{job_id}")
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -490,7 +490,7 @@ pub async fn get_cache_seed(
 // ---------------------------------------------------------------------------
 
 async fn enqueue(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     kind: &str,
     concurrency: i32,
@@ -499,7 +499,7 @@ async fn enqueue(
     paths: &[String],
 ) -> Result<Uuid> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let job_id: Uuid = sqlx::query_scalar(
+    let job_id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO proxy_cache_seed_jobs \
              (repository_id, kind, concurrency, max_total_bytes, created_by) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -512,7 +512,7 @@ async fn enqueue(
     .fetch_one(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO proxy_cache_seed_items (job_id, position, path) \
          SELECT $1, (t.ord - 1)::int, t.path \
            FROM UNNEST($2::text[]) WITH ORDINALITY AS t(path, ord)",
@@ -538,11 +538,11 @@ type JobRow = (
 );
 
 async fn load_job(
-    db: &PgPool,
+    db: &StorePool,
     repo: &Repository,
     job_id: Uuid,
 ) -> Result<Option<CacheSeedJobResponse>> {
-    let row: Option<JobRow> = sqlx::query_as(
+    let row: Option<JobRow> = arsenal_store::query_as(
         "SELECT kind, status, concurrency, max_total_bytes, error_summary, \
                 created_at, started_at, finished_at \
            FROM proxy_cache_seed_jobs WHERE id = $1 AND repository_id = $2",
@@ -557,7 +557,7 @@ async fn load_job(
     else {
         return Ok(None);
     };
-    let items: Vec<CacheSeedItem> = sqlx::query_as(
+    let items: Vec<CacheSeedItem> = arsenal_store::query_as(
         "SELECT position, path, state, reason, http_status AS status, size_bytes, \
                 checksum_sha256 \
            FROM proxy_cache_seed_items WHERE job_id = $1 ORDER BY position",
@@ -583,8 +583,8 @@ async fn load_job(
     }))
 }
 
-async fn load_summary(db: &PgPool, job_id: Uuid) -> Result<CacheSeedSummary> {
-    sqlx::query_as(
+async fn load_summary(db: &StorePool, job_id: Uuid) -> Result<CacheSeedSummary> {
+    arsenal_store::query_as(
         "SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending, \
                 COUNT(*) FILTER (WHERE state = 'cached') AS cached, \
                 COUNT(*) FILTER (WHERE state = 'already_cached') AS already_cached, \
@@ -621,9 +621,9 @@ type ClaimedJobRow = (Uuid, Uuid, String, i32, Option<i64>, Option<Uuid>);
 
 /// Claim `job_id` (or, with `None`, the oldest claimable job): a pending job
 /// or a running one whose claim lapsed.
-async fn claim(db: &PgPool, job_id: Option<Uuid>) -> Result<Option<SeedClaim>> {
+async fn claim(db: &StorePool, job_id: Option<Uuid>) -> Result<Option<SeedClaim>> {
     let token = Uuid::new_v4();
-    let row: Option<ClaimedJobRow> = sqlx::query_as(
+    let row: Option<ClaimedJobRow> = arsenal_store::query_as(
         "UPDATE proxy_cache_seed_jobs SET \
              status = 'running', claim_token = $2, claimed_by = $3, \
              claim_expires_at = NOW() + make_interval(secs => $4), \
@@ -741,8 +741,8 @@ async fn run_claimable(state: &SharedState, job_id: Option<Uuid>) -> Result<bool
 
 /// Put a job whose run failed back to `pending`, or mark it `failed` after
 /// [`MAX_ATTEMPTS`] runs. Settled items keep their results.
-async fn release_after_failure(db: &PgPool, job: &SeedClaim, error: &str) {
-    let _ = sqlx::query(
+async fn release_after_failure(db: &StorePool, job: &SeedClaim, error: &str) {
+    let _ = arsenal_store::query(
         "UPDATE proxy_cache_seed_jobs SET \
              status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END, \
              finished_at = CASE WHEN attempts >= $3 THEN NOW() ELSE NULL END, \
@@ -759,7 +759,7 @@ async fn release_after_failure(db: &PgPool, job: &SeedClaim, error: &str) {
 
 /// What every item of one run shares.
 struct SeedRun {
-    db: PgPool,
+    db: StorePool,
     proxy: std::sync::Arc<ProxyService>,
     repo: Repository,
     upstream_url: String,
@@ -807,7 +807,7 @@ async fn run(
         }
     }
 
-    let pending: Vec<(i32, String)> = sqlx::query_as(
+    let pending: Vec<(i32, String)> = arsenal_store::query_as(
         "SELECT position, path FROM proxy_cache_seed_items \
           WHERE job_id = $1 AND state = 'pending' ORDER BY position",
     )
@@ -842,7 +842,7 @@ async fn run(
     }
     drop(settled);
 
-    let finished = sqlx::query(
+    let finished = arsenal_store::query(
         "UPDATE proxy_cache_seed_jobs SET status = 'completed', finished_at = NOW(), \
              error_summary = NULL, claim_token = NULL, claim_expires_at = NULL, \
              updated_at = NOW() \
@@ -862,13 +862,13 @@ async fn run(
 
 /// Write an item's outcome under the job's claim. `Ok(false)`: claim lost.
 async fn record_item(
-    db: &PgPool,
+    db: &StorePool,
     job: &SeedClaim,
     position: i32,
     outcome: &ItemOutcome,
 ) -> Result<bool> {
     let (state, reason, status, size, sha256) = outcome.columns();
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "UPDATE proxy_cache_seed_items i SET state = $3, reason = $4, http_status = $5, \
              size_bytes = $6, checksum_sha256 = $7, updated_at = NOW() \
            FROM proxy_cache_seed_jobs j \
@@ -889,7 +889,7 @@ async fn record_item(
 }
 
 /// One `CACHE_SEEDED` summary row per completed job.
-async fn audit_completed(db: &PgPool, job: &SeedClaim, repo: &Repository) {
+async fn audit_completed(db: &StorePool, job: &SeedClaim, repo: &Repository) {
     let summary = load_summary(db, job.id).await.unwrap_or_default();
     let mut entry = AuditEntry::new(AuditAction::CacheSeeded, ResourceType::Repository)
         .resource(repo.id)
@@ -1368,7 +1368,7 @@ mod db_tests {
         let (local_status, _) = post_seed(app(&fx, &state), &local_key, body).await;
 
         tdh::cleanup_member_repo(&fx.pool, local_id, &local_dir).await;
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(local_id)
             .execute(&fx.pool)
             .await;

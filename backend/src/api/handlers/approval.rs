@@ -124,7 +124,7 @@ pub struct PendingQuery {
 // Internal row type for SQL mapping
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 #[allow(dead_code)]
 struct ApprovalRow {
     id: Uuid,
@@ -203,13 +203,14 @@ fn approval_separation_of_duties_ok(requester: Uuid, approver: Uuid) -> bool {
 }
 
 /// Check whether a repository requires approval for promotions.
-pub async fn check_approval_required(db: &sqlx::PgPool, repo_id: Uuid) -> Result<bool> {
-    let row: Option<(bool,)> =
-        sqlx::query_as("SELECT COALESCE(require_approval, false) FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+pub async fn check_approval_required(db: &arsenal_store::StorePool, repo_id: Uuid) -> Result<bool> {
+    let row: Option<(bool,)> = arsenal_store::query_as(
+        "SELECT COALESCE(require_approval, false) FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     Ok(row.map(|(v,)| v).unwrap_or(false))
 }
@@ -283,12 +284,12 @@ pub(crate) fn approval_required_conflict(outcome: &ApprovalConsumeOutcome) -> Ap
 /// exactly once and cannot be replayed. Callers MUST treat a return of `0` as
 /// "no consumable approval" (deny) and `1` as "claimed" (proceed).
 pub(crate) async fn try_consume_approval(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
 ) -> Result<u64> {
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         r#"
         UPDATE promotion_approvals
         SET consumed_at = NOW()
@@ -319,12 +320,12 @@ pub(crate) async fn try_consume_approval(
 /// the 409 message actionable (pending-vs-absent) when no approved row is
 /// consumable.
 pub(crate) async fn count_pending_approvals(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
 ) -> Result<i64> {
-    let (count,): (i64,) = sqlx::query_as(
+    let (count,): (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)::BIGINT FROM promotion_approvals
         WHERE artifact_id = $1
@@ -352,7 +353,7 @@ pub(crate) async fn count_pending_approvals(
 /// 409 whose wording distinguishes pending vs absent. On success the row is spent
 /// and cannot be replayed.
 pub(crate) async fn require_and_consume_approval(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
@@ -497,7 +498,7 @@ pub async fn request_approval(
     require_source_grant_for_request(&source_repo, &auth, &repo_service).await?;
 
     // Verify the artifact exists in the source repo
-    let artifact_exists: Option<(Uuid,)> = sqlx::query_as(
+    let artifact_exists: Option<(Uuid,)> = arsenal_store::query_as(
         "SELECT id FROM artifacts WHERE id = $1 AND repository_id = $2 AND is_deleted = false",
     )
     .bind(req.artifact_id)
@@ -513,7 +514,7 @@ pub async fn request_approval(
     }
 
     // Check for an existing pending approval for the same artifact + repos
-    let existing: Option<(Uuid,)> = sqlx::query_as(
+    let existing: Option<(Uuid,)> = arsenal_store::query_as(
         r#"
         SELECT id FROM promotion_approvals
         WHERE artifact_id = $1
@@ -576,7 +577,7 @@ pub async fn request_approval(
     let id = Uuid::new_v4();
     let now = Utc::now();
 
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO promotion_approvals (
             id, artifact_id, source_repo_id, target_repo_id,
@@ -676,7 +677,7 @@ pub async fn list_pending_approvals(
             })?;
         require_visible(&source, &Some(auth.clone()), &repo_service).await?;
 
-        let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        let rows: Vec<ApprovalRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
                 "{} WHERE pa.status = 'pending' AND pa.source_repo_id = $1 ORDER BY pa.requested_at DESC LIMIT $2 OFFSET $3",
                 SELECT_APPROVAL
             )))
@@ -687,7 +688,7 @@ pub async fn list_pending_approvals(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total: (i64,) = sqlx::query_as(
+        let total: (i64,) = arsenal_store::query_as(
                 "SELECT COUNT(*)::BIGINT FROM promotion_approvals WHERE status = 'pending' AND source_repo_id = $1",
             )
             .bind(source.id)
@@ -697,17 +698,18 @@ pub async fn list_pending_approvals(
 
         (rows, total.0, Some(source.id))
     } else {
-        let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-            "{} WHERE pa.status = 'pending' ORDER BY pa.requested_at DESC LIMIT $1 OFFSET $2",
-            SELECT_APPROVAL
-        )))
-        .bind(per_page as i64)
-        .bind(offset)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        let rows: Vec<ApprovalRow> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+                "{} WHERE pa.status = 'pending' ORDER BY pa.requested_at DESC LIMIT $1 OFFSET $2",
+                SELECT_APPROVAL
+            )))
+            .bind(per_page as i64)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total: (i64,) = sqlx::query_as(
+        let total: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::BIGINT FROM promotion_approvals WHERE status = 'pending'",
         )
         .fetch_one(&state.db)
@@ -754,7 +756,7 @@ pub async fn get_approval(
     Extension(auth): Extension<AuthExtension>,
     Path(approval_id): Path<Uuid>,
 ) -> Result<Json<ApprovalResponse>> {
-    let row: ApprovalRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let row: ApprovalRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "{} WHERE pa.id = $1",
         SELECT_APPROVAL
     )))
@@ -815,7 +817,7 @@ pub async fn approve_promotion(
         ));
     }
 
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     #[allow(dead_code)]
     struct SimpleRow {
         id: Uuid,
@@ -826,7 +828,7 @@ pub async fn approve_promotion(
         status: String,
     }
 
-    let approval: SimpleRow = sqlx::query_as(
+    let approval: SimpleRow = arsenal_store::query_as(
         "SELECT id, artifact_id, source_repo_id, target_repo_id, requested_by, status FROM promotion_approvals WHERE id = $1",
     )
     .bind(approval_id)
@@ -852,16 +854,18 @@ pub async fn approve_promotion(
 
     let repo_service = RepositoryService::new(state.db.clone());
 
-    let source_repo_key: (String,) = sqlx::query_as("SELECT key FROM repositories WHERE id = $1")
-        .bind(approval.source_repo_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-    let target_repo_key: (String,) = sqlx::query_as("SELECT key FROM repositories WHERE id = $1")
-        .bind(approval.target_repo_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let source_repo_key: (String,) =
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1")
+            .bind(approval.source_repo_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let target_repo_key: (String,) =
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1")
+            .bind(approval.target_repo_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
     let source_repo = repo_service.get_by_key(&source_repo_key.0).await?;
     let target_repo = repo_service.get_by_key(&target_repo_key.0).await?;
@@ -879,7 +883,7 @@ pub async fn approve_promotion(
     )
     .await?;
 
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     #[allow(dead_code)]
     struct ArtifactRow {
         id: Uuid,
@@ -894,7 +898,7 @@ pub async fn approve_promotion(
         storage_key: String,
     }
 
-    let artifact: ArtifactRow = sqlx::query_as(
+    let artifact: ArtifactRow = arsenal_store::query_as(
         r#"
         SELECT id, path, name, version, size_bytes,
                checksum_sha256, checksum_md5, checksum_sha1,
@@ -1058,7 +1062,7 @@ pub async fn approve_promotion(
     // scans gated the approval; it is not an upload (#4166 scope).
     // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
     // promotion is bounded by the target's storage quota is open (#4422).
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (
             id, repository_id, path, name, version, size_bytes,
@@ -1114,7 +1118,7 @@ pub async fn approve_promotion(
 
     // Record promotion history
     let promotion_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO promotion_history (
             id, artifact_id, source_repo_id, target_repo_id,
@@ -1139,7 +1143,7 @@ pub async fn approve_promotion(
     // request whose promotion was executed here cannot then be re-promoted via
     // the /promote routes (which require an APPROVED + unconsumed row).
     let now = Utc::now();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         UPDATE promotion_approvals
         SET status = 'approved', reviewed_by = $1, reviewed_at = $2, review_notes = $3,
@@ -1196,7 +1200,7 @@ pub async fn approve_promotion(
     .await;
 
     // Return the updated approval
-    let row: ApprovalRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let row: ApprovalRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "{} WHERE pa.id = $1",
         SELECT_APPROVAL
     )))
@@ -1239,7 +1243,7 @@ pub async fn reject_promotion(
     }
 
     let current_status: Option<(String,)> =
-        sqlx::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
+        arsenal_store::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
             .bind(approval_id)
             .fetch_optional(&state.db)
             .await
@@ -1251,7 +1255,7 @@ pub async fn reject_promotion(
     }
 
     let now = Utc::now();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         UPDATE promotion_approvals
         SET status = 'rejected', reviewed_by = $1, reviewed_at = $2, review_notes = $3
@@ -1272,7 +1276,7 @@ pub async fn reject_promotion(
         "Promotion request rejected"
     );
 
-    let row: ApprovalRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let row: ApprovalRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "{} WHERE pa.id = $1",
         SELECT_APPROVAL
     )))
@@ -1373,8 +1377,10 @@ pub async fn list_approval_history(
         where_clause
     );
 
-    let mut list_query = sqlx::query_as::<_, ApprovalRow>(sqlx::AssertSqlSafe(&*list_sql));
-    let mut count_query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(&*count_sql));
+    let mut list_query =
+        arsenal_store::query_as::<_, ApprovalRow>(arsenal_store::AssertSqlSafe(&*list_sql));
+    let mut count_query =
+        arsenal_store::query_as::<_, (i64,)>(arsenal_store::AssertSqlSafe(&*count_sql));
 
     if let Some(ref status) = query.status {
         list_query = list_query.bind(status);
@@ -2411,8 +2417,8 @@ mod tests {
     // it, so governance-ruled repos bypassed the single/bulk gate entirely
     // until #1940 added this gate. These drive the real handler end to end.
     //
-    // Runs under `cargo llvm-cov --lib` with a live DATABASE_URL (CI coverage
-    // job); runtime-skips when no DATABASE_URL is set (NOT `#[ignore]`, so the
+    // Runs under `cargo llvm-cov --lib` with a live INDENTIADB_URL (CI coverage
+    // job); runtime-skips when no INDENTIADB_URL is set (NOT `#[ignore]`, so the
     // coverage instrument sees the gate path). Mirrors the in-`src` DB-test
     // pattern. Relocated from backend/tests/promotion_rules_gate_tests.rs (an
     // integration target that did not count toward `--lib` coverage).
@@ -2421,14 +2427,18 @@ mod tests {
         use super::*;
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::api::SharedState;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use std::sync::Arc;
 
-        async fn make_repo_key(pool: &PgPool, tag: &str, storage_path: &std::path::Path) -> String {
+        async fn make_repo_key(
+            pool: &StorePool,
+            tag: &str,
+            storage_path: &std::path::Path,
+        ) -> String {
             let id = Uuid::new_v4();
             let key = format!("pr1940-{}-{}", tag, &id.to_string()[..8]);
             std::fs::create_dir_all(storage_path).expect("create storage dir");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
                  VALUES ($1, $2, $2, $3, 'local', 'generic'::repository_format, false)",
             )
@@ -2441,18 +2451,19 @@ mod tests {
             key
         }
 
-        async fn repo_id_for_key(pool: &PgPool, key: &str) -> Uuid {
-            let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM repositories WHERE key = $1")
-                .bind(key)
-                .fetch_one(pool)
-                .await
-                .expect("repo id");
+        async fn repo_id_for_key(pool: &StorePool, key: &str) -> Uuid {
+            let (id,): (Uuid,) =
+                arsenal_store::query_as("SELECT id FROM repositories WHERE key = $1")
+                    .bind(key)
+                    .fetch_one(pool)
+                    .await
+                    .expect("repo id");
             id
         }
 
-        async fn make_admin(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_admin(pool: &StorePool, tag: &str) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
                  VALUES ($1, $2, $3, 'x', 'local', true, true)",
             )
@@ -2465,7 +2476,7 @@ mod tests {
             // Grant a global (NULL-scoped) admin role assignment, mirroring the
             // genuine super-admin seeded by migration 002, so this approver
             // satisfies the promotion tenant-ownership gate for every repo.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id) \
                  SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
             )
@@ -2480,9 +2491,9 @@ mod tests {
         /// the approver so the separation-of-duties gate is satisfied in the
         /// rule-gate tests (which predate SoD). Holds no grants; only needs to
         /// exist as the `requested_by` identity.
-        async fn make_requester(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_requester(pool: &StorePool, tag: &str) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
                  VALUES ($1, $2, $3, 'x', 'local', false, true)",
             )
@@ -2499,9 +2510,9 @@ mod tests {
         /// holds NO global NULL-scoped assignment, only the per-repo grants added
         /// via `grant_repo`. Models a tenant admin (e.g. corp) for the
         /// cross-tenant approval test.
-        async fn make_tenant_admin(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_tenant_admin(pool: &StorePool, tag: &str) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
                  VALUES ($1, $2, $3, 'x', 'local', true, true)",
             )
@@ -2514,8 +2525,8 @@ mod tests {
             id
         }
 
-        async fn grant_repo(pool: &PgPool, user: Uuid, repo: Uuid) {
-            sqlx::query(
+        async fn grant_repo(pool: &StorePool, user: Uuid, repo: Uuid) {
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id, repository_id) \
                  SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
                  ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -2543,7 +2554,7 @@ mod tests {
 
         async fn storage_for(
             state: &SharedState,
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
         ) -> Arc<dyn crate::storage::StorageBackend> {
             let repo = RepositoryService::new(pool.clone())
@@ -2556,7 +2567,7 @@ mod tests {
         }
 
         async fn make_artifact(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             storage: &Arc<dyn crate::storage::StorageBackend>,
             name: &str,
@@ -2571,7 +2582,7 @@ mod tests {
                 format!("{:x}", h.finalize())
             };
             storage.put(&path, bytes).await.expect("write storage");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
                                        checksum_sha256, content_type, storage_key, is_deleted)
@@ -2595,7 +2606,7 @@ mod tests {
         /// trigger keeps a supplied origin and derives only when the column
         /// is NULL. Returns `(artifact_id, path)`.
         async fn make_artifact_with_origin(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             storage: &Arc<dyn crate::storage::StorageBackend>,
             name: &str,
@@ -2611,7 +2622,7 @@ mod tests {
                 format!("{:x}", h.finalize())
             };
             storage.put(&path, bytes).await.expect("write storage");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes,
                                        checksum_sha256, content_type, storage_key, is_deleted,
@@ -2632,13 +2643,13 @@ mod tests {
         }
 
         async fn make_rule(
-            pool: &PgPool,
+            pool: &StorePool,
             source: Uuid,
             target: Uuid,
             max_cve_severity: Option<&str>,
             min_staging_hours: Option<i32>,
         ) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO promotion_rules (id, name, source_repo_id, target_repo_id, is_enabled, \
                  max_cve_severity, require_signature, min_staging_hours, auto_promote) \
                  VALUES ($1, $2, $3, $4, true, $5, false, $6, false)",
@@ -2655,14 +2666,14 @@ mod tests {
         }
 
         async fn make_pending_approval(
-            pool: &PgPool,
+            pool: &StorePool,
             artifact_id: Uuid,
             source: Uuid,
             target: Uuid,
             requested_by: Uuid,
         ) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
                  requested_by, status, skip_policy_check) \
                  VALUES ($1, $2, $3, $4, $5, 'pending', false)",
@@ -2678,8 +2689,8 @@ mod tests {
             id
         }
 
-        async fn target_has_artifact(pool: &PgPool, target: Uuid, path_like: &str) -> bool {
-            let (n,): (i64,) = sqlx::query_as(
+        async fn target_has_artifact(pool: &StorePool, target: Uuid, path_like: &str) -> bool {
+            let (n,): (i64,) = arsenal_store::query_as(
                 "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path LIKE $2 AND is_deleted = false",
             )
             .bind(target)
@@ -2690,9 +2701,9 @@ mod tests {
             n > 0
         }
 
-        async fn approval_status(pool: &PgPool, id: Uuid) -> String {
+        async fn approval_status(pool: &StorePool, id: Uuid) -> String {
             let (s,): (String,) =
-                sqlx::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
+                arsenal_store::query_as("SELECT status FROM promotion_approvals WHERE id = $1")
                     .bind(id)
                     .fetch_one(pool)
                     .await
@@ -2700,40 +2711,40 @@ mod tests {
             s
         }
 
-        async fn cleanup(pool: &PgPool, repos: &[Uuid], user: Uuid) {
+        async fn cleanup(pool: &StorePool, repos: &[Uuid], user: Uuid) {
             for r in repos {
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
                 )
                 .bind(r)
                 .execute(pool)
                 .await;
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "DELETE FROM promotion_history WHERE source_repo_id = $1 OR target_repo_id = $1",
                 )
                 .bind(r)
                 .execute(pool)
                 .await;
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "DELETE FROM promotion_rules WHERE source_repo_id = $1 OR target_repo_id = $1",
                 )
                 .bind(r)
                 .execute(pool)
                 .await;
-                let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+                let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                     .bind(r)
                     .execute(pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(r)
                     .execute(pool)
                     .await;
             }
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                 .bind(user)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user)
                 .execute(pool)
                 .await;
@@ -2742,12 +2753,12 @@ mod tests {
         /// Delete an auxiliary user (e.g. the requester) and any role assignments
         /// it holds. Used in addition to `cleanup` when a test creates a distinct
         /// requester or a second tenant principal.
-        async fn cleanup_user(pool: &PgPool, user: Uuid) {
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+        async fn cleanup_user(pool: &StorePool, user: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                 .bind(user)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user)
                 .execute(pool)
                 .await;
@@ -2819,14 +2830,14 @@ mod tests {
             let tgt_key = make_repo_key(&pool, "t3812", &tdir).await;
             let src = repo_id_for_key(&pool, &src_key).await;
             let tgt = repo_id_for_key(&pool, &tgt_key).await;
-            sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
                 .bind(src)
                 .execute(&pool)
                 .await
                 .expect("make source internal");
             let outsider = make_requester(&pool, "3812o").await;
             let reader = make_requester(&pool, "3812r").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id, repository_id) \
                  SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'reader'",
             )
@@ -2845,8 +2856,8 @@ mod tests {
                 skip_policy_check: false,
                 notes: Some("pr3812".to_string()),
             };
-            async fn pending(pool: &PgPool, src: Uuid) -> i64 {
-                let (n,): (i64,) = sqlx::query_as(
+            async fn pending(pool: &StorePool, src: Uuid) -> i64 {
+                let (n,): (i64,) = arsenal_store::query_as(
                     "SELECT COUNT(*) FROM promotion_approvals WHERE source_repo_id = $1",
                 )
                 .bind(src)
@@ -2907,7 +2918,7 @@ mod tests {
             let tgt_key = make_repo_key(&pool, "t3812p", &tdir).await;
             let src = repo_id_for_key(&pool, &src_key).await;
             let tgt = repo_id_for_key(&pool, &tgt_key).await;
-            sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
                 .bind(src)
                 .execute(&pool)
                 .await
@@ -2929,7 +2940,7 @@ mod tests {
                 }),
             )
             .await;
-            let (n,): (i64,) = sqlx::query_as(
+            let (n,): (i64,) = arsenal_store::query_as(
                 "SELECT COUNT(*) FROM promotion_approvals WHERE source_repo_id = $1",
             )
             .bind(src)
@@ -3192,7 +3203,7 @@ mod tests {
             let requester = make_requester(&pool, "ao4152").await;
             let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
             // #5153: the third promote path hands over the verdict too.
-            let source_scan: Uuid = sqlx::query_scalar(
+            let source_scan: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                                            completed_at, checksum_sha256) \
                  SELECT $1, $2, 'dependency', 'completed', NOW(), checksum_sha256 \
@@ -3226,7 +3237,7 @@ mod tests {
                 "the approval copy must record the SOURCE artifact's origin \
                  byte-for-byte, not a fresh derivation for the target repo"
             );
-            let carried: i64 = sqlx::query_scalar(
+            let carried: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM scan_results WHERE repository_id = $1 AND source_scan_id = $2",
             )
             .bind(tgt)
@@ -3270,7 +3281,7 @@ mod tests {
                 &tdh::mint_proxy_origin(&pool).await,
             )
             .await;
-            let scan: Uuid = sqlx::query_scalar(
+            let scan: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                      findings_count, critical_count, completed_at, checksum_sha256) \
                  SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
@@ -3281,7 +3292,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("scan");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
                  VALUES ($1, $2, 'critical', 't', 'CVE-2031-5155')",
             )
@@ -3348,7 +3359,7 @@ mod tests {
                 &tdh::mint_proxy_origin(&pool).await,
             )
             .await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, is_enabled, \
                                             max_artifact_age_days) \
                  VALUES ($1, $2, 'medium', true, 1)",
@@ -3358,14 +3369,14 @@ mod tests {
             .execute(&pool)
             .await
             .expect("policy");
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET created_at = NOW() - INTERVAL '3 days' WHERE id = $1",
             )
             .bind(artifact)
             .execute(&pool)
             .await
             .expect("age");
-            let scan: Uuid = sqlx::query_scalar(
+            let scan: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                      findings_count, medium_count, completed_at, checksum_sha256) \
                  SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
@@ -3376,7 +3387,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("scan");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
                  VALUES ($1, $2, 'medium', 't', 'CVE-2031-5157')",
             )
@@ -3625,7 +3636,7 @@ mod tests {
 
             // #3939: the approved copy fires its one artifact.uploaded on the
             // target repository.
-            let (copy_id,): (Uuid,) = sqlx::query_as(
+            let (copy_id,): (Uuid,) = arsenal_store::query_as(
                 "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
             )
             .bind(tgt)
@@ -3705,8 +3716,8 @@ mod tests {
         // These exercise the new DB-backed consume gate directly: the
         // single-row `SET consumed_at` claim, its `consumed_at IS NULL` guard,
         // and the pending-vs-absent classification that builds the 409. Each
-        // test runs the real SQL against Postgres; they runtime-skip without
-        // DATABASE_URL (NOT `#[ignore]`, so the coverage instrument sees the
+        // test runs the real SQL against Graph; they runtime-skip without
+        // INDENTIADB_URL (NOT `#[ignore]`, so the coverage instrument sees the
         // consume path). Shared per-test scaffolding lives in `consume_setup`
         // so the body of each test is one setup call followed by assertions.
         // -------------------------------------------------------------------
@@ -3715,14 +3726,14 @@ mod tests {
         /// Mirrors what the approve path leaves behind for a request whose
         /// promotion has NOT yet been executed via /promote.
         async fn make_approved_approval(
-            pool: &PgPool,
+            pool: &StorePool,
             artifact_id: Uuid,
             source: Uuid,
             target: Uuid,
             requested_by: Uuid,
         ) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO promotion_approvals (id, artifact_id, source_repo_id, target_repo_id, \
                  requested_by, status, skip_policy_check, reviewed_at, consumed_at) \
                  VALUES ($1, $2, $3, $4, $5, 'approved', false, NOW(), NULL)",
@@ -3739,13 +3750,14 @@ mod tests {
         }
 
         /// Whether `id`'s approval row has been consumed (`consumed_at` set).
-        async fn is_consumed(pool: &PgPool, id: Uuid) -> bool {
-            let (consumed,): (Option<DateTime<Utc>>,) =
-                sqlx::query_as("SELECT consumed_at FROM promotion_approvals WHERE id = $1")
-                    .bind(id)
-                    .fetch_one(pool)
-                    .await
-                    .expect("read consumed_at");
+        async fn is_consumed(pool: &StorePool, id: Uuid) -> bool {
+            let (consumed,): (Option<DateTime<Utc>>,) = arsenal_store::query_as(
+                "SELECT consumed_at FROM promotion_approvals WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read consumed_at");
             consumed.is_some()
         }
 
@@ -3753,7 +3765,7 @@ mod tests {
         /// repo, an admin principal, and a seeded artifact in the source. Keeps
         /// each test body to a single setup call plus assertions (dup-low).
         struct ConsumeSetup {
-            pool: PgPool,
+            pool: StorePool,
             src: Uuid,
             tgt: Uuid,
             user: Uuid,

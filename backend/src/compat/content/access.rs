@@ -57,7 +57,7 @@ use crate::models::repository::RepositoryVisibility;
 
 /// The repository holding a live artifact at `path`, if any.
 async fn occupied(state: &SharedState, key: &str, path: &str) -> Option<Uuid> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT r.id FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE r.key = $1 AND a.path = $2 AND a.is_deleted = false",
     )
@@ -70,7 +70,7 @@ async fn occupied(state: &SharedState, key: &str, path: &str) -> Option<Uuid> {
 }
 
 pub(crate) async fn group_names(state: &SharedState, user_id: Uuid) -> Vec<String> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT g.name FROM user_group_members m JOIN groups g ON g.id = m.group_id \
          WHERE m.user_id = $1",
     )
@@ -416,7 +416,7 @@ pub async fn reach(
     action: &str,
     paths: &[String],
 ) -> Result<(Uuid, String), MultiDelete> {
-    let row: Option<(Uuid, String, RepositoryVisibility)> = sqlx::query_as(
+    let row: Option<(Uuid, String, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT id, repo_type::text, visibility FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
@@ -475,7 +475,7 @@ pub async fn delete_refusal(
     paths: &[String],
 ) -> Result<(), Option<String>> {
     let visibility: Option<RepositoryVisibility> =
-        sqlx::query_scalar("SELECT visibility FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT visibility FROM repositories WHERE id = $1")
             .bind(repo_id)
             .fetch_optional(&state.db)
             .await
@@ -522,7 +522,7 @@ pub async fn may_content(
     let Ok(user) = caller(auth, grant, parts).await else {
         return false;
     };
-    let row: Option<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+    let row: Option<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT id, visibility FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
     .bind(key)

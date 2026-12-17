@@ -22,7 +22,7 @@
 //!   strings all mean "nothing hidden", which is the historical behaviour.
 //!   Hiding a menu entry is never worth a broken or empty sidebar.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 /// The `system_settings` key the stored list lives under.
@@ -97,9 +97,9 @@ pub fn decode(value: Option<&serde_json::Value>) -> Vec<String> {
 
 /// Read the stored list. A database error is returned to the caller, which
 /// decides whether to fail open (`/system/config`) or report it (admin API).
-pub async fn try_load(db: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+pub async fn try_load(db: &StorePool) -> Result<Vec<String>, arsenal_store::Error> {
     let value: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
             .bind(HIDDEN_NAV_ITEMS_SETTING_KEY)
             .fetch_optional(db)
             .await?;
@@ -107,7 +107,7 @@ pub async fn try_load(db: &PgPool) -> Result<Vec<String>, sqlx::Error> {
 }
 
 /// Read the stored list, treating a database error as "nothing hidden".
-pub async fn load_or_default(db: &PgPool) -> Vec<String> {
+pub async fn load_or_default(db: &StorePool) -> Vec<String> {
     match try_load(db).await {
         Ok(items) => items,
         Err(e) => {
@@ -118,8 +118,12 @@ pub async fn load_or_default(db: &PgPool) -> Vec<String> {
 }
 
 /// Persist an already [`normalize`]d list.
-pub async fn store(db: &PgPool, items: &[String], updated_by: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn store(
+    db: &StorePool,
+    items: &[String],
+    updated_by: Uuid,
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         INSERT INTO system_settings (key, value, description, updated_by)
         VALUES ($1, $2, $3, $4)
@@ -204,9 +208,9 @@ mod tests {
 
     /// Put the shared row back the way a test found it (no row when nothing
     /// was hidden).
-    async fn restore(pool: &PgPool, before: &[String], user_id: Uuid) {
+    async fn restore(pool: &StorePool, before: &[String], user_id: Uuid) {
         if before.is_empty() {
-            sqlx::query("DELETE FROM system_settings WHERE key = $1")
+            arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
                 .bind(HIDDEN_NAV_ITEMS_SETTING_KEY)
                 .execute(pool)
                 .await

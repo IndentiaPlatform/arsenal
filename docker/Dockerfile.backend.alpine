@@ -30,7 +30,6 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM rust-alpine-base AS deps
 WORKDIR /app
 COPY --from=planner /app/recipe.json recipe.json
-ENV SQLX_OFFLINE=true
 ARG CARGO_FEATURES=""
 RUN FEATURES="vendored-openssl"; \
     if [ -n "$CARGO_FEATURES" ]; then FEATURES="$FEATURES,$CARGO_FEATURES"; fi && \
@@ -42,12 +41,10 @@ WORKDIR /app
 COPY --from=deps /app/target target
 COPY --from=deps /usr/local/cargo/registry /usr/local/cargo/registry
 COPY Cargo.toml Cargo.lock ./
-COPY .sqlx ./.sqlx
 COPY backend ./backend
 ARG GIT_SHA=unknown
 ARG CARGO_FEATURES=""
 ARG APP_VERSION=""
-ENV SQLX_OFFLINE=true
 ENV GIT_SHA=${GIT_SHA}
 RUN if [ -n "${APP_VERSION}" ]; then \
       CLEAN_VERSION=$(echo "${APP_VERSION}" | sed 's/^v//'); \

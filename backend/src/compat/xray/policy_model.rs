@@ -386,12 +386,12 @@ pub fn timestamp(at: DateTime<Utc>) -> String {
 }
 
 /// A stored policy.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Policy {
     pub id: Uuid,
     pub name: String,
     pub project_key: Option<String>,
-    #[sqlx(rename = "type")]
+    #[store(rename = "type")]
     pub policy_type: String,
     pub description: Option<String>,
     pub rules: Value,

@@ -42,13 +42,14 @@ pub async fn refuse(
     user: Option<&AuthExtension>,
     key: &str,
 ) -> Option<Response> {
-    let row: Option<(uuid::Uuid, String, RepositoryVisibility)> =
-        sqlx::query_as("SELECT id, format::text, visibility FROM repositories WHERE key = $1")
-            .bind(key)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+    let row: Option<(uuid::Uuid, String, RepositoryVisibility)> = arsenal_store::query_as(
+        "SELECT id, format::text, visibility FROM repositories WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
     let (id, _, visibility) = row.filter(|(_, f, _)| is_docker_format(f))?;
     let readable = crate::compat::auth::readable_repo_ids(state, user, &[(id, visibility)])
         .await

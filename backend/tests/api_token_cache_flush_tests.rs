@@ -1,10 +1,10 @@
 //! Integration tests for API-token cache invalidation on user deactivation
 //! (issue #931).
 //!
-//! These tests require PostgreSQL with all migrations applied.
+//! These tests require an isolated IndentiaDB tenant.
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test api_token_cache_flush_tests -- --ignored
 //! ```
 //!
@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::config::Config;
@@ -26,7 +26,7 @@ use arsenal_backend::services::auth_service::{
 };
 
 fn test_config() -> Arc<Config> {
-    // Config::from_env() requires DATABASE_URL and JWT_SECRET. Default the
+    // Config::from_env() requires INDENTIADB_URL and JWT_SECRET. Default the
     // JWT secret if the test runner didn't set one explicitly.
     if std::env::var("JWT_SECRET").is_err() {
         std::env::set_var(
@@ -38,11 +38,11 @@ fn test_config() -> Arc<Config> {
 }
 
 /// Insert a freshly-minted, active local user. Returns the user_id.
-async fn insert_active_user(pool: &PgPool, suffix: &str) -> Uuid {
+async fn insert_active_user(pool: &StorePool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("ak931-{}-{}", suffix, &id.to_string()[..8]);
     let email = format!("{}@test.local", username);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, is_admin, is_active, auth_provider)
         VALUES ($1, $2, $3, NULL, false, true, 'local')
@@ -59,20 +59,20 @@ async fn insert_active_user(pool: &PgPool, suffix: &str) -> Uuid {
 
 /// Mark `is_active=false` on the user, mirroring what the PATCH /users/{id}
 /// handler does on its UPDATE.
-async fn set_user_inactive(pool: &PgPool, user_id: Uuid) {
-    sqlx::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
+async fn set_user_inactive(pool: &StorePool, user_id: Uuid) {
+    arsenal_store::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
         .expect("failed to deactivate user");
 }
 
-async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
@@ -81,9 +81,10 @@ async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
 #[tokio::test]
 #[ignore]
 async fn issued_token_validates_then_rejects_after_deactivation() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let user_id = insert_active_user(&pool, "active-then-deact").await;
 
@@ -141,9 +142,10 @@ async fn issued_token_validates_then_rejects_after_deactivation() {
 #[tokio::test]
 #[ignore]
 async fn deactivation_does_not_affect_other_users_tokens() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let user_keep = insert_active_user(&pool, "keep").await;
     let user_drop = insert_active_user(&pool, "drop").await;
@@ -200,9 +202,10 @@ async fn deactivation_does_not_affect_other_users_tokens() {
 #[tokio::test]
 #[ignore]
 async fn flush_user_token_cache_entries_drops_in_memory_entries() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let user_id = insert_active_user(&pool, "flush").await;
     let auth_service = AuthService::new(pool.clone(), test_config());
@@ -243,9 +246,10 @@ async fn flush_user_token_cache_entries_drops_in_memory_entries() {
 #[tokio::test]
 #[ignore]
 async fn issued_token_rejected_after_user_delete() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let user_id = insert_active_user(&pool, "delete-path").await;
 
@@ -265,12 +269,12 @@ async fn issued_token_rejected_after_user_delete() {
     // Mirror the DELETE handler: pre-mark invalidation, then DELETE the row.
     invalidate_user_token_cache_entries(user_id);
     invalidate_user_tokens(user_id);
-    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
         .bind(user_id)
         .execute(&pool)
         .await
         .expect("failed to delete tokens");
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&pool)
         .await
@@ -292,9 +296,10 @@ async fn issued_token_rejected_after_user_delete() {
 #[tokio::test]
 #[ignore]
 async fn reactivation_then_redeactivation_rejects_old_cache_entries() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let user_id = insert_active_user(&pool, "reactivate").await;
 
@@ -315,7 +320,7 @@ async fn reactivation_then_redeactivation_rejects_old_cache_entries() {
     invalidate_user_token_cache_entries(user_id);
 
     // Re-activate the user (no invalidation is the intended behavior).
-    sqlx::query("UPDATE users SET is_active = true, updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE users SET is_active = true, updated_at = NOW() WHERE id = $1")
         .bind(user_id)
         .execute(&pool)
         .await
@@ -350,11 +355,11 @@ async fn reactivation_then_redeactivation_rejects_old_cache_entries() {
 /// Insert a service account row directly (mirrors what
 /// `ServiceAccountService::create` does, minus the username generation
 /// niceties). Returns the user_id.
-async fn insert_active_service_account(pool: &PgPool, suffix: &str) -> Uuid {
+async fn insert_active_service_account(pool: &StorePool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("svc-ak931-{}-{}", suffix, &id.to_string()[..8]);
     let email = format!("{}@svc.local", username);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (
             id, username, email, password_hash, is_admin, is_active,
@@ -376,9 +381,10 @@ async fn insert_active_service_account(pool: &PgPool, suffix: &str) -> Uuid {
 #[tokio::test]
 #[ignore]
 async fn service_account_patch_deactivation_rejects_cached_tokens() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let svc_id = insert_active_service_account(&pool, "patch").await;
 
@@ -404,7 +410,7 @@ async fn service_account_patch_deactivation_rejects_cached_tokens() {
     // flip is_active=false.
     invalidate_user_token_cache_entries(svc_id);
     invalidate_user_tokens(svc_id);
-    sqlx::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
         .bind(svc_id)
         .execute(&pool)
         .await
@@ -424,9 +430,10 @@ async fn service_account_patch_deactivation_rejects_cached_tokens() {
 #[tokio::test]
 #[ignore]
 async fn service_account_delete_rejects_cached_tokens() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     let svc_id = insert_active_service_account(&pool, "delete").await;
 
@@ -451,12 +458,12 @@ async fn service_account_delete_rejects_cached_tokens() {
     // Mirror the service_accounts DELETE handler.
     invalidate_user_token_cache_entries(svc_id);
     invalidate_user_tokens(svc_id);
-    sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
         .bind(svc_id)
         .execute(&pool)
         .await
         .expect("delete tokens");
-    sqlx::query("DELETE FROM users WHERE id = $1 AND is_service_account = true")
+    arsenal_store::query("DELETE FROM users WHERE id = $1 AND is_service_account = true")
         .bind(svc_id)
         .execute(&pool)
         .await
@@ -475,16 +482,17 @@ async fn service_account_delete_rejects_cached_tokens() {
 #[tokio::test]
 #[ignore]
 async fn deactivate_missing_users_invalidates_each_deactivated_user() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"))
-        .await
-        .expect("failed to connect to db");
+    let pool =
+        StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set"))
+            .await
+            .expect("failed to connect to db");
 
     // Create two LDAP users with external IDs. One will be "missing" from
     // the active list (offboarded), one will be kept.
     let drop_id = Uuid::new_v4();
     let drop_username = format!("ldap-drop-{}", &drop_id.to_string()[..8]);
     let drop_external = format!("ext-drop-{}", &drop_id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, is_admin, is_active, auth_provider, external_id)
         VALUES ($1, $2, $3, NULL, false, true, 'ldap', $4)
@@ -501,7 +509,7 @@ async fn deactivate_missing_users_invalidates_each_deactivated_user() {
     let keep_id = Uuid::new_v4();
     let keep_username = format!("ldap-keep-{}", &keep_id.to_string()[..8]);
     let keep_external = format!("ext-keep-{}", &keep_id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, is_admin, is_active, auth_provider, external_id)
         VALUES ($1, $2, $3, NULL, false, true, 'ldap', $4)

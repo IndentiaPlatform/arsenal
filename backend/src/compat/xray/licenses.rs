@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -28,7 +29,6 @@ use axum::routing::{delete, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatUser;
@@ -94,7 +94,7 @@ pub fn find(name: &str) -> Option<&'static Licence> {
 }
 
 /// A custom licence row.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Custom {
     pub name: String,
     pub full_name: String,
@@ -285,13 +285,13 @@ pub fn apply_overrides(components: &mut [ComponentView], overrides: &[(String, S
 
 /// The overrides stored for `component_ids`.
 pub async fn overrides(
-    db: &PgPool,
+    db: &StorePool,
     component_ids: &[String],
-) -> sqlx::Result<Vec<(String, String)>> {
+) -> arsenal_store::Result<Vec<(String, String)>> {
     if component_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT component_id, license FROM compat_xr_license_overrides \
          WHERE component_id = ANY($1) ORDER BY created_at, license",
     )
@@ -320,11 +320,11 @@ pub fn stored_name(name: &str) -> String {
 /// Whether a scan has seen every component of `ids`. On a miss, artifacts
 /// whose scan finished moments ago but whose findings the worker has not
 /// derived yet are derived first, then the check is repeated.
-async fn known(state: &SharedState, ids: &[String]) -> sqlx::Result<bool> {
+async fn known(state: &SharedState, ids: &[String]) -> arsenal_store::Result<bool> {
     if seen(&state.db, ids).await? {
         return Ok(true);
     }
-    let pending: Vec<uuid::Uuid> = sqlx::query_scalar(
+    let pending: Vec<uuid::Uuid> = arsenal_store::query_scalar(
         "SELECT DISTINCT r.artifact_id FROM scan_results r \
          LEFT JOIN compat_xr_artifacts x ON x.artifact_id = r.artifact_id \
          WHERE r.completed_at > now() - interval '15 minutes' \
@@ -344,8 +344,8 @@ async fn known(state: &SharedState, ids: &[String]) -> sqlx::Result<bool> {
     seen(&state.db, ids).await
 }
 
-async fn seen(db: &PgPool, ids: &[String]) -> sqlx::Result<bool> {
-    let n: i64 = sqlx::query_scalar(
+async fn seen(db: &StorePool, ids: &[String]) -> arsenal_store::Result<bool> {
+    let n: i64 = arsenal_store::query_scalar(
         "SELECT count(DISTINCT component_id) FROM compat_xr_components WHERE component_id = ANY($1)",
     )
     .bind(ids)
@@ -354,8 +354,8 @@ async fn seen(db: &PgPool, ids: &[String]) -> sqlx::Result<bool> {
     Ok(n as usize == ids.len())
 }
 
-async fn add_overrides(db: &PgPool, ids: &[String], license: &str) -> sqlx::Result<()> {
-    sqlx::query(
+async fn add_overrides(db: &StorePool, ids: &[String], license: &str) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO compat_xr_license_overrides (component_id, license) \
          SELECT unnest($1::text[]), $2 ON CONFLICT DO NOTHING",
     )
@@ -429,7 +429,7 @@ pub async fn resolve(state: &SharedState, route: Write, raw: &[u8]) -> Result<Re
             {
                 return Err(unknown());
             }
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_xr_copyrights (component_id, copyrights) VALUES ($1, $2) \
                  ON CONFLICT (component_id) DO UPDATE SET copyrights = EXCLUDED.copyrights, \
                  updated_at = now()",
@@ -486,17 +486,17 @@ pub fn routes() -> Router<SharedState> {
         )
 }
 
-async fn customs(db: &PgPool) -> sqlx::Result<Vec<Custom>> {
-    sqlx::query_as(
+async fn customs(db: &StorePool) -> arsenal_store::Result<Vec<Custom>> {
+    arsenal_store::query_as(
         "SELECT name, full_name, refs, category FROM compat_xr_licenses_custom ORDER BY created_at, name",
     )
     .fetch_all(db)
     .await
 }
 
-async fn priorities(db: &PgPool) -> sqlx::Result<HashMap<String, i64>> {
+async fn priorities(db: &StorePool) -> arsenal_store::Result<HashMap<String, i64>> {
     let rows: Vec<(String, i32)> =
-        sqlx::query_as("SELECT name, priority FROM compat_xr_license_priorities")
+        arsenal_store::query_as("SELECT name, priority FROM compat_xr_license_priorities")
             .fetch_all(db)
             .await?;
     Ok(rows.into_iter().map(|(n, p)| (n, i64::from(p))).collect())
@@ -508,11 +508,13 @@ async fn list(_: CompatUser, State(state): State<SharedState>) -> Result<Respons
     Ok(Json(names_doc(&c, &p)).into_response())
 }
 
-async fn custom_named(db: &PgPool, name: &str) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT name FROM compat_xr_licenses_custom WHERE lower(name) = lower($1)")
-        .bind(name.trim())
-        .fetch_optional(db)
-        .await
+async fn custom_named(db: &StorePool, name: &str) -> arsenal_store::Result<Option<String>> {
+    arsenal_store::query_scalar(
+        "SELECT name FROM compat_xr_licenses_custom WHERE lower(name) = lower($1)",
+    )
+    .bind(name.trim())
+    .fetch_optional(db)
+    .await
 }
 
 async fn add_custom(
@@ -535,7 +537,7 @@ async fn add_custom(
             ),
         ));
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_licenses_custom (name, full_name, refs, category) VALUES ($1,$2,$3,$4)",
     )
     .bind(&c.name)
@@ -571,7 +573,7 @@ async fn delete_custom(
         "DELETE FROM compat_xr_licenses_custom WHERE name = $1",
         "DELETE FROM compat_xr_license_priorities WHERE name = $1",
     ] {
-        sqlx::query(sql)
+        arsenal_store::query(sql)
             .bind(&stored)
             .execute(&mut *tx)
             .await
@@ -601,7 +603,7 @@ async fn set_priority(
             priority_unknown(&key),
         ));
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_license_priorities (name, priority) VALUES ($1, $2) \
          ON CONFLICT (name) DO UPDATE SET priority = EXCLUDED.priority, updated_at = now()",
     )

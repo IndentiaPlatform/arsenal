@@ -24,10 +24,10 @@
 //! crashed, or its purge failed), so nothing depends on the request that
 //! created the bytes surviving.
 
+use arsenal_store::StorePool;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -40,7 +40,7 @@ use crate::storage::StorageBackend;
 // ---------------------------------------------------------------------------
 
 /// An upload session row from the database.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct UploadSession {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -103,7 +103,7 @@ pub struct FinalizeResult {
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
     #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] arsenal_store::Error),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -310,7 +310,7 @@ pub const ASYNC_COMMIT_LEASE_TTL_SECS: f64 = 10.0 * 60.0;
 
 /// Parameters for creating a new upload session.
 pub struct CreateSessionParams<'a> {
-    pub db: &'a PgPool,
+    pub db: &'a StorePool,
     pub user_id: Uuid,
     pub repo_id: Uuid,
     pub repo_key: &'a str,
@@ -381,7 +381,7 @@ impl UploadService {
         // progress they can never complete.
         let mut tx = p.db.begin().await?;
 
-        let session = sqlx::query_as::<_, UploadSession>(
+        let session = arsenal_store::query_as::<_, UploadSession>(
             r#"
             INSERT INTO upload_sessions
                 (id, user_id, repository_id, repository_key, artifact_path,
@@ -429,7 +429,7 @@ impl UploadService {
                 chunk_size
             };
 
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO upload_chunks (session_id, chunk_index, byte_offset, byte_length)
                 VALUES ($1, $2, $3, $4)
@@ -465,7 +465,7 @@ impl UploadService {
     /// `byte_offset` is the row's offset and `data` is exactly the row's
     /// length, so the staged objects concatenate back into the declared file.
     pub async fn upload_chunk(
-        db: &PgPool,
+        db: &StorePool,
         storage: &dyn StorageBackend,
         session_id: Uuid,
         chunk_index: i32,
@@ -518,7 +518,7 @@ impl UploadService {
         let mut tx = db.begin().await?;
 
         type ChunkRow = (String, Option<chrono::DateTime<chrono::Utc>>, i64, i32);
-        let existing = sqlx::query_as::<_, ChunkRow>(
+        let existing = arsenal_store::query_as::<_, ChunkRow>(
             r#"
             SELECT status, claimed_at, byte_offset, byte_length
             FROM upload_chunks
@@ -590,7 +590,7 @@ impl UploadService {
         }
 
         // Claim the chunk under the held row lock.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE upload_chunks
             SET status = 'uploading', claimed_at = NOW()
@@ -619,7 +619,7 @@ impl UploadService {
             .map_err(storage_err)?;
 
         // Mark chunk as completed within the same transaction.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE upload_chunks
             SET status = 'completed', checksum_sha256 = $3, completed_at = NOW()
@@ -645,7 +645,7 @@ impl UploadService {
         // and its purge covers the new chunk; if the cancel won, the guard
         // matches nothing and the chunk just stored is deleted here, since no
         // purge will ever look for it again.
-        let updated = sqlx::query_as::<_, (i32, i64)>(
+        let updated = arsenal_store::query_as::<_, (i32, i64)>(
             r#"
             UPDATE upload_sessions
             SET completed_chunks = completed_chunks + 1,
@@ -676,7 +676,7 @@ impl UploadService {
                         error = %e,
                         "failed to delete a refused chunk; queued for the upload reaper"
                     );
-                    let _ = sqlx::query(
+                    let _ = arsenal_store::query(
                         "INSERT INTO upload_staging_orphans \
                              (session_id, total_chunks, storage_backend, storage_path) \
                          SELECT id, total_chunks, staging_storage_backend, \
@@ -691,7 +691,7 @@ impl UploadService {
                 }
             }
             let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+                arsenal_store::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
                     .bind(session_id)
                     .fetch_optional(db)
                     .await?;
@@ -716,16 +716,17 @@ impl UploadService {
     /// When `expected_user_id` is `Some`, the session's `user_id` must match
     /// or the call returns `NotFound` (to avoid leaking session existence).
     pub async fn get_session(
-        db: &PgPool,
+        db: &StorePool,
         session_id: Uuid,
         expected_user_id: Option<Uuid>,
     ) -> Result<UploadSession, UploadError> {
-        let session =
-            sqlx::query_as::<_, UploadSession>("SELECT * FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_optional(db)
-                .await?
-                .ok_or(UploadError::NotFound)?;
+        let session = arsenal_store::query_as::<_, UploadSession>(
+            "SELECT * FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(UploadError::NotFound)?;
 
         // C3: Verify the requesting user owns this session
         if let Some(uid) = expected_user_id {
@@ -760,7 +761,7 @@ impl UploadService {
     /// [`Self::fail_committing`] (terminal failure), or
     /// [`Self::release_commit_lease`] (retryable failure).
     pub async fn complete_session(
-        db: &PgPool,
+        db: &StorePool,
         session_id: Uuid,
         user_id: Uuid,
     ) -> Result<UploadSession, UploadError> {
@@ -774,7 +775,7 @@ impl UploadService {
     /// client behind the six-hour in-request lease; the renewal loop extends
     /// the lease with the same TTL while the detached commit is alive.
     pub async fn complete_session_with_lease(
-        db: &PgPool,
+        db: &StorePool,
         session_id: Uuid,
         user_id: Uuid,
         lease_ttl_secs: f64,
@@ -793,7 +794,7 @@ impl UploadService {
         }
 
         // Take the completion lease.
-        let claimed: Option<UploadSession> = sqlx::query_as(
+        let claimed: Option<UploadSession> = arsenal_store::query_as(
             r#"
             UPDATE upload_sessions
             SET status = 'committing',
@@ -823,7 +824,7 @@ impl UploadService {
         // *after* the claim, so it must release the lease rather than leave
         // the session wedged in `committing` until the TTL lapses — including
         // a transient database error on the check itself.
-        let incomplete: i64 = match sqlx::query_scalar(
+        let incomplete: i64 = match arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM upload_chunks WHERE session_id = $1 AND status != 'completed'",
         )
         .bind(session_id)
@@ -865,7 +866,7 @@ impl UploadService {
     /// for the duration of this request) and is removed when the
     /// [`AssembledUpload`] is dropped, on every path.
     pub async fn assemble_for_commit(
-        db: &PgPool,
+        db: &StorePool,
         storage: &dyn StorageBackend,
         session: &UploadSession,
         scratch_dir: &Path,
@@ -899,7 +900,7 @@ impl UploadService {
     /// `StorageBackend::copy` and then deletes. Leaving it behind is safe: the
     /// session purge (and the hourly reaper) removes it with the chunks.
     pub async fn assemble_for_commit_on_backend(
-        db: &PgPool,
+        db: &StorePool,
         storage: &Arc<dyn StorageBackend>,
         session: &UploadSession,
     ) -> Result<String, UploadError> {
@@ -916,7 +917,7 @@ impl UploadService {
     /// deduplicated completion still refuses corrupt staged bytes (the local
     /// path verifies while assembling even when it will skip the write).
     pub async fn verify_for_commit(
-        db: &PgPool,
+        db: &StorePool,
         storage: &Arc<dyn StorageBackend>,
         session: &UploadSession,
     ) -> Result<(), UploadError> {
@@ -931,7 +932,7 @@ impl UploadService {
     /// terminal; a size mismatch or transient storage failure is retryable, so
     /// the lease is released and the client can re-issue the completion.
     async fn settle_assembly_failure(
-        db: &PgPool,
+        db: &StorePool,
         session: &UploadSession,
         e: UploadError,
     ) -> UploadError {
@@ -950,13 +951,13 @@ impl UploadService {
     /// succeed. On a storage failure `staging_purged_at` stays unset and the
     /// reaper retries.
     pub async fn purge_staged_chunks(
-        db: &PgPool,
+        db: &StorePool,
         storage: &dyn StorageBackend,
         session_id: Uuid,
         total_chunks: i32,
     ) -> Result<(), UploadError> {
         delete_staged_chunk_objects(storage, session_id, total_chunks).await?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET staging_purged_at = NOW() \
              WHERE id = $1 AND staging_purged_at IS NULL",
         )
@@ -969,7 +970,7 @@ impl UploadService {
     /// Extend a live completion lease. Returns `false` when the token no
     /// longer owns the committing session.
     pub async fn renew_commit_lease(
-        db: &PgPool,
+        db: &StorePool,
         session: &UploadSession,
         ttl_secs: f64,
     ) -> Result<bool, UploadError> {
@@ -977,12 +978,12 @@ impl UploadService {
     }
 
     async fn renew_commit_lease_by_token(
-        db: &PgPool,
+        db: &StorePool,
         session_id: Uuid,
         state_token: Option<Uuid>,
         ttl_secs: f64,
     ) -> Result<bool, UploadError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE upload_sessions
             SET committing_expires_at = NOW() + make_interval(secs => $3),
@@ -1004,7 +1005,7 @@ impl UploadService {
     /// Keep a commit lease alive while the handler streams to final storage
     /// and records artifact metadata.
     pub fn spawn_commit_lease_renewal(
-        db: PgPool,
+        db: StorePool,
         session: &UploadSession,
     ) -> crate::services::cluster_work::RenewalGuard {
         Self::spawn_commit_lease_renewal_for(db, session, COMMIT_LEASE_TTL_SECS)
@@ -1013,7 +1014,7 @@ impl UploadService {
     /// [`Self::spawn_commit_lease_renewal`] with an explicit TTL, so the async
     /// completion path renews with the same shorter lease it claimed.
     pub fn spawn_commit_lease_renewal_for(
-        db: PgPool,
+        db: StorePool,
         session: &UploadSession,
         ttl_secs: f64,
     ) -> crate::services::cluster_work::RenewalGuard {
@@ -1038,10 +1039,10 @@ impl UploadService {
     /// complete request), in which case the newer owner drives the session's
     /// fate.
     pub async fn finalize_completed(
-        db: &PgPool,
+        db: &StorePool,
         session: &UploadSession,
     ) -> Result<bool, UploadError> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE upload_sessions
             SET status = 'completed', state_token = NULL, committing_expires_at = NULL,
@@ -1059,8 +1060,8 @@ impl UploadService {
     }
 
     /// Token-guarded terminal transition `committing -> failed`.
-    pub async fn fail_committing(db: &PgPool, session: &UploadSession, error: &str) {
-        let _ = sqlx::query(
+    pub async fn fail_committing(db: &StorePool, session: &UploadSession, error: &str) {
+        let _ = arsenal_store::query(
             r#"
             UPDATE upload_sessions
             SET status = 'failed', error_message = $3,
@@ -1080,8 +1081,8 @@ impl UploadService {
     /// Token-guarded release for retryable failures (incomplete chunks,
     /// transient storage errors): puts the session back to `in_progress` so
     /// the client can PATCH remaining chunks or re-issue the complete.
-    pub async fn release_commit_lease(db: &PgPool, session: &UploadSession) {
-        let _ = sqlx::query(
+    pub async fn release_commit_lease(db: &StorePool, session: &UploadSession) {
+        let _ = arsenal_store::query(
             r#"
             UPDATE upload_sessions
             SET status = 'in_progress',
@@ -1105,16 +1106,17 @@ impl UploadService {
     /// that is skipped or fails (#3922). A legacy session's local temp file
     /// is removed here, best-effort.
     pub async fn cancel_session(
-        db: &PgPool,
+        db: &StorePool,
         session_id: Uuid,
         user_id: Uuid,
     ) -> Result<Option<UploadSession>, UploadError> {
-        let session =
-            sqlx::query_as::<_, UploadSession>("SELECT * FROM upload_sessions WHERE id = $1")
-                .bind(session_id)
-                .fetch_optional(db)
-                .await?
-                .ok_or(UploadError::NotFound)?;
+        let session = arsenal_store::query_as::<_, UploadSession>(
+            "SELECT * FROM upload_sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(UploadError::NotFound)?;
 
         // C3: Verify the requesting user owns this session
         if session.user_id != user_id {
@@ -1128,7 +1130,7 @@ impl UploadService {
         // records a lost lease. Only pending/in_progress sessions — or a
         // `committing` session whose lease already lapsed (crashed finalizer)
         // — may cancel.
-        let cancelled = sqlx::query(
+        let cancelled = arsenal_store::query(
             r#"
             UPDATE upload_sessions
             SET status = 'cancelled', updated_at = NOW(),
@@ -1154,7 +1156,7 @@ impl UploadService {
             // nobody); anything else — completed, failed, or a live
             // committing lease — refuses to cancel and preserves the file.
             let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+                arsenal_store::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
                     .bind(session_id)
                     .fetch_optional(db)
                     .await?;
@@ -1190,10 +1192,10 @@ impl UploadService {
     ///    what reclaims staged data when the replica that failed or cancelled a
     ///    session crashed or could not reach storage.
     pub async fn cleanup_expired(
-        db: &PgPool,
+        db: &StorePool,
         registry: &crate::storage::StorageRegistry,
     ) -> Result<i64, UploadError> {
-        let expired = sqlx::query_as::<_, (Uuid, String, bool)>(
+        let expired = arsenal_store::query_as::<_, (Uuid, String, bool)>(
             r#"
             WITH candidate AS (
                 SELECT id
@@ -1251,7 +1253,7 @@ impl UploadService {
     /// stops after [`STAGING_PURGE_OBJECT_BUDGET`] chunk objects so one tick
     /// cannot run unbounded.
     async fn purge_unreclaimed_staging(
-        db: &PgPool,
+        db: &StorePool,
         registry: &crate::storage::StorageRegistry,
     ) -> Result<i64, UploadError> {
         let mut budget = STAGING_PURGE_OBJECT_BUDGET;
@@ -1277,7 +1279,7 @@ impl UploadService {
                      ORDER BY updated_at LIMIT 1 FOR UPDATE SKIP LOCKED"
                 };
                 let Some((id, total_chunks, backend, path)) =
-                    sqlx::query_as::<_, (Uuid, i32, String, String)>(sql)
+                    arsenal_store::query_as::<_, (Uuid, i32, String, String)>(sql)
                         .bind(&failed)
                         .fetch_optional(&mut *tx)
                         .await?
@@ -1311,7 +1313,10 @@ impl UploadService {
                 } else {
                     "UPDATE upload_sessions SET staging_purged_at = NOW() WHERE id = $1"
                 };
-                sqlx::query(done).bind(id).execute(&mut *tx).await?;
+                arsenal_store::query(done)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
                 tx.commit().await?;
                 purged += 1;
             }
@@ -1353,8 +1358,8 @@ pub async fn sweep_stale_assembly_scratch(scratch_dir: &Path) -> usize {
 const ORPHAN_PURGE_MAX_ATTEMPTS: i32 = 24;
 
 impl UploadService {
-    async fn record_orphan_purge_failure(db: &PgPool, session_id: Uuid, error: &str) {
-        let attempts: Option<i32> = sqlx::query_scalar(
+    async fn record_orphan_purge_failure(db: &StorePool, session_id: Uuid, error: &str) {
+        let attempts: Option<i32> = arsenal_store::query_scalar(
             "UPDATE upload_staging_orphans \
              SET attempts = attempts + 1, last_error = $2 \
              WHERE session_id = $1 RETURNING attempts",
@@ -2806,7 +2811,7 @@ mod tests {
     // 409) instead — and the completed-chunk counter is still incremented
     // exactly once.
     //
-    // DB-backed: no-ops when `DATABASE_URL` is unset (mirrors the handler
+    // DB-backed: no-ops when `INDENTIADB_URL` is unset (mirrors the handler
     // suites). Requires migration 149 (`upload_chunks.claimed_at`).
     #[tokio::test]
     async fn test_concurrent_duplicate_chunk_does_not_terminal_400() {
@@ -2870,7 +2875,7 @@ mod tests {
         }
 
         // The chunk is completed exactly once: the session counter is 1, not 2.
-        let (completed_chunks, chunk_status): (i32, String) = sqlx::query_as(
+        let (completed_chunks, chunk_status): (i32, String) = arsenal_store::query_as(
             "SELECT s.completed_chunks, c.status \
              FROM upload_sessions s \
              JOIN upload_chunks c ON c.session_id = s.id AND c.chunk_index = 0 \
@@ -2897,13 +2902,13 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Completion lease (Tier-2: no-op without DATABASE_URL)
+    // Completion lease (Tier-2: no-op without INDENTIADB_URL)
     // -----------------------------------------------------------------------
 
     const LEASE_PAYLOAD: &[u8] = b"completion-lease-test-bytes";
 
     struct LeaseFixture {
-        pool: PgPool,
+        pool: StorePool,
         user_id: Uuid,
         repo_id: Uuid,
         session_id: Uuid,
@@ -2949,7 +2954,7 @@ mod tests {
         let checksum = hex::encode(hasher.finalize());
 
         let session_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO upload_sessions
                 (id, user_id, repository_id, repository_key, artifact_path,
@@ -2972,7 +2977,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert session");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO upload_chunks \
                  (session_id, chunk_index, byte_offset, byte_length, status) \
              VALUES ($1, 0, 0, $2, 'completed')",
@@ -3003,7 +3008,7 @@ mod tests {
 
     async fn teardown_lease_fixture(f: &LeaseFixture) {
         use crate::api::handlers::test_db_helpers as tdh;
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await;
@@ -3024,8 +3029,8 @@ mod tests {
         n
     }
 
-    async fn session_status(pool: &PgPool, id: Uuid) -> String {
-        sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+    async fn session_status(pool: &StorePool, id: Uuid) -> String {
+        arsenal_store::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -3033,10 +3038,10 @@ mod tests {
     }
 
     async fn session_claim_state(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
     ) -> (String, Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT status, state_token, committing_expires_at \
              FROM upload_sessions WHERE id = $1",
         )
@@ -3139,7 +3144,7 @@ mod tests {
         let stale = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
             .await
             .expect("claim");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET committing_expires_at = NOW() - INTERVAL '1 minute' \
              WHERE id = $1",
         )
@@ -3162,7 +3167,7 @@ mod tests {
             "a renewed commit lease must block duplicate completion"
         );
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET committing_expires_at = NOW() - INTERVAL '1 minute' \
              WHERE id = $1",
         )
@@ -3265,12 +3270,13 @@ mod tests {
             !f.chunk_staged().await,
             "the reaper must delete a failed session's staged chunks"
         );
-        let purged: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar("SELECT staging_purged_at FROM upload_sessions WHERE id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("purge marker");
+        let purged: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
+            "SELECT staging_purged_at FROM upload_sessions WHERE id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("purge marker");
         assert!(purged.is_some(), "the purge must be recorded");
 
         teardown_lease_fixture(&f).await;
@@ -3288,7 +3294,7 @@ mod tests {
         let stale = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
             .await
             .expect("claim");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET committing_expires_at = NOW() - INTERVAL '1 minute' \
              WHERE id = $1",
         )
@@ -3331,7 +3337,7 @@ mod tests {
         let session = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
             .await
             .expect("claim");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
         )
         .bind(f.session_id)
@@ -3353,7 +3359,7 @@ mod tests {
         );
 
         // Once the lease lapses the reaper may cancel it.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET committing_expires_at = NOW() - INTERVAL '1 minute' \
              WHERE id = $1",
         )
@@ -3475,7 +3481,7 @@ mod tests {
             return;
         };
 
-        sqlx::query("UPDATE upload_sessions SET status = 'failed' WHERE id = $1")
+        arsenal_store::query("UPDATE upload_sessions SET status = 'failed' WHERE id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await
@@ -3544,7 +3550,7 @@ mod tests {
         let _stale = UploadService::complete_session(&f.pool, f.session_id, f.user_id)
             .await
             .expect("claim");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET committing_expires_at = NOW() - INTERVAL '1 minute' \
              WHERE id = $1",
         )
@@ -3597,7 +3603,7 @@ mod tests {
     }
 
     async fn create_two_chunk_session(
-        pool: &PgPool,
+        pool: &StorePool,
         user_id: Uuid,
         repo_id: Uuid,
         repo_key: &str,
@@ -3720,7 +3726,7 @@ mod tests {
             );
         }
 
-        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_sessions WHERE id = $1")
             .bind(session.id)
             .execute(&pool)
             .await;
@@ -3737,7 +3743,7 @@ mod tests {
         let Some(f) = setup_lease_fixture().await else {
             return;
         };
-        sqlx::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
+        arsenal_store::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await
@@ -3771,7 +3777,7 @@ mod tests {
         let Some(f) = setup_lease_fixture().await else {
             return;
         };
-        sqlx::query("UPDATE upload_sessions SET staged_in_storage = FALSE WHERE id = $1")
+        arsenal_store::query("UPDATE upload_sessions SET staged_in_storage = FALSE WHERE id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await
@@ -3810,7 +3816,7 @@ mod tests {
     /// made to fail (a storage outage during the reaper's purge).
     struct ScriptedStorage {
         inner: crate::storage::filesystem::FilesystemStorage,
-        cancel_on_put: Option<(PgPool, Uuid)>,
+        cancel_on_put: Option<(StorePool, Uuid)>,
         fail_delete: std::sync::atomic::AtomicBool,
     }
 
@@ -3819,11 +3825,13 @@ mod tests {
         async fn put(&self, key: &str, content: bytes::Bytes) -> crate::error::Result<()> {
             self.inner.put(key, content).await?;
             if let Some((pool, id)) = &self.cancel_on_put {
-                sqlx::query("UPDATE upload_sessions SET status = 'cancelled' WHERE id = $1")
-                    .bind(id)
-                    .execute(pool)
-                    .await
-                    .expect("cancel mid-put");
+                arsenal_store::query(
+                    "UPDATE upload_sessions SET status = 'cancelled' WHERE id = $1",
+                )
+                .bind(id)
+                .execute(pool)
+                .await
+                .expect("cancel mid-put");
             }
             Ok(())
         }
@@ -3856,12 +3864,12 @@ mod tests {
         let Some(f) = setup_lease_fixture().await else {
             return;
         };
-        sqlx::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
+        arsenal_store::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await
             .expect("reopen chunk");
-        sqlx::query("UPDATE upload_sessions SET completed_chunks = 0 WHERE id = $1")
+        arsenal_store::query("UPDATE upload_sessions SET completed_chunks = 0 WHERE id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await
@@ -3891,12 +3899,13 @@ mod tests {
             !f.chunk_staged().await,
             "the orphaned chunk must be deleted"
         );
-        let completed: i32 =
-            sqlx::query_scalar("SELECT completed_chunks FROM upload_sessions WHERE id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("counter");
+        let completed: i32 = arsenal_store::query_scalar(
+            "SELECT completed_chunks FROM upload_sessions WHERE id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("counter");
         assert_eq!(completed, 0, "a cancelled session's counters stay put");
 
         teardown_lease_fixture(&f).await;
@@ -3909,7 +3918,7 @@ mod tests {
         let Some(f) = setup_lease_fixture().await else {
             return;
         };
-        sqlx::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
+        arsenal_store::query("UPDATE upload_chunks SET status = 'pending' WHERE session_id = $1")
             .bind(f.session_id)
             .execute(&f.pool)
             .await
@@ -3939,12 +3948,13 @@ mod tests {
             f.chunk_staged().await,
             "the delete failed, so the chunk is still there"
         );
-        let queued: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("orphan row");
+        let queued: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("orphan row");
         assert_eq!(queued, 1, "the leaked chunk must be queued for the reaper");
 
         UploadService::cleanup_expired(&f.pool, &f.registry())
@@ -3954,12 +3964,13 @@ mod tests {
             !f.chunk_staged().await,
             "the reaper purges the queued chunk"
         );
-        let left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("orphan row");
+        let left: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("orphan row");
         assert_eq!(left, 0, "the orphan row is consumed");
 
         teardown_lease_fixture(&f).await;
@@ -3982,7 +3993,7 @@ mod tests {
             std::collections::HashMap::new();
         backends.insert(FLAKY.to_string(), flaky.clone());
         let registry = crate::storage::StorageRegistry::new(backends, FLAKY.to_string());
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE upload_sessions SET status = 'failed', staging_storage_backend = $2 \
              WHERE id = $1",
         )
@@ -3995,12 +4006,13 @@ mod tests {
         UploadService::cleanup_expired(&f.pool, &registry)
             .await
             .expect("reaper ok");
-        let purged: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar("SELECT staging_purged_at FROM upload_sessions WHERE id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("marker");
+        let purged: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
+            "SELECT staging_purged_at FROM upload_sessions WHERE id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("marker");
         assert!(purged.is_none(), "a failed purge must stay retryable");
         assert!(f.chunk_staged().await);
 
@@ -4022,29 +4034,31 @@ mod tests {
         let Some(f) = setup_lease_fixture().await else {
             return;
         };
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
             .expect("delete repository (cascades upload_sessions)");
-        let orphaned: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("orphan row");
+        let orphaned: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("orphan row");
         assert_eq!(orphaned, 1, "the cascade must record the staged chunks");
 
         UploadService::cleanup_expired(&f.pool, &f.registry())
             .await
             .expect("reaper ok");
         assert!(!f.chunk_staged().await, "orphaned staged chunks are purged");
-        let left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1")
-                .bind(f.session_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("orphan row");
+        let left: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM upload_staging_orphans WHERE session_id = $1",
+        )
+        .bind(f.session_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("orphan row");
         assert_eq!(left, 0);
 
         teardown_lease_fixture(&f).await;
@@ -4063,7 +4077,7 @@ mod tests {
             "keep the SQL literal in step"
         );
         let session_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO upload_staging_orphans \
                  (session_id, total_chunks, storage_backend, storage_path, attempts) \
              VALUES ($1, 1, 'backend-that-was-removed', '', 22)",
@@ -4076,8 +4090,8 @@ mod tests {
             std::collections::HashMap::new(),
             "filesystem".to_string(),
         );
-        let attempts = |pool: PgPool| async move {
-            sqlx::query_scalar::<_, i32>(
+        let attempts = |pool: StorePool| async move {
+            arsenal_store::query_scalar::<_, i32>(
                 "SELECT attempts FROM upload_staging_orphans WHERE session_id = $1",
             )
             .bind(session_id)
@@ -4095,7 +4109,7 @@ mod tests {
             24,
             "capped, not retried forever"
         );
-        let _ = sqlx::query("DELETE FROM upload_staging_orphans WHERE session_id = $1")
+        let _ = arsenal_store::query("DELETE FROM upload_staging_orphans WHERE session_id = $1")
             .bind(session_id)
             .execute(&pool)
             .await;

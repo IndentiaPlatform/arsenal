@@ -13,6 +13,7 @@
 //!   GET  /nuget/{repo_key}/v3/flatcontainer/{id}/{version}/{id}.{version}.nupkg — Download
 //!   PUT  /nuget/{repo_key}/api/v2/package                                     — Push package
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
@@ -22,7 +23,6 @@ use axum::routing::{get, put};
 use axum::Extension;
 use axum::Router;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::{info, warn};
 
 use crate::api::extractors::RequestBaseUrl;
@@ -86,7 +86,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_nuget_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_nuget_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(
         db,
         repo_key,
@@ -108,7 +108,7 @@ async fn resolve_nuget_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Res
 /// Returns the resolved IDs alongside the list of virtual members (empty for
 /// non-virtual repos) so callers can additionally proxy remote members.
 async fn effective_local_repo_ids(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
 ) -> Result<(Vec<uuid::Uuid>, Vec<crate::models::repository::Repository>), Response> {
@@ -146,7 +146,7 @@ async fn effective_local_repo_ids(
 /// whichever repository the winning artifact row belongs to — exactly as the
 /// V3 flat-container path does through `local_lookup_artifact`.
 async fn effective_local_repo_locations_for_caller(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     auth: Option<&AuthExtension>,
 ) -> Result<Vec<(uuid::Uuid, StorageLocation)>, Response> {
@@ -1269,12 +1269,12 @@ fn build_autocomplete_fetch_query(params: &AutocompleteQuery) -> String {
 
 /// Autocomplete answered from local rows: `(data, totalHits)`.
 async fn local_autocomplete_data(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[uuid::Uuid],
     params: &AutocompleteQuery,
 ) -> Result<(Vec<String>, i64), Response> {
     if let Some(package_id) = params.id.as_deref() {
-        let mut versions: Vec<String> = sqlx::query_scalar(
+        let mut versions: Vec<String> = arsenal_store::query_scalar(
             r#"
             SELECT DISTINCT version
             FROM artifacts
@@ -1299,7 +1299,7 @@ async fn local_autocomplete_data(
 
     let (skip, take) = params.paging();
     let pattern = build_nuget_search_pattern(params.q.as_deref().unwrap_or_default());
-    let ids: Vec<String> = sqlx::query_scalar(
+    let ids: Vec<String> = arsenal_store::query_scalar(
         r#"
         SELECT MIN(name)
         FROM artifacts
@@ -1318,7 +1318,7 @@ async fn local_autocomplete_data(
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COUNT(DISTINCT LOWER(name))::bigint
         FROM artifacts
@@ -3045,7 +3045,7 @@ struct SearchQuery {
     prerelease: Option<bool>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct SearchPackageRow {
     name: String,
     versions: Vec<String>,
@@ -3073,7 +3073,7 @@ struct SearchPackageRow {
 /// Best-effort: an id with no catalog row, or a failed query, is absent and
 /// the caller reports the stored (lowercased) name.
 async fn catalog_display_ids(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[uuid::Uuid],
     names: &[String],
 ) -> std::collections::HashMap<String, String> {
@@ -3083,7 +3083,7 @@ async fn catalog_display_ids(
     if lowered.is_empty() || repo_ids.is_empty() {
         return std::collections::HashMap::new();
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         r#"
         SELECT DISTINCT ON (LOWER(p.name)) LOWER(p.name), p.name
           FROM packages p
@@ -3138,7 +3138,7 @@ async fn search_packages(
     // Pull the latest-by-created_at description per package via a LATERAL
     // join so the search payload carries the package summary instead of a
     // hardcoded empty string.
-    let packages: Vec<SearchPackageRow> = sqlx::query_as(
+    let packages: Vec<SearchPackageRow> = arsenal_store::query_as(
         r#"
         SELECT a.name AS name,
                ARRAY_AGG(DISTINCT a.version) FILTER (WHERE a.version IS NOT NULL) AS versions,
@@ -3171,7 +3171,7 @@ async fn search_packages(
     .map_err(crate::api::handlers::db_err)?;
 
     // Get total count for pagination.
-    let total_count: i64 = sqlx::query_scalar(
+    let total_count: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COUNT(DISTINCT LOWER(name))::bigint
         FROM artifacts
@@ -3444,7 +3444,7 @@ async fn registration_index(
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
     // Fetch all versions of this package across the effective repo IDs.
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.id, a.version as "version?", a.path, a.size_bytes,
                am.metadata as "metadata?"
@@ -3716,7 +3716,7 @@ async fn flatcontainer_versions(
     // local/staging members for a virtual repo.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
-    let mut versions: Vec<String> = sqlx::query_scalar(
+    let mut versions: Vec<String> = arsenal_store::query_scalar(
         r#"
         SELECT DISTINCT version
         FROM artifacts
@@ -4143,7 +4143,7 @@ async fn flatcontainer_download(
     proxy_helpers::enforce_curation(&state.db, &repo, &package_id_lower, Some(&version)).await?;
 
     // Find the artifact matching this package/version.
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256, content_type
         FROM artifacts
@@ -4969,7 +4969,7 @@ async fn load_hosted_v2_entries(
 ) -> Result<Vec<V2Entry>, Response> {
     let (repo_ids, _members) = effective_local_repo_ids(&state.db, auth, repo).await?;
     let id_lower = id_filter.map(|s| s.to_lowercase());
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT a.name AS name, a.version AS "version?", a.size_bytes AS size_bytes,
                a.checksum_sha256 AS "checksum_sha256?",
@@ -5080,7 +5080,7 @@ async fn v2_download(
     let id_lower = id.to_lowercase();
     let locations = effective_local_repo_locations_for_caller(&state.db, repo, auth).await?;
     let repo_ids: Vec<uuid::Uuid> = locations.iter().map(|(id, _)| *id).collect();
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, repository_id, storage_key, size_bytes, checksum_sha256
         FROM artifacts
@@ -5217,7 +5217,7 @@ fn base64_standard(bytes: &[u8]) -> String {
 /// Best-effort like the catalog writes it feeds: a failed lookup falls back to
 /// the `.nuspec` casing rather than failing the push.
 pub(crate) async fn existing_catalog_name(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     lowercased_id: &str,
 ) -> Option<String> {
@@ -5403,7 +5403,7 @@ async fn push_package(
     let metadata = build_nuget_push_metadata(&nuspec);
 
     // Store metadata.
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'nuget', $2)
@@ -5448,7 +5448,7 @@ async fn push_package(
         .await;
 
     // Update repository timestamp.
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -5598,19 +5598,13 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
-    fn lazy_pool() -> sqlx::PgPool {
-        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-        PgPoolOptions::new()
+    fn lazy_pool() -> arsenal_store::StorePool {
+        use arsenal_store::driver::PoolOptions;
+        PoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy_with(
-                PgConnectOptions::new()
-                    .host("127.0.0.1")
-                    .port(1)
-                    .username("invalid")
-                    .password("invalid")
-                    .database("invalid"),
-            )
+            .connect_lazy("http://127.0.0.1:1")
+            .unwrap()
     }
 
     fn test_state_with_secret(secret: &str) -> SharedState {
@@ -6914,7 +6908,7 @@ mod tests {
 //      empty `<description/>` in the nuspec to `Option::None` so the
 //      `packages.description` column is NULL rather than the empty string.
 //
-// These tests rely on `DATABASE_URL` being set (CI seeds + migrates a
+// These tests rely on `INDENTIADB_URL` being set (CI seeds + migrates a
 // Postgres before running `cargo llvm-cov --lib`). They no-op cleanly
 // in environments without Postgres.
 // ---------------------------------------------------------------------------
@@ -6984,7 +6978,7 @@ mod push_db_tests {
         );
 
         // Verify the artifact landed in the DB.
-        let exists: Option<(uuid::Uuid,)> = sqlx::query_as(
+        let exists: Option<(uuid::Uuid,)> = arsenal_store::query_as(
             "SELECT id FROM artifacts \
              WHERE repository_id = $1 AND LOWER(name) = $2 AND version = $3",
         )
@@ -7019,7 +7013,7 @@ mod push_db_tests {
             String::from_utf8_lossy(&body[..])
         );
 
-        let exists: Option<(uuid::Uuid,)> = sqlx::query_as(
+        let exists: Option<(uuid::Uuid,)> = arsenal_store::query_as(
             "SELECT id FROM artifacts \
              WHERE repository_id = $1 AND LOWER(name) = $2 AND version = $3",
         )
@@ -7118,7 +7112,7 @@ mod push_db_tests {
         // uses the lowercased name from the duplicate-check path; the two
         // tables intentionally diverge for legacy reasons.)
         let row: Option<(String, String, Option<String>, Option<serde_json::Value>)> =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT name, version, description, metadata FROM packages \
                  WHERE repository_id = $1 AND name = $2",
             )
@@ -7141,7 +7135,7 @@ mod push_db_tests {
         assert_eq!(meta["format"], "nuget");
 
         // package_versions should be populated too (UPSERT in the service).
-        let version_count: (i64,) = sqlx::query_as(
+        let version_count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 AND p.name = $2 AND pv.version = $3",
@@ -7171,12 +7165,13 @@ mod push_db_tests {
         let (status, _) = tdh::send(app, req).await;
         assert!(status.is_success(), "push failed: {}", status);
 
-        let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM packages WHERE repository_id = $1 ORDER BY name")
-                .bind(f.repo_id)
-                .fetch_all(&f.pool)
-                .await
-                .expect("query packages");
+        let names: Vec<String> = arsenal_store::query_scalar(
+            "SELECT name FROM packages WHERE repository_id = $1 ORDER BY name",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("query packages");
         f.teardown().await;
 
         assert_eq!(names, vec!["FiscalTapeParser.Xml".to_string()]);
@@ -7200,13 +7195,14 @@ mod push_db_tests {
             assert!(status.is_success(), "push of {id} failed: {status}");
         }
 
-        let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM packages WHERE repository_id = $1 ORDER BY name")
-                .bind(f.repo_id)
-                .fetch_all(&f.pool)
-                .await
-                .expect("query packages");
-        let versions: Vec<String> = sqlx::query_scalar(
+        let names: Vec<String> = arsenal_store::query_scalar(
+            "SELECT name FROM packages WHERE repository_id = $1 ORDER BY name",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("query packages");
+        let versions: Vec<String> = arsenal_store::query_scalar(
             "SELECT pv.version FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 ORDER BY pv.version",
@@ -7343,7 +7339,7 @@ mod push_db_tests {
         .await;
         assert_every_reported_id(&app, &f.repo_key, "Some.Package.Id", 2, "2.0.0").await;
         let catalog: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM packages WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT name FROM packages WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_all(&f.pool)
                 .await
@@ -7368,7 +7364,7 @@ mod push_db_tests {
             &[("Some.Package.Id", "1.0.0"), ("SOME.package.ID", "2.0.0")],
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND version = '1.0.0'",
         )
         .bind(f.repo_id)
@@ -7395,7 +7391,7 @@ mod push_db_tests {
             &[("Some.Package.Id", "1.0.0"), ("Some.Package.Id", "2.0.0")],
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1 AND version = '1.0.0')",
         )
@@ -7433,7 +7429,7 @@ mod push_db_tests {
             second_status
         );
 
-        let package_rows: (i64,) = sqlx::query_as(
+        let package_rows: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM packages WHERE repository_id = $1 AND name = $2",
         )
         .bind(f.repo_id)
@@ -7446,16 +7442,17 @@ mod push_db_tests {
             "multiple versions should collapse into a single packages row"
         );
 
-        let package: (String,) =
-            sqlx::query_as("SELECT version FROM packages WHERE repository_id = $1 AND name = $2")
-                .bind(f.repo_id)
-                .bind("MultiVersionPkg")
-                .fetch_one(&f.pool)
-                .await
-                .expect("query package version");
+        let package: (String,) = arsenal_store::query_as(
+            "SELECT version FROM packages WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(f.repo_id)
+        .bind("MultiVersionPkg")
+        .fetch_one(&f.pool)
+        .await
+        .expect("query package version");
         assert_eq!(package.0, "10.0.0");
 
-        let version_rows: (i64,) = sqlx::query_as(
+        let version_rows: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 AND p.name = $2",
@@ -7485,7 +7482,7 @@ mod push_db_tests {
         let (status, _) = tdh::send(app, req).await;
         assert!(status.is_success(), "push failed: {}", status);
 
-        let row: Option<(Option<String>,)> = sqlx::query_as(
+        let row: Option<(Option<String>,)> = arsenal_store::query_as(
             "SELECT description FROM packages \
              WHERE repository_id = $1 AND name = $2 AND version = $3",
         )
@@ -7516,7 +7513,7 @@ mod push_db_tests {
 //   * ignored the `prerelease` flag,
 //   * returned 404 instead of federating across virtual-repo members.
 //
-// They no-op cleanly when `DATABASE_URL` is unset.
+// They no-op cleanly when `INDENTIADB_URL` is unset.
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::disallowed_methods)]
@@ -7719,7 +7716,7 @@ mod read_db_tests {
             return;
         };
         push_pkg(&f, &f.repo_key, "Qa.RootPkg", "1.0.0", "versioned").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -7744,9 +7741,12 @@ mod read_db_tests {
     }
 
     /// Create a virtual repo and link `member_id` as its sole member.
-    async fn create_virtual_with_member(pool: &sqlx::PgPool, member_id: Uuid) -> (Uuid, String) {
+    async fn create_virtual_with_member(
+        pool: &arsenal_store::StorePool,
+        member_id: Uuid,
+    ) -> (Uuid, String) {
         let (vid, vkey, _dir) = tdh::create_repo(pool, "virtual", "nuget").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -7762,12 +7762,12 @@ mod read_db_tests {
         (vid, vkey)
     }
 
-    async fn drop_virtual(pool: &sqlx::PgPool, vid: Uuid) {
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+    async fn drop_virtual(pool: &arsenal_store::StorePool, vid: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(vid)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(vid)
             .execute(pool)
             .await;
@@ -8486,7 +8486,7 @@ mod read_db_tests {
         crate::services::upstream_auth::save_upstream_auth(&fx.pool, fx.repo_id, "bearer", &creds)
             .await
             .expect("save upstream auth");
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", index_host.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -8651,7 +8651,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -8718,7 +8718,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -8777,7 +8777,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -8847,7 +8847,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -8989,7 +8989,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -9184,7 +9184,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -9288,7 +9288,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -9453,7 +9453,7 @@ mod read_db_tests {
             .await;
 
         // Bare base, not the service-index document — see the note above.
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -9547,7 +9547,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -9614,7 +9614,7 @@ mod read_db_tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -9954,7 +9954,7 @@ mod virtual_federation_tests {
         priority: i32,
     ) -> (uuid::Uuid, std::path::PathBuf) {
         let (member_id, _key, dir) = tdh::create_repo(&fx.pool, "remote", "nuget").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream_url)
             .bind(member_id)
             .execute(&fx.pool)
@@ -10228,7 +10228,7 @@ mod virtual_federation_tests {
         )
         .await;
         mount_v2_page(&upstream, Some("page-3"), &["3.0.0"], None).await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/api/v2", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -10306,7 +10306,7 @@ mod virtual_federation_tests {
             )),
         )
         .await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/api/v2", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -10633,7 +10633,7 @@ mod virtual_federation_tests {
         let upstream =
             v2_upstream_whose_index_errors_slowly("slowpkg", "2.0.0", 503, SLOW_PROBE).await;
         mount_v2_package_bytes(&upstream, "slowpkg", "2.0.0", b"standalone bytes").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/api/v2", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -10852,7 +10852,7 @@ mod virtual_federation_tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(NUPKG))
             .mount(&upstream)
             .await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/api/v2", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -10981,7 +10981,7 @@ mod virtual_federation_tests {
             )
             .mount(&upstream)
             .await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -11066,7 +11066,7 @@ mod virtual_federation_tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("<feed/>"))
             .expect(0);
         upstream.register(v2_probe).await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -11117,7 +11117,7 @@ mod virtual_federation_tests {
             .respond_with(ResponseTemplate::new(503))
             .mount(&upstream)
             .await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/api/v2", upstream.uri()))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -11276,13 +11276,13 @@ mod virtual_federation_tests {
     }
 
     async fn seed_local_version(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         member_id: uuid::Uuid,
         name: &str,
         version: &str,
         uploaded_by: uuid::Uuid,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -11324,7 +11324,7 @@ mod virtual_federation_tests {
             tdh::create_repo(&fx.pool, "local", "nuget").await;
         let (remote_id, _remote_key, remote_dir) =
             tdh::create_repo(&fx.pool, "remote", "nuget").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(remote_id)
             .execute(&fx.pool)
@@ -11388,7 +11388,7 @@ mod virtual_federation_tests {
                 tdh::create_repo(&fx.pool, "remote", "nuget").await;
             let (hosted_id, _hosted_key, hosted_dir) =
                 tdh::create_repo(&fx.pool, "local", "nuget").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(format!("{}/v3/index.json", upstream.uri()))
                 .bind(remote_id)
                 .execute(&fx.pool)
@@ -11443,7 +11443,7 @@ mod virtual_federation_tests {
         tdh::link_virtual_member(&fx.pool, fx.repo_id, member_id, 1).await;
         tdh::grant_repo_access(&fx.pool, member_id, fx.user_id).await;
         seed_local_version(&fx.pool, member_id, "Foo.Bar", "1.0.2", fx.user_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET checksum_sha256 = $1, size_bytes = $2 WHERE repository_id = $3",
         )
         .bind(format!("{:x}", Sha256::digest(BYTES)))
@@ -11502,7 +11502,7 @@ mod virtual_federation_tests {
             tdh::create_repo(&fx.pool, "local", "nuget").await;
         let (remote_id, _remote_key, remote_dir) =
             tdh::create_repo(&fx.pool, "remote", "nuget").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(remote_id)
             .execute(&fx.pool)
@@ -11557,7 +11557,7 @@ mod virtual_federation_tests {
             tdh::create_repo(&fx.pool, "local", "nuget").await;
         let (remote_id, _remote_key, remote_dir) =
             tdh::create_repo(&fx.pool, "remote", "nuget").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(remote_id)
             .execute(&fx.pool)
@@ -11643,7 +11643,7 @@ mod virtual_federation_tests {
             tdh::create_repo(&fx.pool, "local", "nuget").await;
         let (remote_id, _remote_key, remote_dir) =
             tdh::create_repo(&fx.pool, "remote", "nuget").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(remote_id)
             .execute(&fx.pool)
@@ -11704,7 +11704,7 @@ mod virtual_federation_tests {
             tdh::create_repo(&fx.pool, "local", "nuget").await;
         let (remote_id, _remote_key, remote_dir) =
             tdh::create_repo(&fx.pool, "remote", "nuget").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(remote_id)
             .execute(&fx.pool)
@@ -11831,7 +11831,7 @@ mod virtual_member_authz_tests {
     /// written under the MEMBER's `member_dir` at the row's `storage_key` —
     /// exactly where a push to that member would have placed it.
     pub(super) async fn seed_member_nupkg(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         member_id: uuid::Uuid,
         member_dir: &std::path::Path,
         name: &str,
@@ -11840,7 +11840,7 @@ mod virtual_member_authz_tests {
         uploaded_by: uuid::Uuid,
     ) {
         let storage_key = format!("{name}/{version}/{name}.{version}.nupkg");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -11956,7 +11956,7 @@ mod virtual_member_authz_tests {
             tdh::create_repo(&fx.pool, "local", "nuget").await;
         let (public_id, _public_key, public_dir) =
             tdh::create_repo(&fx.pool, "local", "nuget").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(public_id)
             .execute(&fx.pool)
             .await
@@ -12081,8 +12081,12 @@ mod remote_discovery_tests {
             .await;
     }
 
-    async fn set_upstream(pool: &sqlx::PgPool, repo_id: uuid::Uuid, upstream: &MockServer) {
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+    async fn set_upstream(
+        pool: &arsenal_store::StorePool,
+        repo_id: uuid::Uuid,
+        upstream: &MockServer,
+    ) {
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}/v3/index.json", upstream.uri()))
             .bind(repo_id)
             .execute(pool)
@@ -12091,13 +12095,13 @@ mod remote_discovery_tests {
     }
 
     async fn seed_version(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         name: &str,
         version: &str,
         uploaded_by: uuid::Uuid,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -12597,7 +12601,7 @@ mod remote_discovery_tests {
         // An upstream configured with `user:pass@` credentials never reaches
         // these log lines unredacted.
         let with_userinfo = upstream.uri().replacen("://", "://ak-user:sekret-pass@", 1);
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{with_userinfo}/v3/index.json"))
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -13440,7 +13444,7 @@ mod scan_on_proxy_tests {
     /// A Remote package row recording `checksum` whose blob was never
     /// written, so a pull takes the row-repair arm. Returns the row id.
     async fn seed_blobless_row(fx: &tdh::Fixture, checksum: &str) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -13535,7 +13539,7 @@ mod scan_on_proxy_tests {
         assert_eq!(tdh::download_count(&fx.pool, row).await, 0);
         // #4987: audited as the gate's own refusal is.
         let audit = tdh::audit_row_eventually(&fx.pool, fx.repo_id, "PROXY_SCAN_BLOCKED").await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -13607,7 +13611,7 @@ mod scan_on_proxy_tests {
                 1,
             )
             .await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(v3_index_url(&server))
                 .bind(fx.repo_id)
                 .execute(&fx.pool)

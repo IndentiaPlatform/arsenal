@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::{Graph, StorePool, Transaction};
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::plan::Plan;
@@ -25,7 +25,7 @@ use crate::compat::lifecycle::bundles::{create::iso, query::VersionRow, store};
 use crate::error::{AppError, Result};
 use crate::storage::StorageLocation;
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -44,7 +44,7 @@ pub fn operation(body: Option<&str>, query: Option<&str>) -> &'static str {
 }
 
 /// One stored file of the version.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct BundleFile {
     pub source_path: String,
     pub sha256: String,
@@ -122,8 +122,8 @@ pub struct TargetRepo {
 }
 
 /// The stored files of version `bundle_id`.
-pub async fn bundle_files(db: &PgPool, bundle_id: Uuid) -> Result<Vec<BundleFile>> {
-    sqlx::query_as(
+pub async fn bundle_files(db: &StorePool, bundle_id: Uuid) -> Result<Vec<BundleFile>> {
+    arsenal_store::query_as(
         "SELECT source_path, sha256, sha1, md5, size_bytes, storage_key, content_type, \
          package_type FROM compat_lc_bundle_artifacts WHERE bundle_id = $1 \
          ORDER BY position, source_repository_key, source_path",
@@ -135,8 +135,8 @@ pub async fn bundle_files(db: &PgPool, bundle_id: Uuid) -> Result<Vec<BundleFile
 }
 
 /// The repositories named `keys` with their storage.
-pub async fn repositories(db: &PgPool, keys: &[String]) -> Result<HashMap<String, TargetRepo>> {
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+pub async fn repositories(db: &StorePool, keys: &[String]) -> Result<HashMap<String, TargetRepo>> {
+    let rows: Vec<(Uuid, String, String, String)> = arsenal_store::query_as(
         "SELECT id, key, storage_backend, storage_path FROM repositories WHERE key = ANY($1)",
     )
     .bind(keys)
@@ -159,11 +159,11 @@ pub async fn repositories(db: &PgPool, keys: &[String]) -> Result<HashMap<String
 
 /// The sha256 of the live file at `repository_id`/`path`, if any.
 pub async fn live_sha256(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     repository_id: Uuid,
     path: &str,
 ) -> Result<Option<String>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT checksum_sha256 FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -209,8 +209,8 @@ pub enum Applied {
 
 /// Remove the files the latest completed promotion of `bundle_id` placed and
 /// mark it `MOVED`.
-async fn move_previous(tx: &mut Transaction<'_, Postgres>, bundle_id: Uuid) -> Result<()> {
-    let prev: Option<Uuid> = sqlx::query_scalar(
+async fn move_previous(tx: &mut Transaction<'_, Graph>, bundle_id: Uuid) -> Result<()> {
+    let prev: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM compat_lc_promotions WHERE bundle_id = $1 AND status = 'COMPLETED' \
          ORDER BY created_millis DESC LIMIT 1",
     )
@@ -230,7 +230,7 @@ async fn move_previous(tx: &mut Transaction<'_, Postgres>, bundle_id: Uuid) -> R
         "DELETE FROM compat_lc_promoted_files WHERE promotion_id = $1",
         "UPDATE compat_lc_promotions SET status = 'MOVED' WHERE id = $1",
     ] {
-        sqlx::query(sql)
+        arsenal_store::query(sql)
             .bind(prev)
             .execute(&mut **tx)
             .await
@@ -242,7 +242,7 @@ async fn move_previous(tx: &mut Transaction<'_, Postgres>, bundle_id: Uuid) -> R
 /// Place one resolved file: a new artifact row (deleted rows at the path are
 /// cleared first) with its `promotion_history`, and the promoted-file row.
 async fn place(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     p: &NewPromotion<'_>,
     promotion_id: Uuid,
     r: &Resolved<'_>,
@@ -252,7 +252,7 @@ async fn place(
     let artifact_id = match &r.copy_key {
         None => None,
         Some(key) => {
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
             )
             .bind(r.repo.id)
@@ -275,7 +275,7 @@ async fn place(
                 p.created_by_id,
             )
             .await?;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO promotion_history (artifact_id, source_repo_id, target_repo_id, \
                  promoted_by, notes) VALUES ($1, $2, $3, $4, $5)",
             )
@@ -290,7 +290,7 @@ async fn place(
             Some(id)
         }
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_lc_promoted_files (promotion_id, repository_id, repository_key, \
          path, sha256, artifact_id) VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -311,9 +311,13 @@ fn is_unique_violation(e: &AppError) -> bool {
 }
 
 /// Record the promotion and place its files in one transaction.
-pub async fn apply(db: &PgPool, p: &NewPromotion<'_>, files: &[Resolved<'_>]) -> Result<Applied> {
+pub async fn apply(
+    db: &StorePool,
+    p: &NewPromotion<'_>,
+    files: &[Resolved<'_>],
+) -> Result<Applied> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let stage: Option<Option<String>> = sqlx::query_scalar(
+    let stage: Option<Option<String>> = arsenal_store::query_scalar(
         "SELECT current_stage FROM compat_lc_bundles \
          WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -336,7 +340,7 @@ pub async fn apply(db: &PgPool, p: &NewPromotion<'_>, files: &[Resolved<'_>]) ->
     if p.operation == "move" {
         move_previous(&mut tx, p.bundle_id).await?;
     }
-    let promotion_id: Uuid = sqlx::query_scalar(
+    let promotion_id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO compat_lc_promotions (bundle_id, environment, source_environment, \
          operation, status, included_repository_keys, excluded_repository_keys, created_by, \
          created_millis) VALUES ($1, $2, $3, $4, 'COMPLETED', $5, $6, $7, $8) RETURNING id",
@@ -363,7 +367,7 @@ pub async fn apply(db: &PgPool, p: &NewPromotion<'_>, files: &[Resolved<'_>]) ->
             return Err(e);
         }
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_lc_bundles SET current_stage = $2, \
          release_status = CASE WHEN $3 THEN 'RELEASED' ELSE release_status END WHERE id = $1",
     )

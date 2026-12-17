@@ -1525,7 +1525,7 @@ resolving, unresolvable, or soft-deleted) is treated as missing:
   server.json) and is counted.
 
 - `/api/v1/search/*` excludes those artifacts in the database query:
-  `quick` (OpenSearch hits are re-checked in PostgreSQL), `advanced` (items,
+  `quick` (index hits are rechecked against current registry grants), `advanced` (items,
   `pagination.total` and the facets), `checksum`, `suggest`, `trending` and
   `recent`. The same listing decision is applied to every MCP registry in
   the caller's scope that it does not hold. Whether the caller holds a
@@ -1796,7 +1796,7 @@ deleted later. Each run:
    onto the stored version; they are not content.
 5. Records the first sighting of every new version for the age gate, scans
    the stored document like an upload, indexes it for search (the Packages
-   page and OpenSearch), and audits `MCP_MIRROR_SYNCED` with the run's
+   page and IndentiaDB), and audits `MCP_MIRROR_SYNCED` with the run's
    counts.
 
 Ingesting never makes a version visible; the read-time decision below does.

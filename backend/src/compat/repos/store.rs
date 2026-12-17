@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use arsenal_store::StorePool;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -20,19 +20,19 @@ pub const USERNAME_FIELD: &str = "username";
 /// fork fetches from another upstream ([`super::model::fetch_upstream`]).
 pub const URL_FIELD: &str = "url";
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
 /// Insert or replace the compat row of a repository.
 pub async fn save(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     rclass: RClass,
     pkg: &PackageType,
     config: &Map<String, Value>,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_repo_config (repository_id, rclass, package_type, config, updated_at) \
          VALUES ($1, $2, $3, $4, now()) \
          ON CONFLICT (repository_id) DO UPDATE \
@@ -75,8 +75,8 @@ pub fn update_needs_row(
 /// Whether the npm virtual `repo_id` answers the highest member `latest`
 /// (R34): its compat row sets [`super::model::NPM_LATEST_HIGHEST_FIELD`] to
 /// `true`. No row, no field, `false` or a database error: first-member-wins.
-pub async fn npm_latest_highest_wins(db: &PgPool, repo_id: Uuid) -> bool {
-    sqlx::query_scalar(
+pub async fn npm_latest_highest_wins(db: &StorePool, repo_id: Uuid) -> bool {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_repo_config \
          WHERE repository_id = $1 AND config -> $2 = 'true'::jsonb)",
     )
@@ -88,12 +88,14 @@ pub async fn npm_latest_highest_wins(db: &PgPool, repo_id: Uuid) -> bool {
 }
 
 /// Like [`is_compat_repo`], with the database error reported.
-pub async fn has_row(db: &PgPool, repo_id: Uuid) -> Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE repository_id = $1)")
-        .bind(repo_id)
-        .fetch_one(db)
-        .await
-        .map_err(db_err)
+pub async fn has_row(db: &StorePool, repo_id: Uuid) -> Result<bool> {
+    arsenal_store::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE repository_id = $1)",
+    )
+    .bind(repo_id)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)
 }
 
 /// Whether `repo_id` was created through the Artifactory API (it has a
@@ -101,18 +103,20 @@ pub async fn has_row(db: &PgPool, repo_id: Uuid) -> Result<bool> {
 /// rules applies only to such repositories, so a repository made through the
 /// native API keeps the native behaviour. A database error answers `false`
 /// (native behaviour).
-pub async fn is_compat_repo(db: &PgPool, repo_id: Uuid) -> bool {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE repository_id = $1)")
-        .bind(repo_id)
-        .fetch_one(db)
-        .await
-        .unwrap_or(false)
+pub async fn is_compat_repo(db: &StorePool, repo_id: Uuid) -> bool {
+    arsenal_store::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE repository_id = $1)",
+    )
+    .bind(repo_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
 }
 
 /// The key of an existing repository whose key equals `key` ignoring case
 /// (DEEP-REPO-015).
-pub async fn existing_key_ci(db: &PgPool, key: &str) -> Result<Option<String>> {
-    sqlx::query_scalar("SELECT key FROM repositories WHERE lower(key) = lower($1) LIMIT 1")
+pub async fn existing_key_ci(db: &StorePool, key: &str) -> Result<Option<String>> {
+    arsenal_store::query_scalar("SELECT key FROM repositories WHERE lower(key) = lower($1) LIMIT 1")
         .bind(key)
         .fetch_optional(db)
         .await
@@ -120,8 +124,8 @@ pub async fn existing_key_ci(db: &PgPool, key: &str) -> Result<Option<String>> {
 }
 
 /// Live artifacts of a repository (the delete report's count).
-pub async fn artifact_count(db: &PgPool, repo_id: Uuid) -> Result<i64> {
-    sqlx::query_scalar(
+pub async fn artifact_count(db: &StorePool, repo_id: Uuid) -> Result<i64> {
+    arsenal_store::query_scalar(
         "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
     )
     .bind(repo_id)
@@ -133,8 +137,8 @@ pub async fn artifact_count(db: &PgPool, repo_id: Uuid) -> Result<i64> {
 /// Drop a repository from every virtual that lists it (REQ-REPOS-018). The
 /// fork's delete job removes the row later; the memberships go now, so a
 /// config read right after the delete no longer shows the member.
-pub async fn remove_from_virtuals(db: &PgPool, repo_id: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+pub async fn remove_from_virtuals(db: &StorePool, repo_id: Uuid) -> Result<()> {
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
         .bind(repo_id)
         .execute(db)
         .await
@@ -143,10 +147,10 @@ pub async fn remove_from_virtuals(db: &PgPool, repo_id: Uuid) -> Result<()> {
 }
 
 /// Build the views of `repos`, in order, with three batch queries.
-pub async fn load_views(db: &PgPool, repos: &[Repository]) -> Result<Vec<RepoView>> {
+pub async fn load_views(db: &StorePool, repos: &[Repository]) -> Result<Vec<RepoView>> {
     let ids: Vec<Uuid> = repos.iter().map(|r| r.id).collect();
 
-    let rows: Vec<(Uuid, String, String, Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, Value)> = arsenal_store::query_as(
         "SELECT repository_id, rclass, package_type, config \
          FROM compat_repo_config WHERE repository_id = ANY($1)",
     )
@@ -159,7 +163,7 @@ pub async fn load_views(db: &PgPool, repos: &[Repository]) -> Result<Vec<RepoVie
         .map(|(id, c, p, v)| (id, (c, p, v)))
         .collect();
 
-    let member_rows: Vec<(Uuid, String)> = sqlx::query_as(
+    let member_rows: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT vrm.virtual_repo_id, r.key \
          FROM virtual_repo_members vrm JOIN repositories r ON r.id = vrm.member_repo_id \
          WHERE vrm.virtual_repo_id = ANY($1) AND r.key NOT LIKE '~%' \
@@ -174,7 +178,7 @@ pub async fn load_views(db: &PgPool, repos: &[Repository]) -> Result<Vec<RepoVie
         members.entry(vid).or_default().push(key);
     }
 
-    let with_auth: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+    let with_auth: HashSet<Uuid> = arsenal_store::query_scalar::<_, Uuid>(
         "SELECT repository_id FROM repository_config \
          WHERE key = 'upstream_auth_type' AND repository_id = ANY($1) \
            AND value IS NOT NULL AND value <> 'none'",

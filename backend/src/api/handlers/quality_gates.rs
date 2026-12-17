@@ -556,7 +556,7 @@ async fn get_health_dashboard(
     // Look up repository keys for all repos
     let repo_ids: Vec<Uuid> = all_repo_scores.iter().map(|r| r.repository_id).collect();
     let repo_keys: std::collections::HashMap<Uuid, String> = if !repo_ids.is_empty() {
-        sqlx::query_as::<_, (Uuid, String)>(
+        arsenal_store::query_as::<_, (Uuid, String)>(
             r#"SELECT id, key FROM repositories WHERE id = ANY($1)"#,
         )
         .bind(&repo_ids)
@@ -672,7 +672,7 @@ async fn trigger_checks(
         AppError::Validation("Either artifact_id or repository_id is required".to_string())
     })?;
 
-    let count: i64 = sqlx::query_scalar(
+    let count: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*)::int8 FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
     )
     .bind(repository_id)
@@ -732,7 +732,7 @@ async fn list_checks(
     // Resolve existence first so a nonexistent artifact 404s uniformly with a
     // no-access one (mirrors get_artifact), then enforce cross-repo
     // authorization before returning any check metadata (#2437).
-    let _repo_id: Uuid = sqlx::query_scalar(
+    let _repo_id: Uuid = arsenal_store::query_scalar(
         "SELECT repository_id FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
     .bind(artifact_id)
@@ -1127,12 +1127,14 @@ async fn evaluate_gate(
     // Look up the artifact's repository_id if not explicitly provided
     let repository_id = match query.repository_id {
         Some(id) => id,
-        None => sqlx::query_scalar::<_, Uuid>("SELECT repository_id FROM artifacts WHERE id = $1")
-            .bind(artifact_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?,
+        None => arsenal_store::query_scalar::<_, Uuid>(
+            "SELECT repository_id FROM artifacts WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?,
     };
 
     let evaluation = qc_service
@@ -1998,7 +2000,8 @@ mod tests {
     /// Build the quality router wired to a fresh non-admin caller, plus a
     /// throwaway repo to clean up. Returns `None` when no DB is configured so
     /// the test no-ops. Shared setup keeps each authz case to a single call.
-    async fn nonadmin_quality_app() -> Option<(axum::Router, sqlx::PgPool, Uuid, Uuid)> {
+    async fn nonadmin_quality_app() -> Option<(axum::Router, arsenal_store::StorePool, Uuid, Uuid)>
+    {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let (repo_id, _key, storage_dir) = tdh::create_repo(&pool, "local", "rpm").await;
@@ -2048,7 +2051,7 @@ mod tests {
         let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "local", "rpm").await;
 
         let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
-        sqlx::query("UPDATE repositories SET storage_backend = 's3' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET storage_backend = 's3' WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -2093,7 +2096,7 @@ mod tests {
 
         let mut check_count = 0i64;
         for _ in 0..100 {
-            check_count = sqlx::query_scalar::<_, i64>(
+            check_count = arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*)::int8 FROM quality_check_results WHERE artifact_id = $1",
             )
             .bind(artifact_id)
@@ -2193,9 +2196,9 @@ mod tests {
     /// Insert an `artifacts` row in `repo_id`, returning its id. Path is
     /// namespaced by a fresh uuid so repeated calls do not collide on the
     /// `(repository_id, path)` uniqueness constraint.
-    async fn seed_artifact(pool: &sqlx::PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Uuid {
         let path = format!("qcr-test/{}", Uuid::new_v4());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by) \
              VALUES ($1, $2, 'qcr-test', '1.0', 1, 'deadbeef', 'application/octet-stream', $3, NULL) \
@@ -2212,13 +2215,13 @@ mod tests {
     /// Insert a `quality_check_results` row with an explicit age so ordering is
     /// deterministic (`secs_ago` larger = older). Returns the new row id.
     async fn seed_check(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         artifact_id: Uuid,
         status: &str,
         secs_ago: f64,
     ) -> Uuid {
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO quality_check_results \
                  (artifact_id, repository_id, check_type, status, created_at) \
              VALUES ($1, $2, 'metadata', $3, NOW() - make_interval(secs => $4)) \
@@ -2358,11 +2361,11 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
 
         // Teardown (artifacts cascade-delete quality_check_results).
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(repo_b)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_b)
             .execute(&pool)
             .await;
@@ -2447,7 +2450,7 @@ mod tests {
     /// Seed a private repo + artifact + one completed check.
     /// Returns (repo_id, artifact_id, check_id, storage_dir).
     async fn seed_repo_artifact_check(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
     ) -> (Uuid, Uuid, Uuid, std::path::PathBuf) {
         let (repo_id, _k, dir) = tdh::create_repo(pool, "local", "rpm").await;
         let art = seed_artifact(pool, repo_id).await;
@@ -2560,7 +2563,7 @@ mod tests {
         };
         let (user_id, username) = tdh::create_user(&pool).await;
         let (repo_id, art, _c, dir) = seed_repo_artifact_check(&pool).await;
-        let _ = sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        let _ = arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -2622,7 +2625,7 @@ mod tests {
         let (repo_id, art, _c, dir) = seed_repo_artifact_check(&pool).await;
         // Give the artifact a health score so the existence handling passes and
         // control reaches the authorization gate.
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "INSERT INTO artifact_health_scores (artifact_id, health_score) VALUES ($1, 90)",
         )
         .bind(art)
@@ -2644,8 +2647,8 @@ mod tests {
     // #2443 cross-repo authorization for get_repo_health / get_health_dashboard
     // ----------------------------------------------------------------------
 
-    async fn seed_repo_health(pool: &sqlx::PgPool, repo_id: Uuid) {
-        sqlx::query("INSERT INTO repo_health_scores (repository_id, health_score, health_grade) VALUES ($1, 90, 'A')")
+    async fn seed_repo_health(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+        arsenal_store::query("INSERT INTO repo_health_scores (repository_id, health_score, health_grade) VALUES ($1, 90, 'A')")
             .bind(repo_id)
             .execute(pool)
             .await
@@ -2693,7 +2696,7 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::OK, "member must see health");
 
         // Public flip: an unrelated user now passes the gate too.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await

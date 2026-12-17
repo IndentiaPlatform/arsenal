@@ -13,6 +13,7 @@
 
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -23,7 +24,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult, ValidationEntry};
@@ -297,7 +297,11 @@ fn single_instance_error(ty: &str) -> NexusError {
 
 /// Property validation that needs the network or the database: the SSRF
 /// check of a webhook URL and the repository of a repository webhook.
-async fn validate_properties(db: &PgPool, ty: &str, props: &Map<String, Value>) -> NexusResult<()> {
+async fn validate_properties(
+    db: &StorePool,
+    ty: &str,
+    props: &Map<String, Value>,
+) -> NexusResult<()> {
     if !ty.starts_with("webhook.") {
         return Ok(());
     }
@@ -364,9 +368,9 @@ fn sealed_properties(ty: &str, props: &Map<String, Value>) -> Value {
 }
 
 /// Seal the secrets of rows written before sealing existed.
-pub(crate) async fn reseal(db: &PgPool) -> Result<(), sqlx::Error> {
+pub(crate) async fn reseal(db: &StorePool) -> Result<(), arsenal_store::Error> {
     for cap in list(db).await? {
-        sqlx::query("UPDATE nexus_capabilities SET properties = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE nexus_capabilities SET properties = $2 WHERE id = $1")
             .bind(&cap.id)
             .bind(sealed_properties(&cap.ty, &cap.properties))
             .execute(db)
@@ -375,8 +379,8 @@ pub(crate) async fn reseal(db: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-pub async fn list(db: &PgPool) -> Result<Vec<Capability>, sqlx::Error> {
-    let rows: Vec<Row> = sqlx::query_as(
+pub async fn list(db: &StorePool) -> Result<Vec<Capability>, arsenal_store::Error> {
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT id, type, enabled, notes, properties FROM nexus_capabilities \
          ORDER BY created_at, id",
     )
@@ -385,8 +389,8 @@ pub async fn list(db: &PgPool) -> Result<Vec<Capability>, sqlx::Error> {
     Ok(rows.into_iter().map(from_row).collect())
 }
 
-async fn find(db: &PgPool, id: &str) -> Result<Option<Capability>, sqlx::Error> {
-    let row: Option<Row> = sqlx::query_as(
+async fn find(db: &StorePool, id: &str) -> Result<Option<Capability>, arsenal_store::Error> {
+    let row: Option<Row> = arsenal_store::query_as(
         "SELECT id, type, enabled, notes, properties FROM nexus_capabilities WHERE id = $1",
     )
     .bind(id)
@@ -395,17 +399,17 @@ async fn find(db: &PgPool, id: &str) -> Result<Option<Capability>, sqlx::Error> 
     Ok(row.map(from_row))
 }
 
-async fn count_of_type(db: &PgPool, ty: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM nexus_capabilities WHERE type = $1")
+async fn count_of_type(db: &StorePool, ty: &str) -> Result<i64, arsenal_store::Error> {
+    arsenal_store::query_scalar("SELECT COUNT(*) FROM nexus_capabilities WHERE type = $1")
         .bind(ty)
         .fetch_one(db)
         .await
 }
 
-async fn context(db: &PgPool) -> Result<Context, sqlx::Error> {
+async fn context(db: &StorePool) -> Result<Context, arsenal_store::Error> {
     Ok(Context {
         node_id: status::node_id(db).await?,
-        repositories: sqlx::query_scalar(
+        repositories: arsenal_store::query_scalar(
             "SELECT key FROM repositories WHERE NOT starts_with(key, $1)",
         )
         .bind(crate::models::repository::DELETING_PREFIX)
@@ -414,7 +418,7 @@ async fn context(db: &PgPool) -> Result<Context, sqlx::Error> {
     })
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -454,7 +458,7 @@ async fn create_capability(State(state): State<SharedState>, body: Bytes) -> Nex
         notes: input.notes,
         properties,
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_capabilities (id, type, enabled, notes, properties) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -488,7 +492,7 @@ async fn update_capability(
     keep_masked_secrets(&stored.ty, &mut properties, &stored.properties);
     validate_properties(&state.db, &stored.ty, &properties).await?;
     let enabled = input.enabled.unwrap_or(stored.enabled);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_capabilities SET enabled = $2, notes = $3, properties = $4, \
          updated_at = NOW() WHERE id = $1",
     )
@@ -510,7 +514,7 @@ async fn delete_capability(
     Path(id): Path<String>,
 ) -> NexusResult<Response> {
     let ty: Option<String> =
-        sqlx::query_scalar("DELETE FROM nexus_capabilities WHERE id = $1 RETURNING type")
+        arsenal_store::query_scalar("DELETE FROM nexus_capabilities WHERE id = $1 RETURNING type")
             .bind(&id)
             .fetch_optional(&state.db)
             .await

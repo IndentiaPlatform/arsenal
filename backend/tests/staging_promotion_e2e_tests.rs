@@ -41,9 +41,7 @@
 //! # Running
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
-//! AK_TESTS_REQUIRE_DB=1 SQLX_OFFLINE=true \
-//! JWT_SECRET="test-secret-at-least-32-bytes-long-for-testing" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test staging_promotion_e2e_tests -- --ignored --test-threads=1
 //! ```
 //!
@@ -56,11 +54,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Extension;
 use serde_json::Value;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -75,20 +73,20 @@ use arsenal_backend::services::quality_check_service::QualityCheckService;
 // Fixtures
 // ===========================================================================
 
-/// Connect to the Postgres the `#[ignore]`d cases run against. Panics when
-/// `DATABASE_URL` is unset so a missing test database fails loudly rather than
+/// Connect to the IndentiaDB tenant the `#[ignore]`d cases run against. Panics when
+/// `INDENTIADB_URL` is unset so a missing test database fails loudly rather than
 /// testing nothing (#2924).
-async fn require_db_pool() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set for the staging-promotion integration tests");
-    PgPool::connect(&url)
+async fn require_db_pool() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set for the staging-promotion integration tests");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to the test database")
 }
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -122,7 +120,7 @@ impl Repo {
 /// `AppState::new` leaves `quality_check_service` as `None`, and
 /// `evaluate_gate_once` treats a missing service as `NotEvaluated`, so a state
 /// built the plain way cannot exercise ANY quality-gate case.
-fn build_state(pool: &PgPool, default_storage_root: &str, with_gate: bool) -> SharedState {
+fn build_state(pool: &StorePool, default_storage_root: &str, with_gate: bool) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
         arsenal_backend::storage::filesystem::FilesystemStorage::new(default_storage_root),
     );
@@ -144,14 +142,14 @@ fn build_state(pool: &PgPool, default_storage_root: &str, with_gate: bool) -> Sh
 
 /// Create a repository of `repo_type` / `format` with a unique key and its own
 /// storage directory.
-async fn create_repo(pool: &PgPool, repo_type: &str, format: &str, label: &str) -> Repo {
+async fn create_repo(pool: &StorePool, repo_type: &str, format: &str, label: &str) -> Repo {
     let id = Uuid::new_v4();
     let key = format!("stgpromo-{}-{}", label, &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("stgpromo-{}", id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
     // `check_upstream_url` requires a remote (proxy) repository to carry one.
     let upstream_url = (repo_type == "remote").then_some("https://upstream.invalid/");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public, upstream_url) \
          VALUES ($1, $2, $2, $3, $4::repository_type, $5::repository_format, false, $6)",
     )
@@ -171,10 +169,10 @@ async fn create_repo(pool: &PgPool, repo_type: &str, format: &str, label: &str) 
     }
 }
 
-async fn create_user(pool: &PgPool, prefix: &str, is_admin: bool) -> Uuid {
+async fn create_user(pool: &StorePool, prefix: &str, is_admin: bool) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("stgpromo-{}-{}", prefix, &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
          VALUES ($1, $2, $3, NULL, 'local', $4, true)",
     )
@@ -195,12 +193,12 @@ async fn create_user(pool: &PgPool, prefix: &str, is_admin: bool) -> Uuid {
 /// This is load-bearing: the tenant gate is enforced INDEPENDENTLY of the
 /// `is_admin` capability flag, so an admin principal without one of these rows
 /// is refused. See `test_admin_without_tenant_grant_is_refused`.
-async fn grant_repo(pool: &PgPool, user_id: Uuid, repo_id: Option<Uuid>) {
-    let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name = 'admin'")
+async fn grant_repo(pool: &StorePool, user_id: Uuid, repo_id: Option<Uuid>) {
+    let role_id: Uuid = arsenal_store::query_scalar("SELECT id FROM roles WHERE name = 'admin'")
         .fetch_one(pool)
         .await
         .expect("the 'admin' role is seeded by migration 002");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO role_assignments (user_id, role_id, repository_id) VALUES ($1, $2, $3)",
     )
     .bind(user_id)
@@ -221,7 +219,7 @@ struct Uploaded {
 
 /// Write `content` into `repo`'s storage and insert the matching `artifacts`
 /// row, the way an upload would.
-async fn upload_artifact(pool: &PgPool, repo: &Repo, name: &str, content: &[u8]) -> Uploaded {
+async fn upload_artifact(pool: &StorePool, repo: &Repo, name: &str, content: &[u8]) -> Uploaded {
     use sha2::{Digest, Sha256};
 
     let id = Uuid::new_v4();
@@ -234,7 +232,7 @@ async fn upload_artifact(pool: &PgPool, repo: &Repo, name: &str, content: &[u8])
         .expect("create object dir");
     std::fs::write(&object_path, content).expect("write object");
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, checksum_sha256, \
                                 content_type, storage_key, is_deleted) \
          VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7, false)",
@@ -258,8 +256,8 @@ async fn upload_artifact(pool: &PgPool, repo: &Repo, name: &str, content: &[u8])
 }
 
 /// Link `staging` to `release` the way `PUT .../release-target` does.
-async fn link_release_target(pool: &PgPool, staging: &Repo, release: &Repo) {
-    sqlx::query(
+async fn link_release_target(pool: &StorePool, staging: &Repo, release: &Repo) {
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) \
          VALUES ($1, 'release_repository_id', $2) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
@@ -336,7 +334,7 @@ fn promote_uri(repo_key: &str, artifact_id: Uuid) -> String {
     )
 }
 
-async fn cleanup(pool: &PgPool, repos: &[&Repo], users: &[Uuid]) {
+async fn cleanup(pool: &StorePool, repos: &[&Repo], users: &[Uuid]) {
     for repo in repos {
         for sql in [
             "DELETE FROM promotion_history WHERE source_repo_id = $1 OR target_repo_id = $1",
@@ -353,7 +351,11 @@ async fn cleanup(pool: &PgPool, repos: &[&Repo], users: &[Uuid]) {
             "DELETE FROM artifacts WHERE repository_id = $1",
             "DELETE FROM repositories WHERE id = $1",
         ] {
-            sqlx::query(sql).bind(repo.id).execute(pool).await.ok();
+            arsenal_store::query(sql)
+                .bind(repo.id)
+                .execute(pool)
+                .await
+                .ok();
         }
         std::fs::remove_dir_all(&repo.storage_path).ok();
     }
@@ -362,7 +364,11 @@ async fn cleanup(pool: &PgPool, repos: &[&Repo], users: &[Uuid]) {
             "DELETE FROM role_assignments WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",
         ] {
-            sqlx::query(sql).bind(user_id).execute(pool).await.ok();
+            arsenal_store::query(sql)
+                .bind(user_id)
+                .execute(pool)
+                .await
+                .ok();
         }
     }
 }
@@ -376,7 +382,7 @@ async fn cleanup(pool: &PgPool, repos: &[&Repo], users: &[Uuid]) {
 /// both on disk and in `artifacts`, a grant satisfies the tenant gate, and the
 /// router accepts an injected principal.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_harness_promotes_a_staging_artifact() {
     let pool = require_db_pool().await;
     let staging = create_repo(&pool, "staging", "generic", "src").await;
@@ -420,7 +426,7 @@ async fn test_harness_promotes_a_staging_artifact() {
 /// globally scoped grant, and application state. Shared by the behavioural
 /// tests so each one carries only what it is actually asserting.
 struct Fixture {
-    pool: PgPool,
+    pool: StorePool,
     staging: Repo,
     release: Repo,
     user: Uuid,
@@ -517,7 +523,7 @@ impl Fixture {
     /// independently of `is_admin`, so this is what a cross-tenant caller
     /// looks like.
     async fn revoke_tenant_grants(&self) {
-        sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+        arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
             .bind(self.user)
             .execute(&self.pool)
             .await
@@ -525,7 +531,7 @@ impl Fixture {
     }
 
     async fn set_public(&self, repo: &Repo, is_public: bool) {
-        sqlx::query("UPDATE repositories SET is_public = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = $2 WHERE id = $1")
             .bind(repo.id)
             .bind(is_public)
             .execute(&self.pool)
@@ -543,7 +549,7 @@ impl Fixture {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_successful_promotion_reports_promoted_with_an_identifier() {
     let f = Fixture::new("ok-resp", true, false).await;
     let uploaded = f.upload("reported.txt", b"reported payload").await;
@@ -576,7 +582,7 @@ async fn test_successful_promotion_reports_promoted_with_an_identifier() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_successful_promotion_copies_content_into_the_target() {
     let f = Fixture::new("ok-bytes", true, false).await;
     let content = b"the exact bytes that must arrive in the release repository";
@@ -598,7 +604,7 @@ async fn test_successful_promotion_copies_content_into_the_target() {
     );
 
     // The artifact must also be addressable in the target, not just on disk.
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
     .bind(f.release.id)
@@ -615,7 +621,7 @@ async fn test_successful_promotion_copies_content_into_the_target() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_successful_promotion_is_recorded_in_history() {
     let f = Fixture::new("ok-hist", true, false).await;
     let uploaded = f.upload("recorded.txt", b"recorded payload").await;
@@ -652,7 +658,7 @@ async fn test_successful_promotion_is_recorded_in_history() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_successful_promotion_leaves_the_source_artifact_in_place() {
     let f = Fixture::new("ok-src", true, false).await;
     let content = b"source must survive promotion";
@@ -661,13 +667,14 @@ async fn test_successful_promotion_leaves_the_source_artifact_in_place() {
     let (status, body) = f.promote(uploaded.id).await;
     assert_eq!(status, StatusCode::OK, "body: {}", body);
 
-    let still_there: Option<(bool,)> =
-        sqlx::query_as("SELECT is_deleted FROM artifacts WHERE id = $1 AND repository_id = $2")
-            .bind(uploaded.id)
-            .bind(f.staging.id)
-            .fetch_optional(&f.pool)
-            .await
-            .expect("query source artifact");
+    let still_there: Option<(bool,)> = arsenal_store::query_as(
+        "SELECT is_deleted FROM artifacts WHERE id = $1 AND repository_id = $2",
+    )
+    .bind(uploaded.id)
+    .bind(f.staging.id)
+    .fetch_optional(&f.pool)
+    .await
+    .expect("query source artifact");
     assert_eq!(
         still_there,
         Some((false,)),
@@ -687,7 +694,7 @@ async fn test_successful_promotion_leaves_the_source_artifact_in_place() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promotion_without_a_target_uses_the_configured_release_link() {
     let f = Fixture::new("link-use", true, false).await;
     let content = b"resolved through the release link";
@@ -708,7 +715,7 @@ async fn test_promotion_without_a_target_uses_the_configured_release_link() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promotion_may_not_escape_the_configured_release_link() {
     let f = Fixture::new("link-esc", true, false).await;
     let other = create_repo(&f.pool, "local", "generic", "other").await;
@@ -738,7 +745,7 @@ async fn test_promotion_may_not_escape_the_configured_release_link() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promotion_without_a_target_or_a_link_is_refused() {
     let f = Fixture::new("no-target", false, false).await;
     let uploaded = f.upload("nowhere.txt", b"nowhere to go").await;
@@ -762,7 +769,7 @@ async fn test_promotion_without_a_target_or_a_link_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_only_hosted_repositories_may_be_a_promotion_source() {
     let pool = require_db_pool().await;
     let release = create_repo(&pool, "local", "generic", "hosted-rel").await;
@@ -818,7 +825,7 @@ async fn test_only_hosted_repositories_may_be_a_promotion_source() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_target_must_be_a_release_repository_of_the_same_format() {
     // Target shape: promoting into another staging repository is refused.
     let f = Fixture::new("tgt-shape", false, false).await;
@@ -869,7 +876,7 @@ async fn test_target_must_be_a_release_repository_of_the_same_format() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_release_linking_is_confined_to_staging_repositories() {
     let f = Fixture::new("link-gate", false, false).await;
     let uri = format!("/repositories/{}/release-target", f.release.key);
@@ -901,7 +908,7 @@ async fn test_release_linking_is_confined_to_staging_repositories() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_a_link_to_a_deleted_repository_reads_as_unlinked() {
     let f = Fixture::new("link-dead", true, false).await;
     let uri = format!("/repositories/{}/release-target", f.staging.key);
@@ -910,7 +917,7 @@ async fn test_a_link_to_a_deleted_repository_reads_as_unlinked() {
     assert_eq!(status, StatusCode::OK, "body: {}", body);
     assert_eq!(body["linked"], true, "precondition: the link exists");
 
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(f.release.id)
         .execute(&f.pool)
         .await
@@ -933,7 +940,7 @@ async fn test_a_link_to_a_deleted_repository_reads_as_unlinked() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_non_privileged_session_principal_is_refused() {
     let f = Fixture::new("cap-sess", true, false).await;
     let uploaded = f.upload("denied.txt", b"must not be promoted").await;
@@ -957,7 +964,7 @@ async fn test_non_privileged_session_principal_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promote_scope_is_honoured_only_for_api_tokens() {
     let f = Fixture::new("cap-scope", true, false).await;
 
@@ -1017,7 +1024,7 @@ async fn test_promote_scope_is_honoured_only_for_api_tokens() {
 /// would fail. The second half asserts exactly that, so the shortcut cannot
 /// pass unnoticed.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_admin_without_a_tenant_grant_is_refused() {
     let f = Fixture::new("tenant", true, false).await;
     f.revoke_tenant_grants().await;
@@ -1062,7 +1069,7 @@ async fn test_admin_without_a_tenant_grant_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_globally_scoped_principal_passes_the_tenant_gate() {
     let f = Fixture::new("tenant-glob", true, false).await;
     // Replace the fixture's global grant with a fresh one to make the subject
@@ -1094,8 +1101,8 @@ async fn test_globally_scoped_principal_passes_the_tenant_gate() {
 /// `block-unscanned` violation carries severity `high`, which escalates the
 /// policy action to `Block`, so any artifact without a completed scan is
 /// stopped by the policy evaluation.
-async fn insert_blocking_scan_policy(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query(
+async fn insert_blocking_scan_policy(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query(
         "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, is_enabled) \
          VALUES ('stgpromo-block-unscanned', $1, 'critical', true, true)",
     )
@@ -1107,9 +1114,9 @@ async fn insert_blocking_scan_policy(pool: &PgPool, repo_id: Uuid) {
 
 /// A quality gate the fixture artifacts cannot satisfy (their health score is
 /// seeded below `min_health_score`). `action` selects the block or warn branch.
-async fn insert_quality_gate(pool: &PgPool, repo_id: Uuid, action: &str) -> String {
+async fn insert_quality_gate(pool: &StorePool, repo_id: Uuid, action: &str) -> String {
     let name = format!("stgpromo-gate-{}", &Uuid::new_v4().to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO quality_gates (repository_id, name, min_health_score, required_checks, \
                                     enforce_on_promotion, enforce_on_download, action, is_enabled) \
          VALUES ($1, $2, 90, ARRAY[]::text[], true, false, $3, true)",
@@ -1126,8 +1133,8 @@ async fn insert_quality_gate(pool: &PgPool, repo_id: Uuid, action: &str) -> Stri
 /// Seed the health score `evaluate_quality_gate` reads. Without this row the
 /// evaluation returns `NotFound`, which the handler downgrades to
 /// `NotEvaluated` — i.e. no gate at all.
-async fn insert_health_score(pool: &PgPool, artifact_id: Uuid, score: i32) {
-    sqlx::query(
+async fn insert_health_score(pool: &StorePool, artifact_id: Uuid, score: i32) {
+    arsenal_store::query(
         "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
                                              total_issues, critical_issues, checks_passed, checks_total) \
          VALUES ($1, $2, 'D', 0, 0, 0, 0)",
@@ -1141,9 +1148,13 @@ async fn insert_health_score(pool: &PgPool, artifact_id: Uuid, score: i32) {
 
 /// A promotion rule for the exact (source, target) pair that a freshly
 /// uploaded artifact cannot satisfy.
-async fn insert_failing_promotion_rule(pool: &PgPool, source_id: Uuid, target_id: Uuid) -> String {
+async fn insert_failing_promotion_rule(
+    pool: &StorePool,
+    source_id: Uuid,
+    target_id: Uuid,
+) -> String {
     let name = format!("stgpromo-rule-{}", &Uuid::new_v4().to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id, is_enabled, \
                                       require_signature, min_staging_hours, auto_promote) \
          VALUES ($1, $2, $3, true, false, 720, false)",
@@ -1157,8 +1168,8 @@ async fn insert_failing_promotion_rule(pool: &PgPool, source_id: Uuid, target_id
     name
 }
 
-async fn set_require_approval(pool: &PgPool, repo_id: Uuid, required: bool) {
-    sqlx::query("UPDATE repositories SET require_approval = $2 WHERE id = $1")
+async fn set_require_approval(pool: &StorePool, repo_id: Uuid, required: bool) {
+    arsenal_store::query("UPDATE repositories SET require_approval = $2 WHERE id = $1")
         .bind(repo_id)
         .bind(required)
         .execute(pool)
@@ -1168,13 +1179,13 @@ async fn set_require_approval(pool: &PgPool, repo_id: Uuid, required: bool) {
 
 /// An APPROVED, unconsumed approval for the exact (artifact, source, target).
 async fn insert_approved_approval(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     source_id: Uuid,
     target_id: Uuid,
     user_id: Uuid,
 ) {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO promotion_approvals (artifact_id, source_repo_id, target_repo_id, \
                                           requested_by, requested_at, status, reviewed_by, reviewed_at) \
          VALUES ($1, $2, $3, $4, NOW(), 'approved', $4, NOW())",
@@ -1188,8 +1199,8 @@ async fn insert_approved_approval(
     .expect("insert approval");
 }
 
-async fn unconsumed_approval_count(pool: &PgPool, artifact_id: Uuid) -> i64 {
-    sqlx::query_scalar(
+async fn unconsumed_approval_count(pool: &StorePool, artifact_id: Uuid) -> i64 {
+    arsenal_store::query_scalar(
         "SELECT COUNT(*)::BIGINT FROM promotion_approvals \
          WHERE artifact_id = $1 AND status = 'approved' AND consumed_at IS NULL",
     )
@@ -1200,7 +1211,7 @@ async fn unconsumed_approval_count(pool: &PgPool, artifact_id: Uuid) -> i64 {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_policy_block_is_a_non_promoting_success_response() {
     let f = Fixture::new("pol-block", true, false).await;
     insert_blocking_scan_policy(&f.pool, f.staging.id).await;
@@ -1248,7 +1259,7 @@ async fn test_policy_block_is_a_non_promoting_success_response() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promotion_rule_block_is_a_non_promoting_success_response() {
     let f = Fixture::new("rule-block", true, false).await;
     let rule_name = insert_failing_promotion_rule(&f.pool, f.staging.id, f.release.id).await;
@@ -1277,7 +1288,7 @@ async fn test_promotion_rule_block_is_a_non_promoting_success_response() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_warn_level_outcome_does_not_block() {
     let f = Fixture::new("warn", true, true).await;
     let gate_name = insert_quality_gate(&f.pool, f.staging.id, "warn").await;
@@ -1313,7 +1324,7 @@ async fn test_warn_level_outcome_does_not_block() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_blocking_quality_gate_refuses_with_conflict() {
     let f = Fixture::new("gate-block", true, true).await;
     let gate_name = insert_quality_gate(&f.pool, f.staging.id, "block").await;
@@ -1338,7 +1349,7 @@ async fn test_blocking_quality_gate_refuses_with_conflict() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_gate_outcome_precedes_the_source_shape_refusal() {
     let pool = require_db_pool().await;
     // A VIRTUAL source would fail the source-shape check on its own.
@@ -1380,7 +1391,7 @@ async fn test_gate_outcome_precedes_the_source_shape_refusal() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_gate_outcome_precedes_the_approval_requirement() {
     let f = Fixture::new("gate-appr", true, true).await;
     set_require_approval(&f.pool, f.staging.id, true).await;
@@ -1407,7 +1418,7 @@ async fn test_gate_outcome_precedes_the_approval_requirement() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promotion_without_an_approval_is_refused() {
     let f = Fixture::new("appr-none", true, false).await;
     set_require_approval(&f.pool, f.staging.id, true).await;
@@ -1425,7 +1436,7 @@ async fn test_promotion_without_an_approval_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_an_approval_is_spent_exactly_once() {
     let f = Fixture::new("appr-once", true, false).await;
     set_require_approval(&f.pool, f.staging.id, true).await;
@@ -1460,7 +1471,7 @@ async fn test_an_approval_is_spent_exactly_once() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_a_blocked_promotion_does_not_spend_the_approval() {
     let f = Fixture::new("appr-keep", true, false).await;
     set_require_approval(&f.pool, f.staging.id, true).await;
@@ -1486,7 +1497,7 @@ async fn test_a_blocked_promotion_does_not_spend_the_approval() {
     );
 
     // Prove it is still usable: drop the rule and promote again.
-    sqlx::query("DELETE FROM promotion_rules WHERE source_repo_id = $1")
+    arsenal_store::query("DELETE FROM promotion_rules WHERE source_repo_id = $1")
         .bind(f.staging.id)
         .execute(&f.pool)
         .await
@@ -1503,7 +1514,7 @@ async fn test_a_blocked_promotion_does_not_spend_the_approval() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_an_artifact_is_addressed_within_its_source_repository() {
     let f = Fixture::new("addr", true, false).await;
 
@@ -1521,7 +1532,7 @@ async fn test_an_artifact_is_addressed_within_its_source_repository() {
 
     // A deleted artifact.
     let deleted = f.upload("deleted.txt", b"soft deleted").await;
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
         .bind(deleted.id)
         .execute(&f.pool)
         .await
@@ -1539,8 +1550,8 @@ async fn test_an_artifact_is_addressed_within_its_source_repository() {
 
 /// Mark an artifact as scanned so the `block_unscanned` policy lets it through.
 /// Zero findings, so the CVE evaluation produces no violations either.
-async fn insert_completed_scan(pool: &PgPool, artifact_id: Uuid, repo_id: Uuid) {
-    sqlx::query(
+async fn insert_completed_scan(pool: &StorePool, artifact_id: Uuid, repo_id: Uuid) {
+    arsenal_store::query(
         "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                                    findings_count, completed_at) \
          VALUES ($1, $2, 'dependency', 'completed', 0, NOW())",
@@ -1557,7 +1568,7 @@ async fn insert_completed_scan(pool: &PgPool, artifact_id: Uuid, repo_id: Uuid) 
 /// was promoted anyway — a one-element array was enough to skip the CVE/licence
 /// policy and the quality gate.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_bulk_reports_mixed_outcomes_per_artifact() {
     let f = Fixture::new("bulk-mixed", true, false).await;
     insert_blocking_scan_policy(&f.pool, f.staging.id).await;
@@ -1609,7 +1620,7 @@ async fn test_bulk_reports_mixed_outcomes_per_artifact() {
 /// The bulk route must apply the quality gate per item, not skip it. Before the
 /// fix it never called `evaluate_gate_once` at all.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_bulk_applies_the_quality_gate_per_item() {
     let f = Fixture::new("bulk-gate", true, true).await;
     let gate_name = insert_quality_gate(&f.pool, f.staging.id, "block").await;
@@ -1659,7 +1670,7 @@ async fn test_bulk_applies_the_quality_gate_per_item() {
 /// The bulk per-item success response must report warn-level violations, the
 /// same way the single path does.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_bulk_success_reports_warn_level_violations() {
     let f = Fixture::new("bulk-warn", true, true).await;
     insert_quality_gate(&f.pool, f.staging.id, "warn").await;
@@ -1690,7 +1701,7 @@ async fn test_bulk_success_reports_warn_level_violations() {
 /// bulk success, so the same artifact left a different audit record depending
 /// on which route promoted it.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_bulk_records_the_policy_evaluation_in_history() {
     let f = Fixture::new("bulk-hist", true, false).await;
     insert_blocking_scan_policy(&f.pool, f.staging.id).await;
@@ -1710,7 +1721,7 @@ async fn test_bulk_records_the_policy_evaluation_in_history() {
     let recorded = |artifact_id: Uuid| {
         let pool = f.pool.clone();
         async move {
-            sqlx::query_scalar::<_, Value>(
+            arsenal_store::query_scalar::<_, Value>(
                 "SELECT policy_result FROM promotion_history WHERE artifact_id = $1",
             )
             .bind(artifact_id)
@@ -1770,7 +1781,7 @@ fn documented_status_codes(path: &str, method: &str) -> Vec<String> {
 /// it. The annotations said `422` while `AppError::Validation` has always
 /// mapped to `400`, so a client written against the spec never matched.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_validation_refusal_matches_its_published_status() {
     let documented = documented_status_codes(
         "/api/v1/promotion/repositories/{key}/artifacts/{artifact_id}/promote",
@@ -1835,7 +1846,7 @@ fn write_oci_object(repo: &Repo, prefix: &str, content: &[u8]) -> String {
 /// tag's `artifacts` row id, the index digest, the child digests and the blob
 /// digests.
 async fn seed_pushed_oci_index(
-    pool: &PgPool,
+    pool: &StorePool,
     repo: &Repo,
     image: &str,
     tag: &str,
@@ -1855,7 +1866,7 @@ async fn seed_pushed_oci_index(
             descriptors.push((digest.clone(), content.len()));
             if !blobs.contains(&digest) {
                 blobs.push(digest.clone());
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                      VALUES ($1, $2, $3, $4)",
                 )
@@ -1887,7 +1898,7 @@ async fn seed_pushed_oci_index(
             (&descriptors[1].0, "layer"),
             (&descriptors[2].0, "layer"),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
                  VALUES ($1, $2, $3, $4)",
             )
@@ -1899,7 +1910,7 @@ async fn seed_pushed_oci_index(
             .await
             .expect("insert manifest_blob_refs row");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, $2, $3, $3, $4)",
         )
@@ -1923,7 +1934,7 @@ async fn seed_pushed_oci_index(
     .to_string();
     let index_digest = write_oci_object(repo, "oci-manifests/", index.as_bytes());
     for (child, _) in &children {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
              VALUES ($1, $2, $3)",
         )
@@ -1934,7 +1945,7 @@ async fn seed_pushed_oci_index(
         .await
         .expect("insert oci_manifest_refs row");
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -1948,7 +1959,7 @@ async fn seed_pushed_oci_index(
     .expect("insert tag oci_tags row");
 
     let artifact_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (id, repository_id, path, name, version, size_bytes, \
                                 checksum_sha256, content_type, storage_key, is_deleted) \
          VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, false)",
@@ -1974,7 +1985,7 @@ async fn seed_pushed_oci_index(
 /// the target had no `oci_tags` row (pull answered `MANIFEST_UNKNOWN`), no
 /// child manifests and no blobs.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
     let pool = require_db_pool().await;
     let source = create_repo(&pool, "local", "docker", "ocisrc").await;
@@ -1984,7 +1995,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
 
     // The target only accepts promoted content, which is the setup this
     // fix exists for: `docker push` into it is refused.
-    sqlx::query("UPDATE repositories SET promotion_only = true WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET promotion_only = true WHERE id = $1")
         .bind(target.id)
         .execute(&pool)
         .await
@@ -2006,7 +2017,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
     assert_eq!(body["promoted"], true, "body: {}", body);
 
     // The tag resolves in the target, to the same digest.
-    let tagged: Option<String> = sqlx::query_scalar(
+    let tagged: Option<String> = arsenal_store::query_scalar(
         "SELECT manifest_digest FROM oci_tags WHERE repository_id = $1 AND name = 'probe' AND tag = '1'",
     )
     .bind(target.id)
@@ -2027,7 +2038,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
         );
     }
     for child in &children {
-        let edges: i64 = sqlx::query_scalar(
+        let edges: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_manifest_refs \
              WHERE repository_id = $1 AND parent_digest = $2 AND child_digest = $3",
         )
@@ -2038,7 +2049,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
         .await
         .unwrap();
         assert_eq!(edges, 1, "index -> {} edge missing in the target", child);
-        let blob_refs: i64 = sqlx::query_scalar(
+        let blob_refs: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
         )
         .bind(target.id)
@@ -2047,7 +2058,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
         .await
         .unwrap();
         assert_eq!(blob_refs, 3, "blob refs of {} missing in the target", child);
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
         .bind(target.id)
@@ -2064,7 +2075,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
 
     // Every blob is registered for the target and its bytes are there.
     for blob in &blobs {
-        let registered: i64 = sqlx::query_scalar(
+        let registered: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(target.id)
@@ -2089,7 +2100,7 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
 /// #4578: a source image with a missing blob must not be promoted as if it
 /// were complete; the promotion fails and the target gets no tag.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn test_promoting_an_incomplete_oci_image_fails_without_a_tag() {
     let pool = require_db_pool().await;
     let source = create_repo(&pool, "local", "docker", "ocisrc").await;
@@ -2098,7 +2109,7 @@ async fn test_promoting_an_incomplete_oci_image_fails_without_a_tag() {
     grant_repo(&pool, user, None).await;
 
     let (artifact_id, _, _, blobs) = seed_pushed_oci_index(&pool, &source, "probe", "1").await;
-    sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+    arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
         .bind(source.id)
         .bind(&blobs[0])
         .execute(&pool)
@@ -2120,7 +2131,7 @@ async fn test_promoting_an_incomplete_oci_image_fails_without_a_tag() {
         body
     );
 
-    let rows: i64 = sqlx::query_scalar(
+    let rows: i64 = arsenal_store::query_scalar(
         "SELECT (SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1) \
               + (SELECT COUNT(*) FROM artifacts WHERE repository_id = $1)",
     )

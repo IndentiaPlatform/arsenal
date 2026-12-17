@@ -67,7 +67,7 @@ fn not_found(name: &str) -> AccessError {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -178,7 +178,7 @@ pub fn parse_setting(body: &Map<String, Value>) -> AccessResult<SamlSetting> {
 }
 
 /// The stored native values of one setting.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct SettingRow {
     pub id: Uuid,
     pub name: String,
@@ -222,7 +222,7 @@ macro_rules! setting_select {
 }
 
 async fn find(state: &SharedState, name: &str) -> AccessResult<Option<SettingRow>> {
-    sqlx::query_as::<_, SettingRow>(concat!(setting_select!(), " WHERE c.name = $1"))
+    arsenal_store::query_as::<_, SettingRow>(concat!(setting_select!(), " WHERE c.name = $1"))
         .bind(name)
         .fetch_optional(&state.db)
         .await
@@ -238,7 +238,7 @@ async fn store_extras(
     id: Uuid,
     extras: &Map<String, Value>,
 ) -> AccessResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_ax_saml_settings (saml_config_id, doc) VALUES ($1, $2) \
          ON CONFLICT (saml_config_id) DO UPDATE SET doc = EXCLUDED.doc",
     )
@@ -254,10 +254,11 @@ pub(crate) async fn list(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> AccessResult<Json<Value>> {
-    let rows = sqlx::query_as::<_, SettingRow>(concat!(setting_select!(), " ORDER BY c.name"))
-        .fetch_all(&state.db)
-        .await
-        .map_err(db_err)?;
+    let rows =
+        arsenal_store::query_as::<_, SettingRow>(concat!(setting_select!(), " ORDER BY c.name"))
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
     Ok(Json(Value::Array(
         rows.iter().map(setting_document).collect(),
     )))

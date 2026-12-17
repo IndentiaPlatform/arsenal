@@ -241,7 +241,7 @@ pub fn archive_url(api_base: &str, name: &str, version: &str) -> String {
     format!("{api_base}/packages/{name}/versions/{version}.tar.gz")
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Candidate {
     id: Uuid,
     repo_key: String,
@@ -265,7 +265,7 @@ async fn stored_versions(
     name: &str,
     api_base: &str,
 ) -> Result<Option<Vec<Entry>>, Response> {
-    let row: Option<(Uuid, String, String, RepositoryVisibility)> = sqlx::query_as(
+    let row: Option<(Uuid, String, String, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT id, repo_type::text, format::text, visibility FROM repositories WHERE key = $1",
     )
     .bind(repo)
@@ -289,7 +289,7 @@ async fn stored_versions(
     let scope: Vec<Uuid> = match repo_type.as_str() {
         "local" | "staging" => vec![id],
         "virtual" => {
-            let members: Vec<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+            let members: Vec<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
                 "SELECT r.id, r.visibility FROM virtual_repo_members m \
                  JOIN repositories r ON r.id = m.member_repo_id \
                  WHERE m.virtual_repo_id = $1 AND r.repo_type::text IN ('local', 'staging') \
@@ -313,7 +313,7 @@ async fn stored_versions(
     if scope.is_empty() {
         return Ok(None);
     }
-    let candidates: Vec<Candidate> = sqlx::query_as(
+    let candidates: Vec<Candidate> = arsenal_store::query_as(
         "SELECT a.id, r.key AS repo_key, a.path, a.storage_key, a.size_bytes, \
                 a.checksum_sha256::text AS sha256, a.version, \
                 am.metadata->'pubspec' AS pubspec, \

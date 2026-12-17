@@ -20,11 +20,11 @@
 //! the native route stores it, and a file that is not a package keeps the
 //! positional generic coordinates with no format document.
 //!
-//! Requires a PostgreSQL database with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
 //! AK_TESTS_REQUIRE_DB=1 \
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test generic_put_format_parity_tests
 //! ```
 
@@ -36,11 +36,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use base64::Engine as _;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -72,7 +72,7 @@ const KEY_PLACEHOLDER: &str = "{repo}";
 
 /// A user, a shared app state, and the repositories a test created.
 struct Ctx {
-    pool: PgPool,
+    pool: StorePool,
     state: SharedState,
     auth: AuthExtension,
     user_id: Uuid,
@@ -102,7 +102,7 @@ impl Ctx {
         let pool = arsenal_backend::testing::try_pool_with(5).await?;
         let user_id = Uuid::new_v4();
         let username = format!("gp5254-{}", &user_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
              VALUES ($1, $2, $3, NULL, 'local', true, true)",
         )
@@ -146,7 +146,7 @@ impl Ctx {
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', '{format}'::repository_format, true)"
         );
-        sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(id)
             .bind(&key)
             .bind(&*storage_path.to_string_lossy())
@@ -225,15 +225,16 @@ impl Ctx {
     }
 
     async fn row(&self, repo: &Repo, path: &str) -> Row {
-        let (name, version, content_type): (String, Option<String>, String) = sqlx::query_as(
-            "SELECT name, version, content_type FROM artifacts \
+        let (name, version, content_type): (String, Option<String>, String) =
+            arsenal_store::query_as(
+                "SELECT name, version, content_type FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
-        )
-        .bind(repo.id)
-        .bind(path)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or_else(|e| panic!("artifact row at {path} in {}: {e}", repo.key));
+            )
+            .bind(repo.id)
+            .bind(path)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or_else(|e| panic!("artifact row at {path} in {}: {e}", repo.key));
         Row {
             name,
             version,
@@ -243,7 +244,7 @@ impl Ctx {
 
     /// The `artifact_metadata` (format, document) pair at `path`, if any.
     async fn metadata(&self, repo: &Repo, path: &str) -> Option<(String, serde_json::Value)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT am.format, am.metadata FROM artifact_metadata am \
              JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",
@@ -256,7 +257,7 @@ impl Ctx {
     }
 
     async fn artifact_count(&self, repo: &Repo) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
             .bind(repo.id)
             .fetch_one(&self.pool)
             .await
@@ -265,7 +266,7 @@ impl Ctx {
 
     /// The catalog versions registered for package `name`.
     async fn catalog_versions(&self, repo: &Repo, name: &str) -> Vec<String> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT pv.version FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
              WHERE p.repository_id = $1 AND p.name = $2 ORDER BY pv.version",
         )
@@ -319,14 +320,14 @@ impl Ctx {
                 "DELETE FROM role_assignments WHERE repository_id = $1",
                 "DELETE FROM repositories WHERE id = $1",
             ] {
-                sqlx::query(sqlx::AssertSqlSafe(q))
+                arsenal_store::query(arsenal_store::AssertSqlSafe(q))
                     .bind(id)
                     .execute(&self.pool)
                     .await
                     .ok();
             }
         }
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(self.user_id)
             .execute(&self.pool)
             .await
@@ -335,9 +336,9 @@ impl Ctx {
     }
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let config = Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -1222,7 +1223,7 @@ async fn generic_put_rpm_matches_native_rpm_upload() {
 async fn await_incus_session(ctx: &Ctx, session_id: Uuid) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let (status, error): (String, Option<String>) = sqlx::query_as(
+        let (status, error): (String, Option<String>) = arsenal_store::query_as(
             "SELECT status, finalize_error FROM incus_upload_sessions WHERE id = $1",
         )
         .bind(session_id)

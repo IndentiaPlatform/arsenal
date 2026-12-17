@@ -21,6 +21,7 @@
 //! `Specs/{name}/{version}/...` layout and the `all_specs` JSON listing predate
 //! CDN support and are kept for existing callers.
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -31,7 +32,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
@@ -75,7 +75,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_cocoapods_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_cocoapods_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["cocoapods"], "a CocoaPods").await
 }
 
@@ -95,7 +95,10 @@ async fn resolve_cocoapods_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo,
 /// Serving an upstream's CDN documents through a proxy repository is a separate
 /// piece of work (it needs pull-through for the index and podspec documents,
 /// not just the pod archives).
-async fn resolve_hosted_cocoapods_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_hosted_cocoapods_repo(
+    db: &StorePool,
+    repo_key: &str,
+) -> Result<RepoInfo, Response> {
     let repo = resolve_cocoapods_repo(db, repo_key).await?;
     reject_cdn_if_not_hosted(&repo)?;
     Ok(repo)
@@ -212,7 +215,7 @@ async fn cdn_all_pods_versions(
     );
     let shard_prefix = shard.concat();
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT name, version
         FROM artifacts
@@ -317,7 +320,7 @@ async fn get_podspec(
     // publishes the canonical name -- so a case-folded match here would serve
     // `Alamofire` under the shard of `alamofire`, a path the real CDN 404s. The
     // flat tree keeps the case-insensitive lookup it has always had.
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT a.id, a.storage_key, am.metadata as "metadata?"
         FROM artifacts a
@@ -410,7 +413,7 @@ async fn download_pod(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid path: {}", e)).into_response())?;
 
     // Find artifact by name and version
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes
         FROM artifacts
@@ -628,7 +631,7 @@ async fn push_pod(
     let computed_sha256 = format!("{:x}", hasher.finalize());
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -701,7 +704,7 @@ async fn push_pod(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -736,7 +739,7 @@ async fn push_pod(
     .await;
 
     // Store metadata
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'cocoapods', $2)
@@ -776,7 +779,7 @@ async fn push_pod(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -804,7 +807,7 @@ async fn all_specs(
 ) -> Result<Response, Response> {
     let repo = resolve_cocoapods_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.name, a.version, am.metadata as "metadata?"
         FROM artifacts a
@@ -1721,7 +1724,7 @@ mod db_cov_tests {
         )
         .await;
         // Serve the spec from storage, not from the metadata copy.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
@@ -1749,7 +1752,7 @@ mod db_cov_tests {
                 })
                 .collect()
         };
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET storage_key = replace(storage_key, $2, 'cocoapods/') \
              WHERE repository_id = $1",
         )
@@ -2116,7 +2119,7 @@ mod db_cov_tests {
         // push-time validation would look. `artifacts.name` is VARCHAR(512) with
         // no CHECK, so this stores fine.
         let payload = "evilpod3722\nAlamofire/99.99.99";
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, uploaded_by) \
              VALUES ($1, $2, $3, '1.0.0', 1, 'x', 'application/gzip', $4, $5)",
@@ -2308,7 +2311,7 @@ mod db_cov_tests {
         push_pod(&fx, "Alamofire", "5.9.0").await;
 
         // Hold 5.9.0, as an upload hold or a scan would.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NOW() + interval '1 hour' \
              WHERE repository_id = $1 AND version = '5.9.0'",
@@ -2455,7 +2458,7 @@ mod db_cov_tests {
         push_pod(&fx, &seeded, "1.0.0").await;
         // `get_podspec` answers from metadata when it has the podspec; drop it
         // so the route falls back to the storage read under test.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata - 'podspec' \
              WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
         )

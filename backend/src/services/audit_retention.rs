@@ -20,7 +20,7 @@
 //!
 //! The manual cleanup endpoint is unchanged.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, Result};
@@ -47,9 +47,9 @@ pub fn retention_days_from_setting(value: Option<&serde_json::Value>) -> Option<
 }
 
 /// Read the configured retention period (`None` when retention is off).
-pub async fn configured_retention_days(db: &PgPool) -> Result<Option<i32>> {
+pub async fn configured_retention_days(db: &StorePool) -> Result<Option<i32>> {
     let value: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
             .bind(AUDIT_RETENTION_SETTING)
             .fetch_optional(db)
             .await
@@ -72,7 +72,7 @@ pub struct AuditRetentionReport {
 /// positive) in batches of `batch_size`, oldest first, until none are left or
 /// `lost` is cancelled.
 pub async fn apply_retention(
-    db: &PgPool,
+    db: &StorePool,
     retention_days: Option<i32>,
     batch_size: i64,
     lost: Option<&CancellationToken>,
@@ -90,7 +90,7 @@ pub async fn apply_retention(
             report.interrupted = true;
             break;
         }
-        let deleted = sqlx::query(
+        let deleted = arsenal_store::query(
             "DELETE FROM audit_log WHERE id IN ( \
                  SELECT id FROM audit_log \
                  WHERE created_at < NOW() - make_interval(days => $1) \
@@ -153,8 +153,8 @@ mod tests {
     }
 
     /// Seed one `audit_log` row `age_days` old under a marker resource id.
-    async fn seed_row(pool: &PgPool, marker: Uuid, age_days: i32) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_row(pool: &StorePool, marker: Uuid, age_days: i32) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO audit_log (user_id, action, resource_type, resource_id, correlation_id, \
              created_at) VALUES (NULL, 'SETTING_CHANGED', 'setting', $1, $2, \
              NOW() - make_interval(days => $3)) RETURNING id",
@@ -167,12 +167,13 @@ mod tests {
         .expect("seed audit row")
     }
 
-    async fn surviving(pool: &PgPool, ids: &[Uuid]) -> Vec<Uuid> {
-        let mut rows: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM audit_log WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(pool)
-            .await
-            .expect("surviving rows");
+    async fn surviving(pool: &StorePool, ids: &[Uuid]) -> Vec<Uuid> {
+        let mut rows: Vec<Uuid> =
+            arsenal_store::query_scalar("SELECT id FROM audit_log WHERE id = ANY($1)")
+                .bind(ids)
+                .fetch_all(pool)
+                .await
+                .expect("surviving rows");
         rows.sort();
         rows
     }
@@ -195,7 +196,7 @@ mod tests {
             .await
             .expect("retention pass");
         let left = surviving(&pool, &[old_a, old_b, recent, fresh]).await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(marker)
             .execute(&pool)
             .await;
@@ -232,7 +233,7 @@ mod tests {
             .await
             .expect("lost lease");
         let left = surviving(&pool, &[aged_row]).await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(marker)
             .execute(&pool)
             .await;

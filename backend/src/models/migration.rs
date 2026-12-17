@@ -1,8 +1,8 @@
 //! Migration models for Artifactory to Artifact Keeper migration.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 

@@ -161,7 +161,7 @@ async fn load_runs(
          WHERE {} ORDER BY c.name, c.started, c.number",
         super::all_like("c.name", 1)
     );
-    let mut rows = sqlx::query_as::<_, RunRow>(sqlx::AssertSqlSafe(sql))
+    let mut rows = arsenal_store::query_as::<_, RunRow>(arsenal_store::AssertSqlSafe(sql))
         .bind(like)
         .fetch(&state.db);
     let mut out = Vec::new();

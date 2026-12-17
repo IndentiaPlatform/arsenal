@@ -58,7 +58,7 @@ use crate::error::{AppError, Result};
 pub(crate) async fn check_artifact_visibility(
     auth: &Option<AuthExtension>,
     artifact_id: Uuid,
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     action: &str,
 ) -> Result<()> {
     // Always fetch repo info so we can check both visibility and token scope.
@@ -66,7 +66,7 @@ pub(crate) async fn check_artifact_visibility(
         Uuid,
         String,
         crate::models::repository::RepositoryVisibility,
-    )> = sqlx::query_as(
+    )> = arsenal_store::query_as(
         "SELECT r.id, r.key, r.visibility FROM repositories r \
          JOIN artifacts a ON a.repository_id = r.id WHERE a.id = $1",
     )
@@ -168,7 +168,7 @@ pub fn router() -> Router<SharedState> {
 /// Runtime `query_as` (not the compile-time macro) so the query needs no
 /// `.sqlx` offline entry; the columns mirror what
 /// [`ArtifactResponse`] needs.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ArtifactByIdRow {
     id: Uuid,
     repository_key: String,
@@ -227,7 +227,7 @@ pub async fn get_artifact(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ArtifactResponse>> {
-    let artifact: ArtifactByIdRow = sqlx::query_as(
+    let artifact: ArtifactByIdRow = arsenal_store::query_as(
         "SELECT a.id, r.key AS repository_key, a.path, a.name, a.version, \
                 a.size_bytes, a.checksum_sha256, a.content_type, a.created_at, \
                 a.quarantine_status, a.quarantine_until, \
@@ -246,19 +246,21 @@ pub async fn get_artifact(
     check_artifact_visibility(&auth, id, &state.db, "read").await?;
     require_mcp_servable(&state, &auth, id).await?;
 
-    let download_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let download_count: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let metadata: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let metadata: Option<serde_json::Value> = arsenal_store::query_scalar(
+        "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     // #1758: the latest successful promotion, same contract as the listing.
     let last_promotion = crate::api::handlers::last_promotion::fetch_last_promotions(
@@ -325,7 +327,7 @@ async fn require_existing_visible_artifact(
     auth: &Option<AuthExtension>,
     id: Uuid,
 ) -> Result<()> {
-    let exists = sqlx::query_scalar!(
+    let exists = arsenal_store::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1 AND is_deleted = false)",
         id
     )
@@ -369,7 +371,7 @@ pub(crate) async fn mcp_servable(
     auth: Option<&AuthExtension>,
     id: Uuid,
 ) -> Result<bool> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String)> = arsenal_store::query_as(
         "SELECT a.repository_id, a.path FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE a.id = $1 AND r.format = 'mcp'",
@@ -410,7 +412,7 @@ pub async fn get_artifact_metadata(
     // #5452: an MCP server version's `server` is its served (pinned) form.
     let served = super::mcp::served_server_json(&state.db, id, base.as_str()).await?;
 
-    let metadata = sqlx::query!(
+    let metadata = arsenal_store::query!(
         r#"
         SELECT artifact_id, format, metadata, properties
         FROM artifact_metadata
@@ -463,7 +465,7 @@ pub async fn get_artifact_stats(
 ) -> Result<Json<ArtifactStatsResponse>> {
     require_existing_visible_artifact(&state, &auth, id).await?;
 
-    let stats = sqlx::query!(
+    let stats = arsenal_store::query!(
         r#"
         SELECT
             COUNT(*) as "download_count!",
@@ -1115,9 +1117,9 @@ mod deleting_repository_by_id_5694 {
 
     /// One artifact row with a metadata row, so `/metadata` answers 200 for a
     /// live repository.
-    async fn insert_artifact(pool: &sqlx::PgPool, repo_id: Uuid) -> Uuid {
+    async fn insert_artifact(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                  (id, repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, 'f.bin', 3, md5($3), 'application/octet-stream', $3)",
@@ -1128,7 +1130,7 @@ mod deleting_repository_by_id_5694 {
         .execute(pool)
         .await
         .expect("insert artifact");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata, properties) \
              VALUES ($1, 'generic', '{}'::jsonb, '{}'::jsonb)",
         )
@@ -1159,7 +1161,7 @@ mod deleting_repository_by_id_5694 {
         let kept = insert_artifact(&pool, live).await;
 
         // What `DELETE /api/v1/repositories/{key}` does before its worker runs.
-        let job_id: Uuid = sqlx::query_scalar(
+        let job_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repository_delete_jobs \
                  (repository_id, repository_key, storage_backend, storage_path, created_by) \
              VALUES ($1, $2, 'filesystem', $3, $4) RETURNING id",
@@ -1171,7 +1173,7 @@ mod deleting_repository_by_id_5694 {
         .fetch_one(&pool)
         .await
         .expect("queue delete job");
-        sqlx::query("UPDATE repositories SET key = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET key = $2 WHERE id = $1")
             .bind(doomed)
             .bind(format!(
                 "{}{job_id}",
@@ -1195,7 +1197,7 @@ mod deleting_repository_by_id_5694 {
             }
         }
 
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job_id)
             .execute(&pool)
             .await;

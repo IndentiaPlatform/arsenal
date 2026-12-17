@@ -173,7 +173,7 @@ async fn mint_handler(
         .map(|p| p.trim_start_matches('/').to_string())
         .unwrap_or_default();
     let repo_id: Option<Uuid> = match split_repo_path(&repo_path) {
-        Some((key, _)) => sqlx::query_scalar(
+        Some((key, _)) => arsenal_store::query_scalar(
             "SELECT id FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
         )
         .bind(key)
@@ -248,12 +248,13 @@ pub async fn admit(
         Ok(c) => c,
         Err(r) => return Some(refuse(r)),
     };
-    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE id = $1 AND is_active")
-        .bind(claims.u)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    let user: Option<User> =
+        arsenal_store::query_as("SELECT * FROM users WHERE id = $1 AND is_active")
+            .bind(claims.u)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
     let Some(user) = user else {
         return Some(refuse(Refusal::UnknownUser));
     };

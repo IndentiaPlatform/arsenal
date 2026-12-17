@@ -16,28 +16,26 @@
 //!    behavior; that is enforced at the HTTP handler boundary -- see
 //!    `test_clamp_positive_limit_zero_is_clamped_to_min_as_safety_net`.)
 //!
-//! Requires PostgreSQL:
+//! Requires an isolated IndentiaDB tenant:
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test search_sort_size_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::search_service::{SearchQuery, SearchService};
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        "postgresql://registry:registry@localhost:30432/artifact_registry".into()
-    });
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL").unwrap_or_else(|_| "http://127.0.0.1:1".into());
+    StorePool::connect(&url)
         .await
         .expect("Failed to connect to test database")
 }
 
-async fn create_test_repo(pool: &PgPool, key: &str) -> Uuid {
-    let row: (Uuid,) = sqlx::query_as(
+async fn create_test_repo(pool: &StorePool, key: &str) -> Uuid {
+    let row: (Uuid,) = arsenal_store::query_as(
         "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
          VALUES ($1, $2, 'generic', 'local', '/tmp/test') RETURNING id",
     )
@@ -50,13 +48,13 @@ async fn create_test_repo(pool: &PgPool, key: &str) -> Uuid {
 }
 
 async fn insert_artifact(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     name: &str,
     size_bytes: i64,
     sha_seed: usize,
 ) -> Uuid {
-    let row: (Uuid,) = sqlx::query_as(
+    let row: (Uuid,) = arsenal_store::query_as(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
             checksum_sha256, content_type, storage_key) \
          VALUES ($1, $2, $3, '1.0.0', $4, $5, 'application/octet-stream', $6) RETURNING id",
@@ -73,8 +71,8 @@ async fn insert_artifact(
     row.0
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -82,7 +80,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn sort_by_size_asc_vs_desc_flips_head_hit() {
     let pool = connect_db().await;
     let repo_key = format!("test-1372-sort-{}", Uuid::new_v4().as_simple());
@@ -174,7 +172,7 @@ async fn sort_by_size_asc_vs_desc_flips_head_hit() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn sort_by_size_asc_orders_full_result_set() {
     let pool = connect_db().await;
     let repo_key = format!("test-1372-sort-full-{}", Uuid::new_v4().as_simple());

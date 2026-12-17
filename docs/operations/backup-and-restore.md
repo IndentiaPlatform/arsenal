@@ -5,8 +5,7 @@ This page lists what each backup type captures, what it leaves out, and how a
 restore reports what did not come back (#5654).
 
 A `full` backup is not a byte-for-byte copy of the deployment. For a disaster
-recovery copy, back up the PostgreSQL database (`pg_dump`, or your provider's
-snapshots) and the storage backend (the filesystem volume or the bucket)
+recovery copy, back up the [IndentiaDB tenant](../registry-store.md) and the storage backend (the filesystem volume or the bucket)
 together, at the same point in time. The built-in backup is for moving or
 recovering hosted repositories, their images and artifacts, and the access,
 webhook, settings and scan state around them.

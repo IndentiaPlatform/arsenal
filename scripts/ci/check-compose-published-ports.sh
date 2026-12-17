@@ -5,10 +5,8 @@
 #
 # A `ports:` entry without an address binds 0.0.0.0 (and ::), and on Docker
 # it also bypasses host firewalld/ufw rules. docker-compose.yml published
-# Postgres (fixed registry/registry login), OpenSearch (security plugin
-# disabled), Trivy and OpenSCAP that way, so a default `docker compose up -d`
-# on a host with a routable address exposed the metadata database and the
-# search index to the network. The backend reaches all four on the compose
+# Trivy and OpenSCAP that way, so a default `docker compose up -d`
+# on a host with a routable address exposed the metadata database  to the network. The backend reaches all three on the compose
 # network and needs none of those ports.
 #
 # Invariant: in every service that starts by default (no `profiles:`), other
@@ -49,8 +47,8 @@ def host_ip(port):
 
 errors = []
 services = compose.get("services") or {}
-if "postgres" not in services:
-    errors.append(f"{path}: no postgres service; the gate would check nothing")
+if "backend" not in services:
+    errors.append(f"{path}: no backend service; the gate would check nothing")
 for name, service in services.items():
     service = service or {}
     if name in PUBLIC_SERVICES or service.get("profiles"):

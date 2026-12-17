@@ -11,8 +11,8 @@
 //!   `contentMaxAge` governs immutable content the native proxy caches
 //!   forever already, so it stays in the document only.
 
+use arsenal_store::StorePool;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -79,12 +79,12 @@ pub fn metadata_ttl_secs(doc: &Map<String, Value>) -> Option<i64> {
 }
 
 async fn save_config(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     key: &str,
     value: &str,
 ) -> Result<(), AppError> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $3, updated_at = NOW()",

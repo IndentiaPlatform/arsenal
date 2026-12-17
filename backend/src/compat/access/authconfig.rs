@@ -70,7 +70,7 @@ pub(crate) async fn saml_general(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> Result<Json<Value>, AccessError> {
-    let (enabled, with_cert): (i64, i64) = sqlx::query_as(
+    let (enabled, with_cert): (i64, i64) = arsenal_store::query_as(
         "SELECT COUNT(*) FILTER (WHERE is_enabled), \
                 COUNT(*) FILTER (WHERE certificate <> '') \
          FROM saml_configs",

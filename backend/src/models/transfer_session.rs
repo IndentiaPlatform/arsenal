@@ -1,8 +1,8 @@
 //! Transfer session models for chunked artifact replication.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::sync_task::SyncStatus;

@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -29,7 +30,6 @@ use axum::{
 };
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::schedule::iso;
@@ -65,7 +65,7 @@ pub fn routes() -> Router<SharedState> {
 
 // -------------------------------------------------------------------- model
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct PlanRow {
     id: i32,
     repository: Option<String>,
@@ -104,7 +104,7 @@ impl PlanRow {
     }
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct DetailRow {
     id: i32,
     plan_id: i32,
@@ -135,7 +135,7 @@ impl DetailRow {
     }
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -156,7 +156,7 @@ fn plan_id(raw: &str) -> NexusResult<i64> {
         .map_err(|_| NexusError::siesta(StatusCode::NOT_FOUND))
 }
 
-async fn first_task(db: &PgPool, kind: &str) -> NexusResult<TaskRow> {
+async fn first_task(db: &StorePool, kind: &str) -> NexusResult<TaskRow> {
     tasks::load_all(db, Some(kind))
         .await
         .map_err(db_error)?
@@ -328,7 +328,7 @@ fn plan_configuration(
 
 /// The stores a request selects: the named ones, or all for none /
 /// `(All Blob Stores)`.
-async fn selected_stores(db: &PgPool, req: &PlanRequest) -> NexusResult<Vec<String>> {
+async fn selected_stores(db: &StorePool, req: &PlanRequest) -> NexusResult<Vec<String>> {
     if req.blob_stores.is_empty() || req.blob_stores.iter().any(|s| s == ALL_STORES) {
         return Ok(blobstores::load_all(db)
             .await
@@ -342,11 +342,11 @@ async fn selected_stores(db: &PgPool, req: &PlanRequest) -> NexusResult<Vec<Stri
 
 /// Repositories (id, name) stored in `store`, optionally restricted by name.
 async fn repositories_of(
-    db: &PgPool,
+    db: &StorePool,
     store: &str,
     names: &[String],
-) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
-    sqlx::query_as(
+) -> Result<Vec<(Uuid, String)>, arsenal_store::Error> {
+    arsenal_store::query_as(
         "SELECT r.id, r.key FROM repositories r \
          LEFT JOIN nexus_repo_config c ON c.repository_id = r.id \
          WHERE COALESCE(c.blob_store, $1) = $2 \
@@ -368,16 +368,16 @@ const NOTHING_TO_DO: &str = "The previous task run did not create any plan recor
 /// Record one plan and copy its details from the scrub findings (or the
 /// "nothing to do" detail when there are none).
 async fn insert_plan(
-    db: &PgPool,
+    db: &StorePool,
     task: Uuid,
     repo: Option<(Uuid, &str)>,
     store: &str,
     cfg: &Map<String, Value>,
     window: (DateTime<Utc>, DateTime<Utc>),
     notify_only: bool,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    let id: i32 = sqlx::query_scalar(
+    let id: i32 = arsenal_store::query_scalar(
         "INSERT INTO nexus_repair_plans (task_id, repository, blob_store, configuration) \
          VALUES ($1, $2, $3, $4) RETURNING id",
     )
@@ -389,7 +389,7 @@ async fn insert_plan(
     .await?;
     let mut found = 0;
     if let Some((repo_id, name)) = repo {
-        found = sqlx::query(
+        found = arsenal_store::query(
             "INSERT INTO nexus_repair_plan_details \
                (plan_id, blob_id, repository, date_path_ref, path, action, reason, asset_name) \
              SELECT $1, f.object_id::text, $2, \
@@ -412,7 +412,7 @@ async fn insert_plan(
         .rows_affected();
     }
     if found == 0 {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO nexus_repair_plan_details \
                (plan_id, blob_id, repository, date_path_ref, path, action, reason, asset_name) \
              VALUES ($1, '', $2, to_char(NOW() AT TIME ZONE 'UTC', \
@@ -440,8 +440,8 @@ fn window_of(cfg: &Map<String, Value>) -> (DateTime<Utc>, DateTime<Utc>) {
 
 // ---------------------------------------------------------------- handlers
 
-async fn load_plans(db: &PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
-    sqlx::query_as(
+async fn load_plans(db: &StorePool) -> Result<Vec<PlanRow>, arsenal_store::Error> {
+    arsenal_store::query_as(
         "SELECT id, repository, blob_store, state, created, started, configuration \
          FROM nexus_repair_plans ORDER BY id",
     )
@@ -449,8 +449,8 @@ async fn load_plans(db: &PgPool) -> Result<Vec<PlanRow>, sqlx::Error> {
     .await
 }
 
-async fn load_plan(db: &PgPool, id: i64) -> Result<Option<PlanRow>, sqlx::Error> {
-    sqlx::query_as(
+async fn load_plan(db: &StorePool, id: i64) -> Result<Option<PlanRow>, arsenal_store::Error> {
+    arsenal_store::query_as(
         "SELECT id, repository, blob_store, state, created, started, configuration \
          FROM nexus_repair_plans WHERE id = $1::bigint",
     )
@@ -459,8 +459,11 @@ async fn load_plan(db: &PgPool, id: i64) -> Result<Option<PlanRow>, sqlx::Error>
     .await
 }
 
-async fn load_details(db: &PgPool, plan: Option<i32>) -> Result<Vec<DetailRow>, sqlx::Error> {
-    sqlx::query_as(
+async fn load_details(
+    db: &StorePool,
+    plan: Option<i32>,
+) -> Result<Vec<DetailRow>, arsenal_store::Error> {
+    arsenal_store::query_as(
         "SELECT id, plan_id, blob_id, repository, date_path_ref, path, action, state, reason, \
                 asset_name \
          FROM nexus_repair_plan_details WHERE ($1::int IS NULL OR plan_id = $1) \
@@ -600,7 +603,7 @@ async fn delete_one(
             ),
         ));
     }
-    sqlx::query("DELETE FROM nexus_repair_plans WHERE id = $1")
+    arsenal_store::query("DELETE FROM nexus_repair_plans WHERE id = $1")
         .bind(plan.id)
         .execute(&state.db)
         .await
@@ -610,7 +613,7 @@ async fn delete_one(
 
 /// `DELETE /v1/plan`: every plan that has not started.
 async fn delete_all(State(state): State<SharedState>) -> NexusResult<Response> {
-    sqlx::query("DELETE FROM nexus_repair_plans WHERE state = $1")
+    arsenal_store::query("DELETE FROM nexus_repair_plans WHERE state = $1")
         .bind(PLANNED)
         .execute(&state.db)
         .await

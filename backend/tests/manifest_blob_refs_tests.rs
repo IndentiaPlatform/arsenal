@@ -1,27 +1,27 @@
 //! Integration tests for `manifest_blob_refs` push-time writes (#1635).
 //!
-//! These tests require a PostgreSQL database with migrations applied
-//! (including migration 120). Set DATABASE_URL and run:
+//! These tests require an isolated IndentiaDB tenant
+//! (including migration 120). Set INDENTIADB_URL and run:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test manifest_blob_refs_tests -- --ignored
 //! ```
 //!
 //! ADDITIVE ONLY (#1635): these tests only exercise reference recording.
 //! No deletion path exists or is tested here.
 
-use sqlx::{PgPool, Row};
+use arsenal_store::{Row, StorePool};
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::oci_v2::record_manifest_blob_refs;
 
 /// Create a test repository and return its ID.
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-{}", id);
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $2, $3, 'local', 'docker')",
     )
@@ -34,13 +34,13 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
     id
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM manifest_blob_refs WHERE repository_id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM manifest_blob_refs WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -48,8 +48,12 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 }
 
 /// Fetch (blob_digest, kind) edges for a manifest, ordered by blob_digest.
-async fn fetch_edges(pool: &PgPool, repo_id: Uuid, manifest_digest: &str) -> Vec<(String, String)> {
-    sqlx::query(
+async fn fetch_edges(
+    pool: &StorePool,
+    repo_id: Uuid,
+    manifest_digest: &str,
+) -> Vec<(String, String)> {
+    arsenal_store::query(
         "SELECT blob_digest, kind FROM manifest_blob_refs \
          WHERE repository_id = $1 AND manifest_digest = $2 ORDER BY blob_digest",
     )
@@ -63,15 +67,15 @@ async fn fetch_edges(pool: &PgPool, repo_id: Uuid, manifest_digest: &str) -> Vec
     .collect()
 }
 
-async fn connect() -> PgPool {
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for these tests");
-    PgPool::connect(&url)
+async fn connect() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set for these tests");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to test database")
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn image_manifest_writes_config_and_layer_edges() {
     let pool = connect().await;
     let repo_id = create_test_repo(&pool).await;
@@ -106,7 +110,7 @@ async fn image_manifest_writes_config_and_layer_edges() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn index_manifest_writes_no_blob_edges() {
     let pool = connect().await;
     let repo_id = create_test_repo(&pool).await;
@@ -135,7 +139,7 @@ async fn index_manifest_writes_no_blob_edges() {
 }
 
 #[tokio::test]
-#[ignore = "requires PostgreSQL with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn recording_is_idempotent() {
     let pool = connect().await;
     let repo_id = create_test_repo(&pool).await;

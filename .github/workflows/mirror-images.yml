@@ -18,8 +18,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: postgres:18-alpine
-            target: postgres:18-alpine
           - image: alpine:3.24
             target: alpine:3.24
           - image: python:3.14-slim

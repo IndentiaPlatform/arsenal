@@ -12,6 +12,7 @@
 //!   PUT  /go/{repo_key}/*module/@v/{version}.mod     - Upload go.mod
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -22,7 +23,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::info;
 
@@ -196,7 +196,7 @@ use crate::api::middleware::auth::require_auth_with_bearer_fallback;
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_go_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_go_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["go"], "a Go").await
 }
 
@@ -1141,7 +1141,7 @@ async fn list_versions(
     repo: &RepoInfo,
     module: &str,
 ) -> Result<Response, Response> {
-    let versions: Vec<Option<String>> = sqlx::query_scalar!(
+    let versions: Vec<Option<String>> = arsenal_store::query_scalar!(
         r#"
         SELECT DISTINCT version
         FROM artifacts
@@ -1299,7 +1299,7 @@ async fn collate_virtual_version_list(
         .map(|m| m.id)
         .collect();
     if !local_ids.is_empty() {
-        let member_versions: Vec<Option<String>> = sqlx::query_scalar(
+        let member_versions: Vec<Option<String>> = arsenal_store::query_scalar(
             r#"
             SELECT DISTINCT a.version
             FROM artifacts a
@@ -1479,7 +1479,7 @@ async fn version_info(
     module: &str,
     version: &str,
 ) -> Result<Response, Response> {
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT a.created_at
         FROM artifacts a
@@ -1527,8 +1527,9 @@ async fn version_info(
                 // Runtime-checked (`query_scalar`, not `query!`) because the
                 // member-id array is bound rather than joined; the returned
                 // column is a single `timestamptz`.
-                if let Some(created_at) = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
-                    r#"
+                if let Some(created_at) =
+                    arsenal_store::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                        r#"
                     SELECT a.created_at
                     FROM artifacts a
                     WHERE a.repository_id = ANY($1)
@@ -1538,13 +1539,13 @@ async fn version_info(
                     ORDER BY a.created_at ASC
                     LIMIT 1
                     "#,
-                )
-                .bind(&member_ids)
-                .bind(module)
-                .bind(version)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(crate::api::handlers::db_err)?
+                    )
+                    .bind(&member_ids)
+                    .bind(module)
+                    .bind(version)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(crate::api::handlers::db_err)?
                 {
                     let time_str = format_go_timestamp(&created_at);
                     let info = build_version_info_json(version, &time_str);
@@ -1596,7 +1597,7 @@ async fn get_mod_file(
     version: &str,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes
         FROM artifacts
@@ -1746,7 +1747,7 @@ async fn download_zip(
         enforce_go_zip_age_gate(state, repo.id, module, version).await?;
     }
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256
         FROM artifacts
@@ -2222,7 +2223,7 @@ async fn latest_version(
     repo: &RepoInfo,
     module: &str,
 ) -> Result<Response, Response> {
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT version, created_at
         FROM artifacts
@@ -2334,7 +2335,7 @@ async fn upload_zip(
     let artifact_path = build_go_zip_artifact_path(module, version);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND path LIKE '%.zip' AND is_deleted = false",
         repo.id,
         module,
@@ -2404,7 +2405,7 @@ async fn upload_zip(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -2430,7 +2431,7 @@ async fn upload_zip(
     // Store metadata
     let metadata = build_go_artifact_metadata(module, version, "zip");
 
-    sqlx::query!(
+    arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'go', $2)
@@ -2472,7 +2473,7 @@ async fn upload_zip(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -2515,7 +2516,7 @@ async fn upload_mod(
     let artifact_path = build_go_mod_artifact_path(module, version);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND path LIKE '%.mod' AND is_deleted = false",
         repo.id,
         module,
@@ -2585,7 +2586,7 @@ async fn upload_mod(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -2611,7 +2612,7 @@ async fn upload_mod(
     // Store metadata
     let metadata = build_go_artifact_metadata(module, version, "mod");
 
-    sqlx::query!(
+    arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'go', $2)
@@ -2636,7 +2637,7 @@ async fn upload_mod(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -2839,7 +2840,7 @@ mod tests {
             .mount(&upstream)
             .await;
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET upstream_url = $1, age_gate_enabled = true, \
              age_gate_min_age_days = 30, age_gate_mode = 'first_seen' WHERE id = $2",
         )
@@ -2874,7 +2875,7 @@ mod tests {
             .await
             .expect("list must succeed");
         assert_eq!(body_string(listed).await, "", "young versions are withheld");
-        let observations: i64 = sqlx::query_scalar(
+        let observations: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM age_gate_version_observations WHERE repository_id = $1",
         )
         .bind(fx.repo_id)
@@ -2926,7 +2927,7 @@ mod tests {
             .and_then(|value| uuid::Uuid::parse_str(value).ok())
             .expect("real review id");
         assert_ne!(review_id, uuid::Uuid::nil());
-        sqlx::query("DELETE FROM artifacts WHERE id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
             .bind(lkg_id)
             .execute(&fx.pool)
             .await
@@ -2939,7 +2940,7 @@ mod tests {
         assert_eq!(info.status(), StatusCode::OK);
 
         // Age the observations: list, latest, and zip all serve.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE age_gate_version_observations SET first_seen_at = NOW() - INTERVAL '90 days' \
              WHERE repository_id = $1",
         )
@@ -3711,7 +3712,7 @@ mod tests {
         // local-member fetch can read the seeded bytes back).
         let virtual_id = Uuid::new_v4();
         let virtual_key = format!("v-go-1782-{}", virtual_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'go'::repository_format)",
         )
@@ -3722,7 +3723,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .expect("insert virtual repo");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -3738,7 +3739,7 @@ mod tests {
         // own gate.
         let remote_id = Uuid::new_v4();
         let remote_key = format!("r-go-gated-{}", remote_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories
              (id, key, name, storage_path, repo_type, format, upstream_url,
               age_gate_enabled, age_gate_min_age_days, age_gate_mode)
@@ -3772,7 +3773,7 @@ mod tests {
             fx.user_id,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 2)",
         )
@@ -3807,15 +3808,15 @@ mod tests {
             send(format!("/{}/{}/@v/{}.mod", virtual_key, module, version)).await;
 
         // Cleanup the virtual repo + members before asserting.
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&fx.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&fx.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&fx.pool)
             .await;
@@ -4138,7 +4139,7 @@ mod tests {
         up.assert_plain_forward(&headers, &body, "control remote .mod");
 
         for id in [virt_coded_id, coded_member_id, virt_plain_id, plain_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&fx.pool)
                 .await;
@@ -4512,7 +4513,7 @@ mod virtual_collation_tests {
         let mut remotes = Vec::new();
         for (upstream, priority) in upstreams {
             let (id, _key, _dir) = tdh::create_repo(&fx.pool, "remote", "go").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(&upstream)
                 .bind(id)
                 .execute(&fx.pool)
@@ -4567,12 +4568,12 @@ mod virtual_collation_tests {
         async fn teardown(self) {
             // The virtual goes first so the membership rows cascade out, then
             // every Remote member the rig created.
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(self.virtual_id)
                 .execute(&self.fx.pool)
                 .await;
             for id in &self.remote_ids {
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(&self.fx.pool)
                     .await;
@@ -4721,14 +4722,14 @@ mod virtual_collation_tests {
         };
 
         // Hosted member alone.
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
             .bind(rig.remote_ids[0])
             .execute(&rig.fx.pool)
             .await;
         let (hosted_status, hosted_lines) = rig.list(true).await;
 
         // Remote member alone.
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
             .bind(rig.fx.repo_id)
             .execute(&rig.fx.pool)
             .await;
@@ -4807,7 +4808,7 @@ mod virtual_collation_tests {
             )
             .mount(&upstream)
             .await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -4833,7 +4834,7 @@ mod virtual_collation_tests {
         let (virtual_status, virtual_body) = tdh::send(anon(), tdh::get(virtual_uri)).await;
         let (absent_status, _) = tdh::send(anon(), tdh::get(absent_uri)).await;
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&fx.pool)
             .await;
@@ -4981,7 +4982,7 @@ mod catalog_registration_tests {
             );
         }
 
-        let queued: Vec<(String, Option<String>)> = sqlx::query_as(
+        let queued: Vec<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT a.path, am.format FROM sync_tasks st \
              JOIN artifacts a ON a.id = st.artifact_id \
              LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -4995,7 +4996,7 @@ mod catalog_registration_tests {
         .await
         .expect("list go sync tasks");
 
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer.id)
             .execute(&fx.pool)
             .await;
@@ -5153,7 +5154,7 @@ mod release_delete_5626_tests {
                 .await,
             );
         }
-        let live: i64 = sqlx::query_scalar(
+        let live: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM artifacts \
              WHERE repository_id = $1 AND path = ANY($2) AND is_deleted = false",
         )
@@ -5531,8 +5532,8 @@ mod sumdb_cache_5344_tests {
     }
 
     /// Make every mutable path of `repo_id` expire the moment it is cached.
-    async fn expire_mutable_paths_at_once(pool: &PgPool, repo_id: uuid::Uuid) {
-        sqlx::query(
+    async fn expire_mutable_paths_at_once(pool: &StorePool, repo_id: uuid::Uuid) {
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'cache_ttl_secs', '0')",
         )
@@ -5753,7 +5754,7 @@ mod sumdb_cache_5344_tests {
         };
         let (member_id, _member_key, member_dir) = tdh::create_repo(&fx.pool, "remote", "go").await;
         expire_mutable_paths_at_once(&fx.pool, member_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -6009,7 +6010,7 @@ mod upstream_failure_6214_tests {
         async fn repo(&mut self, repo_type: &str, upstream: Option<&str>) -> (Uuid, String) {
             let (id, key, _dir) = tdh::create_repo(&self.fx.pool, repo_type, "go").await;
             if let Some(upstream) = upstream {
-                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                     .bind(upstream)
                     .bind(id)
                     .execute(&self.fx.pool)
@@ -6024,7 +6025,7 @@ mod upstream_failure_6214_tests {
         async fn teardown(self) {
             // Virtuals were created after their members, so delete in reverse.
             for id in self.extra_repos.iter().rev() {
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(&self.fx.pool)
                     .await;
@@ -6050,7 +6051,7 @@ mod upstream_failure_6214_tests {
                 .mount(&mock)
                 .await;
         }
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -6313,7 +6314,7 @@ mod upstream_failure_6214_tests {
                 .expect("save upstream auth");
             crate::services::upstream_auth::invalidate_upstream_auth_cache(id);
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, proxy_scan_action, block_on_policy_violation, severity_threshold) \
              VALUES ($1, true, false, true, 'fail_closed', false, 'high')",
@@ -6359,7 +6360,7 @@ mod upstream_failure_6214_tests {
                 through_virtual.push((*label, route, status, headers.contains_key("retry-after")));
             }
         }
-        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
             .bind(scan_id)
             .execute(&rig.fx.pool)
             .await;

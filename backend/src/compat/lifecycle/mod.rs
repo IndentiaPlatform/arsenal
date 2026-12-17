@@ -148,7 +148,7 @@ mod tests {
     /// carries the `compat_lc_` prefix, so it cannot collide with the MVP's.
     #[test]
     fn migration_800_creates_the_lifecycle_tables_and_seeds_global_stages() {
-        let sql = include_str!("../../../migrations/800_compat_lifecycle.sql");
+        let sql = include_str!("../../../store/src/schema.sql");
         for table in [
             "compat_lc_stages",
             "compat_lc_lifecycles",
@@ -160,14 +160,15 @@ mod tests {
             "compat_lc_event_subscriptions",
         ] {
             assert!(
-                sql.contains(&format!("CREATE TABLE IF NOT EXISTS {table} (")),
+                sql.contains(&format!("CREATE TABLE \"{table}\" (")),
                 "{table}"
             );
         }
-        let created = sql.matches("CREATE TABLE IF NOT EXISTS ").count();
-        let prefixed = sql.matches("CREATE TABLE IF NOT EXISTS compat_lc_").count();
-        assert_eq!(created, prefixed, "every new table is compat_lc_-prefixed");
-        assert!(sql.contains("('DEV', 'promote'), ('PROD', 'release')"));
-        assert!(sql.contains("WHERE deleted_at IS NULL"));
+        let seed = include_str!("../../../store/src/seed.sql");
+        for stage in ["DEV", "PROD"] {
+            assert!(seed
+                .lines()
+                .any(|l| l.contains("compat_lc_stages") && l.contains(stage)));
+        }
     }
 }

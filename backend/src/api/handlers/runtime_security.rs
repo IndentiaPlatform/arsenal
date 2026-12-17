@@ -2,6 +2,7 @@
 //! Kubernetes/OKD cluster inventory, workload snapshot ingestion, and live
 //! image assessment against Arsenal's artifact store and governance posture.
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
@@ -11,7 +12,6 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -171,21 +171,24 @@ pub(crate) fn normalize_sha256_digest(raw: &str) -> Option<String> {
 }
 
 async fn runtime_overview(State(state): State<SharedState>) -> Result<Json<RuntimeOverview>> {
-    let total_clusters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_clusters")
+    let total_clusters: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM runtime_clusters")
         .fetch_one(&state.db)
         .await?;
-    let connected_clusters: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_clusters WHERE status = 'connected'")
+    let connected_clusters: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM runtime_clusters WHERE status = 'connected'",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let total_workloads: i64 =
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM runtime_workloads")
             .fetch_one(&state.db)
             .await?;
-    let total_workloads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_workloads")
-        .fetch_one(&state.db)
-        .await?;
-    let verified_workloads: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_workloads WHERE is_verified = TRUE")
-            .fetch_one(&state.db)
-            .await?;
-    let vulnerable_workloads: i64 = sqlx::query_scalar(
+    let verified_workloads: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM runtime_workloads WHERE is_verified = TRUE",
+    )
+    .fetch_one(&state.db)
+    .await?;
+    let vulnerable_workloads: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM runtime_workloads
          WHERE COALESCE((vuln_summary->>'critical')::int, 0) > 0
             OR COALESCE((vuln_summary->>'high')::int, 0) > 0",
@@ -204,10 +207,11 @@ async fn runtime_overview(State(state): State<SharedState>) -> Result<Json<Runti
 }
 
 async fn list_clusters(State(state): State<SharedState>) -> Result<Json<Vec<RuntimeCluster>>> {
-    let rows =
-        sqlx::query_as::<_, RuntimeCluster>("SELECT * FROM runtime_clusters ORDER BY name ASC")
-            .fetch_all(&state.db)
-            .await?;
+    let rows = arsenal_store::query_as::<_, RuntimeCluster>(
+        "SELECT * FROM runtime_clusters ORDER BY name ASC",
+    )
+    .fetch_all(&state.db)
+    .await?;
     Ok(Json(rows))
 }
 
@@ -215,11 +219,13 @@ async fn get_cluster(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RuntimeCluster>> {
-    let row = sqlx::query_as::<_, RuntimeCluster>("SELECT * FROM runtime_clusters WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Runtime cluster '{id}' not found")))?;
+    let row = arsenal_store::query_as::<_, RuntimeCluster>(
+        "SELECT * FROM runtime_clusters WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Runtime cluster '{id}' not found")))?;
     Ok(Json(row))
 }
 
@@ -239,7 +245,7 @@ async fn register_cluster(
         req.display_name.trim().to_string()
     };
 
-    let cluster = sqlx::query_as::<_, RuntimeCluster>(
+    let cluster = arsenal_store::query_as::<_, RuntimeCluster>(
         "INSERT INTO runtime_clusters (name, display_name, provider, api_url, region, environment, agent_version, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *",
@@ -265,7 +271,7 @@ async fn delete_cluster(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
     require_admin(&auth)?;
-    let res = sqlx::query("DELETE FROM runtime_clusters WHERE id = $1")
+    let res = arsenal_store::query("DELETE FROM runtime_clusters WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
@@ -285,7 +291,7 @@ async fn ingest_snapshot(
 ) -> Result<(StatusCode, Json<RuntimeSnapshot>)> {
     require_admin(&auth)?;
     let mut tx = state.db.begin().await?;
-    if sqlx::query("SELECT id FROM runtime_clusters WHERE id = $1 FOR UPDATE")
+    if arsenal_store::query("SELECT id FROM runtime_clusters WHERE id = $1 FOR UPDATE")
         .bind(cluster_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -297,7 +303,7 @@ async fn ingest_snapshot(
     }
 
     // Replace current snapshot inventory for this cluster.
-    sqlx::query("DELETE FROM runtime_workloads WHERE cluster_id = $1")
+    arsenal_store::query("DELETE FROM runtime_workloads WHERE cluster_id = $1")
         .bind(cluster_id)
         .execute(&mut *tx)
         .await?;
@@ -311,7 +317,7 @@ async fn ingest_snapshot(
             .or_else(|| normalize_sha256_digest(&w.image_ref));
 
         let matched: Option<(Uuid, String)> = if let Some(ref sha) = bare_sha {
-            sqlx::query_as::<_, (Uuid, String)>(
+            arsenal_store::query_as::<_, (Uuid, String)>(
                 "SELECT a.id, r.key FROM artifacts a
                  JOIN repositories r ON r.id = a.repository_id
                  WHERE a.is_deleted = FALSE AND LOWER(a.checksum_sha256) = $1
@@ -337,7 +343,7 @@ async fn ingest_snapshot(
 
         // Check if scan_results exist for the matched artifact.
         let vuln_summary = if let Some(aid) = matched_id {
-            let counts: Option<(i32, i32, i32, i32)> = sqlx::query_as(
+            let counts: Option<(i32, i32, i32, i32)> = arsenal_store::query_as(
                 "SELECT COALESCE(critical_count,0), COALESCE(high_count,0), COALESCE(medium_count,0), COALESCE(low_count,0)
                  FROM scan_results
                  WHERE artifact_id = $1 AND status = 'completed' AND origin = 'local_scan'
@@ -361,7 +367,7 @@ async fn ingest_snapshot(
             json!({"scanned": false})
         };
 
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "INSERT INTO runtime_workloads
              (cluster_id, namespace, workload_kind, workload_name, pod_name, container_name, image_ref, image_digest, running_since, last_seen_at, matched_artifact_id, matched_repo_key, is_verified, vuln_summary, governance_status)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), $10, $11, $12, $13, $14)
@@ -393,7 +399,7 @@ async fn ingest_snapshot(
         .await?;
     }
 
-    let snapshot = sqlx::query_as::<_, RuntimeSnapshot>(
+    let snapshot = arsenal_store::query_as::<_, RuntimeSnapshot>(
         "INSERT INTO runtime_snapshots (cluster_id, workload_count, verified_count, unverified_count, vulnerable_count)
          VALUES ($1, $2, $3, $4, $5)
          RETURNING *",
@@ -406,7 +412,7 @@ async fn ingest_snapshot(
     .fetch_one(&mut *tx)
     .await?;
 
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "UPDATE runtime_clusters
          SET status = 'connected',
              agent_version = CASE WHEN $2 <> '' THEN $2 ELSE agent_version END,
@@ -427,7 +433,7 @@ async fn list_snapshots(
     State(state): State<SharedState>,
     Path(cluster_id): Path<Uuid>,
 ) -> Result<Json<Vec<RuntimeSnapshot>>> {
-    let rows = sqlx::query_as::<_, RuntimeSnapshot>(
+    let rows = arsenal_store::query_as::<_, RuntimeSnapshot>(
         "SELECT * FROM runtime_snapshots WHERE cluster_id = $1 ORDER BY captured_at DESC LIMIT 50",
     )
     .bind(cluster_id)
@@ -443,7 +449,7 @@ async fn list_workloads(
 ) -> Result<Json<Vec<RuntimeWorkload>>> {
     let rows = match (q.namespace.filter(|s| !s.is_empty()), q.unverified_only) {
         (Some(ns), Some(true)) => {
-            sqlx::query_as::<_, RuntimeWorkload>(
+            arsenal_store::query_as::<_, RuntimeWorkload>(
                 "SELECT * FROM runtime_workloads WHERE cluster_id = $1 AND namespace = $2 AND is_verified = FALSE ORDER BY namespace, workload_name",
             )
             .bind(cluster_id)
@@ -452,7 +458,7 @@ async fn list_workloads(
             .await?
         }
         (Some(ns), _) => {
-            sqlx::query_as::<_, RuntimeWorkload>(
+            arsenal_store::query_as::<_, RuntimeWorkload>(
                 "SELECT * FROM runtime_workloads WHERE cluster_id = $1 AND namespace = $2 ORDER BY namespace, workload_name",
             )
             .bind(cluster_id)
@@ -461,7 +467,7 @@ async fn list_workloads(
             .await?
         }
         (None, Some(true)) => {
-            sqlx::query_as::<_, RuntimeWorkload>(
+            arsenal_store::query_as::<_, RuntimeWorkload>(
                 "SELECT * FROM runtime_workloads WHERE cluster_id = $1 AND is_verified = FALSE ORDER BY namespace, workload_name",
             )
             .bind(cluster_id)
@@ -469,7 +475,7 @@ async fn list_workloads(
             .await?
         }
         (None, _) => {
-            sqlx::query_as::<_, RuntimeWorkload>(
+            arsenal_store::query_as::<_, RuntimeWorkload>(
                 "SELECT * FROM runtime_workloads WHERE cluster_id = $1 ORDER BY namespace, workload_name",
             )
             .bind(cluster_id)

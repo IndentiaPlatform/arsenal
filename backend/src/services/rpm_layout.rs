@@ -6,8 +6,8 @@ mod tests;
 
 use std::collections::HashMap;
 
+use arsenal_store::{StoreConnection, StorePool};
 use serde::Deserialize;
-use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -93,21 +93,21 @@ pub fn location_href(path: &str) -> String {
     href
 }
 
-pub async fn depth(db: &PgPool, repo_id: Uuid) -> Result<u32> {
-    let depth: i32 = sqlx::query_scalar("SELECT ak_rpm_repodata_depth($1)")
+pub async fn depth(db: &StorePool, repo_id: Uuid) -> Result<u32> {
+    let depth: i32 = arsenal_store::query_scalar("SELECT ak_rpm_repodata_depth($1)")
         .bind(repo_id)
         .fetch_one(db)
         .await?;
     u32::try_from(depth).map_err(|_| AppError::Config("Invalid stored repodata_depth".into()))
 }
 
-pub async fn validate_upload(db: &PgPool, repo_id: Uuid, path: &str) -> Result<u32> {
+pub async fn validate_upload(db: &StorePool, repo_id: Uuid, path: &str) -> Result<u32> {
     let depth = depth(db, repo_id).await?;
     validate_path(path, depth)?;
     Ok(depth)
 }
 
-pub async fn reject_unsupported(db: &PgPool, repo_id: Uuid) -> Result<()> {
+pub async fn reject_unsupported(db: &StorePool, repo_id: Uuid) -> Result<()> {
     if depth(db, repo_id).await? > 0 {
         return Err(AppError::UnprocessableEntity(UNSUPPORTED.into()));
     }
@@ -117,7 +117,7 @@ pub async fn reject_unsupported(db: &PgPool, repo_id: Uuid) -> Result<()> {
 /// Fail before approval/storage side effects; the persistence trigger rechecks
 /// inside the writer's transaction to close configuration races.
 pub async fn validate_copy(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     path: &str,
     checksum: &str,
@@ -144,12 +144,12 @@ pub async fn validate_copy(
 /// Read on the writer's connection; a concurrent real change is still
 /// serialized by the config trigger's exclusive lock.
 pub async fn depth_change_requested(
-    conn: &mut PgConnection,
+    conn: &mut StoreConnection,
     repo_id: Uuid,
     depth: u32,
 ) -> Result<bool> {
     validate_depth(depth)?;
-    let current: i32 = sqlx::query_scalar("SELECT ak_rpm_repodata_depth($1)")
+    let current: i32 = arsenal_store::query_scalar("SELECT ak_rpm_repodata_depth($1)")
         .bind(repo_id)
         .fetch_one(conn)
         .await?;
@@ -158,9 +158,9 @@ pub async fn depth_change_requested(
 
 /// Exclusive config lock uses the same namespace as the shared persistence
 /// guards. Take it before UPDATE repositories; never hold a usage-ledger lock.
-pub async fn set_depth(conn: &mut PgConnection, repo_id: Uuid, depth: u32) -> Result<()> {
+pub async fn set_depth(conn: &mut StoreConnection, repo_id: Uuid, depth: u32) -> Result<()> {
     validate_depth(depth)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config(repository_id, key, value) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
     )
@@ -172,14 +172,14 @@ pub async fn set_depth(conn: &mut PgConnection, repo_id: Uuid, depth: u32) -> Re
     Ok(())
 }
 
-pub async fn settings(db: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, (u32, bool)>> {
-    let rows: Vec<(Uuid, i32, bool)> = sqlx::query_as(
+pub async fn settings(db: &StorePool, ids: &[Uuid]) -> Result<HashMap<Uuid, (u32, bool)>> {
+    let rows: Vec<(Uuid, i32, bool)> = arsenal_store::query_as(
         // Only local RPM repositories can be eligible; the CASE keeps list
         // pages of other formats from paying the eligibility subqueries
         // (which scan `repositories` for curation links) once per row.
-        "SELECT id, ak_rpm_repodata_depth(id), \
+        "SELECT id, ak_rpm_repodata_depth(r.id), \
             CASE WHEN r.format = 'rpm' AND r.repo_type = 'local' THEN \
-                ak_rpm_depth_eligible(id) AND NOT EXISTS \
+                (r.format_key IS NULL OR r.format_key='rpm') AND NOT r.curation_enabled AND r.curation_source_repo_id IS NULL AND r.curation_target_repo_id IS NULL AND r.active_publication_id IS NULL AND NOT EXISTS (SELECT 1 FROM repository_versions WHERE repository_id=r.id) AND NOT EXISTS (SELECT 1 FROM virtual_repo_members WHERE member_repo_id=r.id) AND NOT EXISTS (SELECT 1 FROM repositories WHERE curation_source_repo_id=r.id OR curation_target_repo_id=r.id) AND NOT EXISTS \
                     (SELECT 1 FROM artifacts WHERE repository_id = r.id) \
             ELSE false END \
          FROM repositories r WHERE id = ANY($1)",

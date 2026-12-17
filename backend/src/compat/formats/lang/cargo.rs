@@ -345,7 +345,7 @@ async fn exists(
     version: &str,
     path: &str,
 ) -> Result<bool, String> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 \
          AND ((name = $2 AND version = $3) OR path = $4) AND is_deleted = false)",
     )
@@ -368,7 +368,7 @@ async fn record(
     version: &str,
     metadata: &Value,
 ) -> Result<(), String> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
          RETURNING id, checksum_sha256::text",
@@ -384,7 +384,7 @@ async fn record(
         return Err(format!("{path} is not stored"));
     };
     let line = native_cargo::build_cargo_metadata(metadata, name, version, checksum.trim());
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'cargo', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
     )
@@ -447,7 +447,7 @@ async fn yank(
     yanked: bool,
 ) -> Response {
     let name = name.to_lowercase();
-    let row: Option<(Uuid, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String)> = arsenal_store::query_as(
         "SELECT a.id, a.path FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.name = $2 AND a.version = $3 AND a.is_deleted = false \
          LIMIT 1",
@@ -489,7 +489,7 @@ async fn yank(
     if !answered.status().is_success() {
         return content::translate(&Method::PUT, answered).await;
     }
-    let updated = sqlx::query(
+    let updated = arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{yanked}', to_jsonb($2::bool)) \
          WHERE artifact_id = $1",
     )
@@ -535,7 +535,7 @@ impl FormatHooks for CargoHooks {
         repo: &FmtRepo,
         _scope: &str,
     ) -> Result<(), String> {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE 'crates/%' AND a.is_deleted = false \

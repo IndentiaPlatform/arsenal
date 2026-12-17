@@ -1,8 +1,8 @@
 //! Promotion rule models for auto-promotion from staging to release.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// A rule that defines criteria for auto-promoting artifacts from a source

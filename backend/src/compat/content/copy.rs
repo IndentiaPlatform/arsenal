@@ -179,7 +179,7 @@ async fn failed(what: String, response: Response) -> Response {
 // --------------------------------------------------------------- database ----
 
 pub(super) async fn repo_id(state: &SharedState, key: &str) -> Option<(Uuid, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, repo_type::text FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
@@ -197,7 +197,7 @@ pub(super) async fn files_under(state: &SharedState, repo: Uuid, base: &str) -> 
     } else {
         format!("{base}/")
     };
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND (path = $2 OR starts_with(path, $3)) ORDER BY path LIMIT $4",
     )
@@ -218,8 +218,8 @@ pub(crate) async fn copy_properties(
     src: &str,
     to: Uuid,
     dst: &str,
-) -> Result<(), sqlx::Error> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+) -> Result<(), arsenal_store::Error> {
+    let rows: Vec<(String, String, String)> = arsenal_store::query_as(
         "SELECT path, key, value FROM compat_properties WHERE repository_id = $1 \
          AND ($2 = '' OR path = $2 OR starts_with(path, $2 || '/')) \
          ORDER BY path, key, created_at, value",
@@ -239,7 +239,7 @@ pub(crate) async fn copy_properties(
     let mut tx = state.db.begin().await?;
     for (path, props) in by_path {
         for (k, values) in props {
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2 AND key = $3",
             )
             .bind(to)
@@ -247,7 +247,7 @@ pub(crate) async fn copy_properties(
             .bind(&k)
             .execute(&mut *tx)
             .await?;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_properties (repository_id, path, key, value) \
                  SELECT $1, $2, $3, v FROM unnest($4::text[]) AS v ON CONFLICT DO NOTHING",
             )
@@ -266,8 +266,8 @@ pub(super) async fn drop_properties(
     state: &SharedState,
     repo: Uuid,
     src: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "DELETE FROM compat_properties WHERE repository_id = $1 \
          AND ($2 = '' OR path = $2 OR starts_with(path, $2 || '/'))",
     )

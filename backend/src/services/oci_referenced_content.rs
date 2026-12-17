@@ -150,7 +150,7 @@ pub struct WalkStats {
 /// the tag together with any partial registration.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn walk_and_register_referenced_content(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     storage: &Arc<dyn StorageBackend>,
     client: &Arc<dyn SourceRegistry>,
     staging_dir: &Path,
@@ -336,7 +336,7 @@ fn enqueue_children(
 /// present (deduped). No-op on a repeat digest within the same walk.
 #[allow(clippy::too_many_arguments)]
 async fn ensure_blob(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     storage: &Arc<dyn StorageBackend>,
     client: &Arc<dyn SourceRegistry>,
     staging_dir: &Path,
@@ -393,7 +393,7 @@ async fn ensure_blob(
 
     // Mirror the monolithic-upload / migration blob insert: resurrect a
     // GC-marked blob on conflict.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
          VALUES ($1, $2, $3, $4) \
          ON CONFLICT (repository_id, digest) DO UPDATE SET pending_delete_at = NULL",
@@ -409,16 +409,17 @@ async fn ensure_blob(
 }
 
 async fn blob_already_registered(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     repo_id: Uuid,
     digest: &str,
 ) -> Result<bool, MigrationError> {
-    let row: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2 LIMIT 1")
-            .bind(repo_id)
-            .bind(digest)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let row: Option<(i32,)> = arsenal_store::query_as(
+        "SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2 LIMIT 1",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(row.is_some())
 }
 
@@ -766,11 +767,13 @@ mod tests {
         }
     }
 
-    async fn setup(pool: &sqlx::PgPool) -> (Arc<dyn StorageBackend>, tempfile::TempDir, Uuid) {
+    async fn setup(
+        pool: &arsenal_store::StorePool,
+    ) -> (Arc<dyn StorageBackend>, tempfile::TempDir, Uuid) {
         let tmp = tempfile::tempdir().unwrap();
         let repo_id = Uuid::new_v4();
         let key = format!("refwalk-{}", &repo_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
         )
@@ -871,7 +874,7 @@ mod tests {
         assert_eq!(stats.blobs_registered, 3, "config + 2 layers");
         for b in [&config, &layer_a, &layer_b] {
             let d = sha256_digest(b);
-            let row: Option<(String,)> = sqlx::query_as(
+            let row: Option<(String,)> = arsenal_store::query_as(
                 "SELECT storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
             )
             .bind(repo_id)
@@ -882,7 +885,7 @@ mod tests {
             let (key,) = row.expect("blob registered");
             assert!(storage.exists(&key).await.unwrap());
         }
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -953,7 +956,7 @@ mod tests {
         // Children resolve by digest.
         for m in [&child_a, &child_b] {
             let d = sha256_digest(m);
-            let row: Option<(String,)> = sqlx::query_as(
+            let row: Option<(String,)> = arsenal_store::query_as(
                 "SELECT manifest_digest FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2 LIMIT 1",
             )
             .bind(repo_id)
@@ -964,7 +967,7 @@ mod tests {
             assert!(row.is_some(), "child {d} registered");
             assert!(storage.exists(&manifest_storage_key(&d)).await.unwrap());
         }
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1024,7 +1027,7 @@ mod tests {
             let d = sha256_digest(m);
             let checksum = d.strip_prefix("sha256:").unwrap();
             let path = format!("v2/app/manifests/{d}");
-            let row: Option<(String, i64, String)> = sqlx::query_as(
+            let row: Option<(String, i64, String)> = arsenal_store::query_as(
                 "SELECT checksum_sha256, size_bytes, storage_key \
                  FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
@@ -1049,7 +1052,7 @@ mod tests {
         }
 
         // The children are enumerable via `artifacts` (what GC/quota/scan scan).
-        let count: (i64,) = sqlx::query_as(
+        let count: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND path LIKE 'v2/app/manifests/sha256:%' AND is_deleted = false",
         )
@@ -1059,7 +1062,7 @@ mod tests {
         .unwrap();
         assert_eq!(count.0, 2, "one artifacts row per by-digest child manifest");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1114,19 +1117,20 @@ mod tests {
 
         let d = sha256_digest(&child);
         let path = format!("v2/app/manifests/{d}");
-        let count: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(repo_id)
-                .bind(&path)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let count: (i64,) = arsenal_store::query_as(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo_id)
+        .bind(&path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(
             count.0, 1,
             "re-migration upserts in place, no duplicate row"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1159,7 +1163,7 @@ mod tests {
             .put(&manifest_storage_key(&child_digest), child.clone())
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, 'single', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
         )
@@ -1196,7 +1200,7 @@ mod tests {
 
         // The child must now be registered under the CURRENT image name
         // ("multi"), independent of the pre-existing "single" tag.
-        let under_multi: (i64,) = sqlx::query_as(
+        let under_multi: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1 AND name='multi' AND manifest_digest=$2",
         )
         .bind(repo_id)
@@ -1210,12 +1214,12 @@ mod tests {
         );
 
         // Deleting the OTHER tag must not orphan the child — it still resolves.
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id=$1 AND name='single'")
+        arsenal_store::query("DELETE FROM oci_tags WHERE repository_id=$1 AND name='single'")
             .bind(repo_id)
             .execute(&pool)
             .await
             .unwrap();
-        let resolves: (i64,) = sqlx::query_as(
+        let resolves: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1 AND manifest_digest=$2",
         )
         .bind(repo_id)
@@ -1234,7 +1238,7 @@ mod tests {
             "present child manifest must be read from storage, not re-fetched"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1277,7 +1281,7 @@ mod tests {
         assert!(res.is_err(), "an unfetchable layer must fail the walk");
         drop(tx);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1324,7 +1328,7 @@ mod tests {
         assert!(res.is_err(), "fan-out beyond the cap must fail the walk");
         drop(tx);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1452,7 +1456,7 @@ mod tests {
 
         // The oversized layer must NOT have been committed to oci_blobs.
         let big_digest = sha256_digest(&big_layer);
-        let row: Option<(String,)> = sqlx::query_as(
+        let row: Option<(String,)> = arsenal_store::query_as(
             "SELECT storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(repo_id)
@@ -1495,7 +1499,7 @@ mod tests {
         assert_eq!(stats.bytes_fetched, (config.len() + big_layer.len()) as u64);
 
         for id in [repo_id, repo_id2] {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -1554,7 +1558,7 @@ mod tests {
         );
         drop(tx);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await

@@ -212,7 +212,7 @@ async fn build_local(
     scope: Option<&str>,
 ) -> Result<(), String> {
     let in_scope = |p: &str| is_package(p) && scope.is_none_or(|s| split(p).0 == s);
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256, \
                 a.storage_key, m.metadata, a.created_at \
          FROM artifacts a LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
@@ -230,7 +230,7 @@ async fn build_local(
         let mut meta = meta.filter(|m| m.get("subdir").is_some());
         if meta.is_none() {
             if record(state, repo, &path).await.unwrap_or(false) {
-                meta = sqlx::query_scalar(
+                meta = arsenal_store::query_scalar(
                     "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
                 )
                 .bind(id)

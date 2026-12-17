@@ -113,7 +113,7 @@ pub async fn on_deploy(state: &SharedState, repo: &FmtRepo, path: &str, declared
         forget(state, repo.id, path, false).await;
     }
     for (base, algo, value) in rows {
-        let res = sqlx::query(
+        let res = arsenal_store::query(
             "INSERT INTO compat_fmt_client_checksums (repository_id, path, algo, value) \
              VALUES ($1, $2, $3, $4) \
              ON CONFLICT (repository_id, path, algo) DO UPDATE SET value = EXCLUDED.value",
@@ -137,7 +137,7 @@ pub async fn on_delete(state: &SharedState, repo: &FmtRepo, path: &str) {
     }
     match sidecar(path) {
         Some((base, algo)) => {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM compat_fmt_client_checksums \
                  WHERE repository_id = $1 AND path = $2 AND algo = $3",
             )
@@ -153,7 +153,7 @@ pub async fn on_delete(state: &SharedState, repo: &FmtRepo, path: &str) {
 
 async fn forget(state: &SharedState, repo_id: Uuid, path: &str, folder: bool) {
     let prefix = format!("{}/", path.trim_end_matches('/'));
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         "DELETE FROM compat_fmt_client_checksums WHERE repository_id = $1 \
          AND (path = $2 OR ($3 AND (path LIKE $4 || '%' ESCAPE '\\' OR $2 = '')))",
     )
@@ -180,7 +180,7 @@ pub async fn before_read(
     if always_generated(base) || !applies(repo) {
         return None;
     }
-    let row: Result<Option<(Option<String>,)>, _> = sqlx::query_as(
+    let row: Result<Option<(Option<String>,)>, _> = arsenal_store::query_as(
         "SELECT value FROM compat_fmt_client_checksums \
          WHERE repository_id = $1 AND path = $2 AND algo = $3",
     )

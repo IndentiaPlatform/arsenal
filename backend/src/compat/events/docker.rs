@@ -135,7 +135,7 @@ async fn raise(
 /// Who pushed the tag: the uploader of the registry's artifact row (the
 /// layer runs outside the handler that authenticated the push).
 async fn pusher(state: &SharedState, key: &str, image: &str, tag: &str) -> Option<UserContext> {
-    let name: Option<String> = sqlx::query_scalar(
+    let name: Option<String> = arsenal_store::query_scalar(
         "SELECT u.username FROM artifacts a \
            JOIN repositories r ON r.id = a.repository_id \
            JOIN users u ON u.id = a.uploaded_by \
@@ -256,7 +256,7 @@ pub async fn deleted(
     }
     let origin = origin(&parts.headers, &parts.uri);
     for row in rows {
-        let size: i64 = sqlx::query_scalar(
+        let size: i64 = arsenal_store::query_scalar(
             "SELECT size_bytes FROM oci_manifests WHERE repository_id = $1 AND digest = $2",
         )
         .bind(repo)

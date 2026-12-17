@@ -1,13 +1,13 @@
 //! Repository model.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// Repository format enum
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "repository_format", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "repository_format", rename_all = "lowercase")]
 pub enum RepositoryFormat {
     Maven,
     Gradle,
@@ -31,9 +31,9 @@ pub enum RepositoryFormat {
     Podman,
     Buildx,
     Oras,
-    #[sqlx(rename = "wasm_oci")]
+    #[store(rename = "wasm_oci")]
     WasmOci,
-    #[sqlx(rename = "helm_oci")]
+    #[store(rename = "helm_oci")]
     HelmOci,
     // PyPI-based aliases
     Poetry,
@@ -50,7 +50,7 @@ pub enum RepositoryFormat {
     Terraform,
     Opentofu,
     Alpine,
-    #[sqlx(rename = "conda_native")]
+    #[store(rename = "conda_native")]
     CondaNative,
     Composer,
     // Language-specific
@@ -85,7 +85,7 @@ pub enum RepositoryFormat {
     // Linux distribution packages (#3343)
     Pacman,
     // AI coding-agent plugin bundles (#5251)
-    #[sqlx(rename = "agentplugins")]
+    #[store(rename = "agentplugins")]
     AgentPlugins,
     // AI / agents: MCP server registry (#5253)
     Mcp,
@@ -277,8 +277,8 @@ impl RepositoryFormat {
 }
 
 /// Repository type enum
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "repository_type", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "repository_type", rename_all = "lowercase")]
 pub enum RepositoryType {
     Local,
     Remote,
@@ -364,9 +364,9 @@ impl_repo_type_eq!(str, &str, String);
 /// `internal` must behave exactly as `private`. Every call site therefore has to
 /// name the question it is actually asking.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, utoipa::ToSchema,
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type, utoipa::ToSchema,
 )]
-#[sqlx(type_name = "repository_visibility", rename_all = "lowercase")]
+#[store(type_name = "repository_visibility", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum RepositoryVisibility {
     /// Readable by anyone, including unauthenticated callers.
@@ -423,8 +423,8 @@ impl RepositoryVisibility {
 }
 
 /// Replication priority for Borg replication policies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "replication_priority", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "replication_priority", rename_all = "snake_case")]
 pub enum ReplicationPriority {
     Immediate,
     Scheduled,

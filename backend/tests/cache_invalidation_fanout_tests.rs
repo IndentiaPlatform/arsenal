@@ -1,16 +1,16 @@
 //! Integration tests for cross-replica cache-invalidation fanout over
-//! Postgres `LISTEN`/`NOTIFY` (multi-replica stale-authorization windows).
+//! IndentiaDB registry revisions (multi-replica stale-authorization windows).
 //!
-//! These tests require PostgreSQL with all migrations applied:
+//! These tests require an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test cache_invalidation_fanout_tests -- --ignored
 //! ```
 //!
 //! Two layers are covered:
 //!
-//! 1. **Trigger emission contract** — the migration-142 triggers must emit
+//! 1. **Trigger emission contract** — the registry triggers must emit
 //!    exactly one versioned JSON event on the `ak_cache_invalidation_v1`
 //!    channel for each security-relevant write (API-token revocation, user
 //!    deactivation/delete, repository auth-metadata change/delete, permission
@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sqlx::postgres::PgListener;
-use sqlx::PgPool;
+use arsenal_store::driver::Listener;
+use arsenal_store::StorePool;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -51,8 +51,8 @@ use common::{insert_active_user, require_db_pool, test_config_with_default_jwt};
 
 /// Open a dedicated listening connection on the invalidation channel.
 /// Notifications committed after this point will be delivered to it.
-async fn subscribe(pool: &PgPool) -> PgListener {
-    let mut listener = PgListener::connect_with(pool)
+async fn subscribe(pool: &StorePool) -> Listener {
+    let mut listener = Listener::connect_with(pool)
         .await
         .expect("failed to open a listener connection");
     listener
@@ -66,7 +66,7 @@ async fn subscribe(pool: &PgPool) -> PgListener {
 /// panicking after `timeout_secs`. Non-matching events are skipped so
 /// concurrent activity on a shared database cannot fail the test.
 async fn expect_event<F>(
-    listener: &mut PgListener,
+    listener: &mut Listener,
     timeout_secs: u64,
     what: &str,
     mut predicate: F,
@@ -96,7 +96,7 @@ where
 }
 
 /// Assert that no event matching `predicate` arrives within `window_secs`.
-async fn expect_no_event<F>(listener: &mut PgListener, window_secs: u64, what: &str, predicate: F)
+async fn expect_no_event<F>(listener: &mut Listener, window_secs: u64, what: &str, predicate: F)
 where
     F: Fn(&InvalidationEvent) -> bool,
 {
@@ -141,9 +141,9 @@ fn unique(prefix: &str) -> String {
     format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..8])
 }
 
-async fn insert_repo(pool: &PgPool, key: &str, is_public: bool) -> Uuid {
+async fn insert_repo(pool: &StorePool, key: &str, is_public: bool) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO repositories (id, key, name, format, repo_type, storage_backend, storage_path, is_public)
         VALUES ($1, $2, $2, 'generic'::repository_format, 'local'::repository_type, 'filesystem', $3, $4)
@@ -161,10 +161,10 @@ async fn insert_repo(pool: &PgPool, key: &str, is_public: bool) -> Uuid {
 
 /// Insert an api_tokens row directly (no bcrypt work needed: these tests
 /// only exercise the revocation trigger, never token verification).
-async fn insert_api_token_row(pool: &PgPool, user_id: Uuid) -> Uuid {
+async fn insert_api_token_row(pool: &StorePool, user_id: Uuid) -> Uuid {
     let id = Uuid::new_v4();
     let prefix: String = id.to_string().chars().take(8).collect();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes)
         VALUES ($1, $2, 'fanout-test-token', 'not-a-real-hash', $3, ARRAY['read:artifacts'])
@@ -179,9 +179,9 @@ async fn insert_api_token_row(pool: &PgPool, user_id: Uuid) -> Uuid {
     id
 }
 
-async fn insert_user_permission(pool: &PgPool, user_id: Uuid, repo_id: Uuid) -> Uuid {
+async fn insert_user_permission(pool: &StorePool, user_id: Uuid, repo_id: Uuid) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO permissions (id, principal_type, principal_id, target_type, target_id, actions)
         VALUES ($1, 'user', $2, 'repository', $3, ARRAY['read'])
@@ -196,7 +196,7 @@ async fn insert_user_permission(pool: &PgPool, user_id: Uuid, repo_id: Uuid) -> 
     id
 }
 
-fn fresh_handles(pool: &PgPool) -> CacheInvalidationHandles {
+fn fresh_handles(pool: &StorePool) -> CacheInvalidationHandles {
     CacheInvalidationHandles {
         repo_cache: Arc::new(RwLock::new(HashMap::new())),
         repo_miss_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -229,19 +229,19 @@ async fn warm_repo_cache(cache: &RepoCache, repo_id: Uuid, key: &str) {
         .insert(key.to_string(), (entry, Instant::now()));
 }
 
-async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
 }
 
-async fn cleanup_repo(pool: &PgPool, repo_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn cleanup_repo(pool: &StorePool, repo_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
@@ -261,7 +261,7 @@ async fn revoking_api_token_emits_api_token_revoked() {
     let mut listener = subscribe(&pool).await;
 
     // Benign, non-transition update must stay silent.
-    sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1")
         .bind(token_id)
         .execute(&pool)
         .await
@@ -272,7 +272,7 @@ async fn revoking_api_token_emits_api_token_revoked() {
     .await;
 
     // The NULL -> non-NULL revoked_at transition must notify.
-    sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
         .bind(token_id)
         .execute(&pool)
         .await
@@ -283,7 +283,7 @@ async fn revoking_api_token_emits_api_token_revoked() {
     .await;
 
     // Re-touching an already-revoked token must not notify again.
-    sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1")
         .bind(token_id)
         .execute(&pool)
         .await
@@ -306,7 +306,7 @@ async fn user_deactivation_and_delete_emit_user_api_tokens_invalidated() {
     let mut listener = subscribe(&pool).await;
 
     // Benign profile-ish update must stay silent.
-    sqlx::query("UPDATE users SET updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE users SET updated_at = NOW() WHERE id = $1")
         .bind(deactivated_id)
         .execute(&pool)
         .await
@@ -318,7 +318,7 @@ async fn user_deactivation_and_delete_emit_user_api_tokens_invalidated() {
     .await;
 
     // is_active true -> false must notify.
-    sqlx::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
         .bind(deactivated_id)
         .execute(&pool)
         .await
@@ -331,7 +331,7 @@ async fn user_deactivation_and_delete_emit_user_api_tokens_invalidated() {
     .await;
 
     // Hard delete must notify as well (offboarding via DELETE).
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(deleted_id)
         .execute(&pool)
         .await
@@ -357,7 +357,7 @@ async fn repository_visibility_flip_emits_changed_but_package_activity_does_not(
 
     // Package-activity bump (updated_at only) must stay silent, or package
     // writes would constantly flush repo metadata across the fleet.
-    sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await
@@ -371,11 +371,13 @@ async fn repository_visibility_flip_emits_changed_but_package_activity_does_not(
     .await;
 
     // Public -> private is the security-critical flip.
-    sqlx::query("UPDATE repositories SET is_public = false, updated_at = NOW() WHERE id = $1")
-        .bind(repo_id)
-        .execute(&pool)
-        .await
-        .expect("visibility flip failed");
+    arsenal_store::query(
+        "UPDATE repositories SET is_public = false, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(repo_id)
+    .execute(&pool)
+    .await
+    .expect("visibility flip failed");
     let event = expect_event(
         &mut listener,
         5,
@@ -410,7 +412,7 @@ async fn repository_visibility_only_change_emits_changed() {
     let mut listener = subscribe(&pool).await;
 
     for to in ["internal", "private"] {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET visibility = $2::repository_visibility, \
              updated_at = NOW() WHERE id = $1",
         )
@@ -449,7 +451,7 @@ async fn repository_rename_emits_changed_with_both_keys() {
 
     let mut listener = subscribe(&pool).await;
 
-    sqlx::query("UPDATE repositories SET key = $2, updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET key = $2, updated_at = NOW() WHERE id = $1")
         .bind(repo_id)
         .bind(&new_key)
         .execute(&pool)
@@ -476,7 +478,7 @@ async fn repository_delete_emits_repository_deleted() {
 
     let mut listener = subscribe(&pool).await;
 
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await
@@ -503,7 +505,7 @@ async fn permission_crud_emits_permissions_changed() {
     })
     .await;
 
-    sqlx::query("UPDATE permissions SET actions = ARRAY['read','write'] WHERE id = $1")
+    arsenal_store::query("UPDATE permissions SET actions = ARRAY['read','write'] WHERE id = $1")
         .bind(permission_id)
         .execute(&pool)
         .await
@@ -513,7 +515,7 @@ async fn permission_crud_emits_permissions_changed() {
     })
     .await;
 
-    sqlx::query("DELETE FROM permissions WHERE id = $1")
+    arsenal_store::query("DELETE FROM permissions WHERE id = $1")
         .bind(permission_id)
         .execute(&pool)
         .await
@@ -533,7 +535,7 @@ async fn group_membership_and_group_delete_emit_permissions_changed() {
     let pool = require_db_pool().await;
     let user_id = insert_active_user(&pool, "trg-grp").await;
     let group_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
         .bind(group_id)
         .bind(unique("trg-group"))
         .execute(&pool)
@@ -542,7 +544,7 @@ async fn group_membership_and_group_delete_emit_permissions_changed() {
 
     let mut listener = subscribe(&pool).await;
 
-    sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
         .bind(user_id)
         .bind(group_id)
         .execute(&pool)
@@ -553,7 +555,7 @@ async fn group_membership_and_group_delete_emit_permissions_changed() {
     })
     .await;
 
-    sqlx::query("DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2")
+    arsenal_store::query("DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2")
         .bind(user_id)
         .bind(group_id)
         .execute(&pool)
@@ -567,7 +569,7 @@ async fn group_membership_and_group_delete_emit_permissions_changed() {
     )
     .await;
 
-    sqlx::query("DELETE FROM groups WHERE id = $1")
+    arsenal_store::query("DELETE FROM groups WHERE id = $1")
         .bind(group_id)
         .execute(&pool)
         .await
@@ -635,11 +637,13 @@ async fn repo_visibility_flip_on_another_replica_evicts_local_repo_cache() {
         start_cache_invalidation_listener(pool.clone(), handles.clone(), shutdown.clone()).await;
     warm_repo_cache(&handles.repo_cache, repo_id, &key).await;
 
-    sqlx::query("UPDATE repositories SET is_public = false, updated_at = NOW() WHERE id = $1")
-        .bind(repo_id)
-        .execute(&pool)
-        .await
-        .expect("visibility flip failed");
+    arsenal_store::query(
+        "UPDATE repositories SET is_public = false, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(repo_id)
+    .execute(&pool)
+    .await
+    .expect("visibility flip failed");
 
     // Well under REPO_CACHE_TTL_SECS (60 s): TTL expiry cannot explain this.
     wait_until(
@@ -665,7 +669,7 @@ async fn repository_create_on_another_replica_evicts_a_local_negative_cache_entr
     // invalidation application-side. A replica that probed the key while it was
     // free holds a "no such repository" tombstone for up to REPO_CACHE_TTL_SECS
     // (60 s); this asserts the emitted event clears it end to end — real
-    // pg_notify, real listener, the existing RepositoryChanged arm.
+    // registry_event, real listener, the existing RepositoryChanged arm.
     let pool = require_db_pool().await;
     let handles = fresh_handles(&pool);
     let shutdown = CancellationToken::new();
@@ -728,7 +732,7 @@ async fn permission_revocation_on_another_replica_is_seen_within_seconds() {
     );
 
     // Revoke on "another replica".
-    sqlx::query("DELETE FROM permissions WHERE id = $1")
+    arsenal_store::query("DELETE FROM permissions WHERE id = $1")
         .bind(permission_id)
         .execute(&pool)
         .await
@@ -766,20 +770,20 @@ async fn group_membership_removal_on_another_replica_revokes_derived_grant() {
     let user_id = insert_active_user(&pool, "fan-grp").await;
     let repo_id = insert_repo(&pool, &unique("fan-grp-repo"), false).await;
     let group_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
         .bind(group_id)
         .bind(unique("fan-group"))
         .execute(&pool)
         .await
         .expect("group insert failed");
-    sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
         .bind(user_id)
         .bind(group_id)
         .execute(&pool)
         .await
         .expect("membership insert failed");
     // Grant to the group, not the user: the derived grant is what must die.
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO permissions (id, principal_type, principal_id, target_type, target_id, actions)
         VALUES ($1, 'group', $2, 'repository', $3, ARRAY['read'])
@@ -805,7 +809,7 @@ async fn group_membership_removal_on_another_replica_revokes_derived_grant() {
     );
 
     // Offboard on "another replica" (mirrors SSO group sync).
-    sqlx::query("DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2")
+    arsenal_store::query("DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2")
         .bind(user_id)
         .bind(group_id)
         .execute(&pool)
@@ -829,7 +833,7 @@ async fn group_membership_removal_on_another_replica_revokes_derived_grant() {
 
     shutdown.cancel();
     let _ = handle.await;
-    let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
         .bind(group_id)
         .execute(&pool)
         .await;
@@ -861,7 +865,7 @@ async fn token_revocation_on_another_replica_rejects_cached_validation() {
         .expect("token must validate before revocation");
 
     // Revoke on "another replica": DB write only, no local helper calls.
-    sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
         .bind(token_id)
         .execute(&pool)
         .await
@@ -912,7 +916,7 @@ async fn user_deactivation_on_another_replica_rejects_cached_validation() {
         .expect("token must validate before deactivation");
 
     // Offboard on "another replica": DB write only, no local helper calls.
-    sqlx::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
+    arsenal_store::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
         .bind(user_id)
         .execute(&pool)
         .await

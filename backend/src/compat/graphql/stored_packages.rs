@@ -12,9 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arsenal_store::Row;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
-use sqlx::Row;
 use uuid::Uuid;
 
 use super::exec::{arg_object, arg_str, arg_strs, group_by, FieldError};
@@ -304,7 +304,7 @@ impl Art {
 
 // --------------------------------------------------------------- queries ----
 
-fn db_err(e: sqlx::Error) -> FieldError {
+fn db_err(e: arsenal_store::Error) -> FieldError {
     tracing::warn!(error = %e, "onemodel query failed");
     FieldError::new("internal error").service(SERVICE)
 }
@@ -337,7 +337,7 @@ impl Store {
 
     /// Whether the repository `key` exists and the caller may read it.
     pub async fn repository_readable(&self, key: &str) -> Result<bool, FieldError> {
-        let row: Option<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+        let row: Option<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
             "SELECT id, visibility FROM repositories \
              WHERE key = $1 AND key NOT LIKE '~deleting~%'",
         )
@@ -359,7 +359,7 @@ impl Store {
         // The readable repositories are decided first and filtered inside the
         // query, so the row cap never drops readable packages in favour of
         // unreadable ones (review 2026-12-06, finding 19).
-        let repos: Vec<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+        let repos: Vec<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
             "SELECT id, visibility FROM repositories WHERE key NOT LIKE '~deleting~%'",
         )
         .fetch_all(&self.state.db)
@@ -369,7 +369,7 @@ impl Store {
         if readable.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query(
+        let rows = arsenal_store::query(
             "SELECT p.id, p.name, p.description, p.created_at, p.updated_at, \
                     r.id AS repo_id, r.key, r.repo_type::text AS repo_type, r.format, r.visibility \
              FROM packages p JOIN repositories r ON r.id = p.repository_id \
@@ -419,7 +419,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query(
+        let rows = arsenal_store::query(
             "SELECT package_id, version, size_bytes, checksum_sha256, created_at \
              FROM package_versions WHERE package_id = ANY($1) \
              ORDER BY created_at DESC, version DESC LIMIT $2",
@@ -448,7 +448,7 @@ impl Store {
     /// The lead file of a version in one repository: the stored file with
     /// the version's checksum, else the largest file of that name/version.
     pub async fn lead_artifact(&self, loc: &Loc) -> Result<Option<Art>, FieldError> {
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             "SELECT path, checksum_sha256, checksum_sha1, checksum_md5, size_bytes, content_type \
              FROM artifacts \
              WHERE repository_id = $1 AND NOT is_deleted \
@@ -474,7 +474,7 @@ impl Store {
         if sha256.is_none() && name.is_none() {
             return Err(FieldError::invalid("where: sha256 or name is required"));
         }
-        let rows = sqlx::query(
+        let rows = arsenal_store::query(
             "SELECT a.repository_id, r.visibility, r.format, a.path, a.checksum_sha256, \
                     a.checksum_sha1, a.checksum_md5, a.size_bytes, a.content_type \
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
@@ -516,7 +516,7 @@ impl Store {
     }
 }
 
-fn art_of(r: &sqlx::postgres::PgRow, format: &RepositoryFormat) -> Result<Art, FieldError> {
+fn art_of(r: &arsenal_store::driver::Record, format: &RepositoryFormat) -> Result<Art, FieldError> {
     let stored: String = r.try_get("path").map_err(db_err)?;
     let sha: String = r.try_get("checksum_sha256").map_err(db_err)?;
     let trim = |s: Option<String>| s.map(|s| s.trim().to_string());

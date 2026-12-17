@@ -12,7 +12,7 @@
 //! so the suite runs single-threaded in its own process — as Tier 2 runs it:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //! AK_TESTS_REQUIRE_DB=1 \
 //!   cargo test --test ci_oidc_exchange_e2e_tests -- --ignored --test-threads=1
 //! ```
@@ -30,10 +30,10 @@
 
 mod common;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -56,7 +56,7 @@ const TOKEN_ROUTE: &str = "/api/v1/auth/ci/token";
 /// One test's world: a database, the router, an HTTPS issuer registered as a
 /// gitlab provider, and an admin to configure it through the admin API.
 struct Fixture {
-    pool: PgPool,
+    pool: StorePool,
     state: SharedState,
     issuer: MockCiIssuer,
     provider_id: Uuid,
@@ -222,7 +222,7 @@ impl Fixture {
 
     /// `(id, is_active)` of every CI account keyed under this fixture's provider.
     async fn provider_accounts(&self) -> Vec<(Uuid, bool)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT id, is_active FROM users \
              WHERE auth_provider = 'ci' AND starts_with(external_id, $1) ORDER BY id",
         )
@@ -243,7 +243,7 @@ impl Fixture {
         let key = format!("ci-e2e-{id}");
         let dir = std::env::temp_dir().join(&key);
         std::fs::create_dir_all(&dir).expect("repo dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local'::repository_type, $4::repository_format)",
         )
@@ -281,11 +281,12 @@ impl Fixture {
             .await;
         let group_id = Uuid::parse_str(group["id"].as_str().unwrap()).unwrap();
         self.groups.push(group_id);
-        let repo_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
-            .bind(repo_key)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
+        let repo_id: Uuid =
+            arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
+                .bind(repo_key)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
         self.admin(
             "POST",
             "/api/v1/permissions",
@@ -309,7 +310,7 @@ impl Fixture {
             .map(|(id, _)| id)
             .collect();
         for p in &self.extra_providers {
-            let ids: Vec<Uuid> = sqlx::query_scalar(
+            let ids: Vec<Uuid> = arsenal_store::query_scalar(
                 "SELECT id FROM users WHERE auth_provider = 'ci' AND starts_with(external_id, $1)",
             )
             .bind(format!("ci:{p}:"))
@@ -337,11 +338,14 @@ impl Fixture {
             ("DELETE FROM user_roles WHERE user_id = ANY($1)", &users),
             ("DELETE FROM users WHERE id = ANY($1)", &users),
         ] {
-            let _ = sqlx::query(sql).bind(ids).execute(&self.pool).await;
+            let _ = arsenal_store::query(sql)
+                .bind(ids)
+                .execute(&self.pool)
+                .await;
         }
         let mut providers = self.extra_providers.clone();
         providers.push(self.provider_id);
-        let _ = sqlx::query("DELETE FROM ci_oidc_providers WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM ci_oidc_providers WHERE id = ANY($1)")
             .bind(&providers)
             .execute(&self.pool)
             .await;
@@ -352,10 +356,10 @@ impl Fixture {
 ///
 /// `password_changed_at` sits two seconds in the past, as the user-create
 /// handler writes it, so the token's `iat` is after the credential watermark.
-async fn seed_admin(pool: &PgPool, state: &SharedState) -> (Uuid, String) {
+async fn seed_admin(pool: &StorePool, state: &SharedState) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let username = format!("ci-e2e-admin-{}", &id.simple().to_string()[..12]);
-    let user: User = sqlx::query_as(
+    let user: User = arsenal_store::query_as(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
                             is_active, must_change_password, password_changed_at) \
          VALUES ($1, $2, $3, 'unused', 'local', true, true, false, NOW() - INTERVAL '2 seconds') \
@@ -824,7 +828,7 @@ impl Fixture {
     }
 
     async fn refresh_rows(&self, user_id: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(&self.pool)
             .await
@@ -935,7 +939,7 @@ async fn kubernetes_token_pulls_but_cannot_push() {
         "push via /v2/token bearer: {body}"
     );
 
-    let account: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+    let account: Uuid = arsenal_store::query_scalar("SELECT id FROM users WHERE username = $1")
         .bind(&username)
         .fetch_one(&fx.pool)
         .await
@@ -972,11 +976,12 @@ impl Fixture {
             .expect("a valid access token");
             claims.sub
         };
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
-            .bind(account)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap();
+        let rows: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+                .bind(account)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
         assert_eq!(rows, 0, "{case}: no API token was minted");
     }
 }

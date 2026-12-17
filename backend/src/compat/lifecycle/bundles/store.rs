@@ -6,14 +6,14 @@
 //! file at `<n>/<v>/artifacts/<type>/<path>` and the manifest at
 //! `<n>/<v>/release-bundle.json.evd`.
 
+use arsenal_store::{Row, StorePool};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::storage::StorageLocation;
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -39,8 +39,8 @@ pub struct SourceFile {
 }
 
 /// The live file `path` of repository `repo_key`, if there is one.
-pub async fn source_file(db: &PgPool, repo_key: &str, path: &str) -> Result<Option<SourceFile>> {
-    let row = sqlx::query(
+pub async fn source_file(db: &StorePool, repo_key: &str, path: &str) -> Result<Option<SourceFile>> {
+    let row = arsenal_store::query(
         "SELECT r.id AS repository_id, r.key, r.repo_type::text AS repo_type, \
                 r.visibility::text AS visibility, r.storage_backend, r.storage_path, \
                 COALESCE(c.package_type, r.format::text) AS package_type, \
@@ -84,12 +84,12 @@ pub async fn source_file(db: &PgPool, repo_key: &str, path: &str) -> Result<Opti
 
 /// Whether a live version `(repository_key, name, version)` exists.
 pub async fn version_exists(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     name: &str,
     version: &str,
 ) -> Result<bool> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_lc_bundles WHERE repository_key = $1 \
          AND name = $2 AND version = $3 AND deleted_at IS NULL)",
     )
@@ -162,7 +162,7 @@ pub enum Inserted {
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::compat::lifecycle) async fn insert_artifact_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     repository_id: Uuid,
     path: &str,
     sha256: &str,
@@ -174,7 +174,7 @@ pub(in crate::compat::lifecycle) async fn insert_artifact_row(
     uploaded_by: Uuid,
 ) -> Result<Uuid> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
          checksum_sha1, checksum_md5, content_type, storage_key, uploaded_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
@@ -194,8 +194,8 @@ pub(in crate::compat::lifecycle) async fn insert_artifact_row(
     .map_err(db_err)
 }
 
-fn is_unique_violation(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
+fn is_unique_violation(e: &arsenal_store::Error) -> bool {
+    matches!(e, arsenal_store::Error::Database(d) if d.code().as_deref() == Some("23505"))
 }
 
 /// Who a version belongs to and who made it: what its manifest rows and
@@ -224,7 +224,7 @@ impl NewVersion {
 /// Store the signed manifest as an artifact of the bundle repository and
 /// record it as the version's creation evidence (id = its sha256).
 async fn insert_manifest(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     o: Owner<'_>,
     m: &NewManifest,
 ) -> Result<()> {
@@ -241,7 +241,7 @@ async fn insert_manifest(
         o.created_by_id,
     )
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_lc_evidence (id, subject_repository_key, subject_path, \
          subject_sha256, name, predicate_type, predicate, dsse, bundle_id, selector, created_by) \
          VALUES ($1, $2, $3, $1, $4, $5, $6, $7, $8, $9, $10)",
@@ -265,7 +265,7 @@ async fn insert_manifest(
 /// Insert `files` (positions from `first_position`) as bundle-repository
 /// artifacts and `compat_lc_bundle_artifacts` rows of the version.
 async fn insert_files(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     o: Owner<'_>,
     first_position: i32,
     files: &[NewFile],
@@ -285,7 +285,7 @@ async fn insert_files(
             o.created_by_id,
         )
         .await?;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_bundle_artifacts (bundle_id, position, source_repository_key, \
              source_path, sha256, sha1, md5, size_bytes, storage_key, content_type, package_type, \
              package_name, package_version, bundle_artifact_id, build_refs) \
@@ -316,10 +316,10 @@ async fn insert_files(
 /// Lock version `bundle_id` for a draft change; answers whether it is still
 /// a live draft.
 async fn lock_draft(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     bundle_id: Uuid,
 ) -> Result<bool> {
-    let draft: Option<bool> = sqlx::query_scalar(
+    let draft: Option<bool> = arsenal_store::query_scalar(
         "SELECT draft FROM compat_lc_bundles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(bundle_id)
@@ -341,7 +341,7 @@ pub enum DraftChange {
 /// it already holds (same source `repo/path`) are left out. Answers the
 /// outcome and how many files were added.
 pub async fn add_files(
-    db: &PgPool,
+    db: &StorePool,
     o: Owner<'_>,
     files: &[NewFile],
 ) -> Result<(DraftChange, usize)> {
@@ -349,7 +349,7 @@ pub async fn add_files(
     if !lock_draft(&mut tx, o.bundle_id).await? {
         return Ok((DraftChange::NotDraft, 0));
     }
-    let held: Vec<(String, String)> = sqlx::query_as(
+    let held: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT source_repository_key, source_path FROM compat_lc_bundle_artifacts \
          WHERE bundle_id = $1",
     )
@@ -366,7 +366,7 @@ pub async fn add_files(
         })
         .cloned()
         .collect();
-    let next: i32 = sqlx::query_scalar(
+    let next: i32 = arsenal_store::query_scalar(
         "SELECT COALESCE(MAX(position) + 1, 0) FROM compat_lc_bundle_artifacts WHERE bundle_id = $1",
     )
     .bind(o.bundle_id)
@@ -380,12 +380,12 @@ pub async fn add_files(
 
 /// Complete the draft version of `o` with its signed manifest: it becomes
 /// `COMPLETED`, `draft: false` and immutable.
-pub async fn finalize(db: &PgPool, o: Owner<'_>, m: &NewManifest) -> Result<DraftChange> {
+pub async fn finalize(db: &StorePool, o: Owner<'_>, m: &NewManifest) -> Result<DraftChange> {
     let mut tx = db.begin().await.map_err(db_err)?;
     if !lock_draft(&mut tx, o.bundle_id).await? {
         return Ok(DraftChange::NotDraft);
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_lc_bundles SET status = 'COMPLETED', draft = false, \
          release_bundle_sha256 = $2, manifest = $3, signing_key_name = $4 WHERE id = $1",
     )
@@ -403,34 +403,37 @@ pub async fn finalize(db: &PgPool, o: Owner<'_>, m: &NewManifest) -> Result<Draf
 
 /// Set (`Some`) or clear (`None`) the tag of live version `bundle_id`
 /// (task 3.7, REQ-LIFECYCLE-014). `false` when the version is gone.
-pub async fn set_tag(db: &PgPool, bundle_id: Uuid, tag: Option<&str>) -> Result<bool> {
-    let done =
-        sqlx::query("UPDATE compat_lc_bundles SET tag = $2 WHERE id = $1 AND deleted_at IS NULL")
-            .bind(bundle_id)
-            .bind(tag)
-            .execute(db)
-            .await
-            .map_err(db_err)?;
+pub async fn set_tag(db: &StorePool, bundle_id: Uuid, tag: Option<&str>) -> Result<bool> {
+    let done = arsenal_store::query(
+        "UPDATE compat_lc_bundles SET tag = $2 WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(bundle_id)
+    .bind(tag)
+    .execute(db)
+    .await
+    .map_err(db_err)?;
     Ok(done.rows_affected() == 1)
 }
 
 /// The recorded `source_type` of version `bundle_id`.
-pub async fn source_type(db: &PgPool, bundle_id: Uuid) -> Result<String> {
-    sqlx::query_scalar("SELECT COALESCE(source_type, '') FROM compat_lc_bundles WHERE id = $1")
-        .bind(bundle_id)
-        .fetch_one(db)
-        .await
-        .map_err(db_err)
+pub async fn source_type(db: &StorePool, bundle_id: Uuid) -> Result<String> {
+    arsenal_store::query_scalar(
+        "SELECT COALESCE(source_type, '') FROM compat_lc_bundles WHERE id = $1",
+    )
+    .bind(bundle_id)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)
 }
 
 /// The DSSE envelope of the live version `(repo_key, name, version)`.
 pub async fn signature(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     name: &str,
     version: &str,
 ) -> Result<Option<Value>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT e.dsse FROM compat_lc_bundles b \
          JOIN compat_lc_evidence e ON e.bundle_id = b.id AND e.selector = $4 \
          WHERE b.repository_key = $1 AND b.name = $2 AND b.version = $3 \
@@ -452,13 +455,13 @@ pub async fn signature(
 /// version keeps its row and file list with `deleted_at`/`deleted_by` set.
 /// `false` when the version is not live.
 pub async fn delete_version(
-    db: &PgPool,
+    db: &StorePool,
     bundle_id: Uuid,
     manifest_path: &str,
     deleted_by: &str,
 ) -> Result<bool> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let repo_key: Option<String> = sqlx::query_scalar(
+    let repo_key: Option<String> = arsenal_store::query_scalar(
         "SELECT repository_key FROM compat_lc_bundles \
          WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -479,13 +482,13 @@ pub async fn delete_version(
          FROM compat_lc_bundle_artifacts WHERE bundle_id = $1)",
     ];
     for sql in statements {
-        sqlx::query(sql)
+        arsenal_store::query(sql)
             .bind(bundle_id)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM artifacts WHERE path = $2 \
          AND repository_id = (SELECT id FROM repositories WHERE key = $1)",
     )
@@ -494,7 +497,7 @@ pub async fn delete_version(
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_lc_bundles SET deleted_at = now(), deleted_by = $2, current_stage = NULL \
          WHERE id = $1",
     )
@@ -508,7 +511,7 @@ pub async fn delete_version(
 }
 
 /// A soft-deleted version, as `records/deleted` lists it.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct DeletedRow {
     pub repository_key: String,
     pub project_key: Option<String>,
@@ -521,8 +524,12 @@ pub struct DeletedRow {
 
 /// The soft-deleted versions of bundle repository `repo_key`, most recently
 /// deleted first, at most `limit`.
-pub async fn deleted_versions(db: &PgPool, repo_key: &str, limit: i64) -> Result<Vec<DeletedRow>> {
-    sqlx::query_as(
+pub async fn deleted_versions(
+    db: &StorePool,
+    repo_key: &str,
+    limit: i64,
+) -> Result<Vec<DeletedRow>> {
+    arsenal_store::query_as(
         "SELECT repository_key, project_key, name, version, created_millis, \
          COALESCE(deleted_by, '') AS deleted_by, \
          (EXTRACT(EPOCH FROM deleted_at) * 1000)::BIGINT AS deleted_millis \
@@ -537,7 +544,7 @@ pub async fn deleted_versions(db: &PgPool, repo_key: &str, limit: i64) -> Result
 }
 
 /// One recorded file of a version, as [`restore_version`] rebuilds it.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct StoredFile {
     id: Uuid,
     source_path: String,
@@ -563,9 +570,9 @@ pub enum Restored {
 /// Bring soft-deleted version `o.bundle_id` back (REQ-LIFECYCLE-021):
 /// `COMPLETED`, `PRE_RELEASE`, no stage, its bundle-repository rows rebuilt
 /// from its file list (same storage keys) and signed again with `m`.
-pub async fn restore_version(db: &PgPool, o: Owner<'_>, m: &NewManifest) -> Result<Restored> {
+pub async fn restore_version(db: &StorePool, o: Owner<'_>, m: &NewManifest) -> Result<Restored> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let updated = sqlx::query_as::<_, (String, String)>(
+    let updated = arsenal_store::query_as::<_, (String, String)>(
         "UPDATE compat_lc_bundles SET deleted_at = NULL, deleted_by = NULL, \
          status = 'COMPLETED', release_status = 'PRE_RELEASE', current_stage = NULL, \
          draft = false, release_bundle_sha256 = $2, manifest = $3, signing_key_name = $4 \
@@ -583,7 +590,7 @@ pub async fn restore_version(db: &PgPool, o: Owner<'_>, m: &NewManifest) -> Resu
         Err(e) if is_unique_violation(&e) => return Ok(Restored::Conflict),
         Err(e) => return Err(db_err(e)),
     };
-    let files: Vec<StoredFile> = sqlx::query_as(
+    let files: Vec<StoredFile> = arsenal_store::query_as(
         "SELECT id, source_path, package_type, sha256, sha1, md5, size_bytes, content_type, \
          storage_key FROM compat_lc_bundle_artifacts WHERE bundle_id = $1 ORDER BY position",
     )
@@ -609,12 +616,14 @@ pub async fn restore_version(db: &PgPool, o: Owner<'_>, m: &NewManifest) -> Resu
             o.created_by_id,
         )
         .await?;
-        sqlx::query("UPDATE compat_lc_bundle_artifacts SET bundle_artifact_id = $2 WHERE id = $1")
-            .bind(f.id)
-            .bind(artifact_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        arsenal_store::query(
+            "UPDATE compat_lc_bundle_artifacts SET bundle_artifact_id = $2 WHERE id = $1",
+        )
+        .bind(f.id)
+        .bind(artifact_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
     }
     insert_manifest(&mut tx, o, m).await?;
     tx.commit().await.map_err(db_err)?;
@@ -623,13 +632,13 @@ pub async fn restore_version(db: &PgPool, o: Owner<'_>, m: &NewManifest) -> Resu
 
 /// Insert a version with its file rows and bundle-repository artifacts in one
 /// transaction.
-pub async fn insert_version(db: &PgPool, v: &NewVersion) -> Result<Inserted> {
+pub async fn insert_version(db: &StorePool, v: &NewVersion) -> Result<Inserted> {
     let mut tx = db.begin().await.map_err(db_err)?;
     let (status, manifest) = match &v.manifest {
         Some(m) => ("COMPLETED", Some(m)),
         None => ("DRAFT", None),
     };
-    let bundle = sqlx::query(
+    let bundle = arsenal_store::query(
         "INSERT INTO compat_lc_bundles (id, repository_key, project_key, name, version, tag, \
          source_type, sources, release_bundle_sha256, manifest, created_by, created_by_id, \
          created_millis, signing_key_name, status, draft) \
@@ -660,12 +669,14 @@ pub async fn insert_version(db: &PgPool, v: &NewVersion) -> Result<Inserted> {
     // A soft-deleted earlier version with the same coordinates may still own
     // the bundle-repository paths: replace those rows.
     let prefix = format!("{}/{}/", v.name, v.version);
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1 AND starts_with(path, $2)")
-        .bind(v.repository_id)
-        .bind(&prefix)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    arsenal_store::query(
+        "DELETE FROM artifacts WHERE repository_id = $1 AND starts_with(path, $2)",
+    )
+    .bind(v.repository_id)
+    .bind(&prefix)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
     insert_files(&mut tx, v.owner(), 0, &v.files).await?;
     if let Some(m) = manifest {
         insert_manifest(&mut tx, v.owner(), m).await?;
@@ -684,7 +695,7 @@ mod tests {
     /// A source repository with files `a/x.txt` and `a/y.txt`, a project
     /// bundle repository and an existing user.
     struct Fixture {
-        db: PgPool,
+        db: StorePool,
         suffix: String,
         src_key: String,
         src: Uuid,
@@ -697,7 +708,7 @@ mod tests {
             let db = crate::testing::try_pool_with(2).await?;
             let suffix = Uuid::new_v4().simple().to_string();
             let src_key = format!("lc-src-{}", &suffix[..8]);
-            let src: Uuid = sqlx::query_scalar(
+            let src: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path) \
                  VALUES ($1, $1, 'generic', 'local', 'filesystem', '/tmp/ak-lc') RETURNING id",
             )
@@ -706,7 +717,7 @@ mod tests {
             .await
             .unwrap();
             for path in ["a/x.txt", "a/y.txt"] {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
                      content_type, storage_key) VALUES ($1, $2, $2, 3, $3, 'text/plain', $2)",
                 )
@@ -727,7 +738,7 @@ mod tests {
             .await
             .unwrap();
             // uploaded_by is a FK to users: the nil user does not exist
-            let user = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+            let user = arsenal_store::query_scalar("SELECT id FROM users LIMIT 1")
                 .fetch_one(&db)
                 .await
                 .unwrap();
@@ -788,26 +799,28 @@ mod tests {
         }
 
         async fn bundle_paths(&self) -> Vec<String> {
-            sqlx::query_scalar("SELECT path FROM artifacts WHERE repository_id = $1 ORDER BY path")
-                .bind(self.bundle.id)
-                .fetch_all(&self.db)
-                .await
-                .unwrap()
+            arsenal_store::query_scalar(
+                "SELECT path FROM artifacts WHERE repository_id = $1 ORDER BY path",
+            )
+            .bind(self.bundle.id)
+            .fetch_all(&self.db)
+            .await
+            .unwrap()
         }
 
         async fn cleanup(self, bundle_id: Uuid) {
-            sqlx::query("DELETE FROM compat_lc_evidence WHERE bundle_id = $1")
+            arsenal_store::query("DELETE FROM compat_lc_evidence WHERE bundle_id = $1")
                 .bind(bundle_id)
                 .execute(&self.db)
                 .await
                 .unwrap();
-            sqlx::query("DELETE FROM compat_lc_bundles WHERE id = $1")
+            arsenal_store::query("DELETE FROM compat_lc_bundles WHERE id = $1")
                 .bind(bundle_id)
                 .execute(&self.db)
                 .await
                 .unwrap();
             for id in [self.bundle.id, self.src] {
-                sqlx::query("DELETE FROM repositories WHERE id = $1")
+                arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(&self.db)
                     .await
@@ -873,7 +886,7 @@ mod tests {
             Inserted::Created
         );
         let (status, draft): (String, bool) =
-            sqlx::query_as("SELECT status, draft FROM compat_lc_bundles WHERE id = $1")
+            arsenal_store::query_as("SELECT status, draft FROM compat_lc_bundles WHERE id = $1")
                 .bind(version.id)
                 .fetch_one(db)
                 .await
@@ -891,7 +904,7 @@ mod tests {
         let o = version.owner();
         let added = add_files(db, o, &[x.clone(), y]).await.unwrap();
         assert_eq!(added, (DraftChange::Done, 1));
-        let positions: Vec<i32> = sqlx::query_scalar(
+        let positions: Vec<i32> = arsenal_store::query_scalar(
             "SELECT position FROM compat_lc_bundle_artifacts WHERE bundle_id = $1 ORDER BY position",
         )
         .bind(version.id)
@@ -906,7 +919,7 @@ mod tests {
             DraftChange::Done
         );
         let (status, draft): (String, bool) =
-            sqlx::query_as("SELECT status, draft FROM compat_lc_bundles WHERE id = $1")
+            arsenal_store::query_as("SELECT status, draft FROM compat_lc_bundles WHERE id = $1")
                 .bind(version.id)
                 .fetch_one(db)
                 .await

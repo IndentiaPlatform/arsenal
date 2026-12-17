@@ -20,9 +20,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arsenal_store::StorePool;
 use async_trait::async_trait;
 use serde::Serialize;
-use sqlx::PgPool;
 use utoipa::ToSchema;
 
 /// `system_settings` key of the runtime switch.
@@ -111,8 +111,8 @@ pub fn resolve(
     }
 }
 
-async fn load_stored(db: &PgPool) -> Result<Option<serde_json::Value>, sqlx::Error> {
-    sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+async fn load_stored(db: &StorePool) -> Result<Option<serde_json::Value>, arsenal_store::Error> {
+    arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
         .bind(UPSTREAM_JOBS_PAUSED_SETTING)
         .fetch_optional(db)
         .await
@@ -120,7 +120,7 @@ async fn load_stored(db: &PgPool) -> Result<Option<serde_json::Value>, sqlx::Err
 
 /// Read the switch, surfacing a read error (for the admin endpoints, which
 /// must not show a guessed value).
-pub async fn try_state(db: &PgPool) -> Result<UpstreamPauseState, sqlx::Error> {
+pub async fn try_state(db: &StorePool) -> Result<UpstreamPauseState, arsenal_store::Error> {
     let stored = load_stored(db).await?;
     Ok(resolve(env_default(), Ok(stored.as_ref())))
 }
@@ -140,7 +140,7 @@ pub fn ignore_stored_setting_for_tests() {
 
 /// Read the switch for a scheduled job. Never fails: a read error is
 /// [`UpstreamPauseSource::Unavailable`] (paused).
-pub async fn state(db: &PgPool) -> UpstreamPauseState {
+pub async fn state(db: &StorePool) -> UpstreamPauseState {
     #[cfg(test)]
     if IGNORE_STORED_FOR_TESTS.load(Ordering::Relaxed) {
         return resolve(env_default(), Ok(None));
@@ -156,13 +156,17 @@ pub async fn state(db: &PgPool) -> UpstreamPauseState {
 
 /// Whether scheduled upstream jobs are paused right now. The one helper every
 /// scheduled upstream job consults (through [`UpstreamPauseGate`]).
-pub async fn upstream_jobs_paused(db: &PgPool) -> bool {
+pub async fn upstream_jobs_paused(db: &StorePool) -> bool {
     state(db).await.paused
 }
 
 /// Store the runtime switch. Takes effect on each job's next tick.
-pub async fn store(db: &PgPool, paused: bool, updated_by: uuid::Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn store(
+    db: &StorePool,
+    paused: bool,
+    updated_by: uuid::Uuid,
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         INSERT INTO system_settings (key, value, description, updated_by)
         VALUES ($1, $2, $3, $4)
@@ -217,7 +221,7 @@ pub trait PauseProbe: Send + Sync {
 }
 
 /// The production probe: the system setting plus the env default.
-pub struct DbPauseProbe(pub PgPool);
+pub struct DbPauseProbe(pub StorePool);
 
 #[async_trait]
 impl PauseProbe for DbPauseProbe {
@@ -240,7 +244,7 @@ impl UpstreamPauseGate {
     }
 
     /// Whether this tick must be skipped. Call before any network work.
-    pub async fn skip_tick(&mut self, db: &PgPool) -> bool {
+    pub async fn skip_tick(&mut self, db: &StorePool) -> bool {
         let paused = upstream_jobs_paused(db).await;
         self.observe(paused)
     }

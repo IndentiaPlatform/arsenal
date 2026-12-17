@@ -154,7 +154,7 @@ fn not_found(path: &str, head: bool) -> Response {
     resp
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -233,7 +233,7 @@ pub fn nexus_line(
     entry.to_string()
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct VersionRow {
     version: Option<String>,
     checksum_sha256: String,
@@ -244,11 +244,11 @@ struct VersionRow {
 /// The index lines of crate `name` on the hosted repository `repository_id`,
 /// oldest version first.
 async fn hosted_lines(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: uuid::Uuid,
     name: &str,
-) -> sqlx::Result<Vec<String>> {
-    let rows: Vec<VersionRow> = sqlx::query_as(
+) -> arsenal_store::Result<Vec<String>> {
+    let rows: Vec<VersionRow> = arsenal_store::query_as(
         "SELECT a.version, a.checksum_sha256, am.metadata, \
                 (y.name IS NOT NULL) AS yanked \
          FROM artifacts a \
@@ -366,7 +366,7 @@ fn yank_body(ok: bool) -> Response {
 async fn set_yanked(ctx: &Ctx<'_>, name: &str, version: &str, yanked: bool) -> Response {
     let db = &ctx.state.db;
     let id = ctx.repo.repo.id;
-    let known: Option<(i32,)> = match sqlx::query_as(
+    let known: Option<(i32,)> = match arsenal_store::query_as(
         "SELECT 1 FROM artifacts WHERE repository_id = $1 AND lower(name) = $2 \
            AND version = $3 AND is_deleted = false AND path LIKE '%.crate' LIMIT 1",
     )
@@ -388,7 +388,7 @@ async fn set_yanked(ctx: &Ctx<'_>, name: &str, version: &str, yanked: bool) -> R
     } else {
         "DELETE FROM nexus_cargo_yanked WHERE repository_id = $1 AND name = $2 AND version = $3"
     };
-    if let Err(e) = sqlx::query(q)
+    if let Err(e) = arsenal_store::query(q)
         .bind(id)
         .bind(name)
         .bind(version)

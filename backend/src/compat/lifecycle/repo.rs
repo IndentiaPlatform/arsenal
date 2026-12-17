@@ -8,8 +8,8 @@
 //! create is idempotent and race-safe: a concurrent create that wins the key
 //! is simply re-read.
 
+use arsenal_store::StorePool;
 use serde_json::{json, Map};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -107,7 +107,7 @@ pub async fn ensure_system_repo(state: &SharedState, spec: &SystemRepo) -> Resul
 
 /// The body of [`ensure_system_repo`], over a bare pool so it is testable.
 pub async fn ensure_with(
-    db: &PgPool,
+    db: &StorePool,
     storage_backend: &str,
     storage_path: &str,
     spec: &SystemRepo,
@@ -156,8 +156,8 @@ pub async fn ensure_with(
 }
 
 /// The native project id of `key`, if that project exists.
-async fn project_id(db: &PgPool, key: &str) -> Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT id FROM projects WHERE key = $1")
+async fn project_id(db: &StorePool, key: &str) -> Result<Option<Uuid>> {
+    arsenal_store::query_scalar("SELECT id FROM projects WHERE key = $1")
         .bind(key)
         .fetch_optional(db)
         .await
@@ -224,7 +224,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.id, second.id);
-        let (pkg, config): (String, serde_json::Value) = sqlx::query_as(
+        let (pkg, config): (String, serde_json::Value) = arsenal_store::query_as(
             "SELECT package_type, config FROM compat_repo_config WHERE repository_id = $1",
         )
         .bind(first.id)
@@ -233,7 +233,7 @@ mod tests {
         .unwrap();
         assert_eq!(pkg, "releasebundles");
         assert_eq!(config["projectKey"], project.as_str());
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(first.id)
             .execute(&db)
             .await

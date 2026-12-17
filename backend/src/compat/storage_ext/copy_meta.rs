@@ -30,11 +30,11 @@ pub async fn carry_over(
     to: Uuid,
     sources: &[String],
     targets: &[String],
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, arsenal_store::Error> {
     if sources.is_empty() {
         return Ok(0);
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts d SET created_at = s.created_at, updated_at = s.updated_at, \
                 uploaded_by = s.uploaded_by \
          FROM unnest($3::text[], $4::text[]) AS m(src, dst) \

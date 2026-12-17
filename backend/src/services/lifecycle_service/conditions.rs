@@ -190,7 +190,7 @@ pub(crate) fn composite_sql(min_keep: bool) -> (&'static str, &'static str) {
 
 impl LifecycleService {
     pub(super) async fn execute_composite(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {

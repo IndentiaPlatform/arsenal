@@ -131,7 +131,7 @@ fn labels_list_response(labels: Vec<RepositoryLabel>) -> LabelsListResponse {
 /// `warn!` and swallowed so a sync-policy hiccup never turns a successful label
 /// write into a 5xx. Factored out of the three mutating handlers (they shared an
 /// identical block).
-async fn reevaluate_sync_policies(db: &sqlx::PgPool, repo_id: Uuid) {
+async fn reevaluate_sync_policies(db: &arsenal_store::StorePool, repo_id: Uuid) {
     let sync_svc = SyncPolicyService::new(db.clone());
     if let Err(e) = sync_svc.evaluate_for_repository(repo_id).await {
         tracing::warn!(
@@ -707,7 +707,7 @@ mod tests {
             )
         };
         let count = || async {
-            sqlx::query_scalar::<_, i64>(
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM repository_labels WHERE repository_id = $1",
             )
             .bind(repo_id)

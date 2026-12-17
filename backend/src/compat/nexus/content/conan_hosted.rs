@@ -196,7 +196,7 @@ fn json_answer(doc: &Value, head: bool) -> Response {
     resp
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -456,14 +456,18 @@ pub fn finish_write(method: &Method, response: Response) -> Response {
 
 // ------------------------------------------------------------- v1 files ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     size_bytes: i64,
     storage_key: String,
 }
 
-async fn row_at(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+async fn row_at(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false LIMIT 1",
     )

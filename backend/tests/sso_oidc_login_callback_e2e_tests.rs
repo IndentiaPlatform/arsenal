@@ -39,12 +39,12 @@
 //!   - `map_groups_to_groups` on (sync + prune) vs off (no local groups).
 //!   - audit LOGIN on success / LOGIN_FAILED on federated-auth failure.
 //!
-//! Requires PostgreSQL with all migrations applied AND a non-loopback local IP.
-//! Skips cleanly when `DATABASE_URL` is unset or no non-loopback IP exists
+//! Requires an isolated IndentiaDB tenant AND a non-loopback local IP.
+//! Skips cleanly when `INDENTIADB_URL` is unset or no non-loopback IP exists
 //! (matching the repo `--ignored` convention via `try_pool`).
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test sso_oidc_login_callback_e2e_tests -- --ignored --test-threads=1
 //! ```
 
@@ -55,6 +55,7 @@ mod common;
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -64,7 +65,6 @@ use rsa::pkcs8::EncodePrivateKey;
 use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::matchers::{method, path as wm_path};
@@ -274,11 +274,11 @@ impl Default for ProviderOpts {
 }
 
 /// Insert an enabled OIDC provider config whose issuer points at `idp`.
-async fn create_provider(pool: &PgPool, idp: &MockIdp) -> Uuid {
+async fn create_provider(pool: &StorePool, idp: &MockIdp) -> Uuid {
     create_provider_with(pool, idp, ProviderOpts::default()).await
 }
 
-async fn create_provider_with(pool: &PgPool, idp: &MockIdp, opts: ProviderOpts) -> Uuid {
+async fn create_provider_with(pool: &StorePool, idp: &MockIdp, opts: ProviderOpts) -> Uuid {
     ensure_sso_encryption_key();
     // Pin a fixed redirect_uri so we can assert it on the login redirect
     // without relying on request Host headers, then merge any case-specific
@@ -319,27 +319,27 @@ async fn create_provider_with(pool: &PgPool, idp: &MockIdp, opts: ProviderOpts) 
     resp.id
 }
 
-async fn delete_provider(pool: &PgPool, id: Uuid) {
+async fn delete_provider(pool: &StorePool, id: Uuid) {
     let _ = AuthConfigService::delete_oidc(pool, id).await;
 }
 
-async fn delete_user_by_sub(pool: &PgPool, external_id: &str) {
-    let _ = sqlx::query(
+async fn delete_user_by_sub(pool: &StorePool, external_id: &str) {
+    let _ = arsenal_store::query(
         "DELETE FROM user_group_members WHERE user_id IN \
          (SELECT id FROM users WHERE external_id = $1)",
     )
     .bind(external_id)
     .execute(pool)
     .await;
-    let _ = sqlx::query("DELETE FROM users WHERE external_id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE external_id = $1")
         .bind(external_id)
         .execute(pool)
         .await;
 }
 
 /// Look up a provisioned federated user by `external_id`.
-async fn get_user(pool: &PgPool, external_id: &str) -> Option<(Uuid, String, Option<String>)> {
-    sqlx::query_as("SELECT id, username, email FROM users WHERE external_id = $1")
+async fn get_user(pool: &StorePool, external_id: &str) -> Option<(Uuid, String, Option<String>)> {
+    arsenal_store::query_as("SELECT id, username, email FROM users WHERE external_id = $1")
         .bind(external_id)
         .fetch_optional(pool)
         .await
@@ -347,8 +347,8 @@ async fn get_user(pool: &PgPool, external_id: &str) -> Option<(Uuid, String, Opt
 }
 
 /// OIDC-managed group names the user is currently a member of, sorted.
-async fn oidc_group_names(pool: &PgPool, user_id: Uuid) -> Vec<String> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+async fn oidc_group_names(pool: &StorePool, user_id: Uuid) -> Vec<String> {
+    let rows: Vec<(String,)> = arsenal_store::query_as(
         "SELECT g.name FROM groups g \
          JOIN user_group_members m ON m.group_id = g.id \
          WHERE m.user_id = $1 AND g.external_source = 'oidc' \
@@ -407,7 +407,7 @@ async fn do_login(
 }
 
 /// login, returning the fresh (state, nonce) pair for the created SSO session.
-async fn login_state_nonce(pool: &PgPool, provider_id: Uuid) -> (String, String) {
+async fn login_state_nonce(pool: &StorePool, provider_id: Uuid) -> (String, String) {
     let (status, redirect) = do_login(build_state(pool.clone()), provider_id).await;
     assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
     let redirect = redirect.expect("login Location");
@@ -488,7 +488,7 @@ async fn do_callback_with_cookie(
 
 /// Convenience: callback with `code=mock-auth-code&state=<state>`.
 async fn do_callback_state(
-    pool: &PgPool,
+    pool: &StorePool,
     provider_id: Uuid,
     state: &str,
 ) -> axum::response::Response {
@@ -507,7 +507,7 @@ async fn do_callback_state(
 /// Login must 307 to the IdP authorize endpoint with all OIDC params present
 /// and correct (locks the #453 "login 404" regression class).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_login_redirects_with_correct_params() {
     let Some(pool) = try_pool().await else {
         return;
@@ -567,7 +567,7 @@ async fn test_oidc_login_redirects_with_correct_params() {
 /// code, validates the ID token, provisions a user, and 307s to the frontend
 /// with auth cookies set (locks the #530 "callback 404" regression class).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_login_callback_full_roundtrip() {
     let Some(pool) = try_pool().await else {
         return;
@@ -630,7 +630,7 @@ async fn test_oidc_login_callback_full_roundtrip() {
 /// from the overridden keys (exercises `resolve_oidc_claim_name` /
 /// `extract_oidc_groups`).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_claim_key_mapping() {
     let Some(pool) = try_pool().await else {
         return;
@@ -702,7 +702,7 @@ async fn test_oidc_callback_claim_key_mapping() {
 /// (`validate_id_token` nonce check). State-CSRF is covered separately; this
 /// pins the nonce leg.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_nonce_mismatch_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -734,7 +734,7 @@ async fn test_oidc_callback_nonce_mismatch_returns_401() {
 /// wrong audience: the ID token's `aud` != provider `client_id` -> 401
 /// (`validate_id_token` `set_audience`).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_wrong_audience_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -764,7 +764,7 @@ async fn test_oidc_callback_wrong_audience_returns_401() {
 /// expired token: the ID token's `exp` is in the past -> 401 (jsonwebtoken exp
 /// validation).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_expired_token_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -797,7 +797,7 @@ async fn test_oidc_callback_expired_token_returns_401() {
 /// with `[dev]` prunes the `sec` membership (but keeps `dev`) via
 /// `sync_oidc_groups_to_local_groups`.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_map_groups_sync_and_prune() {
     let Some(pool) = try_pool().await else {
         return;
@@ -857,7 +857,7 @@ async fn test_oidc_callback_map_groups_sync_and_prune() {
 
     // cleanup: membership + the auto-created oidc groups.
     delete_user_by_sub(&pool, &external_id).await;
-    let _ = sqlx::query("DELETE FROM groups WHERE external_provider_id = $1")
+    let _ = arsenal_store::query("DELETE FROM groups WHERE external_provider_id = $1")
         .bind(provider_id)
         .execute(&pool)
         .await;
@@ -867,7 +867,7 @@ async fn test_oidc_callback_map_groups_sync_and_prune() {
 /// `map_groups_to_groups=false`: even with a non-empty groups claim, NO local
 /// groups are created for the provider (legacy role-mapping behavior preserved).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_map_groups_disabled_creates_no_groups() {
     let Some(pool) = try_pool().await else {
         return;
@@ -896,7 +896,7 @@ async fn test_oidc_callback_map_groups_disabled_creates_no_groups() {
     assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
 
     let created: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM groups WHERE external_provider_id = $1")
+        arsenal_store::query_as("SELECT COUNT(*) FROM groups WHERE external_provider_id = $1")
             .bind(provider_id)
             .fetch_one(&pool)
             .await
@@ -915,7 +915,7 @@ async fn test_oidc_callback_map_groups_disabled_creates_no_groups() {
 /// (auto-create disabled + unknown user) emits a `LOGIN_FAILED` row with
 /// `details.provider="oidc"`.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_emits_audit_records() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1016,7 +1016,7 @@ async fn test_oidc_callback_emits_audit_records() {
 /// IdP error redirect (RFC 6749 4.1.2.1): `?error=access_denied` -> 401, and
 /// crucially NOT a 400 or a CSRF-style 500 (locks in #1662 + the #1369 split).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_idp_access_denied_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1045,7 +1045,7 @@ async fn test_oidc_callback_idp_access_denied_returns_401() {
 /// Unknown / non-empty `state` that matches no SSO session -> 401 (CSRF replay
 /// defense). The token endpoint must NOT be reached.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_invalid_state_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1073,7 +1073,7 @@ async fn test_oidc_callback_invalid_state_returns_401() {
 
 /// Missing `code` and `state` -> 400 malformed callback (#1369 400/401 split).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_missing_params_returns_400() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1097,7 +1097,7 @@ async fn test_oidc_callback_missing_params_returns_400() {
 /// imply a CSRF / state problem) — the state was valid; the exchange itself
 /// failed.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_token_exchange_failure_is_not_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1169,7 +1169,7 @@ async fn do_login_query(
 /// authorize URL (the silent check-sso probe), leaving every other parameter
 /// of the ordinary flow untouched.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_login_prompt_none_forwarded_to_idp() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1209,7 +1209,7 @@ async fn test_oidc_login_prompt_none_forwarded_to_idp() {
 /// Any prompt value other than `none` is rejected with a 400 before any SSO
 /// session is created.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_login_prompt_other_values_rejected() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1235,7 +1235,7 @@ async fn test_oidc_login_prompt_other_values_rejected() {
 /// no error payload — and must consume the one-time SSO session so the state
 /// cannot be replayed afterwards.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_login_required_redirects_silent_denied() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1287,7 +1287,7 @@ async fn test_oidc_callback_login_required_redirects_silent_denied() {
 /// Same contract on the generic (provider-less) callback route, which is the
 /// redirect URI production IdPs are configured with.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_generic_callback_login_required_redirects_silent_denied() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1352,7 +1352,7 @@ async fn last_token_request_form(idp: &MockIdp) -> HashMap<String, String> {
 /// must repeat the provider's configured scopes (RFC 6749 permits `scope` on
 /// the token request). Before the fix the form had no `scope` field at all.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_token_request_sends_configured_scopes() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1388,7 +1388,7 @@ async fn test_oidc_token_request_sends_configured_scopes() {
 /// surface as a 502 that names the provider and says the IdP returned no
 /// id_token, not as an opaque 500 `INTERNAL_ERROR`.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 #[allow(clippy::disallowed_methods)] // streaming-invariant: test exempt — buffering a small JSON error body in a test assertion is not an artifact path (#1608)
 async fn test_oidc_token_response_without_id_token_is_502_naming_provider() {
     let Some(pool) = try_pool().await else {
@@ -1398,11 +1398,12 @@ async fn test_oidc_token_response_without_id_token_is_502_naming_provider() {
         return;
     };
     let provider_id = create_provider(&pool, &idp).await;
-    let provider_name: String = sqlx::query_scalar("SELECT name FROM oidc_configs WHERE id = $1")
-        .bind(provider_id)
-        .fetch_one(&pool)
-        .await
-        .expect("provider name");
+    let provider_name: String =
+        arsenal_store::query_scalar("SELECT name FROM oidc_configs WHERE id = $1")
+            .bind(provider_id)
+            .fetch_one(&pool)
+            .await
+            .expect("provider name");
 
     let (sso_state, _nonce) = login_state_nonce(&pool, provider_id).await;
     Mock::given(method("POST"))
@@ -1469,7 +1470,7 @@ async fn login_redirect_uri_from_peer(
 /// from an untrusted peer are ignored (before the fix they were believed from
 /// any peer, so a client could steer the redirect_uri sent to the IdP).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_redirect_uri_forwarded_headers_only_from_trusted_proxy() {
     if std::env::var("AK_EXTERNAL_URL").is_ok() {
         // AK_EXTERNAL_URL overrides every request-derived base URL.
@@ -1528,7 +1529,7 @@ async fn test_oidc_redirect_uri_forwarded_headers_only_from_trusted_proxy() {
 /// browser its OIDC/SAML session) did not. It must report the configured
 /// `JWT_ACCESS_TOKEN_EXPIRY_MINUTES`, here set to a non-default 45.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 #[allow(clippy::disallowed_methods)] // streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
 async fn test_sso_exchange_reports_configured_expires_in() {
     let Some(pool) = try_pool().await else {
@@ -1589,7 +1590,7 @@ async fn test_sso_exchange_reports_configured_expires_in() {
 /// Run one login + callback whose token endpoint returns `id_token`, and
 /// return the callback status.
 async fn callback_with_id_token(
-    pool: &PgPool,
+    pool: &StorePool,
     idp: &MockIdp,
     provider_id: Uuid,
     id_token: impl FnOnce(&str) -> String,
@@ -1605,7 +1606,7 @@ async fn callback_with_id_token(
 /// non-string `aud`, or no `iss` is refused. `jsonwebtoken` only compares the
 /// two when present, so each of these used to sign the user in.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_id_token_without_aud_or_iss_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1641,7 +1642,7 @@ async fn test_oidc_callback_id_token_without_aud_or_iss_returns_401() {
 /// #5482 item 3: `sub: ""` (or whitespace) is not a federated identity. It
 /// used to provision one account that every such token then signed in as.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_blank_sub_returns_401() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1665,7 +1666,7 @@ async fn test_oidc_callback_blank_sub_returns_401() {
     delete_provider(&pool, provider_id).await;
 }
 
-async fn set_oidc_enabled(pool: &PgPool, id: Uuid, enabled: bool) {
+async fn set_oidc_enabled(pool: &StorePool, id: Uuid, enabled: bool) {
     AuthConfigService::toggle_oidc(
         pool,
         id,
@@ -1679,7 +1680,7 @@ async fn set_oidc_enabled(pool: &PgPool, id: Uuid, enabled: bool) {
 /// missing one), and a login started before it was disabled cannot be
 /// completed.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_disabled_provider_cannot_log_in() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1719,7 +1720,7 @@ async fn test_oidc_disabled_provider_cannot_log_in() {
 /// #5482 item 2: `POST /ldap/{id}/login` on a disabled provider is refused
 /// before the directory is contacted.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_ldap_login_on_disabled_provider_returns_404() {
     use arsenal_backend::services::auth_config_service::{CreateLdapConfigRequest, ToggleRequest};
     let Some(pool) = try_pool().await else {
@@ -1812,7 +1813,7 @@ async fn exchange_code_for(
 /// challenge (`totp_required` plus a single-use `totp_token`) and no session.
 /// The first login, before enrolment, is the control.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1827,7 +1828,7 @@ async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
     let mut outcomes = Vec::new();
     for enrolled in [false, true] {
         if enrolled {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE users SET totp_enabled = true, totp_secret = 'JBSWY3DPEHPK3PXP' \
                  WHERE external_id = $1 AND auth_provider = 'oidc'",
             )
@@ -1888,7 +1889,7 @@ async fn test_oidc_callback_challenges_a_totp_enrolled_user_5484() {
 /// provider. Before the fix the second provider's callback signed in as the
 /// first provider's user and overwrote its username and email.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_same_sub_at_two_providers_signs_in_two_accounts_5483() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1923,7 +1924,7 @@ async fn test_oidc_same_sub_at_two_providers_signs_in_two_accounts_5483() {
         );
     }
 
-    let rows: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<Uuid>)> = arsenal_store::query_as(
         "SELECT username, email, auth_provider_id FROM users \
          WHERE external_id = $1 AND auth_provider = 'oidc' ORDER BY username",
     )
@@ -1961,7 +1962,7 @@ async fn test_oidc_same_sub_at_two_providers_signs_in_two_accounts_5483() {
 /// `GET /oidc/{id}/login`, returning `(state, nonce, binding cookie as
 /// name=value, full Set-Cookie line)` from the real response.
 async fn login_with_binding_cookie(
-    pool: &PgPool,
+    pool: &StorePool,
     provider_id: Uuid,
 ) -> (String, String, String, String) {
     login_with_binding_cookie_query(pool, provider_id, "").await
@@ -1969,7 +1970,7 @@ async fn login_with_binding_cookie(
 
 /// [`login_with_binding_cookie`] with a query string on the login URL.
 async fn login_with_binding_cookie_query(
-    pool: &PgPool,
+    pool: &StorePool,
     provider_id: Uuid,
     query: &str,
 ) -> (String, String, String, String) {
@@ -2016,7 +2017,7 @@ fn exchange_code_of(resp: &axum::response::Response) -> String {
 /// consuming the state. The starting browser then completes it, and a replay
 /// of the consumed state is refused.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_oidc_callback_requires_the_starting_browser_5486() {
     let Some(pool) = try_pool().await else {
         return;
@@ -2095,7 +2096,7 @@ async fn test_oidc_callback_requires_the_starting_browser_5486() {
 /// an attacker's code no longer installs the attacker's session. Redeeming
 /// clears the binding cookie, and the code stays single-use.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 async fn test_sso_exchange_requires_the_starting_browser_5486() {
     let Some(pool) = try_pool().await else {
         return;
@@ -2166,7 +2167,7 @@ async fn test_sso_exchange_requires_the_starting_browser_5486() {
 /// cannot redeem and the client can, with its cookie. So a login started this
 /// way cannot be used to sign a victim's browser in either.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL + non-loopback IP"]
+#[ignore = "requires INDENTIADB_URL + non-loopback IP"]
 #[allow(clippy::disallowed_methods)] // streaming-invariant: test exempt — buffering a small text/JSON body in a test assertion is not an artifact path (#1608)
 async fn test_oidc_cli_login_shows_a_code_only_the_cli_can_redeem_5486() {
     let Some(pool) = try_pool().await else {

@@ -23,6 +23,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use arsenal_store::StorePool;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -31,7 +32,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
@@ -284,13 +284,13 @@ fn version_from_module_path(path: &str, name: &str) -> Option<String> {
 // Database lookups
 // ---------------------------------------------------------------------------
 
-async fn resolve_bazel_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_bazel_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["bazel"], "a Bazel").await
 }
 
 /// Versions of `name` published (with a `MODULE.bazel`) in any of `repo_ids`.
 async fn hosted_versions(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     name: &str,
 ) -> Result<Vec<String>, Response> {
@@ -301,7 +301,7 @@ async fn hosted_versions(
         "modules/{}/%/MODULE.bazel",
         super::escape_like_literal(name)
     );
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT path FROM artifacts \
          WHERE repository_id = ANY($1) AND is_deleted = false \
            AND path LIKE $2 ESCAPE '\\'",
@@ -363,11 +363,11 @@ async fn hosted_ownership(
 /// file published under another module (`modules/evil/1.0/x/modules/a/1.0/
 /// source.json`) shadow the real `modules/a/1.0/source.json`.
 async fn find_hosted_exact(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     path: &str,
 ) -> Result<Option<proxy_helpers::LocalArtifactHit>, Response> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String)> = arsenal_store::query_as(
         "SELECT id, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
          LIMIT 1",
@@ -1151,7 +1151,7 @@ mod tests {
         assert_eq!(json(&body), serde_json::json!({"mirrors": []}));
 
         // A deleted version stays immutable: only identical bytes republish.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
         )
         .bind(f.repo_id)
@@ -1451,11 +1451,12 @@ mod tests {
         );
         // A versioned file fetched through a Remote member is cached with the
         // member's real format, i.e. as immutable.
-        let rkey = sqlx::query_scalar::<_, String>("SELECT key FROM repositories WHERE id = $1")
-            .bind(remote_id)
-            .fetch_one(&f.pool)
-            .await
-            .expect("remote key");
+        let rkey =
+            arsenal_store::query_scalar::<_, String>("SELECT key FROM repositories WHERE id = $1")
+                .bind(remote_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("remote key");
         assert_eq!(
             tdh::written_proxy_ttl_secs(cache.path(), &rkey, "modules/rules_cc/0.1.1/MODULE.bazel")
                 .await,

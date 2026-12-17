@@ -22,7 +22,7 @@
 //! empty component list is not evidence of anything on its own; only the
 //! caller knows whether it looked.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -246,7 +246,7 @@ fn pick_recipe(files: &[(String, Vec<u8>)]) -> Option<(&str, RecipeFormat, Vec<u
 /// caller that could not read the archive passes `NotRead`, never `Complete`
 /// with an empty list.
 pub async fn record_install_scripts(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     format: &str,
     inline_scripts: Vec<conda_scripts::InstallScript>,
@@ -271,7 +271,7 @@ pub async fn record_install_scripts(
 
 /// Analyze and persist. Idempotent: re-analyzing an artifact replaces its
 /// previous rows rather than accumulating duplicates.
-pub async fn record_analysis(db: &PgPool, input: PackageAnalysisInput) -> Result<()> {
+pub async fn record_analysis(db: &StorePool, input: PackageAnalysisInput) -> Result<()> {
     let PackageAnalysisInput {
         artifact_id,
         format,
@@ -292,19 +292,19 @@ pub async fn record_analysis(db: &PgPool, input: PackageAnalysisInput) -> Result
     // plus the current rule set, so a re-run supersedes rather than adds to
     // what came before; merging would strand findings from a rule we have
     // since deleted.
-    sqlx::query("DELETE FROM package_vendored_components WHERE artifact_id = $1")
+    arsenal_store::query("DELETE FROM package_vendored_components WHERE artifact_id = $1")
         .bind(artifact_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    sqlx::query("DELETE FROM package_install_scripts WHERE artifact_id = $1")
+    arsenal_store::query("DELETE FROM package_install_scripts WHERE artifact_id = $1")
         .bind(artifact_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     let (files_read, files_total) = completeness.counts();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO package_analysis \
            (artifact_id, format, status, reason, files_total, files_read, analyzed_at) \
          VALUES ($1, $2, $3, $4, $5, $6, NOW()) \
@@ -345,7 +345,7 @@ pub async fn record_analysis(db: &PgPool, input: PackageAnalysisInput) -> Result
                         .iter()
                         .map(|p| serde_json::json!({ "name": p }))
                         .collect::<Vec<_>>());
-                    sqlx::query(
+                    arsenal_store::query(
                         "INSERT INTO package_vendored_components \
                            (artifact_id, name, version, purl, source_url, git_url, git_rev, \
                             sha256, applied_patches, confidence, detection_method) \
@@ -404,7 +404,7 @@ pub async fn record_analysis(db: &PgPool, input: PackageAnalysisInput) -> Result
             .iter()
             .map(|p| serde_json::json!({ "name": p }))
             .collect::<Vec<_>>());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO package_vendored_components \
                (artifact_id, name, version, purl, source_url, git_url, git_rev, \
                 sha256, applied_patches, confidence, detection_method, soname, \
@@ -534,12 +534,12 @@ pub async fn record_analysis(db: &PgPool, input: PackageAnalysisInput) -> Result
 }
 
 async fn insert_unanalyzed_script(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     artifact_id: Uuid,
     u: &UnanalyzedScript,
 ) -> Result<()> {
     let script = &u.script;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO package_install_scripts \
            (artifact_id, path, kind, size_bytes, sha256, body, findings, \
             analysis_skipped_reason) \
@@ -565,7 +565,7 @@ async fn insert_unanalyzed_script(
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_script(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     artifact_id: Uuid,
     path: &str,
     kind: &str,
@@ -574,7 +574,7 @@ async fn insert_script(
     body: Option<&str>,
     findings: &serde_json::Value,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO package_install_scripts \
            (artifact_id, path, kind, size_bytes, sha256, body, findings) \
          VALUES ($1,$2,$3,$4,$5,$6,$7) \
@@ -694,14 +694,14 @@ mod tests {
 /// DB-backed tests for [`record_analysis`] (#4033).
 ///
 /// Everything below writes through the real transaction against a real
-/// Postgres, because the invariants worth pinning are invariants of what
+/// Graph, because the invariants worth pinning are invariants of what
 /// lands in the three tables — a replaced row, a deduplicated script, a NULL
 /// that is not an empty array — and none of them is observable from the pure
 /// helpers above.
 ///
 /// Every row these tests write is keyed on an artifact created by
 /// [`seed_artifact`], so they need no serialization against the rest of the
-/// suite. Skips cleanly when no `DATABASE_URL` is configured; under
+/// suite. Skips cleanly when no `INDENTIADB_URL` is configured; under
 /// [`crate::testing::REQUIRE_DB_ENV`] (CI) an unreachable database fails
 /// loudly instead of reporting a false PASS (#2924).
 #[cfg(ak_test_shard = "services-1")]
@@ -709,9 +709,9 @@ mod tests {
 mod db_tests {
     use super::*;
     use crate::services::conda_scripts::ScriptKind;
-    use sqlx::Row;
+    use arsenal_store::Row;
 
-    async fn try_pool() -> Option<PgPool> {
+    async fn try_pool() -> Option<StorePool> {
         crate::testing::try_pool_with(3).await
     }
 
@@ -719,7 +719,7 @@ mod db_tests {
     /// repositories`, so every test needs both parents. One helper, reused:
     /// four copy-pasted setups would trip the duplication gate and would be
     /// four places to fix when a NOT NULL column is added.
-    async fn seed_artifact(pool: &PgPool) -> Uuid {
+    async fn seed_artifact(pool: &StorePool) -> Uuid {
         // Reap this module's OWN fixtures from earlier runs before adding
         // another. Nothing here needs it for correctness — every assertion is
         // scoped to the artifact created below — but `repositories` is
@@ -730,7 +730,7 @@ mod db_tests {
         // fixture off that page. The grace period is orders of magnitude
         // longer than these tests take, so a sibling nextest process holding a
         // live fixture is never reaped out from under itself.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM repositories              WHERE key LIKE 'pa-%' AND created_at < NOW() - INTERVAL '10 minutes'",
         )
         .execute(pool)
@@ -739,7 +739,7 @@ mod db_tests {
 
         let repo = Uuid::new_v4();
         let key = format!("pa-{}", &repo.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories \
                (id, key, name, format, repo_type, storage_backend, storage_path, is_public) \
              VALUES ($1, $2, $2, 'generic'::repository_format, 'local'::repository_type, \
@@ -753,7 +753,7 @@ mod db_tests {
         .expect("insert repository");
 
         let artifact = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                (id, repository_id, path, name, size_bytes, checksum_sha256, content_type, \
                 storage_key, is_deleted) \
@@ -829,8 +829,8 @@ about:
 
     /// Returned as a `Vec` so callers can assert on the ROW COUNT: "exactly
     /// one analysis row" is half of the re-analysis invariant.
-    async fn analysis_rows(pool: &PgPool, artifact: Uuid) -> Vec<AnalysisRow> {
-        sqlx::query(
+    async fn analysis_rows(pool: &StorePool, artifact: Uuid) -> Vec<AnalysisRow> {
+        arsenal_store::query(
             "SELECT format, status, reason, files_total, files_read \
              FROM package_analysis WHERE artifact_id = $1",
         )
@@ -861,8 +861,8 @@ about:
         abi_version: Option<String>,
     }
 
-    async fn component_rows(pool: &PgPool, artifact: Uuid) -> Vec<ComponentRow> {
-        sqlx::query(
+    async fn component_rows(pool: &StorePool, artifact: Uuid) -> Vec<ComponentRow> {
+        arsenal_store::query(
             "SELECT name, version, purl, sha256, applied_patches, confidence, \
                     detection_method, soname, abi_version \
              FROM package_vendored_components WHERE artifact_id = $1 ORDER BY name",
@@ -895,8 +895,8 @@ about:
         skipped_reason: Option<String>,
     }
 
-    async fn script_rows(pool: &PgPool, artifact: Uuid) -> Vec<ScriptRow> {
-        sqlx::query(
+    async fn script_rows(pool: &StorePool, artifact: Uuid) -> Vec<ScriptRow> {
+        arsenal_store::query(
             "SELECT path, kind, size_bytes, body, findings, analysis_skipped_reason \
              FROM package_install_scripts WHERE artifact_id = $1 ORDER BY path",
         )
@@ -1251,7 +1251,7 @@ about:
         };
         let artifact = seed_artifact(&pool).await;
 
-        let err = sqlx::query(
+        let err = arsenal_store::query(
             "INSERT INTO package_install_scripts \
                (artifact_id, path, kind, size_bytes, sha256, body, findings, \
                 analysis_skipped_reason) \
@@ -1638,18 +1638,24 @@ about:
         /// Reuses the enclosing module's fixture chain (`repositories ->
         /// artifacts`) and hands back both ids, because `scan_results` needs the
         /// repository too.
-        async fn seed(pool: &PgPool) -> (Uuid, Uuid) {
+        async fn seed(pool: &StorePool) -> (Uuid, Uuid) {
             let artifact = seed_artifact(pool).await;
-            let repo: (Uuid,) = sqlx::query_as("SELECT repository_id FROM artifacts WHERE id = $1")
-                .bind(artifact)
-                .fetch_one(pool)
-                .await
-                .expect("artifact has a repository");
+            let repo: (Uuid,) =
+                arsenal_store::query_as("SELECT repository_id FROM artifacts WHERE id = $1")
+                    .bind(artifact)
+                    .fetch_one(pool)
+                    .await
+                    .expect("artifact has a repository");
             (artifact, repo.0)
         }
 
-        async fn add_component(pool: &PgPool, artifact: Uuid, name: &str, version: Option<&str>) {
-            sqlx::query(
+        async fn add_component(
+            pool: &StorePool,
+            artifact: Uuid,
+            name: &str,
+            version: Option<&str>,
+        ) {
+            arsenal_store::query(
                 "INSERT INTO package_vendored_components \
                    (artifact_id, name, version, confidence, detection_method) \
                  VALUES ($1, $2, $3, 'inferred', 'soname')",
@@ -1663,9 +1669,14 @@ about:
         }
 
         /// Insert a completed dependency scan and return its id.
-        async fn add_scan(pool: &PgPool, artifact: Uuid, repo: Uuid, completeness: &str) -> Uuid {
+        async fn add_scan(
+            pool: &StorePool,
+            artifact: Uuid,
+            repo: Uuid,
+            completeness: &str,
+        ) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_results \
                    (id, artifact_id, repository_id, scan_type, status, scan_completeness) \
                  VALUES ($1, $2, $3, 'dependency', 'completed', $4)",
@@ -1693,8 +1704,8 @@ about:
             url: Option<&'a str>,
         }
 
-        async fn add_finding(pool: &PgPool, scan: Uuid, artifact: Uuid, f: Finding<'_>) {
-            sqlx::query(
+        async fn add_finding(pool: &StorePool, scan: Uuid, artifact: Uuid, f: Finding<'_>) {
+            arsenal_store::query(
                 "INSERT INTO scan_findings \
                    (scan_result_id, artifact_id, severity, title, cve_id, \
                     affected_component, affected_version, source, source_url) \
@@ -1974,7 +1985,7 @@ about:
 
             // A later, deduplicated scan that points back at the first.
             let reused = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_results \
                    (id, artifact_id, repository_id, scan_type, status, \
                     scan_completeness, is_reused, source_scan_id, created_at) \
@@ -2120,10 +2131,10 @@ about:
 /// Those components stay visible in the analysis view, they simply do not
 /// generate findings.
 pub async fn vendored_dependencies(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<Vec<crate::services::scanner_service::Dependency>> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT name, version FROM package_vendored_components \
          WHERE artifact_id = $1 AND version IS NOT NULL \
          ORDER BY name, version",
@@ -2160,10 +2171,10 @@ pub async fn vendored_dependencies(
 /// when it holds a real upstream version; a purl minted from an ABI number
 /// would be a match key pointing confidently at the wrong release.
 pub async fn vendored_packages(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<Vec<crate::models::security::RawPackage>> {
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<String>)> = arsenal_store::query_as(
         "SELECT name, version, purl FROM package_vendored_components \
          WHERE artifact_id = $1 ORDER BY name, version",
     )
@@ -2385,8 +2396,11 @@ fn advisory_id_from_url(url: &str) -> Option<String> {
 /// Only when a completed, `complete` dependency scan covered the artifact does
 /// a component get `Some(list)` -- and then an empty list is a real, earned
 /// "nothing known".
-pub async fn vendored_advisories(db: &PgPool, artifact_id: Uuid) -> Result<VendoredAdvisoryReport> {
-    let components: Vec<(String, Option<String>)> = sqlx::query_as(
+pub async fn vendored_advisories(
+    db: &StorePool,
+    artifact_id: Uuid,
+) -> Result<VendoredAdvisoryReport> {
+    let components: Vec<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT name, version FROM package_vendored_components \
          WHERE artifact_id = $1 ORDER BY name, version",
     )
@@ -2406,7 +2420,7 @@ pub async fn vendored_advisories(db: &PgPool, artifact_id: Uuid) -> Result<Vendo
     // (#033) holds no findings of its own -- they live on the scan it reused
     // -- so resolve through `source_scan_id` before looking them up, or every
     // reused scan would report every component as clean.
-    let scan: Option<(Uuid, String)> = sqlx::query_as(
+    let scan: Option<(Uuid, String)> = arsenal_store::query_as(
         "SELECT COALESCE(source_scan_id, id), scan_completeness \
          FROM scan_results \
          WHERE artifact_id = $1 AND scan_type = 'dependency' AND status = 'completed' \
@@ -2445,7 +2459,7 @@ pub async fn vendored_advisories(db: &PgPool, artifact_id: Uuid) -> Result<Vendo
     // a finding against a bundled library is distinguishable from one against
     // a declared dependency. Matching on it here keeps a declared `libwebp`
     // dependency's advisory from being re-reported as a vendored one.
-    let rows: Vec<VendoredFindingRow> = sqlx::query_as(
+    let rows: Vec<VendoredFindingRow> = arsenal_store::query_as(
         "SELECT affected_component, affected_version, cve_id, title, severity, \
                 source_url \
          FROM scan_findings \

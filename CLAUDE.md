@@ -4,8 +4,8 @@ Auto-generated from all feature plans. Last updated: 2026-01-14
 
 ## Active Technologies
 - Rust 1.75+ (backend) + wasmtime 21.0+, wasmtime-wasi, wit-bindgen, git2, axum
-- PostgreSQL (existing), filesystem for WASM binaries
-- Rust 1.75+ + axum, sqlx, tokio, reqwest
+- IndentiaDB (existing), filesystem for WASM binaries
+- Rust 1.75+ + axum, arsenal-store, tokio, reqwest
 - Rust 1.75+ + axum, serde, serde_json
 
 ## Project Structure
@@ -49,7 +49,7 @@ so it runs on every PR) goes red otherwise (#3494). Exempt targets are the
 ones that need live cloud credentials or a running HTTP backend.
 
 ```bash
-# Backend integration tests (requires PostgreSQL)
+# Backend integration tests (requires IndentiaDB)
 cargo nextest run --workspace --run-ignored ignored-only --test <test_file_name>
 ```
 
@@ -57,14 +57,14 @@ They run one at a time: `.config/nextest.toml` puts every integration target
 (`kind(test)`) in the single-threaded `db-serial` test group, because the
 suites share schema state through global DELETEs.
 
-**Validating locally: DB-backed tests SKIP silently without `DATABASE_URL`.**
+**Validating locally: DB-backed tests SKIP silently without `INDENTIADB_URL`.**
 They report PASS in ~0.0x seconds (0.04s / 0.01s) without executing anything.
 A sub-0.1s "pass" on a DB suite means it did not run. Always export
-`AK_TESTS_REQUIRE_DB=1` alongside `DATABASE_URL` when you need proof a test
+`AK_TESTS_REQUIRE_DB=1` alongside `INDENTIADB_URL` when you need proof a test
 ran — it turns a missing/unreachable database into a hard failure (#2924).
 CI runs this suite in the `🧪 Backend Integration Tests` job on every push
 **and** on every pull request that changes a Rust input and touches
-`backend/tests/**`, `backend/migrations/**` or `.github/workflows/ci.yml`, or
+`backend/tests/**`, `backend/store/**` or `.github/workflows/ci.yml`, or
 carries the `ci:full` label (#3124). A failure there fails the required
 `🧪 Backend Unit Tests` check.
 
@@ -109,9 +109,8 @@ jobs' own steps, add the `ci:full` label and re-run.
 # Run SBOM JSON structure validation unit tests (no database required)
 cargo test sbom_service::tests --lib
 
-# Run gRPC integration tests (requires PostgreSQL at localhost:30432)
-DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
-  cargo test --test grpc_sbom_tests -- --ignored
+# Run gRPC integration tests on a disposable IndentiaDB
+node scripts/indentiadb/registry-e2e.mjs --with-engine cargo test --test grpc_sbom_tests -- --ignored
 
 # Run gRPC E2E tests with grpcurl (requires backend running with gRPC on port 9090)
 ./scripts/native-tests/test-grpc-sbom.sh
@@ -274,14 +273,8 @@ The unit tests need the same environment CI gives them, or the DB-backed ones
 quietly no-op:
 
 ```bash
-# A throwaway database — never point this at a live instance; the tests
-# create, mutate and delete rows across the whole schema.
-export DATABASE_URL=postgresql://registry:registry@localhost:5432/artifact_registry
-export AK_TESTS_REQUIRE_DB=1  # a DB-backed test that cannot connect FAILS instead of skipping
-export SQLX_OFFLINE=true      # compile against the committed .sqlx query cache
-export JWT_SECRET=any-value-at-least-32-bytes-long-for-tests
-sqlx migrate run --source backend/migrations
-cargo nextest run --workspace --lib --test-threads 8
+# Set IG_BIN to the IndentiaDB server executable. The harness requires DB-backed tests.
+node scripts/indentiadb/registry-e2e.mjs --with-engine cargo nextest run --workspace --lib --test-threads 8
 ```
 
 Without `AK_TESTS_REQUIRE_DB=1` a missing or unreachable database makes every
@@ -291,7 +284,7 @@ tell is a test that finishes in ~0.04s.
 Additionally, before pushing:
 - **Code coverage**: new/changed lines MUST have >= 70% test coverage. The CI gate measures only lines you added or modified (not the entire file). Extract testable logic into pure helper functions to make handler code coverable.
 - **Code duplication**: changed files MUST have <= 3% duplication (measured by jscpd). Extract repeated patterns into shared helpers. Common offenders: cache read/write patterns, test setup blocks, filter construction.
-- Check migration numbering: verify the migration number is not already taken (`ls backend/migrations/ | tail -5`)
+- Check schema and query plan changes with `node scripts/indentiadb/check-plans.cjs`.
 - If coverage or duplication gates will fail, fix them BEFORE pushing. Do not push and hope CI passes.
 
 ### Maintenance Branches

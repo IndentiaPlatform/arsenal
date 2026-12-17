@@ -1223,8 +1223,8 @@ pub(crate) async fn lookup(state: &SharedState, key: &str) -> Option<RepoKind> {
             }
         }
     }
-    use sqlx::Row;
-    let row = sqlx::query(
+    use arsenal_store::Row;
+    let row = arsenal_store::query(
         "SELECT format::text AS format, repo_type::text AS repo_type FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )

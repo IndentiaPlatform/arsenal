@@ -2,7 +2,7 @@
 //!
 //! Provides asynchronous email sending via an SMTP relay. When `SMTP_HOST` is
 //! not set in the environment the service operates as a silent no-op, matching
-//! the optional-service pattern used by OpenSearch and other integrations.
+//! the optional-service pattern used by IndentiaDB and other integrations.
 
 use crate::config::Config;
 use lettre::message::{header::ContentType, Mailbox, MultiPart, SinglePart};
@@ -747,8 +747,8 @@ mod tests {
     // RAII guard that snapshots env vars on construction and restores them on
     // drop. Without this, set_var calls in these tests leaked process-wide:
     // env is global and ENV_MUTEX only serializes writers among smtp tests,
-    // so parallel tests reading DATABASE_URL via try_pool() saw the bogus
-    // "postgres://test@127.0.0.1:1/test" URL until the next smtp test ran.
+    // so parallel tests reading INDENTIADB_URL via try_pool() saw the bogus
+    // "http://127.0.0.1:1" URL until the next smtp test ran.
     struct EnvVarGuard {
         saved: Vec<(&'static str, Option<String>)>,
     }
@@ -772,7 +772,7 @@ mod tests {
     }
 
     const SMTP_ENV_KEYS: &[&str] = &[
-        "DATABASE_URL",
+        "INDENTIADB_URL",
         "JWT_SECRET",
         "SMTP_HOST",
         "SMTP_PORT",
@@ -790,7 +790,7 @@ mod tests {
     fn test_config_no_smtp() -> Config {
         let _lock = ENV_MUTEX.lock().unwrap();
         let _guard = EnvVarGuard::capture(SMTP_ENV_KEYS);
-        env::set_var("DATABASE_URL", "postgres://test@127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var(
             "JWT_SECRET",
             "smtp-suite-passphrase-with-varied-glyphs-2468",
@@ -810,7 +810,7 @@ mod tests {
     fn test_config_with_smtp() -> Config {
         let _lock = ENV_MUTEX.lock().unwrap();
         let _guard = EnvVarGuard::capture(SMTP_ENV_KEYS);
-        env::set_var("DATABASE_URL", "postgres://test@127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var(
             "JWT_SECRET",
             "smtp-suite-passphrase-with-varied-glyphs-2468",
@@ -867,7 +867,7 @@ mod tests {
     fn test_invalid_from_address_returns_config_error() {
         let _lock = ENV_MUTEX.lock().unwrap();
         let _guard = EnvVarGuard::capture(SMTP_ENV_KEYS);
-        env::set_var("DATABASE_URL", "postgres://test@127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var(
             "JWT_SECRET",
             "smtp-suite-passphrase-with-varied-glyphs-2468",
@@ -906,7 +906,7 @@ mod tests {
     fn test_tls_mode_fallback_on_invalid() {
         let _lock = ENV_MUTEX.lock().unwrap();
         let _guard = EnvVarGuard::capture(SMTP_ENV_KEYS);
-        env::set_var("DATABASE_URL", "postgres://test@127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var(
             "JWT_SECRET",
             "smtp-suite-passphrase-with-varied-glyphs-2468",
@@ -920,7 +920,7 @@ mod tests {
     async fn test_dangerous_mode_builds_transport() {
         let _lock = ENV_MUTEX.lock().unwrap();
         let _guard = EnvVarGuard::capture(SMTP_ENV_KEYS);
-        env::set_var("DATABASE_URL", "postgres://test@127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var(
             "JWT_SECRET",
             "smtp-suite-passphrase-with-varied-glyphs-2468",
@@ -946,7 +946,7 @@ mod tests {
         for k in SMTP_ENV_KEYS {
             env::remove_var(k);
         }
-        env::set_var("DATABASE_URL", "postgres://test@127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var(
             "JWT_SECRET",
             "smtp-suite-passphrase-with-varied-glyphs-2468",

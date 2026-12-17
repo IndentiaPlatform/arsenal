@@ -77,7 +77,7 @@ fn user_not_found(name: &str) -> AccessError {
     AccessError::new(StatusCode::NOT_FOUND, format!("User not found: {name}"))
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -117,11 +117,12 @@ pub async fn expire_password(
     if let Some(refusal) = expiry_refusal(state.config.password_expiry_days) {
         return Err(refusal);
     }
-    let done = sqlx::query("UPDATE users SET must_change_password = true WHERE username = $1")
-        .bind(&name)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
+    let done =
+        arsenal_store::query("UPDATE users SET must_change_password = true WHERE username = $1")
+            .bind(&name)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
     if done.rows_affected() == 0 {
         return Err(user_not_found(&name));
     }
@@ -133,7 +134,7 @@ async fn locked_until(
     state: &SharedState,
     name: &str,
 ) -> Result<Option<Option<DateTime<Utc>>>, AccessError> {
-    sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+    arsenal_store::query_scalar::<_, Option<DateTime<Utc>>>(
         "SELECT locked_until FROM users WHERE username = $1",
     )
     .bind(name)
@@ -144,7 +145,7 @@ async fn locked_until(
 
 /// Clear the native lockout of `name` (no-op for an unknown user).
 async fn clear_lock(state: &SharedState, name: &str) -> Result<(), AccessError> {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE username = $1",
     )
     .bind(name)
@@ -248,11 +249,12 @@ pub async fn decorate(
 ) -> Result<(), AccessError> {
     let via_group = !is_admin && in_admin_group(state, user_id).await?;
     set_effective_admin(doc, effective_admin(is_admin, via_group));
-    let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(db_err)?;
+    let active: Option<bool> =
+        arsenal_store::query_scalar("SELECT is_active FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?;
     set_status(doc, active.unwrap_or(true));
     Ok(())
 }

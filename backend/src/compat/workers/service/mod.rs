@@ -244,7 +244,7 @@ async fn route(state: &SharedState, user: &AuthExtension, token: &str, c: Call) 
     }
 }
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     tracing::error!("worker service: {e}");
     err(
         StatusCode::INTERNAL_SERVER_ERROR,

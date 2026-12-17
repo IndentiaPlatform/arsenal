@@ -412,7 +412,7 @@ async fn index_binary(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         tracing::debug!(key = %repo.key, path, package = %name, "CRAN index: Package differs from the file name");
         return Ok(false);
     }
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -435,7 +435,7 @@ async fn index_binary(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         "description": desc,
         "md5": md5_hex(&bytes),
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'cran', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET format = 'cran', metadata = $2",
@@ -451,7 +451,7 @@ async fn index_binary(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
 
 /// Rewrite `PACKAGES` and `PACKAGES.gz` of the binary folder `dir`.
 async fn write_binary_index(state: &SharedState, repo: &FmtRepo, dir: &str) -> Result<(), String> {
-    let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>, Value)> = arsenal_store::query_as(
         "SELECT a.path, a.name, a.version, m.metadata \
          FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'cran' \
@@ -543,7 +543,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         tracing::debug!(key = %repo.key, path, package = %name, "CRAN index: Package differs from the file name");
         return Ok(false);
     }
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -566,7 +566,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         "description": desc,
         "md5": md5_hex(&bytes),
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'cran', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET format = 'cran', metadata = $2",
@@ -589,7 +589,7 @@ async fn current(
     repo_id: Uuid,
     name: Option<&str>,
 ) -> Result<Vec<(String, String, String, Value)>, String> {
-    let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>, Value)> = arsenal_store::query_as(
         "SELECT a.path, a.name, a.version, m.metadata \
          FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'cran' \
@@ -727,7 +727,7 @@ impl FormatHooks for CranHooks {
         if !hosted(&repo.rclass) {
             return Ok(());
         }
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE 'src/contrib/%.tar.gz' \

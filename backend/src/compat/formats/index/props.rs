@@ -28,7 +28,7 @@ pub async fn set(
 
 /// Every property of `path`, keys in name order, values sorted.
 pub async fn get(state: &SharedState, repo_id: Uuid, path: &str) -> Result<Properties, String> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT key, value FROM compat_properties \
          WHERE repository_id = $1 AND path = $2 ORDER BY key, value",
     )
@@ -54,7 +54,7 @@ pub fn group(rows: Vec<(String, String)>) -> Properties {
 
 /// Whether the indexer wrote `path`.
 pub async fn is_generated(state: &SharedState, repo_id: Uuid, path: &str) -> bool {
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM compat_properties \
          WHERE repository_id = $1 AND path = $2 AND key = $3 AND value = 'true')",
     )
@@ -68,7 +68,7 @@ pub async fn is_generated(state: &SharedState, repo_id: Uuid, path: &str) -> boo
 
 /// Mark `path` as written by the indexer.
 pub async fn mark_generated(state: &SharedState, repo_id: Uuid, path: &str) -> Result<(), String> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_properties (repository_id, path, key, value) \
          VALUES ($1, $2, $3, 'true') ON CONFLICT DO NOTHING",
     )
@@ -83,7 +83,7 @@ pub async fn mark_generated(state: &SharedState, repo_id: Uuid, path: &str) -> R
 
 /// Drop every property of `path`.
 pub async fn clear(state: &SharedState, repo_id: Uuid, path: &str) -> Result<(), String> {
-    sqlx::query("DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2")
+    arsenal_store::query("DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2")
         .bind(repo_id)
         .bind(clean(path))
         .execute(&state.db)
@@ -98,7 +98,7 @@ pub async fn generated_under(
     repo_id: Uuid,
     prefix: &str,
 ) -> Result<Vec<String>, String> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT path FROM compat_properties \
          WHERE repository_id = $1 AND key = $2 AND value = 'true' \
            AND starts_with(path, $3) ORDER BY path",

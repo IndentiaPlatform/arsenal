@@ -24,11 +24,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{build_artifact_entry, is_conda_package, is_conda_v2, is_withdrawn, CondaArtifact};
@@ -54,7 +54,7 @@ fn failed(e: impl std::fmt::Display) -> Response {
 }
 
 /// What the first pass reads per row.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ListingRow {
     id: Uuid,
     path: String,
@@ -83,13 +83,13 @@ struct Listing {
 /// live rows newest first. Mirrors `list_conda_artifacts_at` (visibility at
 /// `now`), `artifacts_for_subdir` and `repodata_document`.
 async fn listing(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     now: DateTime<Utc>,
 ) -> Result<Listing, Response> {
     let prefix = format!("{subdir}/");
-    let mut rows = sqlx::query_as::<_, ListingRow>(
+    let mut rows = arsenal_store::query_as::<_, ListingRow>(
         "SELECT a.id, a.path, a.name, \
                 CASE WHEN jsonb_typeof(am.metadata -> 'name') = 'string' \
                      THEN am.metadata ->> 'name' END AS meta_name, \
@@ -265,8 +265,11 @@ struct Writers {
 }
 
 /// Rows of `ids`, as the full listing carries them.
-async fn rows_by_id(db: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, CondaArtifact>, Response> {
-    #[derive(sqlx::FromRow)]
+async fn rows_by_id(
+    db: &StorePool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, CondaArtifact>, Response> {
+    #[derive(arsenal_store::FromRow)]
     struct Row {
         id: Uuid,
         path: String,
@@ -278,7 +281,7 @@ async fn rows_by_id(db: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, CondaArti
         metadata: Option<serde_json::Value>,
         created_at: DateTime<Utc>,
     }
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256, \
                 a.storage_key, am.metadata, a.created_at \
            FROM artifacts a \
@@ -341,7 +344,7 @@ pub(crate) fn render_empty(subdir: &str) -> Result<RenderedSubdir, Response> {
 /// subdir)` with visibility decided at `now`, and `removed` the filenames of
 /// the `removed` array.
 pub(crate) async fn render_subdir(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     now: DateTime<Utc>,
@@ -352,7 +355,7 @@ pub(crate) async fn render_subdir(
 
 /// [`render_subdir`] reading `rows_per_chunk` rows per chunk.
 pub(crate) async fn render_subdir_chunked(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     now: DateTime<Utc>,

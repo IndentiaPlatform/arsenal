@@ -16,10 +16,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::crud::hosts_packages;
@@ -539,20 +539,20 @@ pub fn select(c: &Criteria, now: DateTime<Utc>, cands: Vec<Candidate>) -> Vec<Ca
         .collect()
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::error!("compat cleanup selection: {e}");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
 
 /// Every repository with its project key.
-pub(super) async fn all_repos(db: &PgPool) -> Result<Vec<RepoRow>, ArtifactoryError> {
+pub(super) async fn all_repos(db: &StorePool) -> Result<Vec<RepoRow>, ArtifactoryError> {
     let rows: Vec<(
         Uuid,
         String,
         RepositoryFormat,
         RepositoryType,
         Option<String>,
-    )> = sqlx::query_as(
+    )> = arsenal_store::query_as(
         "SELECT r.id, r.key, r.format, r.repo_type, p.key \
              FROM repositories r LEFT JOIN projects p ON p.id = r.project_id",
     )
@@ -573,10 +573,10 @@ pub(super) async fn all_repos(db: &PgPool) -> Result<Vec<RepoRow>, ArtifactoryEr
 
 /// The compat properties of every path of a repository.
 async fn repo_props(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<HashMap<String, Props>, ArtifactoryError> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, String)> = arsenal_store::query_as(
         "SELECT path, key, value FROM compat_properties WHERE repository_id = $1 \
          ORDER BY path, key, value",
     )
@@ -605,8 +605,8 @@ type FileTuple = (
     Option<DateTime<Utc>>,
 );
 
-async fn file_rows(db: &PgPool, repo_id: Uuid) -> Result<Vec<FileRow>, ArtifactoryError> {
-    let rows: Vec<FileTuple> = sqlx::query_as(
+async fn file_rows(db: &StorePool, repo_id: Uuid) -> Result<Vec<FileRow>, ArtifactoryError> {
+    let rows: Vec<FileTuple> = arsenal_store::query_as(
         "SELECT a.path, a.name, a.version, a.size_bytes, a.created_at, \
                 (SELECT MAX(ds.downloaded_at) FROM download_statistics ds \
                   WHERE ds.artifact_id = a.id) \
@@ -630,10 +630,10 @@ async fn file_rows(db: &PgPool, repo_id: Uuid) -> Result<Vec<FileRow>, Artifacto
 }
 
 async fn docker_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<(Vec<TagEntry>, Vec<ChildEntry>), ArtifactoryError> {
-    let tags: Vec<(String, String, String, String, DateTime<Utc>)> = sqlx::query_as(
+    let tags: Vec<(String, String, String, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT name, tag, manifest_digest, manifest_content_type, updated_at \
          FROM oci_tags WHERE repository_id = $1",
     )
@@ -641,7 +641,7 @@ async fn docker_rows(
     .fetch_all(db)
     .await
     .map_err(db_err)?;
-    let children: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+    let children: Vec<(String, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT r.parent_digest, r.child_digest, COALESCE(m.created_at, r.created_at) \
          FROM oci_manifest_refs r LEFT JOIN oci_manifests m \
            ON m.repository_id = r.repository_id AND m.digest = r.child_digest \
@@ -675,8 +675,8 @@ async fn docker_rows(
 /// The ids of the repositories no cleanup policy may touch (finding 6 of
 /// the wave review): the release bundle repositories (their files are the
 /// signed content of bundle versions) and the policy reports repository.
-async fn system_repo_ids(db: &PgPool) -> Result<HashSet<Uuid>, ArtifactoryError> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+async fn system_repo_ids(db: &StorePool) -> Result<HashSet<Uuid>, ArtifactoryError> {
+    let ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT r.id FROM repositories r          LEFT JOIN compat_repo_config c ON c.repository_id = r.id          WHERE c.package_type = $1 OR r.key = $2",
     )
     .bind(crate::compat::lifecycle::repo::BUNDLE_PACKAGE_TYPE)
@@ -695,7 +695,7 @@ pub fn cleanable(all: Vec<RepoRow>, system: &HashSet<Uuid>) -> Vec<RepoRow> {
 }
 
 /// Every package version of the repositories a policy covers.
-pub async fn candidates(db: &PgPool, c: &Criteria) -> Result<Vec<Candidate>, ArtifactoryError> {
+pub async fn candidates(db: &StorePool, c: &Criteria) -> Result<Vec<Candidate>, ArtifactoryError> {
     let all = cleanable(all_repos(db).await?, &system_repo_ids(db).await?);
     let mut out = Vec::new();
     for repo in repos_in_scope(c, &all) {
@@ -705,7 +705,10 @@ pub async fn candidates(db: &PgPool, c: &Criteria) -> Result<Vec<Candidate>, Art
 }
 
 /// Every package version of one repository.
-async fn repo_candidates(db: &PgPool, repo: &RepoRow) -> Result<Vec<Candidate>, ArtifactoryError> {
+async fn repo_candidates(
+    db: &StorePool,
+    repo: &RepoRow,
+) -> Result<Vec<Candidate>, ArtifactoryError> {
     let props = repo_props(db, repo.id).await?;
     if repo.format.handler_key() == "oci" {
         let (tags, children) = docker_rows(db, repo.id).await?;
@@ -719,7 +722,7 @@ async fn repo_candidates(db: &PgPool, repo: &RepoRow) -> Result<Vec<Candidate>, 
 /// Every package version of the repository `key`; empty when it does not
 /// exist.
 pub async fn candidates_of_repo(
-    db: &PgPool,
+    db: &StorePool,
     key: &str,
 ) -> Result<Vec<Candidate>, ArtifactoryError> {
     let all = all_repos(db).await?;
@@ -730,7 +733,7 @@ pub async fn candidates_of_repo(
 }
 
 /// The package versions a policy cleans now.
-pub async fn matching(db: &PgPool, policy: &Value) -> Result<Vec<Candidate>, ArtifactoryError> {
+pub async fn matching(db: &StorePool, policy: &Value) -> Result<Vec<Candidate>, ArtifactoryError> {
     let c = Criteria::from_policy(policy);
     let cands = candidates(db, &c).await?;
     Ok(select(&c, Utc::now(), cands))

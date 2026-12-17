@@ -22,8 +22,8 @@
 //! it (an entry cached before migration 236 is not listed until it is
 //! re-fetched).
 
+use arsenal_store::{FromRow, StorePool};
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -151,7 +151,7 @@ pub struct HoldsSummary {
 }
 
 pub struct DownloadHoldsService {
-    db: PgPool,
+    db: StorePool,
 }
 
 /// Hosted artifacts + proxy-cache catalog rows that currently match `kind`.
@@ -217,19 +217,19 @@ WHERE pca.quarantine_released_at IS NULL
 "#;
 
 impl DownloadHoldsService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     pub async fn summary(&self) -> Result<HoldsSummary> {
-        let age_gate_pending = sqlx::query_scalar::<_, i64>(
+        let age_gate_pending = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*)::bigint FROM age_gate_reviews WHERE status = 'pending'",
         )
         .fetch_one(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let quarantine_active = sqlx::query_scalar::<_, i64>(
+        let quarantine_active = arsenal_store::query_scalar::<_, i64>(
             r#"
             SELECT (
                 (SELECT COUNT(*)::bigint FROM artifacts
@@ -247,7 +247,7 @@ impl DownloadHoldsService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let quarantine_rejected = sqlx::query_scalar::<_, i64>(
+        let quarantine_rejected = arsenal_store::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)::bigint FROM artifacts
             WHERE is_deleted = false
@@ -277,7 +277,7 @@ impl DownloadHoldsService {
         let want_expired = kinds.contains(&HoldKind::Expired);
         let want_rejected = kinds.contains(&HoldKind::Rejected);
 
-        let total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        let total = arsenal_store::query_scalar::<_, i64>(arsenal_store::AssertSqlSafe(format!(
             "SELECT COUNT(*)::bigint FROM ({QUARANTINE_FROM_SQL}) holds"
         )))
         .bind(repository_key)
@@ -292,8 +292,9 @@ impl DownloadHoldsService {
         // PostgreSQL only accepts bare output-column names in an ORDER BY
         // attached directly to a UNION, so the union is wrapped in a derived
         // table and ordered there. `hold_id` last makes the order total.
-        let rows = sqlx::query_as::<_, QuarantineHoldRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT holds.* FROM ({QUARANTINE_FROM_SQL}) holds
+        let rows =
+            arsenal_store::query_as::<_, QuarantineHoldRow>(arsenal_store::AssertSqlSafe(format!(
+                "SELECT holds.* FROM ({QUARANTINE_FROM_SQL}) holds
              ORDER BY
                 CASE holds.quarantine_status
                     WHEN 'quarantined' THEN 0
@@ -304,17 +305,17 @@ impl DownloadHoldsService {
                 holds.created_at DESC,
                 holds.hold_id
              OFFSET $6 LIMIT $7"
-        )))
-        .bind(repository_key)
-        .bind(want_active)
-        .bind(want_expired)
-        .bind(want_rejected)
-        .bind(hold_source)
-        .bind(offset)
-        .bind(limit)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+            )))
+            .bind(repository_key)
+            .bind(want_active)
+            .bind(want_expired)
+            .bind(want_rejected)
+            .bind(hold_source)
+            .bind(offset)
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok((rows, total))
     }
@@ -544,14 +545,15 @@ impl DownloadHoldsService {
                 return Ok(page);
             }
             let batch = (budget - page.evaluated).min(200);
-            let candidates: Vec<PolicyBlockCandidate> = sqlx::query_as(POLICY_BLOCK_CANDIDATES_SQL)
-                .bind(repository_key)
-                .bind(keyset.map(|k| k.0))
-                .bind(keyset.map(|k| k.1))
-                .bind(batch)
-                .fetch_all(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            let candidates: Vec<PolicyBlockCandidate> =
+                arsenal_store::query_as(POLICY_BLOCK_CANDIDATES_SQL)
+                    .bind(repository_key)
+                    .bind(keyset.map(|k| k.0))
+                    .bind(keyset.map(|k| k.1))
+                    .bind(batch)
+                    .fetch_all(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
             if candidates.is_empty() {
                 page.next_cursor = None;
                 return Ok(page);

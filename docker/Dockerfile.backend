@@ -50,7 +50,6 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM rust-base AS deps
 WORKDIR /app
 COPY --from=planner /app/recipe.json recipe.json
-ENV SQLX_OFFLINE=true
 # Parallel rustc cap for the two compiling stages. On the self-hosted
 # ak-docker-runners / ak-e2e-runners pools this build runs inside the pod's
 # DinD daemon, where cargo sees all of the host's CPUs (88 on rocky) rather
@@ -101,7 +100,6 @@ WORKDIR /app
 COPY --from=deps /app/target target
 COPY --from=deps /root/.cargo/registry /root/.cargo/registry
 COPY Cargo.toml Cargo.lock ./
-COPY .sqlx ./.sqlx
 COPY backend ./backend
 ARG GIT_SHA=unknown
 # Same allocator as the deps stage above (#5130); the two must match.
@@ -112,7 +110,6 @@ ARG CARGO_BUILD_JOBS=8
 # Same profile as the deps stage above; the two must match or the cooked
 # dependencies are not reused.
 ARG CARGO_PROFILE=release
-ENV SQLX_OFFLINE=true
 ENV GIT_SHA=${GIT_SHA}
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 # Same jemalloc page size as the deps stage above.

@@ -175,7 +175,7 @@ async fn shard_request_is_served_from_the_stored_shard_4173() {
     )
     .unwrap();
     let address: Vec<u8> = Sha256::digest(&crafted).to_vec();
-    let updated = sqlx::query(
+    let updated = arsenal_store::query(
         "UPDATE conda_shard_index SET shard = $3, shard_hash = $4 \
           WHERE repository_id = $1 AND subdir = 'noarch' AND package_name = $2",
     )
@@ -202,7 +202,7 @@ async fn shard_request_is_served_from_the_stored_shard_4173() {
     );
 
     // Same address, bytes that do not hash to it: refused.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE conda_shard_index SET shard = $3 \
           WHERE repository_id = $1 AND subdir = 'noarch' AND package_name = $2",
     )

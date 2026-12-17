@@ -1,8 +1,8 @@
 //! DB-backed integration tests for deduplicated storage accounting (#2056).
 //!
-//! These exercise `StorageStatsService::recompute_all` against a real Postgres
+//! These exercise `StorageStatsService::recompute_all` against an IndentiaDB
 //! and assert the materialized `repository_storage_stats` figures. They are
-//! `#[ignore]` and require `DATABASE_URL` (run via the DB-gated test job), like
+//! `#[ignore]` and require `INDENTIADB_URL` (run via the DB-gated test job), like
 //! the other `require_db_pool` integration suites.
 //!
 //! Coverage focus (FixSpec §8 integration cases):
@@ -15,8 +15,8 @@
 
 mod common;
 
+use arsenal_store::StorePool;
 use common::require_db_pool;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::services::storage_stats_service::StorageStatsService;
@@ -25,10 +25,10 @@ fn unique(prefix: &str) -> String {
     format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..8])
 }
 
-async fn insert_repo(pool: &PgPool, backend: &str) -> Uuid {
+async fn insert_repo(pool: &StorePool, backend: &str) -> Uuid {
     let id = Uuid::new_v4();
     let key = unique("stats-repo");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO repositories (id, key, name, format, repo_type, storage_backend, storage_path, is_public)
         VALUES ($1, $2, $2, 'generic'::repository_format, 'local'::repository_type, $3, $4, true)
@@ -44,13 +44,13 @@ async fn insert_repo(pool: &PgPool, backend: &str) -> Uuid {
     id
 }
 
-async fn insert_artifact(pool: &PgPool, repo: Uuid, path: &str, storage_key: &str, size: i64) {
-    sqlx::query(
+async fn insert_artifact(pool: &StorePool, repo: Uuid, path: &str, storage_key: &str, size: i64) {
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts
             (id, repository_id, path, name, size_bytes, checksum_sha256,
              content_type, storage_key, is_deleted)
-        VALUES ($1, $2, $3, $3, $4, repeat('a', 64), 'application/octet-stream', $5, false)
+        VALUES ($1, $2, $3, $3, $4, $6, 'application/octet-stream', $5, false)
         "#,
     )
     .bind(Uuid::new_v4())
@@ -58,13 +58,14 @@ async fn insert_artifact(pool: &PgPool, repo: Uuid, path: &str, storage_key: &st
     .bind(path)
     .bind(size)
     .bind(storage_key)
+    .bind("a".repeat(64))
     .execute(pool)
     .await
     .expect("failed to insert artifact");
 }
 
-async fn insert_oci_blob(pool: &PgPool, repo: Uuid, digest: &str, size: i64) {
-    sqlx::query(
+async fn insert_oci_blob(pool: &StorePool, repo: Uuid, digest: &str, size: i64) {
+    arsenal_store::query(
         r#"
         INSERT INTO oci_blobs (id, repository_id, digest, size_bytes, storage_key)
         VALUES ($1, $2, $3, $4, $5)
@@ -80,8 +81,8 @@ async fn insert_oci_blob(pool: &PgPool, repo: Uuid, digest: &str, size: i64) {
     .expect("failed to insert oci blob");
 }
 
-async fn insert_proxy_cache(pool: &PgPool, repo: Uuid, path: &str, size: i64) {
-    sqlx::query(
+async fn insert_proxy_cache(pool: &StorePool, repo: Uuid, path: &str, size: i64) {
+    arsenal_store::query(
         r#"
         INSERT INTO proxy_cache_artifacts
             (id, repository_id, path, storage_key, metadata_key, size_bytes)
@@ -107,8 +108,8 @@ struct Stats {
     blob_count: i64,
 }
 
-async fn read_stats(pool: &PgPool, repo: Uuid) -> Stats {
-    let row = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+async fn read_stats(pool: &StorePool, repo: Uuid) -> Stats {
+    let row = arsenal_store::query_as::<_, (i64, i64, i64, i64, i64)>(
         r#"
         SELECT logical_bytes, physical_bytes, unique_bytes, shared_bytes, blob_count
           FROM repository_storage_stats WHERE repository_id = $1
@@ -127,8 +128,8 @@ async fn read_stats(pool: &PgPool, repo: Uuid) -> Stats {
     }
 }
 
-async fn cleanup(pool: &PgPool, repo: Uuid) {
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn cleanup(pool: &StorePool, repo: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo)
         .execute(pool)
         .await;
@@ -262,11 +263,12 @@ async fn cloud_backend_shares_digest_across_repos() {
     assert_eq!(sa.unique, 0);
     assert_eq!(sb.shared, 900);
 
-    let instance: i64 =
-        sqlx::query_scalar("SELECT unique_bytes FROM instance_storage_stats WHERE id = true")
-            .fetch_one(&pool)
-            .await
-            .expect("instance row");
+    let instance: i64 = arsenal_store::query_scalar(
+        "SELECT unique_bytes FROM instance_storage_stats WHERE id = true",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("instance row");
     assert!(
         instance >= 900,
         "instance total counts the shared object once (>= 900)"
@@ -313,7 +315,7 @@ async fn refresh_lowers_physical_after_blob_removed() {
     assert_eq!(read_stats(&pool, repo).await.physical, 1200);
 
     // Simulate a GC reclaim of one layer, then re-run the refresher.
-    sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
+    arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
         .bind(repo)
         .bind(&d2)
         .execute(&pool)
@@ -345,7 +347,7 @@ async fn quota_usage_unchanged_by_dedup_stats() {
     insert_artifact(&pool, repo, "q/3", &key, 400).await;
 
     // The quota SUM (repository_service::get_storage_usage semantics).
-    let quota_usage: i64 = sqlx::query_scalar(
+    let quota_usage: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COALESCE(SUM(bytes), 0)::BIGINT FROM (
             SELECT size_bytes AS bytes FROM artifacts

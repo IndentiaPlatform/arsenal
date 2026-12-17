@@ -1,5 +1,7 @@
 # Rolling back to an earlier Artifact Keeper release
 
+> Historical procedure for the retired database. For current installations, follow [IndentiaDB cutover and recovery](../registry-store.md#offline-import). Do not apply these steps to an IndentiaDB tenant.
+
 **The short version:** set `SKIP_MIGRATIONS=true` on the older deployment. That
 is the supported rollback path, within the limits listed under
 [Releases you cannot roll back across](#releases-you-cannot-roll-back-across).

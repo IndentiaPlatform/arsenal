@@ -45,7 +45,7 @@ async fn service(state: &SharedState, key: &str) -> Result<(Uuid, ArtifactServic
 }
 
 async fn live(state: &SharedState, repo_id: Uuid, path: &str) -> Option<(Uuid, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, checksum_sha256::text FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -121,7 +121,7 @@ pub async fn read(state: &SharedState, key: &str, path: &str) -> Result<Option<B
         .get_by_key(key)
         .await
         .map_err(|e| e.to_string())?;
-    let storage_key: Option<String> = sqlx::query_scalar(
+    let storage_key: Option<String> = arsenal_store::query_scalar(
         "SELECT storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -155,7 +155,7 @@ pub async fn merge_metadata(
     let Some((id, _)) = live(state, repo_id, path).await else {
         return Err(format!("{} is not stored", clean(path)));
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, $2, $3) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = artifact_metadata.metadata || $3",
     )
@@ -182,7 +182,7 @@ pub async fn register(
     format: &str,
     metadata: &serde_json::Value,
 ) -> Result<Uuid, String> {
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -196,7 +196,7 @@ pub async fn register(
     let Some((id,)) = row else {
         return Err(format!("{} is not stored", clean(path)));
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, $2, $3) \
          ON CONFLICT (artifact_id) DO UPDATE SET format = $2, metadata = CASE \
            WHEN artifact_metadata.format = $2 \
@@ -291,7 +291,7 @@ mod tests {
         .await
         .expect("first write");
 
-        let bundle: Uuid = sqlx::query_scalar(
+        let bundle: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_lc_bundles (repository_key, name, version, created_by, created_millis) \
              VALUES ($1, $2, '1', 'admin', 0) RETURNING id",
         )
@@ -300,7 +300,7 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .unwrap();
-        let promotion: Uuid = sqlx::query_scalar(
+        let promotion: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_lc_promotions (bundle_id, environment, created_by, created_millis) \
              VALUES ($1, 'PROD', 'admin', 0) RETURNING id",
         )
@@ -308,7 +308,7 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_promoted_files (promotion_id, repository_id, repository_key, path, sha256) \
              VALUES ($1, $2, $3, 'a/imm.txt', 'x')",
         )
@@ -338,7 +338,7 @@ mod tests {
         .await;
         let content = read(&state, &key, "a/imm.txt").await;
 
-        sqlx::query("DELETE FROM compat_lc_bundles WHERE id = $1")
+        arsenal_store::query("DELETE FROM compat_lc_bundles WHERE id = $1")
             .bind(bundle)
             .execute(&fx.pool)
             .await

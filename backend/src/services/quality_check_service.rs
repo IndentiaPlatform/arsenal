@@ -3,9 +3,9 @@
 //! Runs pluggable quality checkers against artifacts, persists results,
 //! computes composite health scores, and evaluates quality gates.
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use sqlx::PgPool;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
@@ -161,7 +161,7 @@ const WEIGHT_QUALITY: i32 = 25;
 const WEIGHT_METADATA: i32 = 15;
 
 pub struct QualityCheckService {
-    db: PgPool,
+    db: StorePool,
     /// Storage registry used to resolve the *configured* backend for each
     /// repository when staging artifact content for gate evaluation. `None`
     /// when the service is built for read-only queries (health/gate lookups),
@@ -174,7 +174,7 @@ pub struct QualityCheckService {
 }
 
 impl QualityCheckService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             db,
             storage_registry: None,
@@ -194,7 +194,7 @@ impl QualityCheckService {
     /// and recalculate the artifact health score.
     pub async fn check_artifact(&self, artifact_id: Uuid) -> Result<()> {
         // 1. Fetch artifact
-        let artifact: Artifact = sqlx::query_as(
+        let artifact: Artifact = arsenal_store::query_as(
             r#"
             SELECT id, repository_id, path, name, version, size_bytes,
                    checksum_sha256, checksum_md5, checksum_sha1,
@@ -212,7 +212,7 @@ impl QualityCheckService {
         .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?;
 
         // 2. Fetch artifact metadata
-        let metadata: Option<ArtifactMetadata> = sqlx::query_as(
+        let metadata: Option<ArtifactMetadata> = arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, format, metadata, properties
             FROM artifact_metadata
@@ -227,7 +227,7 @@ impl QualityCheckService {
 
         // 3. Get repository format
         let format: String =
-            sqlx::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
+            arsenal_store::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
                 .bind(artifact.repository_id)
                 .fetch_one(&self.db)
                 .await
@@ -313,7 +313,7 @@ impl QualityCheckService {
 
     /// Run quality checks for all artifacts in a repository.
     pub async fn check_repository(&self, repository_id: Uuid) -> Result<u32> {
-        let artifact_ids: Vec<Uuid> = sqlx::query_scalar(
+        let artifact_ids: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repository_id)
@@ -360,7 +360,7 @@ impl QualityCheckService {
         let details = serde_json::to_value(&output.details)
             .map_err(|e| AppError::Internal(format!("Failed to serialize details: {}", e)))?;
 
-        let check_result_id: Uuid = sqlx::query_scalar(
+        let check_result_id: Uuid = arsenal_store::query_scalar(
             r#"
             INSERT INTO quality_check_results (
                 artifact_id, repository_id, check_type, status, score, passed,
@@ -389,7 +389,7 @@ impl QualityCheckService {
 
         // Persist individual issues
         for issue in &output.issues {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO quality_check_issues (
                     check_result_id, artifact_id, severity, category, title, description, location
@@ -423,7 +423,7 @@ impl QualityCheckService {
     pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
         // 1. Get all completed quality check results for this artifact
         //    (deduplicate by check_type, keeping latest)
-        let rows: Vec<CheckScoreRow> = sqlx::query_as(
+        let rows: Vec<CheckScoreRow> = arsenal_store::query_as(
             r#"
             SELECT DISTINCT ON (check_type)
                 check_type, score, passed, critical_count, high_count, medium_count, low_count
@@ -438,7 +438,7 @@ impl QualityCheckService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         // 2. Get security score from repo_security_scores (if exists)
-        let security_score: Option<i32> = sqlx::query_scalar(
+        let security_score: Option<i32> = arsenal_store::query_scalar(
             r#"
             SELECT score FROM repo_security_scores WHERE repository_id = (
                 SELECT repository_id FROM artifacts WHERE id = $1
@@ -498,7 +498,7 @@ impl QualityCheckService {
         }
 
         // 6. UPSERT into artifact_health_scores
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifact_health_scores (
                 artifact_id, health_score, health_grade,
@@ -548,7 +548,7 @@ impl QualityCheckService {
 
     /// Recalculate the aggregate health score for a repository.
     pub async fn recalculate_repo_health(&self, repository_id: Uuid) -> Result<()> {
-        let row: Option<RepoAggregateRow> = sqlx::query_as(
+        let row: Option<RepoAggregateRow> = arsenal_store::query_as(
             r#"
             SELECT
                 COALESCE(AVG(health_score), 100)::int4 as avg_score,
@@ -582,7 +582,7 @@ impl QualityCheckService {
 
         let health_grade = Grade::from_score(agg.avg_score).as_char().to_string();
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO repo_health_scores (
                 repository_id, health_score, health_grade,
@@ -636,7 +636,7 @@ impl QualityCheckService {
         repository_id: Uuid,
     ) -> Result<QualityGateEvaluation> {
         // 1. Get enabled quality gate for this repository (or global fallback)
-        let gate: QualityGate = sqlx::query_as(
+        let gate: QualityGate = arsenal_store::query_as(
             r#"
             SELECT id, repository_id, name, description,
                    min_health_score, min_security_score, min_quality_score, min_metadata_score,
@@ -658,7 +658,7 @@ impl QualityCheckService {
         })?;
 
         // 2. Get artifact health score
-        let health: ArtifactHealthScore = sqlx::query_as(
+        let health: ArtifactHealthScore = arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, health_score, health_grade,
                    security_score, license_score, quality_score, metadata_score,
@@ -746,7 +746,7 @@ impl QualityCheckService {
 
         // Check required_checks: verify each check_type exists in completed results
         if !gate.required_checks.is_empty() {
-            let completed_check_types: Vec<String> = sqlx::query_scalar(
+            let completed_check_types: Vec<String> = arsenal_store::query_scalar(
                 r#"
                 SELECT DISTINCT check_type
                 FROM quality_check_results
@@ -794,7 +794,7 @@ impl QualityCheckService {
         let details_json = serde_json::to_value(&evaluation)
             .map_err(|e| AppError::Internal(format!("Failed to serialize evaluation: {}", e)))?;
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO quality_gate_evaluations (
                 artifact_id, quality_gate_id, passed, action, health_score, details, evaluated_at
@@ -833,18 +833,19 @@ impl QualityCheckService {
     /// in-limit artifact the returned bytes are byte-for-byte identical to the
     /// previous `storage.get()` result, so gate evaluation is unchanged.
     async fn fetch_artifact_content(&self, artifact: &Artifact) -> Result<Bytes> {
-        use sqlx::Row;
-        let row =
-            sqlx::query("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-                .bind(artifact.repository_id)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| {
-                    AppError::Database(format!(
-                        "Failed to fetch storage location for repository {}: {}",
-                        artifact.repository_id, e
-                    ))
-                })?;
+        use arsenal_store::Row;
+        let row = arsenal_store::query(
+            "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+        )
+        .bind(artifact.repository_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| {
+            AppError::Database(format!(
+                "Failed to fetch storage location for repository {}: {}",
+                artifact.repository_id, e
+            ))
+        })?;
         let storage_backend: String = row.try_get("storage_backend").unwrap_or_default();
         let storage_path: String = row.try_get("storage_path").unwrap_or_default();
 
@@ -1019,7 +1020,7 @@ impl QualityCheckService {
         &self,
         artifact_id: Uuid,
     ) -> Result<Option<ArtifactHealthScore>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, health_score, health_grade,
                    security_score, license_score, quality_score, metadata_score,
@@ -1037,7 +1038,7 @@ impl QualityCheckService {
 
     /// Get repository health score.
     pub async fn get_repo_health(&self, repository_id: Uuid) -> Result<Option<RepoHealthScore>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, repository_id, health_score, health_grade,
                    avg_security_score, avg_license_score, avg_quality_score, avg_metadata_score,
@@ -1055,7 +1056,7 @@ impl QualityCheckService {
 
     /// List all repo health scores (for dashboard).
     pub async fn list_repo_health_scores(&self) -> Result<Vec<RepoHealthScore>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, repository_id, health_score, health_grade,
                    avg_security_score, avg_license_score, avg_quality_score, avg_metadata_score,
@@ -1072,7 +1073,7 @@ impl QualityCheckService {
 
     /// List quality check results for an artifact.
     pub async fn list_checks(&self, artifact_id: Uuid) -> Result<Vec<QualityCheckResult>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
@@ -1106,7 +1107,7 @@ impl QualityCheckService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<QualityCheckResult>, i64)> {
-        let rows = sqlx::query_as::<_, QualityCheckResult>(
+        let rows = arsenal_store::query_as::<_, QualityCheckResult>(
             r#"
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
@@ -1130,7 +1131,7 @@ impl QualityCheckService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total: i64 = sqlx::query_scalar(
+        let total: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM quality_check_results
@@ -1151,7 +1152,7 @@ impl QualityCheckService {
 
     /// Get a specific quality check result by ID.
     pub async fn get_check(&self, check_id: Uuid) -> Result<QualityCheckResult> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
@@ -1170,7 +1171,7 @@ impl QualityCheckService {
 
     /// List issues for a specific check result.
     pub async fn list_check_issues(&self, check_result_id: Uuid) -> Result<Vec<QualityCheckIssue>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, check_result_id, artifact_id, severity, category,
                    title, description, location, is_suppressed,
@@ -1197,7 +1198,7 @@ impl QualityCheckService {
 
     /// Suppress a quality issue.
     pub async fn suppress_issue(&self, issue_id: Uuid, user_id: Uuid, reason: &str) -> Result<()> {
-        let rows_affected = sqlx::query(
+        let rows_affected = arsenal_store::query(
             r#"
             UPDATE quality_check_issues
             SET is_suppressed = true, suppressed_by = $2, suppressed_reason = $3, suppressed_at = NOW()
@@ -1224,7 +1225,7 @@ impl QualityCheckService {
 
     /// Unsuppress a quality issue.
     pub async fn unsuppress_issue(&self, issue_id: Uuid) -> Result<()> {
-        let rows_affected = sqlx::query(
+        let rows_affected = arsenal_store::query(
             r#"
             UPDATE quality_check_issues
             SET is_suppressed = false, suppressed_by = NULL, suppressed_reason = NULL, suppressed_at = NULL
@@ -1251,7 +1252,7 @@ impl QualityCheckService {
     pub async fn list_gates(&self, repository_id: Option<Uuid>) -> Result<Vec<QualityGate>> {
         match repository_id {
             Some(repo_id) => {
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                     SELECT id, repository_id, name, description,
                            min_health_score, min_security_score, min_quality_score, min_metadata_score,
@@ -1269,7 +1270,7 @@ impl QualityCheckService {
                 .map_err(|e| AppError::Database(e.to_string()))
             }
             None => {
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                     SELECT id, repository_id, name, description,
                            min_health_score, min_security_score, min_quality_score, min_metadata_score,
@@ -1289,7 +1290,7 @@ impl QualityCheckService {
 
     /// Get a single quality gate by ID.
     pub async fn get_gate(&self, gate_id: Uuid) -> Result<QualityGate> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT id, repository_id, name, description,
                    min_health_score, min_security_score, min_quality_score, min_metadata_score,
@@ -1309,7 +1310,7 @@ impl QualityCheckService {
 
     /// Create a new quality gate.
     pub async fn create_gate(&self, gate: CreateQualityGateInput) -> Result<QualityGate> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             INSERT INTO quality_gates (
                 repository_id, name, description,
@@ -1376,7 +1377,7 @@ impl QualityCheckService {
             .accepted_grade_status
             .unwrap_or_else(|| AcceptedGradeStatus::from_db(&existing.accepted_grade_status));
 
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             UPDATE quality_gates SET
                 name = $2,
@@ -1426,7 +1427,7 @@ impl QualityCheckService {
 
     /// Delete a quality gate by ID.
     pub async fn delete_gate(&self, gate_id: Uuid) -> Result<()> {
-        let rows_affected = sqlx::query("DELETE FROM quality_gates WHERE id = $1")
+        let rows_affected = arsenal_store::query("DELETE FROM quality_gates WHERE id = $1")
             .bind(gate_id)
             .execute(&self.db)
             .await
@@ -1442,7 +1443,7 @@ impl QualityCheckService {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct CheckScoreRow {
     check_type: String,
     score: Option<i32>,
@@ -1453,7 +1454,7 @@ struct CheckScoreRow {
     low_count: i32,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct RepoAggregateRow {
     avg_score: i32,
     avg_security: Option<i32>,

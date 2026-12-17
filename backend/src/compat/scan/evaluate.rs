@@ -10,9 +10,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::scan::findings::severity_rank;
@@ -569,8 +569,8 @@ pub const APPLIED: &str = "policy-applied";
 
 /// Records that watches or policies changed; the worker re-evaluates every
 /// evaluated artifact on its next round. A failure is logged only.
-pub async fn touch(db: &PgPool) {
-    let done = sqlx::query(
+pub async fn touch(db: &StorePool) {
+    let done = arsenal_store::query(
         "INSERT INTO compat_xr_state (worker, watermark_at, watermark_id, updated_at) \
          VALUES ($1, clock_timestamp(), gen_random_uuid(), now()) \
          ON CONFLICT (worker) DO UPDATE SET watermark_at = EXCLUDED.watermark_at, \
@@ -588,8 +588,8 @@ pub async fn touch(db: &PgPool) {
 /// deleted, and marks a change when there were any, so the next round
 /// re-evaluates (another live rule may still cover them). Returns how many
 /// violations were un-ignored.
-pub async fn lapse_ignores(db: &PgPool) -> sqlx::Result<u64> {
-    let n = sqlx::query(
+pub async fn lapse_ignores(db: &StorePool) -> arsenal_store::Result<u64> {
+    let n = arsenal_store::query(
         "UPDATE compat_xr_violations v SET ignore_rule_id = NULL, updated_at = now() \
          FROM compat_xr_ignore_rules g WHERE g.id = v.ignore_rule_id \
            AND (g.deleted_at IS NOT NULL OR g.expires_at <= now())",
@@ -604,13 +604,14 @@ pub async fn lapse_ignores(db: &PgPool) -> sqlx::Result<u64> {
 }
 
 /// The change mark not applied yet, if any.
-pub async fn pending_change(db: &PgPool) -> sqlx::Result<Option<Uuid>> {
-    let rows: Vec<(String, Uuid)> =
-        sqlx::query_as("SELECT worker, watermark_id FROM compat_xr_state WHERE worker IN ($1, $2)")
-            .bind(CHANGED)
-            .bind(APPLIED)
-            .fetch_all(db)
-            .await?;
+pub async fn pending_change(db: &StorePool) -> arsenal_store::Result<Option<Uuid>> {
+    let rows: Vec<(String, Uuid)> = arsenal_store::query_as(
+        "SELECT worker, watermark_id FROM compat_xr_state WHERE worker IN ($1, $2)",
+    )
+    .bind(CHANGED)
+    .bind(APPLIED)
+    .fetch_all(db)
+    .await?;
     let get = |w: &str| rows.iter().find(|(k, _)| k == w).map(|(_, id)| *id);
     Ok(match (get(CHANGED), get(APPLIED)) {
         (Some(c), a) if Some(c) != a => Some(c),
@@ -619,8 +620,8 @@ pub async fn pending_change(db: &PgPool) -> sqlx::Result<Option<Uuid>> {
 }
 
 /// Records `mark` as applied.
-pub async fn applied(db: &PgPool, mark: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn applied(db: &StorePool, mark: Uuid) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO compat_xr_state (worker, watermark_id, updated_at) VALUES ($1, $2, now()) \
          ON CONFLICT (worker) DO UPDATE SET watermark_id = EXCLUDED.watermark_id, updated_at = now()",
     )
@@ -639,15 +640,15 @@ pub struct ActiveWatch {
 }
 
 /// The active watches with their policies, in name order.
-pub async fn active_watches(db: &PgPool) -> sqlx::Result<Vec<ActiveWatch>> {
-    let watches: Vec<(Uuid, String, Value)> = sqlx::query_as(
+pub async fn active_watches(db: &StorePool) -> arsenal_store::Result<Vec<ActiveWatch>> {
+    let watches: Vec<(Uuid, String, Value)> = arsenal_store::query_as(
         "SELECT id, name, resources FROM compat_xr_watches WHERE active = true ORDER BY name",
     )
     .fetch_all(db)
     .await?;
     let mut out = Vec::with_capacity(watches.len());
     for (id, name, resources) in watches {
-        let policies: Vec<Policy> = sqlx::query_as(
+        let policies: Vec<Policy> = arsenal_store::query_as(
             "SELECT p.id, p.name, p.project_key, p.type, p.description, p.rules, p.author, \
              p.created_at, p.modified_at FROM compat_xr_watch_policies wp \
              JOIN compat_xr_policies p ON p.id = wp.policy_id \
@@ -670,8 +671,8 @@ pub async fn active_watches(db: &PgPool) -> sqlx::Result<Vec<ActiveWatch>> {
 
 /// The ignore rules not deleted (`compat_xr_ignore_rules`, migration
 /// 1260); [`evaluate`] skips the expired ones.
-pub async fn ignore_rules(db: &PgPool) -> sqlx::Result<Vec<IgnoreRule>> {
-    let rows: Vec<(Uuid, Value, Option<DateTime<Utc>>)> = sqlx::query_as(
+pub async fn ignore_rules(db: &StorePool) -> arsenal_store::Result<Vec<IgnoreRule>> {
+    let rows: Vec<(Uuid, Value, Option<DateTime<Utc>>)> = arsenal_store::query_as(
         "SELECT id, filters, expires_at FROM compat_xr_ignore_rules \
          WHERE deleted_at IS NULL ORDER BY created_at, id",
     )
@@ -690,9 +691,9 @@ pub async fn ignore_rules(db: &PgPool) -> sqlx::Result<Vec<IgnoreRule>> {
 /// Operational-risk data of `components`, read from the registry metadata
 /// (`compat_xr_pkg_meta`, plan task 6.2).
 pub async fn op_risk(
-    db: &PgPool,
+    db: &StorePool,
     components: &[ComponentView],
-) -> sqlx::Result<HashMap<String, OpRisk>> {
+) -> arsenal_store::Result<HashMap<String, OpRisk>> {
     Ok(crate::compat::scan::oprisk::assessments(db, components)
         .await?
         .into_iter()
@@ -711,8 +712,11 @@ pub fn needs_op_risk(watches: &[&ActiveWatch]) -> bool {
 }
 
 /// The repository key and path of a live artifact.
-pub async fn artifact_ref(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Option<ArtifactRef>> {
-    let row: Option<(String, String)> = sqlx::query_as(
+pub async fn artifact_ref(
+    db: &StorePool,
+    artifact_id: Uuid,
+) -> arsenal_store::Result<Option<ArtifactRef>> {
+    let row: Option<(String, String)> = arsenal_store::query_as(
         "SELECT r.key, a.path FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE a.id = $1 AND a.is_deleted = false",
     )
@@ -729,11 +733,11 @@ pub async fn artifact_ref(db: &PgPool, artifact_id: Uuid) -> sqlx::Result<Option
 /// Evaluates every active watch covering the artifact and replaces its
 /// stored violations. Returns how many it now has.
 pub async fn evaluate_artifact(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     watches: &[ActiveWatch],
     ignore: &[IgnoreRule],
-) -> sqlx::Result<usize> {
+) -> arsenal_store::Result<usize> {
     let Some(artifact) = artifact_ref(db, artifact_id).await? else {
         return Ok(0);
     };
@@ -770,11 +774,15 @@ pub async fn evaluate_artifact(
 
 /// Replaces the stored violations of `artifact_id` by `violations`, keeping
 /// the id and `created_at` of rows that stay.
-pub async fn store(db: &PgPool, artifact_id: Uuid, violations: &[Violation]) -> sqlx::Result<()> {
+pub async fn store(
+    db: &StorePool,
+    artifact_id: Uuid,
+    violations: &[Violation],
+) -> arsenal_store::Result<()> {
     let mut tx = db.begin().await?;
     let mut keep: Vec<Uuid> = Vec::with_capacity(violations.len());
     for v in violations {
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_xr_violations (watch_id, policy_id, rule_name, kind, issue_id, \
                artifact_id, components, severity, is_blocking, fail_build, ignore_rule_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
@@ -800,22 +808,24 @@ pub async fn store(db: &PgPool, artifact_id: Uuid, violations: &[Violation]) -> 
         .await?;
         keep.push(id);
     }
-    sqlx::query("DELETE FROM compat_xr_violations WHERE artifact_id = $1 AND NOT (id = ANY($2))")
-        .bind(artifact_id)
-        .bind(&keep)
-        .execute(&mut *tx)
-        .await?;
+    arsenal_store::query(
+        "DELETE FROM compat_xr_violations WHERE artifact_id = $1 AND NOT (id = ANY($2))",
+    )
+    .bind(artifact_id)
+    .bind(&keep)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 
 /// Re-evaluates every artifact the worker has seen, in pages.
-pub async fn reevaluate_all(db: &PgPool) -> sqlx::Result<usize> {
+pub async fn reevaluate_all(db: &StorePool) -> arsenal_store::Result<usize> {
     let watches = active_watches(db).await?;
     let ignore = ignore_rules(db).await?;
     let mut after = Uuid::nil();
     let mut n = 0;
     loop {
-        let page: Vec<Uuid> = sqlx::query_scalar(
+        let page: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT artifact_id FROM compat_xr_artifacts \
              WHERE artifact_id > $1 ORDER BY artifact_id LIMIT 500",
         )
@@ -834,7 +844,7 @@ pub async fn reevaluate_all(db: &PgPool) -> sqlx::Result<usize> {
         after = last;
     }
     // Violations of artifacts deleted since (soft deletes keep the row).
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_xr_violations v WHERE NOT EXISTS (SELECT 1 FROM artifacts a \
          WHERE a.id = v.artifact_id AND a.is_deleted = false)",
     )

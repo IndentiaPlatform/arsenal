@@ -212,7 +212,7 @@ async fn read_identity(file: std::path::PathBuf) -> Option<(String, String)> {
 
 /// Whether the repository normalizes pushed versions.
 async fn normalizes(state: &SharedState, key: &str) -> bool {
-    sqlx::query_scalar::<_, Option<bool>>(
+    arsenal_store::query_scalar::<_, Option<bool>>(
         "SELECT (c.config->>'enableNormalizedVersion')::boolean FROM compat_repo_config c \
          JOIN repositories r ON r.id = c.repository_id WHERE r.key = $1",
     )
@@ -247,7 +247,7 @@ pub async fn serve(
         .map(|k| k.into_owned())
         .unwrap_or_else(|_| key.to_string());
     let repo_id: Option<uuid::Uuid> =
-        sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+        arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
             .bind(&repo)
             .fetch_optional(&state.db)
             .await

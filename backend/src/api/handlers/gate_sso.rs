@@ -633,7 +633,7 @@ mod tests {
         assert!(cookies.iter().any(|c| c.starts_with("ak_refresh_token=")));
 
         let row: (uuid::Uuid, bool) =
-            sqlx::query_as("SELECT id, is_admin FROM users WHERE username = $1")
+            arsenal_store::query_as("SELECT id, is_admin FROM users WHERE username = $1")
                 .bind(&subject)
                 .fetch_one(&pool)
                 .await
@@ -648,7 +648,7 @@ mod tests {
         .await
         .unwrap();
         let again: (uuid::Uuid, bool) =
-            sqlx::query_as("SELECT id, is_admin FROM users WHERE username = $1")
+            arsenal_store::query_as("SELECT id, is_admin FROM users WHERE username = $1")
                 .bind(&subject)
                 .fetch_one(&pool)
                 .await
@@ -659,7 +659,7 @@ mod tests {
         // An operator assigns a role the gate does not manage; the admin role
         // is then removed at the IdP. The next sign-in demotes the account
         // (B1) and keeps the operator's role (B5).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO user_roles (user_id, role_id) \
              SELECT $1, id FROM roles WHERE name = 'repository-owner' ON CONFLICT DO NOTHING",
         )
@@ -674,7 +674,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let demoted: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+        let demoted: bool = arsenal_store::query_scalar("SELECT is_admin FROM users WHERE id = $1")
             .bind(row.0)
             .fetch_one(&pool)
             .await
@@ -683,7 +683,7 @@ mod tests {
             !demoted,
             "losing the admin role at the IdP must remove admin"
         );
-        let roles: Vec<String> = sqlx::query_scalar(
+        let roles: Vec<String> = arsenal_store::query_scalar(
             "SELECT r.name::text FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
              WHERE ur.user_id = $1 ORDER BY r.name",
         )
@@ -721,7 +721,7 @@ mod tests {
         for foreign in [Some(uuid::Uuid::new_v4()), None] {
             let subject = format!("shared-sub-{}", uuid::Uuid::new_v4());
             let victim = format!("victim-{}", uuid::Uuid::new_v4().simple());
-            let victim_id: uuid::Uuid = sqlx::query_scalar(
+            let victim_id: uuid::Uuid = arsenal_store::query_scalar(
                 "INSERT INTO users (username, email, auth_provider, external_id, auth_provider_id, is_admin) \
                  VALUES ($1, $2, 'oidc', $3, $4, false) RETURNING id",
             )
@@ -740,7 +740,7 @@ mod tests {
                 (ROLES_HEADER, "tenant_admin"),
             ]);
             let signed_in_as = match gate_login_with(state.clone(), h, Some(c.clone())).await {
-                Ok(_) => sqlx::query_scalar::<_, uuid::Uuid>(
+                Ok(_) => arsenal_store::query_scalar::<_, uuid::Uuid>(
                     "SELECT id FROM users WHERE external_id = $1 AND auth_provider_id = $2",
                 )
                 .bind(&subject)
@@ -751,11 +751,12 @@ mod tests {
                 Err(_) => None,
             };
             assert_ne!(signed_in_as, Some(victim_id), "foreign = {foreign:?}");
-            let victim_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-                .bind(victim_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            let victim_admin: bool =
+                arsenal_store::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                    .bind(victim_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             assert!(
                 !victim_admin,
                 "the victim must not be made admin ({foreign:?})"

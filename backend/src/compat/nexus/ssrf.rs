@@ -28,6 +28,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::RwLock;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::State,
@@ -37,7 +38,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::NexusError;
@@ -356,9 +356,9 @@ impl SsrfSettings {
 
 /// Read the stored settings (defaults when no row exists) and make them the
 /// ones this process enforces.
-pub async fn load(db: &PgPool) -> Result<SsrfSettings, sqlx::Error> {
+pub async fn load(db: &StorePool) -> Result<SsrfSettings, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(SETTINGS_KEY)
             .fetch_optional(db)
             .await?;
@@ -369,8 +369,8 @@ pub async fn load(db: &PgPool) -> Result<SsrfSettings, sqlx::Error> {
     Ok(settings)
 }
 
-async fn save(db: &PgPool, settings: &SsrfSettings) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn save(db: &StorePool, settings: &SsrfSettings) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -384,7 +384,7 @@ async fn save(db: &PgPool, settings: &SsrfSettings) -> Result<(), sqlx::Error> {
 
 /// Keep the in-process copy in step with the store (other replicas may PUT).
 /// Does nothing outside a tokio runtime.
-pub fn spawn_refresher(db: PgPool) {
+pub fn spawn_refresher(db: StorePool) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -423,7 +423,7 @@ pub fn host_of(target: &str) -> Option<String> {
 
 /// The shared check: resolves the host of `target` (URL or host) and judges
 /// it against the stored settings.
-pub async fn check_host(db: &PgPool, target: &str) -> Result<(), SsrfBlock> {
+pub async fn check_host(db: &StorePool, target: &str) -> Result<(), SsrfBlock> {
     let settings = match load(db).await {
         Ok(s) => s,
         Err(_) => current(),
@@ -445,7 +445,7 @@ pub async fn check_host(db: &PgPool, target: &str) -> Result<(), SsrfBlock> {
 /// address. The repository layer uses this to store a proxy remote URL the
 /// native guard refuses (`localhost`) when the administrator allowed it in
 /// `/v1/security/ssrf-protection`, as Nexus does.
-pub async fn opens_native_block(db: &PgPool, url: &str) -> bool {
+pub async fn opens_native_block(db: &StorePool, url: &str) -> bool {
     let settings = match load(db).await {
         Ok(s) => s,
         Err(_) => current(),

@@ -6,7 +6,7 @@
 //! visibility gate and the REST delete are the real ones.
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test agent_plugins_tests
 //! ```
 
@@ -110,7 +110,7 @@ fn names(doc: &Value) -> Vec<String> {
 
 struct Rig {
     app: Router,
-    pool: sqlx::PgPool,
+    pool: arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     key: String,
     user_id: uuid::Uuid,
@@ -161,11 +161,11 @@ impl Rig {
     }
 
     async fn teardown(self) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(self.user_id)
             .execute(&self.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
             .bind(self.repo_id)
             .execute(&self.pool)
             .await;
@@ -323,7 +323,7 @@ async fn publish_index_download_delete_reindex() {
 async fn private_repository_token_in_path() {
     let r = rig(false).await;
     let key = r.key.clone();
-    sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
         .bind(r.repo_id)
         .execute(&r.pool)
         .await

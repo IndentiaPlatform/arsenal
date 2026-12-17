@@ -21,7 +21,7 @@ async fn seed(
     metadata: Option<serde_json::Value>,
     created_offset_secs: i64,
 ) -> uuid::Uuid {
-    let id: uuid::Uuid = sqlx::query_scalar(
+    let id: uuid::Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
          checksum_sha256, content_type, storage_key, created_at) \
          VALUES ($1, $2, $3, '1.0', 10, repeat('b', 64), 'application/octet-stream', $4, \
@@ -37,7 +37,7 @@ async fn seed(
     .await
     .unwrap();
     if let Some(metadata) = metadata {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'conda', $2)",
         )
         .bind(id)
@@ -181,12 +181,12 @@ async fn cursor_render_is_byte_identical_to_the_document_render_4176() {
         7,
     )
     .await;
-    sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
         .bind(pulled)
         .execute(&fx.pool)
         .await
         .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'quarantined', \
                 quarantine_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
     )
@@ -220,7 +220,7 @@ async fn cursor_render_is_byte_identical_to_the_document_render_4176() {
         3,
     )
     .await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'quarantined', \
                 quarantine_until = NOW() + INTERVAL '1 hour' WHERE id = $1",
     )
@@ -228,7 +228,7 @@ async fn cursor_render_is_byte_identical_to_the_document_render_4176() {
     .execute(&fx.pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL \
           WHERE id = $1",
     )
@@ -245,7 +245,7 @@ async fn cursor_render_is_byte_identical_to_the_document_render_4176() {
         6,
     )
     .await;
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
         .bind(gone)
         .execute(&fx.pool)
         .await

@@ -303,7 +303,7 @@ fn plain_not_found(text: &str, head: bool) -> Response {
     resp
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -619,7 +619,7 @@ fn search(
 // ------------------------------------------------------------------ data ----
 
 /// A `.nupkg` artifact row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct Row {
     id: Uuid,
     path: String,
@@ -698,11 +698,11 @@ pub fn is_package_path(path: &str) -> bool {
 }
 
 async fn rows_of(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     lid: Option<&str>,
-) -> sqlx::Result<Vec<Row>> {
-    let rows: Vec<Row> = sqlx::query_as(
+) -> arsenal_store::Result<Vec<Row>> {
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT id, ltrim(path, '/') AS path, size_bytes, checksum_sha256, storage_key, created_at \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND lower(path) LIKE '%.nupkg' \
@@ -752,7 +752,7 @@ async fn describe(state: &SharedState, source: &Source, rows: Vec<Row>) -> Vec<E
     }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let kept: HashMap<Uuid, (String, Vec<u8>, String)> =
-        sqlx::query_as::<_, (Uuid, String, Vec<u8>, String)>(
+        arsenal_store::query_as::<_, (Uuid, String, Vec<u8>, String)>(
             "SELECT artifact_id, sha256, nuspec, sha512 FROM nexus_nuget_nuspecs \
              WHERE artifact_id = ANY($1)",
         )
@@ -822,8 +822,14 @@ async fn read_stored(state: &SharedState, source: &Source, row: &Row) -> Option<
     Some((Bytes::from(nuspec), sha512))
 }
 
-async fn keep(db: &sqlx::PgPool, artifact_id: Uuid, sha256: &str, nuspec: &[u8], sha512: &str) {
-    let r = sqlx::query(
+async fn keep(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+    sha256: &str,
+    nuspec: &[u8],
+    sha512: &str,
+) {
+    let r = arsenal_store::query(
         "INSERT INTO nexus_nuget_nuspecs (artifact_id, sha256, nuspec, sha512) \
          VALUES ($1, $2, $3, $4) ON CONFLICT (artifact_id) DO UPDATE \
          SET sha256 = EXCLUDED.sha256, nuspec = EXCLUDED.nuspec, sha512 = EXCLUDED.sha512",
@@ -879,8 +885,12 @@ async fn serve_row(
 }
 
 /// The live row at `path` (any case) in `source`.
-async fn row_at(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+async fn row_at(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT id, ltrim(path, '/') AS path, size_bytes, checksum_sha256, storage_key, created_at \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND lower(ltrim(path, '/')) = lower($2) \
@@ -1229,7 +1239,7 @@ pub(super) async fn store_bytes(
         .put(&key, bytes)
         .await
         .map_err(|e| NexusError::from(e).into_response())?;
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, uploaded_by) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \

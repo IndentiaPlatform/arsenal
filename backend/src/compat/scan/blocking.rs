@@ -14,9 +14,9 @@
 //! (npm packument, `maven-metadata.xml`, the PyPI simple index) is never
 //! refused. A database error never blocks: the read goes on as before.
 
+use arsenal_store::StorePool;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::ArtifactoryError;
@@ -101,12 +101,12 @@ const BLOCKED: &str = "WITH RECURSIVE keys(id) AS ( \
 /// The stored path of a blocked artifact of `repo` at `path` (exact), or
 /// ending in `/<name>` when `name` is non-empty.
 pub async fn blocked_path(
-    db: &PgPool,
+    db: &StorePool,
     repo: &str,
     path: &str,
     name: &str,
-) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar(BLOCKED)
+) -> arsenal_store::Result<Option<String>> {
+    arsenal_store::query_scalar(BLOCKED)
         .bind(keys_of(repo))
         .bind(path.trim_matches('/'))
         .bind(name)
@@ -248,12 +248,12 @@ mod tests {
     /// with one blocking violation of an active watch (ids: repo, policy,
     /// watch).
     async fn seed_blocked(
-        db: &PgPool,
+        db: &StorePool,
         key: &str,
         format: &str,
         path: &str,
     ) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid) {
-        let repo: uuid::Uuid = sqlx::query_scalar(
+        let repo: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path, \
              is_public) VALUES ($1, $1, $2::repository_format, 'local', 'filesystem', '/tmp/none', \
              true) RETURNING id",
@@ -263,7 +263,7 @@ mod tests {
         .fetch_one(db)
         .await
         .unwrap();
-        let art: uuid::Uuid = sqlx::query_scalar(
+        let art: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, 'p', '1.0.0', 6, $3, \
              'application/octet-stream', 'p') RETURNING id",
@@ -274,7 +274,7 @@ mod tests {
         .fetch_one(db)
         .await
         .unwrap();
-        let pid: uuid::Uuid = sqlx::query_scalar(
+        let pid: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_xr_policies (name, type, rules, author, created_at, modified_at) \
              VALUES ($1, 'security', '[]'::jsonb, 'admin', now(), now()) RETURNING id",
         )
@@ -282,7 +282,7 @@ mod tests {
         .fetch_one(db)
         .await
         .unwrap();
-        let wid: uuid::Uuid = sqlx::query_scalar(
+        let wid: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_xr_watches (name, active, resources) VALUES ($1, true, '[]'::jsonb) \
              RETURNING id",
         )
@@ -290,7 +290,7 @@ mod tests {
         .fetch_one(db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_violations (watch_id, policy_id, rule_name, kind, issue_id, \
              artifact_id, severity, is_blocking) VALUES ($1, $2, 'r', 'security', 'X-1', $3, 'High', true)",
         )
@@ -303,19 +303,23 @@ mod tests {
         (repo, pid, wid)
     }
 
-    async fn unseed(db: &PgPool, (repo, pid, wid): (uuid::Uuid, uuid::Uuid, uuid::Uuid)) {
+    async fn unseed(db: &StorePool, (repo, pid, wid): (uuid::Uuid, uuid::Uuid, uuid::Uuid)) {
         for (sql, id) in [
             ("DELETE FROM compat_xr_watches WHERE id = $1", wid),
             ("DELETE FROM compat_xr_policies WHERE id = $1", pid),
             ("DELETE FROM repositories WHERE id = $1", repo),
         ] {
-            sqlx::query(sql).bind(id).execute(db).await.unwrap();
+            arsenal_store::query(sql)
+                .bind(id)
+                .execute(db)
+                .await
+                .unwrap();
         }
     }
 
     /// GET `uri` through the whole compat router, anonymously: the status
     /// and the body text.
-    async fn get_through_router(db: &PgPool, uri: &str) -> (StatusCode, String) {
+    async fn get_through_router(db: &StorePool, uri: &str) -> (StatusCode, String) {
         use axum::body::{to_bytes, Body};
         use tower::ServiceExt;
         let state = crate::compat::tests::test_state_with_pool(db.clone());
@@ -398,18 +402,22 @@ mod tests {
         let ids = seed_blocked(&db, &key, "npm", &path).await;
         let wid = ids.2;
         let file = format!("p{n}-1.0.0.tgz");
-        sqlx::query("UPDATE compat_xr_violations SET is_blocking = false WHERE watch_id = $1")
-            .bind(wid)
-            .execute(&db)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE compat_xr_violations SET is_blocking = false WHERE watch_id = $1",
+        )
+        .bind(wid)
+        .execute(&db)
+        .await
+        .unwrap();
         // A non-blocking violation: served.
         assert_eq!(blocked_path(&db, &key, &path, "").await.unwrap(), None);
-        sqlx::query("UPDATE compat_xr_violations SET is_blocking = true WHERE watch_id = $1")
-            .bind(wid)
-            .execute(&db)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE compat_xr_violations SET is_blocking = true WHERE watch_id = $1",
+        )
+        .bind(wid)
+        .execute(&db)
+        .await
+        .unwrap();
         // Blocked by exact path, by file name, and through the cache key.
         let want = Some(path.clone());
         assert_eq!(blocked_path(&db, &key, &path, "").await.unwrap(), want);
@@ -425,35 +433,37 @@ mod tests {
         );
         // A live ignore rule lifts the block; once it expires or is deleted
         // the read is refused again, before any re-evaluation.
-        let rule: uuid::Uuid = sqlx::query_scalar(
+        let rule: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_xr_ignore_rules (author, notes, filters) \
              VALUES ('admin', 'n', '{}'::jsonb) RETURNING id",
         )
         .fetch_one(&db)
         .await
         .unwrap();
-        sqlx::query("UPDATE compat_xr_violations SET ignore_rule_id = $2 WHERE watch_id = $1")
-            .bind(wid)
-            .bind(rule)
-            .execute(&db)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE compat_xr_violations SET ignore_rule_id = $2 WHERE watch_id = $1",
+        )
+        .bind(wid)
+        .bind(rule)
+        .execute(&db)
+        .await
+        .unwrap();
         assert_eq!(blocked_path(&db, &key, &path, "").await.unwrap(), None);
         for lapse in [
             "UPDATE compat_xr_ignore_rules SET expires_at = now() - interval '1 minute' WHERE id = $1",
             "UPDATE compat_xr_ignore_rules SET expires_at = NULL, deleted_at = now() WHERE id = $1",
         ] {
-            sqlx::query(lapse).bind(rule).execute(&db).await.unwrap();
+            arsenal_store::query(lapse).bind(rule).execute(&db).await.unwrap();
             assert_eq!(blocked_path(&db, &key, &path, "").await.unwrap(), want);
         }
-        sqlx::query("DELETE FROM compat_xr_ignore_rules WHERE id = $1")
+        arsenal_store::query("DELETE FROM compat_xr_ignore_rules WHERE id = $1")
             .bind(rule)
             .execute(&db)
             .await
             .unwrap();
         // A read through a virtual that has the repository as a member.
         let virt = format!("{key}-virtual");
-        let vid: uuid::Uuid = sqlx::query_scalar(
+        let vid: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path, \
              is_public) VALUES ($1, $1, 'npm', 'virtual', 'filesystem', '/tmp/none', true) \
              RETURNING id",
@@ -462,7 +472,7 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -472,26 +482,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(blocked_path(&db, &virt, &path, "").await.unwrap(), want);
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(vid)
             .execute(&db)
             .await
             .unwrap();
         // An inactive watch does not block.
-        sqlx::query("UPDATE compat_xr_watches SET active = false WHERE id = $1")
+        arsenal_store::query("UPDATE compat_xr_watches SET active = false WHERE id = $1")
             .bind(wid)
             .execute(&db)
             .await
             .unwrap();
         assert_eq!(blocked_path(&db, &key, &path, "").await.unwrap(), None);
         // Deleting the watch removes the violation.
-        sqlx::query("UPDATE compat_xr_watches SET active = true WHERE id = $1")
+        arsenal_store::query("UPDATE compat_xr_watches SET active = true WHERE id = $1")
             .bind(wid)
             .execute(&db)
             .await
             .unwrap();
         assert_eq!(blocked_path(&db, &key, &path, "").await.unwrap(), want);
-        sqlx::query("DELETE FROM compat_xr_watches WHERE id = $1")
+        arsenal_store::query("DELETE FROM compat_xr_watches WHERE id = $1")
             .bind(wid)
             .execute(&db)
             .await

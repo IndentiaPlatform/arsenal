@@ -18,6 +18,7 @@
 //! not JSON: parsing it as JSON produced an empty ~24-byte index.
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -30,7 +31,6 @@ use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 use std::io::Write as IoWrite;
 use tracing::info;
 
@@ -79,7 +79,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_rubygems_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_rubygems_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["rubygems"], "a RubyGems").await
 }
 
@@ -102,7 +102,7 @@ async fn gem_info(
 
     if let Some(artifact) = artifact {
         // Get download count
-        let download_count: i64 = sqlx::query_scalar!(
+        let download_count: i64 = arsenal_store::query_scalar!(
             "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
             artifact.id
         )
@@ -649,11 +649,11 @@ const PRERELEASE_SPECS_QUERY: &str = r#"
 
 /// Query gem specs from a single repository using the given SQL.
 async fn query_gem_specs(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     sql: &str,
 ) -> Result<Vec<serde_json::Value>, Response> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let rows = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
         .bind(repo_id)
         .fetch_all(db)
         .await
@@ -717,7 +717,7 @@ fn gem_download_uri(repo_key: &str, path: &str, name: &str, version: &str) -> St
 
 /// Query gem specs from all local (non-remote) virtual members.
 async fn query_local_member_specs(
-    db: &PgPool,
+    db: &StorePool,
     members: &[Repository],
     sql: &str,
 ) -> Result<Vec<serde_json::Value>, Response> {
@@ -1041,7 +1041,7 @@ impl SpecsBuildError {
 
 /// Live-artifact fingerprint of the caller-visible hosted members.
 async fn hosted_fingerprint(
-    db: &PgPool,
+    db: &StorePool,
     members: &[Repository],
 ) -> Result<(i64, Option<chrono::DateTime<chrono::Utc>>), Response> {
     let ids: Vec<uuid::Uuid> = members
@@ -1052,7 +1052,7 @@ async fn hosted_fingerprint(
     if ids.is_empty() {
         return Ok((0, None));
     }
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT COUNT(*), MAX(updated_at) FROM artifacts \
          WHERE repository_id = ANY($1) AND is_deleted = false",
     )
@@ -1071,7 +1071,7 @@ async fn hosted_fingerprint(
 /// executor. Each upstream body and its metadata-budget reservation are
 /// released as soon as that member is merged.
 async fn build_merged_specs(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &crate::services::proxy_service::ProxyService,
     virtual_id: uuid::Uuid,
     members: &[Repository],
@@ -1145,7 +1145,7 @@ fn build_task_failed(e: tokio::task::JoinError) -> SpecsBuildError {
 /// version. Matches the name-only ownership guard on the download route
 /// ([`proxy_helpers::virtual_non_remote_owns_name`]).
 async fn local_owned_gem_names(
-    db: &PgPool,
+    db: &StorePool,
     members: &[Repository],
 ) -> Result<std::collections::HashSet<String>, Response> {
     let ids: Vec<uuid::Uuid> = members
@@ -1156,7 +1156,7 @@ async fn local_owned_gem_names(
     if ids.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT LOWER(name) FROM artifacts \
          WHERE repository_id = ANY($1) AND is_deleted = false",
     )
@@ -1266,7 +1266,7 @@ fn virtual_member_failure(member_key: &str, path: &str, reason: &str) -> SpecsBu
 /// Reconstruct a `GemSpec` for the local artifact whose full name (`name-version`,
 /// or `name-version-platform`) matches `full_name`, in the given repository.
 async fn find_local_quick_spec(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     full_name: &str,
 ) -> Result<Option<crate::formats::rubygems::GemSpec>, Response> {
@@ -1289,7 +1289,7 @@ async fn find_local_quick_spec(
     // and the quick gemspec 404'd. Verified on Postgres 16:
     // `'foo\bar-1.0' LIKE 'foo\bar' || '-%'` is FALSE without the clause and
     // TRUE with `ESCAPE ''`.
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT a.name, a.version, am.metadata AS metadata
         FROM artifacts a
@@ -1498,7 +1498,7 @@ async fn dependencies(
     let mut result: Vec<serde_json::Value> = Vec::new();
 
     for gem_name in &gem_names {
-        let artifacts = sqlx::query!(
+        let artifacts = arsenal_store::query!(
             r#"
             SELECT a.name, a.version, am.metadata as "metadata?"
             FROM artifacts a
@@ -2885,15 +2885,15 @@ mod db_cov_tests {
             .await;
     }
 
-    async fn drop_repos(pool: &sqlx::PgPool, ids: &[uuid::Uuid]) {
+    async fn drop_repos(pool: &arsenal_store::StorePool, ids: &[uuid::Uuid]) {
         for id in ids {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
             )
             .bind(id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
@@ -3181,7 +3181,7 @@ mod db_cov_tests {
     /// Seed `.gem` artifacts `(name, version)` into `repo`.
     async fn seed_gems(
         state: &crate::api::SharedState,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo: &crate::api::handlers::proxy_helpers::RepoInfo,
         user_id: uuid::Uuid,
         gems: &[(&str, &str)],
@@ -3621,7 +3621,7 @@ mod db_cov_tests {
         up.assert_plain_forward(&headers, &body, "control quick_spec");
 
         for id in [virt_coded_id, coded_member_id, virt_plain_id, plain_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&fx.pool)
                 .await;

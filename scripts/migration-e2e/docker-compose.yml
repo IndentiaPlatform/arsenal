@@ -1,39 +1,4 @@
 services:
-  postgres:
-    image: postgres:18-alpine
-    container_name: migration-e2e-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    tmpfs:
-      - /var/lib/postgresql
-
-  # Artifactory OSS requires its own PostgreSQL since v7.x latest
-  artifactory-db:
-    # Deliberately NOT tracking the postgres version used elsewhere in this repo.
-    # This database backs jfrog/artifactory-oss, and the supported version is set
-    # by JFrog's platform compatibility matrix, not by us. Bump only after
-    # confirming the target Artifactory release supports it; a newer major here
-    # surfaces as an Artifactory start-up failure that reads like a migration bug.
-    image: postgres:16-alpine
-    container_name: migration-e2e-artifactory-db
-    environment:
-      POSTGRES_USER: artifactory
-      POSTGRES_PASSWORD: artifactory
-      POSTGRES_DB: artifactory
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U artifactory -d artifactory"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    tmpfs:
-      - /var/lib/postgresql/data
 
   backend:
     build:
@@ -41,15 +6,14 @@ services:
       dockerfile: docker/Dockerfile.backend
     image: migration-e2e-backend:local
     container_name: migration-e2e-backend
-    depends_on:
-      postgres:
-        condition: service_healthy
     # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
     # ONCE in ../../.env.test and nowhere else (#3490). NOT for deployment.
     env_file:
       - ../../.env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -74,18 +38,9 @@ services:
   artifactory:
     image: releases-docker.jfrog.io/jfrog/artifactory-oss:latest
     container_name: migration-e2e-artifactory
-    depends_on:
-      artifactory-db:
-        condition: service_healthy
     ports:
       - "18081:8081"
       - "18082:8082"
-    environment:
-      JF_SHARED_DATABASE_TYPE: postgresql
-      JF_SHARED_DATABASE_DRIVER: org.postgresql.Driver
-      JF_SHARED_DATABASE_URL: jdbc:postgresql://artifactory-db:5432/artifactory
-      JF_SHARED_DATABASE_USERNAME: artifactory
-      JF_SHARED_DATABASE_PASSWORD: artifactory
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8082/router/api/v1/system/health"]
       interval: 10s

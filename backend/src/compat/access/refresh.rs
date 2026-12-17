@@ -95,7 +95,7 @@ pub fn refresh_ttl(
 }
 
 /// The consumed row of a refresh.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Consumed {
     token_id: Uuid,
     user_id: Uuid,
@@ -116,7 +116,7 @@ pub struct Refreshed {
     pub expires_in: i64,
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -132,7 +132,7 @@ pub async fn refresh(
         return Err(invalid());
     }
     // 1. Consume: exactly one caller gets the row back.
-    let old: Consumed = sqlx::query_as(
+    let old: Consumed = arsenal_store::query_as(
         "UPDATE compat_access_tokens SET refresh_hash = NULL \
          WHERE refresh_hash = $1 AND revoked_at IS NULL AND refreshable \
          AND issued_at > now() - make_interval(days => $2) \
@@ -184,7 +184,7 @@ pub async fn refresh(
         .ok_or_else(|| ArtifactoryError::from(AppError::Internal("token without family".into())))?;
     // 4. The new row: a copy of the old one with a fresh secret, no reference.
     let (fresh, fresh_hash) = new_secret();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_access_tokens (token_id, user_id, scope, groups, description, \
          audience, refreshable, issued_at, expires_at, force_revocable, refresh_hash, cap_at, \
          ceiling_scopes, ceiling_repos) \

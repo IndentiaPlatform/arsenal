@@ -435,10 +435,11 @@ pub async fn list(
     OriginalUri(uri): OriginalUri,
     Query(paging): Query<PageQuery>,
 ) -> AccessResult<Json<Value>> {
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM compat_permission_targets")
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| AccessError::from(AppError::Database(e.to_string())))?;
+    let names: Vec<String> =
+        arsenal_store::query_scalar("SELECT name FROM compat_permission_targets")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AccessError::from(AppError::Database(e.to_string())))?;
     let base = artifactory_base(&headers, &uri);
     let root = base.strip_suffix("/artifactory").unwrap_or(&base);
     let (names, cursor) = page(names, |n| n.as_str(), &paging);

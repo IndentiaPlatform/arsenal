@@ -1,7 +1,7 @@
 //! Curation service: rules evaluation, package management, upstream sync.
 
+use arsenal_store::StorePool;
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -17,11 +17,11 @@ pub struct RuleEvaluation {
 }
 
 pub struct CurationService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl CurationService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -100,8 +100,8 @@ impl CurationService {
     async fn fetch_applicable_rules(
         &self,
         staging_repo_id: Uuid,
-    ) -> Result<Vec<CurationRule>, sqlx::Error> {
-        sqlx::query_as(
+    ) -> Result<Vec<CurationRule>, arsenal_store::Error> {
+        arsenal_store::query_as(
             r#"SELECT * FROM curation_rules
                WHERE enabled = true
                  AND (staging_repo_id = $1 OR staging_repo_id IS NULL)
@@ -121,7 +121,7 @@ impl CurationService {
         package_name: &str,
         version: &str,
         architecture: Option<&str>,
-    ) -> Result<RuleEvaluation, sqlx::Error> {
+    ) -> Result<RuleEvaluation, arsenal_store::Error> {
         let rules = self.fetch_applicable_rules(staging_repo_id).await?;
 
         Ok(Self::evaluate_package_in_memory(
@@ -159,7 +159,7 @@ impl CurationService {
         format: Option<&str>,
         package_name: &str,
         version: Option<&str>,
-    ) -> Result<RuleEvaluation, sqlx::Error> {
+    ) -> Result<RuleEvaluation, arsenal_store::Error> {
         let rules = self.fetch_applicable_rules(staging_repo_id).await?;
 
         Ok(Self::evaluate_proxy_rules(
@@ -432,7 +432,7 @@ impl CurationService {
         architecture: Option<&str>,
         metadata: &serde_json::Value,
         popularity_source: &dyn crate::services::curation::popularity_source::PopularitySource,
-    ) -> Result<(CurationDecision, Option<Uuid>), sqlx::Error> {
+    ) -> Result<(CurationDecision, Option<Uuid>), arsenal_store::Error> {
         let rules = self.fetch_applicable_rules(staging_repo_id).await?;
         let context = Self::context_metadata(metadata, architecture);
         Ok(Self::evaluate_typed_rules(
@@ -533,7 +533,7 @@ impl CurationService {
         rule_type: &str,
         config: &serde_json::Value,
         created_by: Uuid,
-    ) -> Result<CurationRule, sqlx::Error> {
+    ) -> Result<CurationRule, arsenal_store::Error> {
         // `scope` is DERIVED from the presence of a staging repo, never taken
         // from the caller, so the invariant scope='global' <=> repo IS NULL
         // cannot drift (the API validates the request's declared scope against
@@ -543,7 +543,7 @@ impl CurationService {
         } else {
             "global"
         };
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"INSERT INTO curation_rules
                (staging_repo_id, package_pattern, version_constraint, architecture, action, priority, reason, rule_type, config, scope, created_by)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -567,9 +567,9 @@ impl CurationService {
     pub async fn list_rules(
         &self,
         staging_repo_id: Option<Uuid>,
-    ) -> Result<Vec<CurationRule>, sqlx::Error> {
+    ) -> Result<Vec<CurationRule>, arsenal_store::Error> {
         if let Some(repo_id) = staging_repo_id {
-            sqlx::query_as(
+            arsenal_store::query_as(
                 r#"SELECT * FROM curation_rules
                    WHERE staging_repo_id = $1 OR staging_repo_id IS NULL
                    ORDER BY priority ASC, created_at ASC"#,
@@ -578,7 +578,7 @@ impl CurationService {
             .fetch_all(&self.db)
             .await
         } else {
-            sqlx::query_as(
+            arsenal_store::query_as(
                 r#"SELECT * FROM curation_rules
                    ORDER BY priority ASC, created_at ASC"#,
             )
@@ -590,8 +590,8 @@ impl CurationService {
     /// List only the instance-wide (global) rules, priority-ordered — the
     /// baseline policy view backing `GET /curation/rules?scope=global`.
     /// Served by the `idx_curation_rules_scope_global` partial index.
-    pub async fn list_global_rules(&self) -> Result<Vec<CurationRule>, sqlx::Error> {
-        sqlx::query_as(
+    pub async fn list_global_rules(&self) -> Result<Vec<CurationRule>, arsenal_store::Error> {
+        arsenal_store::query_as(
             r#"SELECT * FROM curation_rules
                WHERE scope = 'global'
                ORDER BY priority ASC, created_at ASC"#,
@@ -603,7 +603,7 @@ impl CurationService {
     /// Fetch a single rule by id. Returns `NotFound` when the id is unknown.
     pub async fn get_rule(&self, rule_id: Uuid) -> Result<CurationRule, AppError> {
         let rule: Option<CurationRule> =
-            sqlx::query_as("SELECT * FROM curation_rules WHERE id = $1")
+            arsenal_store::query_as("SELECT * FROM curation_rules WHERE id = $1")
                 .bind(rule_id)
                 .fetch_optional(&self.db)
                 .await?;
@@ -624,7 +624,7 @@ impl CurationService {
         rule_type: &str,
         config: &serde_json::Value,
     ) -> Result<CurationRule, AppError> {
-        let rule: Option<CurationRule> = sqlx::query_as(
+        let rule: Option<CurationRule> = arsenal_store::query_as(
             r#"UPDATE curation_rules SET
                package_pattern = $2, version_constraint = $3, architecture = $4,
                action = $5, priority = $6, reason = $7, enabled = $8,
@@ -648,7 +648,7 @@ impl CurationService {
     }
 
     pub async fn delete_rule(&self, rule_id: Uuid) -> Result<(), AppError> {
-        let result = sqlx::query("DELETE FROM curation_rules WHERE id = $1")
+        let result = arsenal_store::query("DELETE FROM curation_rules WHERE id = $1")
             .bind(rule_id)
             .execute(&self.db)
             .await?;
@@ -676,7 +676,7 @@ impl CurationService {
         upstream_path: &str,
         metadata: &serde_json::Value,
         primary_metadata: Option<&serde_json::Value>,
-    ) -> Result<CurationPackage, sqlx::Error> {
+    ) -> Result<CurationPackage, arsenal_store::Error> {
         // Every production write of `curation_packages.metadata` lands here, so
         // this is the chokepoint that keeps a registry document from asserting
         // its own attestation verification (#2955). `extract_publisher` treats
@@ -699,7 +699,7 @@ impl CurationService {
             metadata
         };
 
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"INSERT INTO curation_packages
                (staging_repo_id, remote_repo_id, format, package_name, version, release,
                 architecture, checksum_sha256, upstream_path, metadata, primary_metadata)
@@ -734,9 +734,9 @@ impl CurationService {
         status: Option<&str>,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<CurationPackage>, sqlx::Error> {
+    ) -> Result<Vec<CurationPackage>, arsenal_store::Error> {
         if let Some(status) = status {
-            sqlx::query_as(
+            arsenal_store::query_as(
                 r#"SELECT * FROM curation_packages
                    WHERE staging_repo_id = $1 AND status = $2
                    ORDER BY package_name ASC, version ASC
@@ -749,7 +749,7 @@ impl CurationService {
             .fetch_all(&self.db)
             .await
         } else {
-            sqlx::query_as(
+            arsenal_store::query_as(
                 r#"SELECT * FROM curation_packages
                    WHERE staging_repo_id = $1
                    ORDER BY package_name ASC, version ASC
@@ -763,8 +763,8 @@ impl CurationService {
         }
     }
 
-    pub async fn get_package(&self, id: Uuid) -> Result<CurationPackage, sqlx::Error> {
-        sqlx::query_as("SELECT * FROM curation_packages WHERE id = $1")
+    pub async fn get_package(&self, id: Uuid) -> Result<CurationPackage, arsenal_store::Error> {
+        arsenal_store::query_as("SELECT * FROM curation_packages WHERE id = $1")
             .bind(id)
             .fetch_one(&self.db)
             .await
@@ -787,7 +787,7 @@ impl CurationService {
         status: Option<&str>,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<CurationPackage>, sqlx::Error> {
+    ) -> Result<Vec<CurationPackage>, arsenal_store::Error> {
         // `q` becomes a case-insensitive substring match; NULL binds disable the
         // corresponding predicate. A single parameterized query keeps the name
         // ILIKE index-usable and avoids per-filter SQL string assembly.
@@ -798,7 +798,7 @@ impl CurationService {
         let arch = arch.map(|s| s.trim()).filter(|s| !s.is_empty());
         let status = status.map(|s| s.trim()).filter(|s| !s.is_empty());
 
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"SELECT * FROM curation_packages
                WHERE staging_repo_id = $1
                  AND ($2::text IS NULL OR package_name ILIKE $2 ESCAPE '\')
@@ -824,8 +824,8 @@ impl CurationService {
         reason: &str,
         evaluated_by: Option<Uuid>,
         rule_id: Option<Uuid>,
-    ) -> Result<CurationPackage, sqlx::Error> {
-        sqlx::query_as(
+    ) -> Result<CurationPackage, arsenal_store::Error> {
+        arsenal_store::query_as(
             r#"UPDATE curation_packages SET
                status = $2, evaluation_reason = $3, evaluated_by = $4,
                rule_id = $5, evaluated_at = now()
@@ -855,8 +855,8 @@ impl CurationService {
         issuer: Option<&str>,
         owner: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    ) -> Result<(), arsenal_store::Error> {
+        arsenal_store::query(
             r#"UPDATE curation_packages SET
                attestation_state = $2, attestation_identity = $3,
                attestation_issuer = $4, attestation_owner = $5,
@@ -882,8 +882,8 @@ impl CurationService {
         staging_repo_id: Uuid,
         format: &str,
         limit: i64,
-    ) -> Result<Vec<CurationPackage>, sqlx::Error> {
-        sqlx::query_as(
+    ) -> Result<Vec<CurationPackage>, arsenal_store::Error> {
+        arsenal_store::query_as(
             r#"SELECT * FROM curation_packages
                WHERE staging_repo_id = $1 AND format = $2 AND status = 'pending'
                ORDER BY first_seen_at ASC
@@ -902,8 +902,8 @@ impl CurationService {
         status: &str,
         reason: &str,
         evaluated_by: Option<Uuid>,
-    ) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query(
+    ) -> Result<u64, arsenal_store::Error> {
+        let result = arsenal_store::query(
             r#"UPDATE curation_packages SET
                status = $2, evaluation_reason = $3, evaluated_by = $4, evaluated_at = now()
                WHERE id = ANY($1)"#,
@@ -920,8 +920,8 @@ impl CurationService {
     pub async fn count_by_status(
         &self,
         staging_repo_id: Uuid,
-    ) -> Result<Vec<(String, i64)>, sqlx::Error> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
+    ) -> Result<Vec<(String, i64)>, arsenal_store::Error> {
+        let rows: Vec<(String, i64)> = arsenal_store::query_as(
             r#"SELECT status, COUNT(*) as count
                FROM curation_packages
                WHERE staging_repo_id = $1
@@ -1073,8 +1073,8 @@ impl CurationService {
         &self,
         staging_repo_id: Uuid,
         default_action: &str,
-    ) -> Result<u64, sqlx::Error> {
-        let pending: Vec<CurationPackage> = sqlx::query_as(
+    ) -> Result<u64, arsenal_store::Error> {
+        let pending: Vec<CurationPackage> = arsenal_store::query_as(
             "SELECT * FROM curation_packages WHERE staging_repo_id = $1 AND status = 'pending'",
         )
         .bind(staging_repo_id)
@@ -1086,7 +1086,7 @@ impl CurationService {
         }
 
         // Fetch all applicable rules once
-        let rules: Vec<CurationRule> = sqlx::query_as(
+        let rules: Vec<CurationRule> = arsenal_store::query_as(
             r#"SELECT * FROM curation_rules
                WHERE enabled = true
                  AND (staging_repo_id = $1 OR staging_repo_id IS NULL)
@@ -1158,7 +1158,7 @@ impl CurationService {
         // Batch update each group
         let mut updated = 0u64;
         for ((status, reason, rule_id), ids) in &groups {
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 r#"UPDATE curation_packages SET
                    status = $2, evaluation_reason = $3, evaluated_by = NULL,
                    rule_id = $4, evaluated_at = now()
@@ -2399,7 +2399,7 @@ mod tests {
     // get_rule / update_rule / delete_rule must surface an unknown id as
     // `AppError::NotFound` (HTTP 404), not a masked 204 (delete) or a 500 from
     // `RowNotFound` (update). These tests are DB-backed and skip silently when
-    // `DATABASE_URL` is unset so offline `cargo test --lib` stays usable.
+    // `INDENTIADB_URL` is unset so offline `cargo test --lib` stays usable.
     async fn try_service() -> Option<CurationService> {
         let pool = crate::testing::try_pool_with(5).await?;
         Some(CurationService::new(pool))
@@ -2492,7 +2492,7 @@ mod tests {
             return;
         };
         let (user, _uname) = tdh::create_user(&pool).await;
-        let rule: CurationRule = sqlx::query_as(
+        let rule: CurationRule = arsenal_store::query_as(
             r#"INSERT INTO curation_rules
                (staging_repo_id, package_pattern, version_constraint, architecture, action, priority, reason, created_by)
                VALUES (NULL, 'telnet*', '*', '*', 'block', 100, 'legacy insert (#2947 test)', $1)
@@ -2864,7 +2864,7 @@ mod tests {
 
         svc.delete_rule(repo_allow.id).await.expect("delete rule");
         svc.delete_rule(global_block.id).await.expect("delete rule");
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -2945,7 +2945,7 @@ mod tests {
         // A remote (proxy) repo and a staging repo that curates it.
         let (remote_id, _rk, _rp) = tdh::create_repo(&pool, "remote", "pypi").await;
         let (staging_id, _sk, _sp) = tdh::create_repo(&pool, "staging", "pypi").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET curation_enabled = true, curation_source_repo_id = $2, curation_default_action = 'allow' WHERE id = $1",
         )
         .bind(staging_id)
@@ -3062,30 +3062,32 @@ mod tests {
 
         // Columns round-trip.
         let row = svc.get_package(pkg.id).await.expect("get pkg");
-        let db_state: String =
-            sqlx::query_scalar("SELECT attestation_state FROM curation_packages WHERE id = $1")
-                .bind(row.id)
-                .fetch_one(&pool)
-                .await
-                .expect("read attestation_state");
+        let db_state: String = arsenal_store::query_scalar(
+            "SELECT attestation_state FROM curation_packages WHERE id = $1",
+        )
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .expect("read attestation_state");
         assert_eq!(db_state, "verified");
-        let db_owner: Option<String> =
-            sqlx::query_scalar("SELECT attestation_owner FROM curation_packages WHERE id = $1")
-                .bind(row.id)
-                .fetch_one(&pool)
-                .await
-                .expect("read attestation_owner");
+        let db_owner: Option<String> = arsenal_store::query_scalar(
+            "SELECT attestation_owner FROM curation_packages WHERE id = $1",
+        )
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .expect("read attestation_owner");
         assert_eq!(db_owner.as_deref(), Some("sigstore"));
 
         // Cleanup.
         svc.delete_rule(rule.id).await.ok();
-        sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_id, user).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await
@@ -3095,12 +3097,12 @@ mod tests {
     /// Wire one staging repo to curate `remote` with a given default action —
     /// the two-line setup every on-demand curation DB test needs.
     async fn wire_curation(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         staging_id: Uuid,
         remote_id: Uuid,
         default_action: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET curation_enabled = true, curation_source_repo_id = $2, curation_default_action = $3 WHERE id = $1",
         )
         .bind(staging_id)
@@ -3221,7 +3223,7 @@ mod tests {
         )
         .await
         .expect("record attestation");
-        sqlx::query("UPDATE curation_packages SET status = 'pending' WHERE id = $1")
+        arsenal_store::query("UPDATE curation_packages SET status = 'pending' WHERE id = $1")
             .bind(pkg.id)
             .execute(&pool)
             .await
@@ -3243,13 +3245,13 @@ mod tests {
         assert!(row.attestation_verified_at.is_some());
 
         svc.delete_rule(rule.id).await.ok();
-        sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_id, user).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await
@@ -3349,7 +3351,7 @@ mod tests {
         )
         .await
         .expect("record attestation");
-        sqlx::query("UPDATE curation_packages SET status = 'pending' WHERE id = $1")
+        arsenal_store::query("UPDATE curation_packages SET status = 'pending' WHERE id = $1")
             .bind(pkg.id)
             .execute(&pool)
             .await
@@ -3368,13 +3370,13 @@ mod tests {
         assert_eq!(row.attestation_owner.as_deref(), Some("conda-forge"));
 
         svc.delete_rule(rule.id).await.ok();
-        sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_id, user).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await
@@ -3486,13 +3488,13 @@ mod tests {
         assert_eq!(row.attestation_owner.as_deref(), Some("conda-forge"));
 
         svc.delete_rule(rule.id).await.ok();
-        sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_id, user).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await
@@ -3533,7 +3535,7 @@ mod tests {
         enqueue_curation_on_demand(&pool, remote_id, "remote", entry()).await;
 
         for staging in [staging_a, staging_b] {
-            let n: i64 = sqlx::query_scalar(
+            let n: i64 = arsenal_store::query_scalar(
                 "SELECT count(*) FROM curation_packages WHERE staging_repo_id = $1 AND package_name = 'seam-pkg' AND status = 'pending'",
             )
             .bind(staging)
@@ -3548,7 +3550,7 @@ mod tests {
         enqueue_curation_on_demand(&pool, remote_id, "local", entry()).await;
         let (other_remote, _ok, _op) = tdh::create_repo(&pool, "remote", "pypi").await;
         enqueue_curation_on_demand(&pool, other_remote, "remote", entry()).await;
-        let total: i64 = sqlx::query_scalar(
+        let total: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM curation_packages WHERE package_name = 'seam-pkg'",
         )
         .fetch_one(&pool)
@@ -3556,13 +3558,13 @@ mod tests {
         .expect("count rows");
         assert_eq!(total, 2, "no extra rows from the non-ingesting calls");
 
-        sqlx::query("DELETE FROM curation_packages WHERE package_name = 'seam-pkg'")
+        arsenal_store::query("DELETE FROM curation_packages WHERE package_name = 'seam-pkg'")
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_a, user).await;
         for id in [staging_b, remote_id, other_remote] {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -3632,7 +3634,7 @@ mod tests {
         );
         // Re-read from the database, not just the RETURNING value.
         let stored: serde_json::Value =
-            sqlx::query_scalar("SELECT metadata FROM curation_packages WHERE id = $1")
+            arsenal_store::query_scalar("SELECT metadata FROM curation_packages WHERE id = $1")
                 .bind(row.id)
                 .fetch_one(&pool)
                 .await
@@ -3645,13 +3647,13 @@ mod tests {
         assert!(!id.verified, "{id:?}");
         assert_eq!(id.name, "NumFOCUS");
 
-        sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_id, user).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await
@@ -3671,7 +3673,7 @@ mod tests {
         let svc = CurationService::new(pool.clone());
         let (remote_id, _rk, _rp) = tdh::create_repo(&pool, "remote", "npm").await;
         let (staging_id, _sk, _sp) = tdh::create_repo(&pool, "staging", "npm").await;
-        sqlx::query("UPDATE repositories SET curation_enabled = true, curation_source_repo_id = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET curation_enabled = true, curation_source_repo_id = $2 WHERE id = $1")
             .bind(staging_id)
             .bind(remote_id)
             .execute(&pool)
@@ -3710,24 +3712,25 @@ mod tests {
         )
         .await
         .expect("record npm");
-        let db_state: String =
-            sqlx::query_scalar("SELECT attestation_state FROM curation_packages WHERE id = $1")
-                .bind(pkg.id)
-                .fetch_one(&pool)
-                .await
-                .expect("read state");
+        let db_state: String = arsenal_store::query_scalar(
+            "SELECT attestation_state FROM curation_packages WHERE id = $1",
+        )
+        .bind(pkg.id)
+        .fetch_one(&pool)
+        .await
+        .expect("read state");
         assert_eq!(
             db_state, "failed",
             "npm records failed/unsupported, never verified"
         );
 
-        sqlx::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
+        arsenal_store::query("DELETE FROM curation_packages WHERE staging_repo_id = $1")
             .bind(staging_id)
             .execute(&pool)
             .await
             .ok();
         tdh::cleanup(&pool, staging_id, user).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(remote_id)
             .execute(&pool)
             .await

@@ -262,7 +262,7 @@ struct Sweep<'a> {
     abort: &'a CancellationToken,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct EvictionCandidate {
     id: Uuid,
     path: String,
@@ -312,7 +312,7 @@ impl LifecycleService {
     /// executors either. Previously such a policy was accepted and silently
     /// never deleted anything.
     pub(super) async fn reject_inert_remote_assignments(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy_type: &str,
         config: &serde_json::Value,
         repository_ids: &[Uuid],
@@ -323,7 +323,7 @@ impl LifecycleService {
         let ProxyCacheArm::Unsupported(reason) = proxy_cache_arm(policy_type, config)? else {
             return Ok(());
         };
-        let remotes: Vec<(String, RepositoryFormat)> = sqlx::query_as(
+        let remotes: Vec<(String, RepositoryFormat)> = arsenal_store::query_as(
             "SELECT key, format FROM repositories \
              WHERE id = ANY($1) AND repo_type = 'remote' ORDER BY key",
         )
@@ -363,11 +363,13 @@ impl LifecycleService {
         errors: &mut Vec<String>,
     ) -> Result<ProxyCacheExecutionResult> {
         let repository: Option<(String, RepositoryType, RepositoryFormat)> =
-            sqlx::query_as("SELECT key, repo_type, format FROM repositories WHERE id = $1")
-                .bind(repository_id)
-                .fetch_optional(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            arsenal_store::query_as(
+                "SELECT key, repo_type, format FROM repositories WHERE id = $1",
+            )
+            .bind(repository_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let Some((repository_key, RepositoryType::Remote, format)) = repository else {
             return Ok(ProxyCacheExecutionResult::default());
         };
@@ -391,7 +393,7 @@ impl LifecycleService {
         }
 
         let matched = bind_proxy_cache_rule!(
-            sqlx::query_as::<_, CountBytes>(PROXY_CACHE_COUNT_SQL),
+            arsenal_store::query_as::<_, CountBytes>(PROXY_CACHE_COUNT_SQL),
             repository_id,
             rule
         )
@@ -462,7 +464,7 @@ impl LifecycleService {
                 return Ok(());
             }
             let page: Vec<EvictionCandidate> = bind_proxy_cache_rule!(
-                sqlx::query_as(PROXY_CACHE_CANDIDATES_SQL),
+                arsenal_store::query_as(PROXY_CACHE_CANDIDATES_SQL),
                 repository_id,
                 rule
             )
@@ -478,7 +480,7 @@ impl LifecycleService {
 
             for entry in &page {
                 let still_candidate: bool = bind_proxy_cache_rule!(
-                    sqlx::query_scalar(PROXY_CACHE_RECHECK_SQL),
+                    arsenal_store::query_scalar(PROXY_CACHE_RECHECK_SQL),
                     repository_id,
                     rule
                 )
@@ -517,7 +519,7 @@ impl LifecycleService {
                 // the next run re-selects, never an object nothing reclaims.
                 // Guarded on `cached_at` so a re-cache that upserted the row
                 // (same id) while we deleted is not erased with it.
-                let deleted = sqlx::query(
+                let deleted = arsenal_store::query(
                     "DELETE FROM proxy_cache_artifacts WHERE id = $1 AND cached_at = $2",
                 )
                 .bind(entry.id)

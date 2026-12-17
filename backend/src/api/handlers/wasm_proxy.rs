@@ -270,7 +270,7 @@ async fn fetch_repo_artifacts(
     state: &SharedState,
     repo_id: uuid::Uuid,
 ) -> std::result::Result<Vec<WasmMetadata>, AppError> {
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct ArtifactRow {
         path: String,
         version: Option<String>,
@@ -279,7 +279,7 @@ async fn fetch_repo_artifacts(
         checksum_sha256: String,
     }
 
-    let rows = sqlx::query_as::<_, ArtifactRow>(
+    let rows = arsenal_store::query_as::<_, ArtifactRow>(
         "SELECT path, version, content_type, size_bytes, checksum_sha256 \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
     )

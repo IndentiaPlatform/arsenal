@@ -39,6 +39,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::{
     body::{to_bytes, Body},
     extract::{Path, Request, State},
@@ -50,7 +51,6 @@ use axum::{
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -470,7 +470,7 @@ pub struct Minted {
     pub reference_token: Option<String>,
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -506,11 +506,11 @@ pub fn names_caller(name: &str, username: &str, user_id: Uuid) -> bool {
 }
 
 /// The active user whose id `name` is, if `name` is a UUID.
-async fn user_by_id(db: &PgPool, name: &str) -> Result<Option<Uuid>, ArtifactoryError> {
+async fn user_by_id(db: &StorePool, name: &str) -> Result<Option<Uuid>, ArtifactoryError> {
     let Ok(id) = Uuid::parse_str(name) else {
         return Ok(None);
     };
-    sqlx::query_scalar("SELECT id FROM users WHERE id = $1 AND is_active")
+    arsenal_store::query_scalar("SELECT id FROM users WHERE id = $1 AND is_active")
         .bind(id)
         .fetch_optional(db)
         .await
@@ -529,14 +529,15 @@ fn transient_groups(applied: &Applied) -> Option<&[String]> {
 /// The repository grants (`permissions` rows) of the named groups; `400` for
 /// an unknown group.
 async fn group_grants(
-    db: &PgPool,
+    db: &StorePool,
     groups: &[String],
 ) -> Result<Vec<(Uuid, Vec<String>)>, ArtifactoryError> {
-    let known: Vec<String> = sqlx::query_scalar("SELECT name FROM groups WHERE name = ANY($1)")
-        .bind(groups)
-        .fetch_all(db)
-        .await
-        .map_err(db_err)?;
+    let known: Vec<String> =
+        arsenal_store::query_scalar("SELECT name FROM groups WHERE name = ANY($1)")
+            .bind(groups)
+            .fetch_all(db)
+            .await
+            .map_err(db_err)?;
     // An unknown group grants nothing; the original issues the token anyway
     // (REQ-LATER-MISC-030 issues a 500-character scope of an unknown group).
     let groups: Vec<String> = groups
@@ -544,7 +545,7 @@ async fn group_grants(
         .filter(|g| known.contains(g))
         .cloned()
         .collect();
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT p.target_id, p.actions FROM permissions p JOIN groups g ON g.id = p.principal_id \
          WHERE p.principal_type = 'group' AND p.target_type = 'repository' AND g.name = ANY($1)",
     )
@@ -554,8 +555,8 @@ async fn group_grants(
     .map_err(db_err)
 }
 
-async fn member_groups(db: &PgPool, user_id: Uuid) -> Result<Vec<String>, ArtifactoryError> {
-    sqlx::query_scalar(
+async fn member_groups(db: &StorePool, user_id: Uuid) -> Result<Vec<String>, ArtifactoryError> {
+    arsenal_store::query_scalar(
         "SELECT g.name FROM groups g JOIN user_group_members m ON m.group_id = g.id \
          WHERE m.user_id = $1",
     )
@@ -702,7 +703,7 @@ pub async fn mint(
     } else {
         None
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_access_tokens (token_id, user_id, scope, groups, description, \
          audience, refreshable, reference_token_id, issued_at, expires_at, force_revocable, \
          refresh_hash, cap_at, ceiling_scopes, ceiling_repos) \
@@ -737,7 +738,7 @@ pub async fn mint(
 /// A native API token with the JWT's ceiling, allow-list and expiry.
 async fn mint_reference(
     auth: &AuthService,
-    db: &PgPool,
+    db: &StorePool,
     user_id: Uuid,
     token_id: Uuid,
     scopes: &Option<Vec<String>>,
@@ -754,7 +755,7 @@ async fn mint_reference(
             Some(days),
         )
         .await?;
-    sqlx::query("UPDATE api_tokens SET expires_at = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE api_tokens SET expires_at = $2 WHERE id = $1")
         .bind(minted.id)
         .bind(Utc::now() + Duration::seconds(ttl))
         .execute(db)
@@ -762,15 +763,17 @@ async fn mint_reference(
         .map_err(db_err)?;
     if let Some(repos) = repos {
         for repo in repos {
-            sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
-                .bind(minted.id)
-                .bind(repo)
-                .execute(db)
-                .await
-                .map_err(db_err)?;
+            arsenal_store::query(
+                "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+            )
+            .bind(minted.id)
+            .bind(repo)
+            .execute(db)
+            .await
+            .map_err(db_err)?;
         }
         // An empty allow-list must mean "nothing", not "unrestricted".
-        sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+        arsenal_store::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
             .bind(minted.id)
             .execute(db)
             .await
@@ -804,7 +807,7 @@ pub async fn refresh(
     if let Some(family) = family {
         // R46/N3: a revoked compat token is never stretched; its pair is
         // refused even if the native rotation let it through.
-        let stretched: Option<String> = sqlx::query_scalar(
+        let stretched: Option<String> = arsenal_store::query_scalar(
             "UPDATE compat_access_tokens SET expires_at = \
              GREATEST(expires_at, now() + make_interval(secs => $2)) \
              WHERE token_id = $1 AND revoked_at IS NULL RETURNING scope",
@@ -816,7 +819,7 @@ pub async fn refresh(
         .map_err(db_err)?;
         let known: bool = match stretched {
             Some(_) => true,
-            None => sqlx::query_scalar(
+            None => arsenal_store::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM compat_access_tokens WHERE token_id = $1)",
             )
             .bind(family)
@@ -966,7 +969,7 @@ fn authenticated(principal: &CompatPrincipal) -> Result<&AuthExtension, AccessEr
         .ok_or_else(|| AccessError::new(StatusCode::UNAUTHORIZED, AUTH_REQUIRED))
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct TokenRow {
     token_id: Uuid,
     username: String,
@@ -1030,8 +1033,8 @@ async fn list(
 /// ([`is_persisted`]), every user's for an unscoped admin, else the caller's
 /// own. Shared by `GET /access/api/v1/tokens` and the legacy
 /// `GET /artifactory/api/security/token` (REQ-ACCESS-038); never the value.
-pub async fn listed_tokens(db: &PgPool, ext: &AuthExtension) -> Result<Vec<Value>, AppError> {
-    let rows: Vec<TokenRow> = sqlx::query_as(concat!(
+pub async fn listed_tokens(db: &StorePool, ext: &AuthExtension) -> Result<Vec<Value>, AppError> {
+    let rows: Vec<TokenRow> = arsenal_store::query_as(concat!(
         token_row_select!(),
         " WHERE t.revoked_at IS NULL AND ",
         persisted_live_sql!(),
@@ -1061,7 +1064,7 @@ async fn get_one(
     let ext = authenticated(&principal)?;
     let not_found = || AccessError::new(StatusCode::NOT_FOUND, format!("Token not found: {id}"));
     let token_id = Uuid::parse_str(&id).map_err(|_| not_found())?;
-    let row: Option<TokenRow> = sqlx::query_as(concat!(
+    let row: Option<TokenRow> = arsenal_store::query_as(concat!(
         token_row_select!(),
         " WHERE t.token_id = $1 AND t.revoked_at IS NULL AND ",
         persisted_live_sql!(),
@@ -1111,10 +1114,10 @@ pub fn family_horizon_sql() -> String {
 /// [`family_horizon_sql`] in the same transaction. A native session family is
 /// left alone.
 pub async fn mark_family_revoked(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     family_id: Uuid,
 ) -> Result<(), AppError> {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_access_tokens SET revoked_at = COALESCE(revoked_at, now()) \
          WHERE token_id = $1",
     )
@@ -1138,12 +1141,12 @@ async fn revoke(
     let ext = authenticated(&principal)?;
     let not_found = || AccessError::new(StatusCode::NOT_FOUND, "Token not found");
     let token_id = Uuid::parse_str(&id).map_err(|_| not_found())?;
-    let db_error = |e: sqlx::Error| AccessError::from(AppError::Database(e.to_string()));
+    let db_error = |e: arsenal_store::Error| AccessError::from(AppError::Database(e.to_string()));
     // R43/B3: nothing is marked until the end. The reference API token goes
     // first, then the family revocation, whose transaction sets `revoked_at`
     // last; a step that fails leaves the token listed and a repeated DELETE
     // finishes the job instead of answering 404.
-    let row: Option<RevokeRow> = sqlx::query_as(
+    let row: Option<RevokeRow> = arsenal_store::query_as(
         "SELECT user_id, reference_token_id, refreshable, force_revocable, \
          EXTRACT(EPOCH FROM (expires_at - issued_at))::bigint \
          FROM compat_access_tokens \
@@ -1186,10 +1189,14 @@ async fn revoke(
 /// path-scoped target granted to the user (not to the groups) does not apply.
 /// Only ever narrows: an unknown or foreign secret yields `None`, which leaves
 /// the native decision (already bounded by the token's own ceiling) alone.
-pub async fn narrowed_groups(db: &PgPool, auth: &AuthService, secret: &str) -> Option<Vec<String>> {
+pub async fn narrowed_groups(
+    db: &StorePool,
+    auth: &AuthService,
+    secret: &str,
+) -> Option<Vec<String>> {
     if let Ok(claims) = auth.validate_access_token(secret) {
         let family = claims.family_id?;
-        return sqlx::query_scalar::<_, Option<Vec<String>>>(
+        return arsenal_store::query_scalar::<_, Option<Vec<String>>>(
             "SELECT groups FROM compat_access_tokens WHERE token_id = $1",
         )
         .bind(family)
@@ -1201,7 +1208,7 @@ pub async fn narrowed_groups(db: &PgPool, auth: &AuthService, secret: &str) -> O
     }
     let secret = super::access::reference::native_or_self(secret);
     let prefix = AuthService::api_token_prefix(&secret)?;
-    sqlx::query_scalar::<_, Option<Vec<String>>>(
+    arsenal_store::query_scalar::<_, Option<Vec<String>>>(
         "SELECT c.groups FROM compat_access_tokens c JOIN api_tokens a \
          ON a.id = c.reference_token_id WHERE a.token_prefix = $1 AND a.revoked_at IS NULL \
          AND c.groups IS NOT NULL LIMIT 1",

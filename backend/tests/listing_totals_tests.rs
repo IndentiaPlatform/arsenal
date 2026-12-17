@@ -13,11 +13,11 @@
 //! flagged with `total_is_exact: false`, and that a page past the end
 //! reports the real total.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
 //! AK_TESTS_REQUIRE_DB=1 \
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test listing_totals_tests
 //! ```
 
@@ -26,9 +26,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::extract::{Path, Query, State};
 use axum::Extension;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::repositories::{
@@ -42,9 +42,9 @@ mod common;
 const SEEDED: usize = 10;
 const PER_PAGE: u32 = 3;
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let config = Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -153,8 +153,8 @@ async fn walk_pages_by_has_more(
     pages
 }
 
-async fn insert_repo(pool: &PgPool, repo_id: Uuid, key: &str, storage_path: &str, kind: &str) {
-    sqlx::query(
+async fn insert_repo(pool: &StorePool, repo_id: Uuid, key: &str, storage_path: &str, kind: &str) {
+    arsenal_store::query(
         "INSERT INTO repositories \
              (id, key, name, storage_path, repo_type, format, is_public, upstream_url) \
          VALUES ($1, $2, $2, $3, $4::repository_type, 'generic'::repository_format, true, \
@@ -169,13 +169,17 @@ async fn insert_repo(pool: &PgPool, repo_id: Uuid, key: &str, storage_path: &str
     .expect("insert repository");
 }
 
-async fn cleanup_repo(pool: &PgPool, repo_id: Uuid) {
+async fn cleanup_repo(pool: &StorePool, repo_id: Uuid) {
     for sql in [
         "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
         "DELETE FROM artifacts WHERE repository_id = $1",
         "DELETE FROM repositories WHERE id = $1",
     ] {
-        sqlx::query(sql).bind(repo_id).execute(pool).await.ok();
+        arsenal_store::query(sql)
+            .bind(repo_id)
+            .execute(pool)
+            .await
+            .ok();
     }
 }
 
@@ -188,7 +192,7 @@ fn expected_paths() -> Vec<String> {
 /// A remote repository whose proxy-cache catalog holds the 10 expected
 /// packages plus one cached index response, which the listing (and its
 /// COUNT) must both leave out.
-async fn seed_remote(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
+async fn seed_remote(pool: &StorePool) -> (Uuid, String, std::path::PathBuf) {
     let repo_id = Uuid::new_v4();
     let key = format!("totals-remote-{}", &repo_id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("totals-{repo_id}"));
@@ -204,7 +208,7 @@ async fn seed_remote(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
     let mut cached = expected_paths();
     cached.push("simple/pkg/".to_string());
     for path in &cached {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
                  (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
              VALUES ($1, $2, $3, $4, 1282, 'f00d')",
@@ -221,7 +225,7 @@ async fn seed_remote(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
 }
 
 /// A hosted repository holding the 10 expected paths.
-async fn seed_hosted(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
+async fn seed_hosted(pool: &StorePool) -> (Uuid, String, std::path::PathBuf) {
     let repo_id = Uuid::new_v4();
     let key = format!("totals-local-{}", &repo_id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("totals-{repo_id}"));
@@ -235,7 +239,7 @@ async fn seed_hosted(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
     )
     .await;
     for (i, path) in expected_paths().iter().enumerate() {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                  (repository_id, path, name, version, size_bytes, checksum_sha256, \
                   content_type, storage_key) \
@@ -258,7 +262,7 @@ async fn seed_hosted(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn remote_listing_totals_are_exact_and_every_walk_reaches_every_item() {
     let pool = common::require_db_pool().await;
     let (repo_id, key, storage_path) = seed_remote(&pool).await;
@@ -327,7 +331,7 @@ async fn remote_listing_totals_are_exact_and_every_walk_reaches_every_item() {
 }
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn remote_listing_lower_bound_opt_out_is_flagged() {
     let pool = common::require_db_pool().await;
     let (repo_id, key, storage_path) = seed_remote(&pool).await;
@@ -385,7 +389,7 @@ async fn remote_listing_lower_bound_opt_out_is_flagged() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL with migrations applied
+#[ignore] // requires INDENTIADB_URL with migrations applied
 async fn hosted_listing_totals_are_exact_on_page_requests_and_flagged_on_cursor_pages() {
     let pool = common::require_db_pool().await;
     let (repo_id, key, storage_path) = seed_hosted(&pool).await;

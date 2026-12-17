@@ -409,7 +409,7 @@ fn pub_error(message: &str) -> Response {
     )
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -567,7 +567,7 @@ async fn finish(ctx: &Ctx<'_>, id: Uuid) -> Response {
         Err(resp) => return resp,
     };
     let metadata = json!({"name": name, "version": version, "pubspec": pubspec});
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'pub', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -591,7 +591,7 @@ async fn finish(ctx: &Ctx<'_>, id: Uuid) -> Response {
 
 // ----------------------------------------------------------------- hosted ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct VersionRow {
     version: Option<String>,
     checksum_sha256: String,
@@ -602,11 +602,11 @@ struct VersionRow {
 /// The version entries of `name` on the hosted repository `repository_id`
 /// (archive URLs not yet on a repository).
 async fn hosted_entries(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     name: &str,
-) -> sqlx::Result<Vec<Value>> {
-    let rows: Vec<VersionRow> = sqlx::query_as(
+) -> arsenal_store::Result<Vec<Value>> {
+    let rows: Vec<VersionRow> = arsenal_store::query_as(
         "SELECT a.version, a.checksum_sha256, a.created_at, am.metadata FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.name = $2 AND a.is_deleted = false \
@@ -642,19 +642,19 @@ async fn hosted_entries(
         .collect())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ArchiveRow {
     size_bytes: i64,
     storage_key: String,
 }
 
 async fn archive_row(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     name: &str,
     version: &str,
-) -> sqlx::Result<Option<ArchiveRow>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Option<ArchiveRow>> {
+    arsenal_store::query_as(
         "SELECT size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )

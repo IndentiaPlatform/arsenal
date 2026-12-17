@@ -8,21 +8,21 @@
 //! mis-cased-but-known severities are canonicalized, and valid requests keep
 //! succeeding.
 //!
-//! Requires PostgreSQL:
-//!   DATABASE_URL=postgresql://registry:registry@localhost:5432/artifact_registry \
+//! Requires an isolated IndentiaDB tenant:
+//!   node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test scan_policy_validation_tests -- --ignored
 
 use arsenal_backend::error::AppError;
 use arsenal_backend::services::policy_service::PolicyService;
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set; see module docstring for setup");
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set; see module docstring for setup");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to test database")
 }
@@ -30,10 +30,10 @@ async fn connect_db() -> PgPool {
 /// Insert a minimal repository row so repo-scoped policies have a real FK
 /// target. The random id keeps the unique `repositories.key` constraint from
 /// colliding with rows left behind by a previous (uncleaned) test run.
-async fn create_repo(pool: &PgPool) -> Uuid {
+async fn create_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("scan-policy-val-{id}");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format)
          VALUES ($1, $2, $2, $3, 'local', 'npm')",
     )
@@ -46,18 +46,18 @@ async fn create_repo(pool: &PgPool) -> Uuid {
     id
 }
 
-async fn delete_repo(pool: &PgPool, id: Uuid) {
+async fn delete_repo(pool: &StorePool, id: Uuid) {
     // scan_policies.repository_id is ON DELETE CASCADE, so this also removes
     // any policies the test created against the repo.
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await
         .expect("delete repo");
 }
 
-async fn delete_policy(pool: &PgPool, id: Uuid) {
-    sqlx::query("DELETE FROM scan_policies WHERE id = $1")
+async fn delete_policy(pool: &StorePool, id: Uuid) {
+    arsenal_store::query("DELETE FROM scan_policies WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await
@@ -71,7 +71,7 @@ fn status_of(err: AppError) -> StatusCode {
 }
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL
+#[ignore] // requires INDENTIADB_URL
 async fn test_create_policy_invalid_max_severity_is_400_not_500() {
     let pool = connect_db().await;
     let svc = PolicyService::new(pool);
@@ -103,7 +103,7 @@ async fn test_create_policy_invalid_max_severity_is_400_not_500() {
 }
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL
+#[ignore] // requires INDENTIADB_URL
 async fn test_create_policy_miscased_max_severity_is_canonicalized() {
     let pool = connect_db().await;
     let svc = PolicyService::new(pool.clone());
@@ -131,7 +131,7 @@ async fn test_create_policy_miscased_max_severity_is_canonicalized() {
 }
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL
+#[ignore] // requires INDENTIADB_URL
 async fn test_create_policy_unknown_repository_is_404_not_500() {
     let pool = connect_db().await;
     let svc = PolicyService::new(pool);
@@ -163,7 +163,7 @@ async fn test_create_policy_unknown_repository_is_404_not_500() {
 }
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL
+#[ignore] // requires INDENTIADB_URL
 async fn test_create_policy_valid_request_still_succeeds() {
     let pool = connect_db().await;
     let svc = PolicyService::new(pool.clone());
@@ -195,7 +195,7 @@ async fn test_create_policy_valid_request_still_succeeds() {
 }
 
 #[tokio::test]
-#[ignore] // requires DATABASE_URL
+#[ignore] // requires INDENTIADB_URL
 async fn test_update_policy_miscased_max_severity_is_canonicalized() {
     let pool = connect_db().await;
     let svc = PolicyService::new(pool.clone());

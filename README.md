@@ -20,7 +20,7 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 
 > **Indentia Arsenal web UI:** the web front-end lives in [`web/`](web/README.md) (Vite + React + `@indentia/ui`); `bash web/CHECK.sh` runs its checks.
 
-## Highlights
+## Rust distribution highlights
 
 - **45+ Package Formats** - Native protocol support for Maven, PyPI, NPM, Docker/OCI, Cargo, Go, Helm, and 38 more
 - **WASM Plugin System** - Extend with custom format handlers via WebAssembly (WIT-based, Wasmtime runtime)
@@ -28,7 +28,7 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 - **[Registry operations](docs/registry-operations.md)** - Dragonfly image preheat, Xray-compatible reports, governance and runtime inventory. See [third-party data notices](THIRD_PARTY_NOTICES).
 - **Hardened Containers** - All images built on [DISA STIG](https://www.cyber.mil/stigs/)-approved Red Hat UBI 9 base images, non-root execution, no shell or package manager in runtime
 - **Borg Replication** - Peer-to-peer replication between full Arsenal instances, so a site keeps serving when the origin is unreachable. Tiered per repository, from immediate to on-demand
-- **Full-Text Search** - OpenSearch-powered search across all repositories and artifacts
+- **Full-Text Search** - Access-controlled quick search with an optional IndentiaDB index
 - **Multi-Auth** - JWT, OpenID Connect, LDAP, SAML 2.0, and API token support
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
 - **Artifact Signing** - GPG and RSA signing integrated into Debian, RPM, Alpine, Pacman, and Conda handlers
@@ -43,12 +43,34 @@ describe the workflows available on each backend.
 
 ## Run Arsenal on IndentiaDB
 
-The native Rust registry stores accounts, permissions, browser sessions,
-artifact metadata, search data, jobs and the software supply chain knowledge
-graph in **IndentiaDB**. It uses one SPARQL endpoint and a private filesystem
-for registry bytes. Model payloads can use SeaweedFS. The native service
-runs with PostgreSQL and OpenSearch offline. The standalone Rust dependency
-tree excludes SQLx and database drivers for the old stack.
+The default `arsenal` binary uses **IndentiaDB** for accounts, groups, roles,
+permissions, package metadata, search, scan queues and other background jobs.
+This is the full API with protocol handlers, SSO and replication. Artifact
+bytes stay in the configured filesystem or object store. The registry needs
+no separate database server or search service.
+
+Set `ARSENAL_TENANT` to a dedicated installation slug, `INDENTIADB_URL` to the
+HTTPS origin and `STORAGE_PATH` to a private absolute directory. Use BWS for
+`INDENTIADB_TOKEN`, `JWT_SECRET` and the initial `ADMIN_PASSWORD`.
+
+```sh
+cargo build --locked --release -p arsenal-backend --bin arsenal
+bws run -- ./target/release/arsenal
+```
+
+Read the [full registry migration and verification guide](docs/registry-store.md)
+before switching an existing installation. IndentiaDB holds accounts, permissions,
+background jobs and all other registry records. Arsenal evaluates queries in Rust
+on each verified graph revision. It needs no embedded database. The guide covers
+export, validation, index rebuilding and cold restart checks.
+
+### Standalone registry
+
+The smaller `arsenal-indentiadb` service offers a generic registry, browser
+sessions, search, jobs and supply chain reports. It also runs
+inside `arsenal` with `ARSENAL_RUNTIME=indentiadb`. The two APIs use different
+account formats and named graphs. Choose one before importing. Switching
+modes does not migrate any data. Model payloads can use SeaweedFS.
 
 Build the API with `cargo build --locked --release -p arsenal-indentiadb`.
 Use Node.js 22+ for the operator CLI and worker. Set `ARSENAL_TENANT`,
@@ -73,15 +95,6 @@ downloads, account activation, inherited grants, queued scans and rollback.
 [Package the Rust runtime](registry/package-native.sh) to deploy the API,
 CLI and worker together.
 
-**Migration boundary.** The same native service can run inside the combined
-`arsenal` binary with `ARSENAL_RUNTIME=indentiadb`. This selects the generic
-registry, search, sessions, reports and jobs described here. The combined
-binary defaults to legacy mode. Native [OIDC sign-in](web/README.md#native-registry-sign-in)
-maps one issuer to existing registry accounts. The full set of package protocols,
-multi-provider administration, legacy package replication, other queues and the original Compose deployment
-still depend on PostgreSQL. Retain the source for any workflows that have
-not been migrated.
-
 ## Model hub, MatrixHub and SeaweedFS
 
 Arsenal can host private models on the native IndentiaDB runtime. Open
@@ -102,38 +115,114 @@ start in review. Only an administrator can release them.
   a dedicated Git branch in either or both directions, including Git LFS.
   Only released content leaves Arsenal. Conflicting edits stop the sync.
 - **Fabrica** can read released manifests and attach report digests through
-  the API. Arsenal operates independently of Fabrica and PostgreSQL in this
-  runtime.
+  the API. Arsenal operates independently of Fabrica in this runtime.
 
 See the [model hub guide](docs/model-hub.md) for the upload URL, BWS keys,
 SeaweedFS setup, worker configuration, protocol limits and reproducible
 integration checks with real model weights.
 
-## System Architecture
+## Software supply chain knowledge graph
+
+Arsenal connects an application to its running containers, their immutable image
+digests, builds, base images, versioned packages, suppliers, licenses and scan
+findings in IndentiaDB. Every answer identifies the inventory revision and
+capture time. A tag alone cannot identify the contents of a running container.
+
+| Question | Report | Evidence in the [example inventory](registry/example.json) |
+| --- | --- | --- |
+| Which production applications are affected by a Log4j vulnerability? | `applications?issue=CVE-2021-44228` | Checkout runs an image containing `log4j-core@2.14.1`. The QA and stopped workloads are excluded. |
+| Which container images indirectly contain a component with a forbidden license? | `licenses` | `checkout:1.0` depends on a library that brings in `codec@1.2`, listed under `GPL-3.0-only` in this example policy. |
+| Which running workloads use an image that has since been rejected? | `rejected` | The production and QA containers still use the rejected digest. |
+| Which builds need to run again after a vulnerability in a base image? | `rebuilds?issue=DEMO-BASE` | Both `runtime/8` and its downstream build `checkout/42` use the affected base, directly or indirectly. |
+| Which suppliers introduce the most transitive risks? | `suppliers` | Example has two distinct exposures, Apache one. Two dependency paths to the same Log4j finding count once. |
+
+These are synthetic examples. Reports use the submitted inventory, policy and
+findings. A finding under investigation is a potential exposure. The graph
+does not determine exploitability or run builds.
+
+### Run the reports
+
+Use Node.js 22+ and a dedicated IndentiaDB instance. Set `ARSENAL_TENANT`
+to the installation slug and `INDENTIADB_URL` to the SPARQL origin. Inject
+`INDENTIADB_TOKEN` through the secret manager. Give the publisher write access
+only to its tenant graphs and use a separate read-only identity for reports.
+Run the example in a disposable tenant.
+
+```sh
+revision=$(bws run -- node registry/cli.mjs publish registry/example.json | jq -er .revision)
+bws run -- node registry/cli.mjs report "$revision" applications CVE-2021-44228
+bws run -- node registry/cli.mjs report "$revision" licenses
+bws run -- node registry/cli.mjs report "$revision" rejected
+bws run -- node registry/cli.mjs report "$revision" rebuilds DEMO-BASE
+bws run -- node registry/cli.mjs report "$revision" suppliers
+```
+
+Instance administrators can also call
+`GET /api/v1/supply-chain/{revision}/{report}` with the report name and optional
+issue filter shown above. The server selects the tenant. Repository-scoped
+tokens cannot read these cross-repository reports.
+
+## Rust distribution architecture
+
+Arsenal has no relational database or separate search cluster. IndentiaDB
+holds every durable registry record, the search data and the supply chain
+graph. Artifact bytes stay in a blob store. Model payloads can go to SeaweedFS.
 
 ```mermaid
 graph LR
-    Client["CLI / Package Manager / Frontend"]
-    Backend["Backend<br/>Rust · Axum<br/>45+ format handlers"]
-    DB[(PostgreSQL 16)]
-    Storage["Storage<br/>Filesystem / S3"]
-    Meili["OpenSearch<br/>Full-text search"]
-    Trivy["Trivy<br/>Container & FS scanning"]
-    Grype["Grype<br/>Dependency scanning"]
-    OpenSCAP["OpenSCAP<br/>Compliance scanning"]
-    Peer1["Peer Instance"]
-    Peer2["Peer Instance"]
+    Client["CLI / package manager"]
+    Web["Web workspace<br/>Vite · React"]
+    Backend["arsenal<br/>Rust · Axum<br/>45+ format handlers"]
+    Native["arsenal-indentiadb<br/>generic registry · model hub<br/>(standalone or ARSENAL_RUNTIME=indentiadb)"]
+    Ops["registry/cli.mjs<br/>operator CLI · worker"]
+    IG[("IndentiaDB<br/>registry revisions · search<br/>supply chain graph")]
+    Blob["Blob storage<br/>Filesystem · S3 · Azure · GCS"]
+    Seaweed["SeaweedFS<br/>model payloads (S3 gateway)"]
+    Scanners["Trivy · Grype · OpenSCAP"]
+    Upstream["MatrixHub · Hugging Face · Git LFS"]
+    Peer1["Peer instance"]
+    Peer2["Peer instance"]
 
     Client --> Backend
-    Backend --> DB
-    Backend --> Storage
-    Backend --> Meili
-    Backend --> Trivy
-    Backend --> Grype
-    Backend --> OpenSCAP
-    Backend <-->|Borg Replication| Peer1
-    Backend <-->|Borg Replication| Peer2
-    Peer1 <-->|P2P Mesh| Peer2
+    Web --> Backend
+    Web --> Native
+    Backend -->|SPARQL query / update| IG
+    Native -->|SPARQL query / update| IG
+    Ops -->|inventory · reports · jobs| IG
+    Backend --> Blob
+    Native --> Blob
+    Native --> Seaweed
+    Ops --> Upstream
+    Backend --> Scanners
+    Backend <-->|Borg replication| Peer1
+    Backend <-->|Borg replication| Peer2
+    Peer1 <-->|P2P mesh| Peer2
+```
+
+### How the registry persists
+
+The backend's handlers keep issuing parameterized SQL. The Rust store
+(`backend/store`) parses it with `sqlparser` and evaluates it in memory
+against a projection of the tenant's verified IndentiaDB revisions. A commit
+publishes the changed rows as a new revision. See the
+[full registry storage guide](docs/registry-store.md).
+
+```mermaid
+sequenceDiagram
+    participant H as Handler / worker
+    participant S as arsenal-store (in process)
+    participant G as IndentiaDB (tenant graph)
+
+    H->>S: begin transaction
+    S->>G: read head, fetch missing revisions
+    S->>S: verify SHA-256 chain, apply to projection
+    H->>S: SQL statements (savepoints, rollback)
+    S->>S: evaluate against rows, check keys and rules
+    H->>S: commit
+    S->>G: write blocks, verify digests, stage manifest
+    S->>G: conditional update of head (expected previous head)
+    G-->>S: new revision or conflict
+    S-->>H: success only after publication
 ```
 
 ## Backend Architecture
@@ -175,10 +264,11 @@ flowchart TD
 
     subgraph DATA["Data Layer"]
         direction LR
-        PG[(PostgreSQL)]
-        FS["Storage<br/>FS / S3"]
-        MS["OpenSearch"]
+        STORE["arsenal-store<br/>SQL on verified revisions"]
+        MS[(IndentiaDB<br/>records · search · graph)]
+        FS["Blob storage<br/>FS · S3 · Azure · GCS"]
         SC["Trivy / Grype / OpenSCAP"]
+        STORE --> MS
     end
 
     SERVICES --> DATA
@@ -446,17 +536,17 @@ Extend Arsenal with custom format handlers compiled to WebAssembly.
 - **Hot reload** - Install, enable, disable, and reload plugins without restart
 - **Sources** - Load from Git repositories or ZIP uploads
 
-## Quick Start
+## Rust distribution quick start
+
+Configure [IndentiaDB](#run-arsenal-on-indentiadb) first. Pin a backend image built from this revision with `ARTIFACT_KEEPER_VERSION`.
 
 ```bash
 git clone https://github.com/IndentiaPlatform/arsenal
 cd arsenal
-docker compose up -d
+bws run -- docker compose up -d
 ```
 
-[`docker-compose.yml`](docker-compose.yml) brings up PostgreSQL, the backend,
-the search index, the scanners and the web UI, and documents every service and
-the environment it reads. Set `ARTIFACT_KEEPER_VERSION` to pin a release.
+[`docker-compose.yml`](docker-compose.yml) starts the backend, scanners and web UI. The IndentiaDB endpoint must already be reachable from the containers.
 
 ## Documentation
 
@@ -480,15 +570,18 @@ it describes:
 
 ```
 arsenal/
-├── backend/          # Rust backend (Axum, SQLx, 6,400+ unit tests)
+├── backend/          # Rust backend (Axum, IndentiaDB)
 │   ├── src/
 │   │   ├── api/      # Handlers, middleware, routes
 │   │   ├── formats/  # 45+ format handler implementations
-│   │   ├── services/ # Business logic (68 services)
-│   │   ├── models/   # Data models (21 types)
-│   │   └── storage/  # FS and S3 backends
-│   └── migrations/   # 69 PostgreSQL migrations
-├── edge/             # Peer replication service (Rust)
+│   │   ├── services/ # Business logic
+│   │   ├── models/   # Data models
+│   │   └── storage/  # Filesystem, S3, Azure and GCS blob backends
+│   ├── store/        # SQL evaluation on verified IndentiaDB revisions
+│   ├── store-derive/ # Query and row macros for the store
+│   └── indentiadb/   # Standalone registry, sessions, search and model hub
+├── registry/         # Operator CLI, worker, supply chain publisher and reports
+├── web/              # Web workspace (Vite, React, @indentia/ui)
 ├── scripts/          # Test runners, native client tests, stress tests
 └── .github/          # CI/CD workflows
 ```
@@ -499,11 +592,13 @@ arsenal/
 |-------|--------|-----|
 | Backend language | **Rust** | Memory safety, performance, strong type system |
 | Web framework | **Axum** | Tower middleware ecosystem, async-first |
-| Database | **PostgreSQL 16** | JSONB for metadata, mature ecosystem |
-| Search | **OpenSearch** | Fast full-text search, easy to operate |
+| Database | **IndentiaDB** | Tenant-scoped registry revisions and coordination |
+| Query evaluation | **arsenal-store** (`sqlparser`) | Existing SQL runs in process on verified revisions, no database server |
+| Search | **IndentiaDB** | Quick search and SPARQL reports, no separate search cluster |
 | Security scanning | **Trivy + Grype + OpenSCAP** | Complementary coverage, industry standard |
 | Plugin runtime | **Wasmtime** | Sandboxed, portable, WIT contract system |
-| Storage | **Filesystem / S3** | Simple default, cloud-ready upgrade path |
+| Storage | **Filesystem / S3 / Azure / GCS** | Simple default, cloud-ready upgrade path |
+| Model payloads | **SeaweedFS** (optional) | S3-compatible store for large model files |
 
 ## CI/CD Pipeline
 
@@ -522,7 +617,7 @@ flowchart TD
         direction TB
         LINT["🦀 Lint Rust<br/>fmt + clippy"]
         UNIT["🧪 Unit Tests<br/>cargo test --lib"]
-        INTEG["🔗 Integration Tests<br/>+ PostgreSQL<br/>(main push only)"]
+        INTEG["🔗 Integration Tests<br/>+ IndentiaDB<br/>(main push only)"]
         SMOKE["🔥 Smoke E2E<br/>PyPI · npm · Cargo<br/>docker-compose.test.yml"]
         AUDIT["🔒 Security Audit<br/>cargo audit"]
         CI_OK["✅ CI Complete"]

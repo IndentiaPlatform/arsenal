@@ -109,18 +109,7 @@ fleet run has confirmed them yet. The fleet measurements are tracked in
 `ak_conda_package_requests_shed_total` and the pool metrics on your own
 deployment.
 
-- **Pool per replica.** A hosted lookup holds a connection for about one
-  round trip (well under 5 ms on a local network), so a pool of 50 serves on
-  the order of 10,000 lookups per second before requests start to queue.
-  Shedding in steady state therefore means something else holds the
-  connections: long transactions, slow storage reads in other handlers, or
-  `DATABASE_MAX_CONNECTIONS` set far below the default.
-- **Postgres `max_connections`.** Keep `DATABASE_MAX_CONNECTIONS` x replicas,
-  plus one surge replica and the connections other clients hold, below the
-  server's limit (see the database connection budget below). For 24
-  installers against two replicas, the defaults (2 x 50 + 50 surge) need a
-  server limit of at least 160; raise `max_connections` or lower
-  `DATABASE_MAX_CONNECTIONS` rather than adding replicas.
+- **Registry capacity.** Measure queue time, IndentiaDB round trips and the working set on each replica. See the [capacity limits](../registry-store.md#local-validation).
 - **Global concurrency.** Every package download holds a
   `GLOBAL_MAX_CONCURRENCY` permit for the whole transfer. 24 installers x 50
   fetches is 1,200 transfers, above the default 512 for one replica, so either
@@ -189,41 +178,6 @@ lack of room; a steady rate means the budget is too small for the load. The
 budget uses the same 4 KiB accounting, and the same blank, zero and overflow
 handling, as `AK_PROXY_METADATA_BUDGET_BYTES`.
 
-## Database connection budget
+## Registry concurrency budget
 
-Every replica opens its own pool, so size the fleet against the server
-(#4549): `DATABASE_MAX_CONNECTIONS` x replicas, plus the single-flight
-lock/wait connections held outside the pool (capped per replica by
-`PROXY_SINGLEFLIGHT_MAX_LOCK_WAITERS`), plus one rolling-update surge
-replica, must stay below Postgres `max_connections`. The defaults
-(3 x 50 = 150) do not fit a stock server's 100. Every pool connection arms
-server-side TCP keepalives (15 s idle, 5 s interval, 3 probes) with a query
-right after connect, so sessions left behind by a force-killed pod are
-reaped in about 30 s. `DATABASE_TCP_KEEPALIVES=false` turns this off. Behind
-a pooler in transaction mode (PgBouncer, RDS Proxy) the setting may not
-reach the server session that serves later queries; configure keepalives
-on the pooler or in `postgresql.conf` instead. A failure to set them is
-logged once at warn and never fails the connection.
-
-A database that stays down at startup fails the process after at most five
-connect attempts (each bounded by `DATABASE_ACQUIRE_TIMEOUT_SECS`) and no new
-attempt after about 60 s, roughly 40 s with the defaults.
-
-`ak_db_pool_connection_failures_total{stage}` counts pool connection
-failures:
-
-| `stage` | Counted when |
-|---|---|
-| `startup` | An initial connect attempt failed at boot. Startup retries up to five times with a jittered 1 to 8 s backoff, so a refusal storm shows several increments before the process exits or recovers. |
-| `request` | A pool acquire timed out while serving a request and the client was answered `503 POOL_EXHAUSTED`. |
-
-The `startup` series is exported once the replica has started serving, so it
-shows how many connect attempts a replica that did come up needed; a replica
-that gave up exits before it can be scraped, and its attempts are in its log.
-Before 1.11.5 the `startup` series was never exported, because the attempts
-were counted before the Prometheus recorder was installed (#4828).
-
-A sustained non-zero `rate(ak_db_pool_connection_failures_total{stage="request"}[5m])`
-means the pool is too small for the load, or the server is refusing new
-sessions; the server's `FATAL: sorry, too many clients already` lines appear
-only in the Postgres log.
+`DATABASE_MAX_CONNECTIONS` bounds concurrent registry permits per replica. Each process serializes transitions of its in-memory view. A long transaction can hold up short lookups. Measure acquisition latency, request timeouts, revision conflicts and restart time with the intended number of replicas. Size the IndentiaDB endpoint for their combined HTTP traffic. A pool permit is independent of the renewable leases used to coordinate cross-replica cache fills.

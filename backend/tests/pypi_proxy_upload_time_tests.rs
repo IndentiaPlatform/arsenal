@@ -10,10 +10,10 @@
 //! defaults to HTML, no `upload-time` was present at all). After the fix the
 //! URLs route through the proxy and `upload-time` is preserved.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test pypi_proxy_upload_time_tests -- --ignored
 //! ```
 
@@ -23,10 +23,10 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Extension;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::matchers::method;
@@ -43,7 +43,7 @@ const PEP691_JSON: &str = "application/vnd.pypi.simple.v1+json";
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -51,7 +51,7 @@ fn test_config(storage_path: &str) -> Config {
     }
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -73,11 +73,11 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
     Arc::new(state)
 }
 
-async fn create_remote_pypi_repo(pool: &PgPool, upstream_url: &str) -> (Uuid, String) {
+async fn create_remote_pypi_repo(pool: &StorePool, upstream_url: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("pypi-remote-{}", &id.to_string()[..8]);
     let storage_path = format!("/tmp/pypi-proxy-ut-{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public)
          VALUES ($1, $2, $2, $3, 'remote', 'pypi'::repository_format, $4, true)",
     )
@@ -91,8 +91,8 @@ async fn create_remote_pypi_repo(pool: &PgPool, upstream_url: &str) -> (Uuid, St
     (id, key)
 }
 
-async fn cleanup(pool: &PgPool, id: Uuid) {
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+async fn cleanup(pool: &StorePool, id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await;
@@ -119,7 +119,7 @@ fn upstream_pep691_json() -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn remote_pypi_proxy_serves_pep691_json_with_upload_time() {
     let upstream = common::upstream_mock::admitted_mock_server().await;
     // Respond to any GET with the PEP 691 JSON. The fix requests the JSON form
@@ -133,7 +133,7 @@ async fn remote_pypi_proxy_serves_pep691_json_with_upload_time() {
         .mount(&upstream)
         .await;
 
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let storage_path = format!("/tmp/pypi-proxy-ut-{}", Uuid::new_v4());

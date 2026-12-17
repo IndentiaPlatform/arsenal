@@ -54,8 +54,8 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -87,7 +87,7 @@ pub const MAX_ENVIRONMENT_NAME_BYTES: usize = 200;
 const INSERT_BATCH_SIZE: usize = 500;
 
 pub struct EnvironmentService {
-    db: PgPool,
+    db: StorePool,
 }
 
 /// A stored environment row.
@@ -200,7 +200,7 @@ fn display_name(name: &str, version: Option<&str>) -> String {
 }
 
 impl EnvironmentService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         EnvironmentService { db }
     }
 
@@ -236,7 +236,7 @@ impl EnvironmentService {
         // SELECT ... FOR UPDATE serializes a concurrent re-ingest of the same
         // name; a brand-new name still races the unique constraint, which
         // surfaces as a Database error rather than a silent double store.
-        let existing: Option<Uuid> = sqlx::query_scalar(
+        let existing: Option<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM environments WHERE repository_id = $1 AND name = $2 FOR UPDATE",
         )
         .bind(repository_id)
@@ -247,7 +247,7 @@ impl EnvironmentService {
 
         let (id, replaced) = match existing {
             Some(id) => {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE environments \
                      SET lockfile_format = $2, content_sha256 = $3, summary = $4, updated_at = now() \
                      WHERE id = $1",
@@ -259,12 +259,12 @@ impl EnvironmentService {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
-                sqlx::query("DELETE FROM environment_packages WHERE environment_id = $1")
+                arsenal_store::query("DELETE FROM environment_packages WHERE environment_id = $1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?;
-                sqlx::query("DELETE FROM environment_edges WHERE environment_id = $1")
+                arsenal_store::query("DELETE FROM environment_edges WHERE environment_id = $1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await
@@ -272,7 +272,7 @@ impl EnvironmentService {
                 (id, true)
             }
             None => {
-                let id: Uuid = sqlx::query_scalar(
+                let id: Uuid = arsenal_store::query_scalar(
                     "INSERT INTO environments \
                      (repository_id, name, lockfile_format, content_sha256, summary) \
                      VALUES ($1, $2, $3, $4, $5) RETURNING id",
@@ -290,7 +290,7 @@ impl EnvironmentService {
         };
 
         for chunk in env.packages.chunks(INSERT_BATCH_SIZE) {
-            let mut qb = sqlx::QueryBuilder::new(
+            let mut qb = arsenal_store::QueryBuilder::new(
                 "INSERT INTO environment_packages \
                  (environment_id, scope_environment, scope_platform, ecosystem, name, version, \
                   purl, purl_base, package_key, is_root) ",
@@ -317,7 +317,7 @@ impl EnvironmentService {
         }
 
         for chunk in env.edges.chunks(INSERT_BATCH_SIZE) {
-            let mut qb = sqlx::QueryBuilder::new(
+            let mut qb = arsenal_store::QueryBuilder::new(
                 "INSERT INTO environment_edges \
                  (environment_id, scope_environment, scope_platform, from_key, to_key, kind, requirement) ",
             );
@@ -348,7 +348,7 @@ impl EnvironmentService {
 
     /// Every environment stored in one repository, by name.
     pub async fn list(&self, repository_id: Uuid) -> Result<Vec<StoredEnvironment>> {
-        let rows = sqlx::query_as::<_, EnvironmentRow>(
+        let rows = arsenal_store::query_as::<_, EnvironmentRow>(
             "SELECT id, repository_id, name, lockfile_format, content_sha256, summary, created_at, updated_at \
              FROM environments WHERE repository_id = $1 ORDER BY name",
         )
@@ -367,7 +367,7 @@ impl EnvironmentService {
         repository_id: Uuid,
         id: Uuid,
     ) -> Result<(StoredEnvironment, Vec<ScopeCount>)> {
-        let row = sqlx::query_as::<_, EnvironmentRow>(
+        let row = arsenal_store::query_as::<_, EnvironmentRow>(
             "SELECT id, repository_id, name, lockfile_format, content_sha256, summary, created_at, updated_at \
              FROM environments WHERE id = $1 AND repository_id = $2",
         )
@@ -378,7 +378,7 @@ impl EnvironmentService {
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Environment not found".to_string()))?;
 
-        let scopes = sqlx::query_as::<_, ScopeCountRow>(
+        let scopes = arsenal_store::query_as::<_, ScopeCountRow>(
             "SELECT p.scope_environment, p.scope_platform, \
                     COUNT(p.id) AS memberships, \
                     (SELECT COUNT(*) FROM environment_edges e \
@@ -412,12 +412,13 @@ impl EnvironmentService {
     /// Delete a stored environment (memberships and edges cascade). Returns
     /// whether a row existed.
     pub async fn delete(&self, repository_id: Uuid, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM environments WHERE id = $1 AND repository_id = $2")
-            .bind(id)
-            .bind(repository_id)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let result =
+            arsenal_store::query("DELETE FROM environments WHERE id = $1 AND repository_id = $2")
+                .bind(id)
+                .bind(repository_id)
+                .execute(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -464,7 +465,7 @@ impl EnvironmentService {
         // AssertSqlSafe: the only interpolated value is `clause`, rendered by
         // build_member_visibility_clause from fixed SQL fragments — every
         // caller-controlled value travels as a bind parameter ($1..$4).
-        let rows = sqlx::query_as::<_, HitRow>(sqlx::AssertSqlSafe(&*sql))
+        let rows = arsenal_store::query_as::<_, HitRow>(arsenal_store::AssertSqlSafe(&*sql))
             .bind(base)
             .bind(user_bind)
             .bind(scope_bind)
@@ -561,7 +562,7 @@ impl EnvironmentService {
             scopes.iter().map(|s| s.environment.clone()).collect();
         let scope_plats: Vec<Option<String>> = scopes.iter().map(|s| s.platform.clone()).collect();
 
-        let packages = sqlx::query_as::<_, PackageRow>(
+        let packages = arsenal_store::query_as::<_, PackageRow>(
             "SELECT p.scope_environment, p.scope_platform, p.ecosystem, p.name, p.version, \
                     p.package_key, p.is_root \
              FROM environment_packages p \
@@ -577,7 +578,7 @@ impl EnvironmentService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let edges = sqlx::query_as::<_, EdgeRow>(
+        let edges = arsenal_store::query_as::<_, EdgeRow>(
             "SELECT e.scope_environment, e.scope_platform, e.from_key, e.to_key, e.kind, e.requirement \
              FROM environment_edges e \
              JOIN unnest($2::text[], $3::text[]) AS s(se, sp) \
@@ -685,7 +686,7 @@ fn edge_kind(raw: &str) -> EdgeKind {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct EnvironmentRow {
     id: Uuid,
     repository_id: Uuid,
@@ -712,7 +713,7 @@ impl EnvironmentRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ScopeCountRow {
     scope_environment: Option<String>,
     scope_platform: Option<String>,
@@ -720,7 +721,7 @@ struct ScopeCountRow {
     edges: i64,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct HitRow {
     environment_id: Uuid,
     environment_name: String,
@@ -744,7 +745,7 @@ impl HitRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct PackageRow {
     scope_environment: Option<String>,
     scope_platform: Option<String>,
@@ -755,7 +756,7 @@ struct PackageRow {
     is_root: bool,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct EdgeRow {
     scope_environment: Option<String>,
     scope_platform: Option<String>,
@@ -1261,13 +1262,8 @@ package:
         fx.teardown().await;
     }
 
-    /// Performance acceptance: with hundreds of stored environments the
-    /// membership lookup is an index scan over the purl index, not a table
-    /// scan that degrades linearly with stored rows. Asserts the query shape
-    /// via EXPLAIN (with the sequential scan disabled, so the assertion is
-    /// about the index being *usable for this predicate*, not about the
-    /// planner's row-count estimate on a test-sized table), then runs the
-    /// real lookup against the seeded set.
+    /// Check the plan selected by the projection and run the membership
+    /// lookup against hundreds of stored environments.
     #[tokio::test]
     async fn lookup_is_an_index_scan_at_realistic_environment_counts() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
@@ -1276,7 +1272,7 @@ package:
         // 300 stored environments x 20 packages: a realistic deployment.
         for i in 0..300 {
             let env_id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO environments (id, repository_id, name, lockfile_format, content_sha256, summary) \
                  VALUES ($1, $2, $3, 'conda-lock', $4, '{}')",
             )
@@ -1287,7 +1283,7 @@ package:
             .execute(&fx.pool)
             .await
             .expect("seed environment");
-            let mut qb = sqlx::QueryBuilder::new(
+            let mut qb = arsenal_store::QueryBuilder::new(
                 "INSERT INTO environment_packages \
                  (environment_id, ecosystem, name, version, purl, purl_base, package_key) ",
             );
@@ -1306,12 +1302,8 @@ package:
         ingest(&svc, fx.repo_id, "needle-env", ENV_A).await;
 
         let mut tx = fx.pool.begin().await.expect("tx");
-        sqlx::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut *tx)
-            .await
-            .expect("seqscan off");
-        let plan: Vec<(String,)> = sqlx::query_as(
-            "EXPLAIN SELECT p.environment_id FROM environment_packages p \
+        let plan: Vec<(i64, i64, i64, String)> = arsenal_store::query_as(
+            "EXPLAIN QUERY PLAN SELECT p.environment_id FROM environment_packages p \
              WHERE p.purl_base = 'pkg:pypi/perfpkg3@1.0.0'",
         )
         .fetch_all(&mut *tx)
@@ -1320,7 +1312,7 @@ package:
         tx.rollback().await.expect("rollback");
         let plan_text = plan
             .iter()
-            .map(|(line,)| line.as_str())
+            .map(|row| row.3.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(

@@ -902,7 +902,7 @@ async fn redeem(state: &SharedState, session: DeviceSession, ip: Option<IpAddr>)
             &AppError::Internal(format!("device session {}", session.id)),
         );
     };
-    let user = match sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+    let user = match arsenal_store::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(&state.db)
         .await
@@ -1203,7 +1203,7 @@ async fn admit(
         }
     };
 
-    let user = match sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+    let user = match arsenal_store::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
         .bind(auth.user_id)
         .fetch_optional(&state.db)
         .await
@@ -1558,7 +1558,7 @@ pub async fn deny_device(
 
 /// Expiry sweep, run from the 60-second limiter cleanup loop: delete expired
 /// device sessions and audit approvals that no device ever redeemed.
-pub async fn sweep_expired_sessions(db: sqlx::PgPool) {
+pub async fn sweep_expired_sessions(db: arsenal_store::StorePool) {
     match DeviceService::new(db.clone()).cleanup_expired().await {
         Ok((removed, unredeemed)) => {
             if removed > 0 {
@@ -1595,7 +1595,10 @@ mod tests {
 
     const CLIENT: &str = "ak-cli";
 
-    fn state(pool: sqlx::PgPool, mutate: impl FnOnce(&mut DeviceAuthConfig)) -> SharedState {
+    fn state(
+        pool: arsenal_store::StorePool,
+        mutate: impl FnOnce(&mut DeviceAuthConfig),
+    ) -> SharedState {
         h::build_state_with(pool, "/tmp/ak-device-flow-tests", |config| {
             config.device_auth.enabled = true;
             // Tests poll back-to-back; the interval gets its own test.
@@ -1693,10 +1696,10 @@ mod tests {
         )
     }
 
-    async fn session_status(pool: &sqlx::PgPool, user_code: &str) -> Option<String> {
+    async fn session_status(pool: &arsenal_store::StorePool, user_code: &str) -> Option<String> {
         let code = normalize_user_code(user_code).expect("valid user code");
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(code.as_bytes()));
-        sqlx::query_scalar("SELECT status FROM device_sessions WHERE user_code_hash = $1")
+        arsenal_store::query_scalar("SELECT status FROM device_sessions WHERE user_code_hash = $1")
             .bind(digest)
             .fetch_optional(pool)
             .await
@@ -1704,7 +1707,11 @@ mod tests {
     }
 
     /// Audit writes are fire-and-forget; wait for the row.
-    async fn audit_count(pool: &sqlx::PgPool, action: &str, filter: (&str, String)) -> i64 {
+    async fn audit_count(
+        pool: &arsenal_store::StorePool,
+        action: &str,
+        filter: (&str, String),
+    ) -> i64 {
         let sql = match filter.0 {
             "user_id::text" => {
                 "SELECT COUNT(*) FROM audit_log WHERE action = $1 AND user_id::text = $2"
@@ -1719,7 +1726,7 @@ mod tests {
         };
         let mut count = 0;
         for _ in 0..60 {
-            count = sqlx::query_scalar(sql)
+            count = arsenal_store::query_scalar(sql)
                 .bind(action)
                 .bind(&filter.1)
                 .fetch_one(pool)
@@ -1733,8 +1740,8 @@ mod tests {
         count
     }
 
-    async fn cleanup_user(pool: &sqlx::PgPool, user_id: Uuid) {
-        sqlx::query("DELETE FROM users WHERE id = $1")
+    async fn cleanup_user(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await
@@ -2036,7 +2043,7 @@ mod tests {
             .ends_with("/device"));
         let user_code = body["user_code"].as_str().unwrap();
         assert!(normalize_user_code(user_code).is_some(), "{user_code}");
-        let requested: Vec<String> = sqlx::query_scalar(
+        let requested: Vec<String> = arsenal_store::query_scalar(
             "SELECT requested_scopes FROM device_sessions WHERE user_code_hash = $1",
         )
         .bind(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
@@ -2164,12 +2171,13 @@ mod tests {
 
         // Blocker 4: the refresh family is registered, so replay detection
         // and logout revocation see it, and a refresh keeps the ceiling.
-        let families: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let families: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(families, 1);
         let (_, refreshed) = auth_service
             .refresh_tokens(body["refresh_token"].as_str().unwrap())
@@ -2369,7 +2377,7 @@ mod tests {
 
         // An approver who loses admin between approving and redemption loses
         // the admin-only scopes they granted.
-        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_admin = true WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2392,7 +2400,7 @@ mod tests {
             body["scopes"],
             serde_json::json!(["read:artifacts", "delete:artifacts"])
         );
-        sqlx::query("UPDATE users SET is_admin = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_admin = false WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2419,7 +2427,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_active = false WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2454,7 +2462,7 @@ mod tests {
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
             device_code.as_bytes(),
         ));
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE device_sessions SET expires_at = now() - interval '1 second' \
              WHERE device_code_hash = $1",
         )
@@ -2659,14 +2667,15 @@ mod tests {
         let state = state(pool.clone(), |_| {});
         let throttle = throttle(&state);
         let (device_code, user_code) = start(app(&state, None, &throttle), "read:artifacts").await;
-        let session_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM device_sessions WHERE device_code_hash = $1")
-                .bind(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
-                    device_code.as_bytes(),
-                )))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let session_id: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM device_sessions WHERE device_code_hash = $1",
+        )
+        .bind(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            device_code.as_bytes(),
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(
             audit_count(
                 &pool,
@@ -2677,7 +2686,7 @@ mod tests {
             1
         );
         // Neither code is ever written to the audit trail.
-        let leaked: i64 = sqlx::query_scalar(
+        let leaked: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE details::text LIKE $1 OR details::text LIKE $2",
         )
         .bind(format!("%{device_code}%"))
@@ -2693,7 +2702,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE device_sessions SET expires_at = now() - interval '1 second' WHERE id = $1",
         )
         .bind(session_id)
@@ -2710,11 +2719,12 @@ mod tests {
             .await,
             1
         );
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let left: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM device_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(left, 0);
 
         cleanup_user(&pool, user_id).await;
@@ -2726,13 +2736,13 @@ mod tests {
     /// and the approver. The approver also holds an ordinary browser session
     /// (one refresh family), as a real approver does.
     async fn approved_flow(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         state: &SharedState,
         throttle: &DeviceApprovalThrottle,
     ) -> (String, Uuid) {
         let (user_id, username) = h::create_user(pool).await;
         let auth_service = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
-        let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        let user: User = arsenal_store::query_as("SELECT * FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_one(pool)
             .await
@@ -2756,37 +2766,39 @@ mod tests {
     /// Poll the approved code and assert it is refused with `invalid_grant`,
     /// mints nothing, and is audited with `reason`.
     async fn assert_redemption_refused(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         state: &SharedState,
         throttle: &DeviceApprovalThrottle,
         device_code: &str,
         user_id: Uuid,
         reason: &str,
     ) {
-        let families_before: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+        let families_before: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
         let (status, _, body) = send(app(state, None, throttle), token_form(device_code)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "invalid_grant", "{body}");
         assert!(body.get("access_token").is_none());
         assert!(body.get("refresh_token").is_none());
-        let families_after: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+        let families_after: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
         assert_eq!(
             families_after, families_before,
             "no refresh family may be minted"
         );
         let mut audited = 0i64;
         for _ in 0..60 {
-            audited = sqlx::query_scalar(
+            audited = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM audit_log WHERE action = 'DEVICE_TOKEN_REJECTED' \
                  AND user_id = $1 AND details->>'reason' = $2",
             )
@@ -2813,7 +2825,7 @@ mod tests {
         let state = state(pool.clone(), |_| {});
         let throttle = throttle(&state);
         let (device_code, user_id) = approved_flow(&pool, &state, &throttle).await;
-        sqlx::query("UPDATE users SET password_changed_at = now() WHERE id = $1")
+        arsenal_store::query("UPDATE users SET password_changed_at = now() WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2844,7 +2856,11 @@ mod tests {
                 "totp_verified_at" => "UPDATE users SET totp_verified_at = now() WHERE id = $1",
                 _ => "UPDATE users SET privileges_changed_at = now() WHERE id = $1",
             };
-            sqlx::query(sql).bind(user_id).execute(&pool).await.unwrap();
+            arsenal_store::query(sql)
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .unwrap();
             assert_redemption_refused(
                 &pool,
                 &state,
@@ -2896,7 +2912,7 @@ mod tests {
         let state = state(pool.clone(), |_| {});
         let throttle = throttle(&state);
         let (device_code, user_id) = approved_flow(&pool, &state, &throttle).await;
-        sqlx::query("UPDATE users SET must_change_password = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET must_change_password = true WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2951,7 +2967,7 @@ mod tests {
         let throttle = throttle(&state);
         let (user_id, username) = h::create_user(&pool).await;
         let auth_service = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
-        let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        let user: User = arsenal_store::query_as("SELECT * FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_one(&pool)
             .await
@@ -2961,14 +2977,14 @@ mod tests {
             .persist_refresh_jti_from_pair(&old, user_id)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET password_changed_at = now() - interval '1 minute' WHERE id = $1",
         )
         .bind(user_id)
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE refresh_token_jti SET revoked_at = now() - interval '1 minute' WHERE user_id = $1",
         )
         .bind(user_id)
@@ -3005,7 +3021,7 @@ mod tests {
         let throttle = throttle(&state);
         let (user_id, username) = h::create_user(&pool).await;
         // The account predates the stale token below.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET password_changed_at = now() - interval '1 hour', \
              privileges_changed_at = now() - interval '1 hour' WHERE id = $1",
         )
@@ -3014,7 +3030,7 @@ mod tests {
         .await
         .unwrap();
         let auth_service = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
-        let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+        let user: User = arsenal_store::query_as("SELECT * FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_one(&pool)
             .await
@@ -3088,7 +3104,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let iat: chrono::DateTime<Utc> = sqlx::query_scalar(
+        let iat: chrono::DateTime<Utc> = arsenal_store::query_scalar(
             "SELECT approver_iat FROM device_sessions WHERE decided_by_user_id = $1",
         )
         .bind(user_id)
@@ -3109,11 +3125,13 @@ mod tests {
         let state = state(pool.clone(), |_| {});
         let throttle = throttle(&state);
         let (device_code, user_id) = approved_flow(&pool, &state, &throttle).await;
-        sqlx::query("UPDATE users SET locked_until = now() + interval '10 minutes' WHERE id = $1")
-            .bind(user_id)
-            .execute(&pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE users SET locked_until = now() + interval '10 minutes' WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
         assert_redemption_refused(
             &pool,
             &state,
@@ -3124,11 +3142,12 @@ mod tests {
         )
         .await;
 
-        let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let username: String =
+            arsenal_store::query_scalar("SELECT username FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let (_, user_code) = start(app(&state, None, &throttle), "read:artifacts").await;
         let (status, _, _) = send(
             app(&state, Some(session(user_id, &username)), &throttle),

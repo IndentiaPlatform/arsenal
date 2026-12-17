@@ -15,8 +15,8 @@ Both share these rules:
 - **`dry_run` is required.** A body without it, or with an unknown field, is
   refused with `422` before anything runs. A dry run reports what a real run
   would do and writes nothing.
-- **One run per repository at a time.** Each takes a per-repository Postgres
-  advisory lock; a second call for the same repository while one runs gets
+- **One run per repository at a time.** Each takes a per-repository IndentiaDB
+  lease. a second call for the same repository while one runs gets
   `409`. Different repositories can run in parallel.
 - **Bounded per call.** `limit` defaults to `1000` and is clamped to
   `1..=10000`. A call that stops at the limit says `truncated: true`; call

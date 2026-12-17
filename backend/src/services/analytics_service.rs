@@ -3,9 +3,9 @@
 //! Provides time-series storage metrics, artifact aging reports,
 //! per-repository breakdowns, and scheduled metric snapshots.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -13,11 +13,11 @@ use crate::error::{AppError, Result};
 
 /// Analytics service for storage and usage reporting.
 pub struct AnalyticsService {
-    db: PgPool,
+    db: StorePool,
 }
 
 /// A single day's storage metrics snapshot.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct StorageSnapshot {
     pub snapshot_date: NaiveDate,
     pub total_repositories: i64,
@@ -62,7 +62,7 @@ pub struct StorageSnapshot {
 }
 
 /// Per-repository metrics snapshot.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct RepositorySnapshot {
     pub repository_id: Uuid,
     pub repository_name: Option<String>,
@@ -74,7 +74,7 @@ pub struct RepositorySnapshot {
 }
 
 /// Current per-repository storage breakdown.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct RepositoryStorageBreakdown {
     pub repository_id: Uuid,
     pub repository_key: String,
@@ -106,7 +106,7 @@ pub struct RepositoryStorageBreakdown {
 }
 
 /// Artifact aging report entry.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct StaleArtifact {
     pub artifact_id: Uuid,
     pub repository_key: String,
@@ -147,7 +147,7 @@ pub struct GrowthSummary {
 }
 
 /// Download trend data point.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct DownloadTrend {
     pub date: NaiveDate,
     pub download_count: i64,
@@ -160,14 +160,14 @@ pub struct DownloadTrend {
 }
 
 impl AnalyticsService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Capture a daily snapshot of system-wide metrics.
     /// Should be called once per day (via scheduled background task).
     pub async fn capture_daily_snapshot(&self) -> Result<StorageSnapshot> {
-        let snapshot = sqlx::query_as::<_, StorageSnapshot>(
+        let snapshot = arsenal_store::query_as::<_, StorageSnapshot>(
             r#"
             INSERT INTO storage_metrics (
                 snapshot_date, total_repositories, total_artifacts,
@@ -219,7 +219,7 @@ impl AnalyticsService {
 
     /// Capture per-repository metrics for today.
     pub async fn capture_repository_snapshots(&self) -> Result<Vec<RepositorySnapshot>> {
-        let snapshots = sqlx::query_as::<_, RepositorySnapshot>(
+        let snapshots = arsenal_store::query_as::<_, RepositorySnapshot>(
             r#"
             INSERT INTO repository_metrics (repository_id, snapshot_date, artifact_count, storage_bytes, download_count)
             SELECT
@@ -260,7 +260,7 @@ impl AnalyticsService {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<StorageSnapshot>> {
-        let snapshots = sqlx::query_as::<_, StorageSnapshot>(
+        let snapshots = arsenal_store::query_as::<_, StorageSnapshot>(
             r#"
             SELECT
                 snapshot_date,
@@ -293,7 +293,7 @@ impl AnalyticsService {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<RepositorySnapshot>> {
-        let snapshots = sqlx::query_as::<_, RepositorySnapshot>(
+        let snapshots = arsenal_store::query_as::<_, RepositorySnapshot>(
             r#"
             SELECT
                 rm.repository_id,
@@ -322,7 +322,7 @@ impl AnalyticsService {
 
     /// Get current per-repository storage breakdown.
     pub async fn get_storage_breakdown(&self) -> Result<Vec<RepositoryStorageBreakdown>> {
-        let breakdown = sqlx::query_as::<_, RepositoryStorageBreakdown>(
+        let breakdown = arsenal_store::query_as::<_, RepositoryStorageBreakdown>(
             r#"
             SELECT
                 r.id as repository_id,
@@ -334,22 +334,14 @@ impl AnalyticsService {
                 (SELECT COUNT(*) FROM download_statistics ds
                  JOIN artifacts a2 ON a2.id = ds.artifact_id
                  WHERE a2.repository_id = r.id)::BIGINT as download_count,
-                pc.artifact_count as proxy_artifact_count,
-                pc.storage_bytes as proxy_storage_bytes,
+                COALESCE(pc.artifact_count,0) as proxy_artifact_count,
+                COALESCE(pc.storage_bytes,0) as proxy_storage_bytes,
                 (SELECT COUNT(*) FROM proxy_download_statistics pds
                  WHERE pds.repository_id = r.id)::BIGINT as proxy_download_count,
                 MAX(a.created_at) as last_upload_at
             FROM repositories r
-            -- One indexed pass over the proxy catalog per repository, feeding
-            -- both proxy columns and the ordering below. Above the `artifacts`
-            -- join so it runs once per repository rather than once per
-            -- (repository, artifact) pair.
-            LEFT JOIN LATERAL (
-                SELECT COUNT(*)::BIGINT as artifact_count,
-                       COALESCE(SUM(p.size_bytes), 0)::BIGINT as storage_bytes
-                FROM proxy_cache_artifacts p
-                WHERE p.repository_id = r.id
-            ) pc ON TRUE
+            LEFT JOIN (SELECT repository_id,COUNT(*) AS artifact_count,SUM(size_bytes) AS storage_bytes
+                FROM proxy_cache_artifacts GROUP BY repository_id) pc ON pc.repository_id=r.id
             -- Legacy backfilled `proxy-cache/%` rows describe objects the
             -- proxy catalog above already counts (#1280), so excluding them
             -- keeps this half hosted-only — the same predicate
@@ -357,10 +349,10 @@ impl AnalyticsService {
             -- and stops those bytes being counted twice in the ordering.
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
                 AND a.storage_key NOT LIKE 'proxy-cache/%'
-            GROUP BY r.id, r.key, r.name, r.format, pc.artifact_count, pc.storage_bytes
+            GROUP BY r.id, r.key, r.name, r.format, COALESCE(pc.artifact_count,0), COALESCE(pc.storage_bytes,0)
             -- Order by the total the UI shows: a remote repository holds all of
             -- its bytes in proxy_cache_artifacts and would otherwise sort last.
-            ORDER BY COALESCE(SUM(a.size_bytes), 0) + pc.storage_bytes DESC
+            ORDER BY COALESCE(SUM(a.size_bytes), 0) + COALESCE(pc.storage_bytes,0) DESC
             "#,
         )
         .fetch_all(&self.db)
@@ -376,7 +368,7 @@ impl AnalyticsService {
         days_threshold: i32,
         limit: i64,
     ) -> Result<Vec<StaleArtifact>> {
-        let stale = sqlx::query_as::<_, StaleArtifact>(
+        let stale = arsenal_store::query_as::<_, StaleArtifact>(
             r#"
             SELECT
                 a.id as artifact_id,
@@ -390,19 +382,11 @@ impl AnalyticsService {
                     EXTRACT(DAY FROM NOW() - ds_last.last_download)::BIGINT,
                     EXTRACT(DAY FROM NOW() - a.created_at)::BIGINT
                 ) as days_since_download,
-                COALESCE(ds_count.cnt, 0)::BIGINT as download_count
+                COALESCE(ds_last.cnt, 0)::BIGINT as download_count
             FROM artifacts a
             JOIN repositories r ON r.id = a.repository_id
-            LEFT JOIN LATERAL (
-                SELECT MAX(ds.downloaded_at) as last_download
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds_last ON true
-            LEFT JOIN LATERAL (
-                SELECT COUNT(*) as cnt
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds_count ON true
+            LEFT JOIN (SELECT artifact_id, MAX(downloaded_at) AS last_download, COUNT(*) AS cnt
+                FROM download_statistics GROUP BY artifact_id) ds_last ON ds_last.artifact_id=a.id
             WHERE a.is_deleted = false
               AND (
                   ds_last.last_download IS NULL AND a.created_at < NOW() - make_interval(days => $1)
@@ -427,7 +411,7 @@ impl AnalyticsService {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<GrowthSummary> {
-        let start = sqlx::query_as::<_, StorageSnapshot>(
+        let start = arsenal_store::query_as::<_, StorageSnapshot>(
             r#"
             SELECT snapshot_date, total_repositories, total_artifacts,
                    total_storage_bytes, total_downloads, total_users,
@@ -443,7 +427,7 @@ impl AnalyticsService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let end = sqlx::query_as::<_, StorageSnapshot>(
+        let end = arsenal_store::query_as::<_, StorageSnapshot>(
             r#"
             SELECT snapshot_date, total_repositories, total_artifacts,
                    total_storage_bytes, total_downloads, total_users,
@@ -503,7 +487,7 @@ impl AnalyticsService {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<DownloadTrend>> {
-        let trends = sqlx::query_as::<_, DownloadTrend>(
+        let trends = arsenal_store::query_as::<_, DownloadTrend>(
             r#"
             SELECT
                 u.date as date,
@@ -533,7 +517,7 @@ impl AnalyticsService {
 
     /// Cleanup old metric snapshots beyond retention period.
     pub async fn cleanup_old_snapshots(&self, keep_days: i32) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM storage_metrics WHERE snapshot_date < CURRENT_DATE - make_interval(days => $1)",
         )
         .bind(keep_days)
@@ -541,7 +525,7 @@ impl AnalyticsService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let result2 = sqlx::query(
+        let result2 = arsenal_store::query(
             "DELETE FROM repository_metrics WHERE snapshot_date < CURRENT_DATE - make_interval(days => $1)",
         )
         .bind(keep_days)
@@ -893,7 +877,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // #2704: proxy downloads are readable through the analytics read APIs
-    // (DB-backed; skips cleanly when DATABASE_URL is unset)
+    // (DB-backed; skips cleanly when INDENTIADB_URL is unset)
     // -----------------------------------------------------------------------
 
     /// A recorded proxy serve must be visible via every analytics read
@@ -927,18 +911,20 @@ mod tests {
 
         // The recorder ensures the catalog row with size 0; give it a size so
         // the byte rollup is distinguishable from the count.
-        sqlx::query("UPDATE proxy_cache_artifacts SET size_bytes = 4096 WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await
-            .expect("size the cached object");
+        arsenal_store::query(
+            "UPDATE proxy_cache_artifacts SET size_bytes = 4096 WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("size the cached object");
 
         // A hosted repository holding LESS than the cached object above: the
         // breakdown orders by hosted + proxy bytes, so the remote repo (all of
         // whose bytes live in the proxy catalog) must still come first.
         let (hosted_repo_id, _hosted_key, _hosted_dir) =
             tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                (id, repository_id, path, name, size_bytes, checksum_sha256, \
                 content_type, storage_key, is_deleted) \
@@ -1017,7 +1003,7 @@ mod tests {
 
         // Cleanup BEFORE asserting so a failure still leaves the DB clean
         // (repo delete cascades the catalog + proxy stat rows).
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![repo_id, hosted_repo_id])
             .execute(&pool)
             .await;
@@ -1083,7 +1069,7 @@ mod tests {
         let (remote_id, _rkey, _rdir) = tdh::create_repo(&pool, "remote", "generic").await;
         let (hosted_id, _hkey, _hdir) = tdh::create_repo(&pool, "local", "generic").await;
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
                (id, repository_id, path, storage_key, metadata_key, size_bytes) \
              VALUES ($1, $2, 'files/legacy.bin', \
@@ -1096,7 +1082,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert proxy catalog row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                (id, repository_id, path, name, size_bytes, checksum_sha256, \
                 content_type, storage_key, is_deleted) \
@@ -1110,7 +1096,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert legacy proxy-cache artifacts row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
                (id, repository_id, path, name, size_bytes, checksum_sha256, \
                 content_type, storage_key, is_deleted) \
@@ -1149,7 +1135,7 @@ mod tests {
 
         // Cleanup BEFORE asserting so a failure still leaves the DB clean
         // (repo delete cascades the artifacts + catalog rows).
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![remote_id, hosted_id])
             .execute(&pool)
             .await;
@@ -1190,7 +1176,7 @@ mod tests {
         // A cached object and a serve, both dated well before any snapshot a
         // concurrent test could write, so the cumulative figures are stable.
         let cache_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
                (id, repository_id, path, storage_key, metadata_key, size_bytes, cached_at) \
              VALUES ($1, $2, 'files/old.bin', 'proxy-cache/k/old/__content__', \
@@ -1201,7 +1187,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert historic cache row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (proxy_cache_id, downloaded_at) \
              VALUES ($1, '1990-06-02T00:00:00Z')",
         )
@@ -1212,7 +1198,7 @@ mod tests {
 
         // A pre-210 snapshot: hosted figures present, proxy halves at 0.
         let day = NaiveDate::from_ymd_opt(1990, 7, 1).unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO storage_metrics \
                (snapshot_date, total_repositories, total_artifacts, total_storage_bytes, \
                 total_downloads, total_users) \
@@ -1227,7 +1213,7 @@ mod tests {
 
         // What the proxy tables say as of that date — the figure the migration
         // must land in the row.
-        let (want_objects, want_bytes): (i64, i64) = sqlx::query_as(
+        let (want_objects, want_bytes): (i64, i64) = arsenal_store::query_as(
             "SELECT COUNT(*)::BIGINT, COALESCE(SUM(size_bytes), 0)::BIGINT \
              FROM proxy_cache_artifacts WHERE cached_at::date <= $1",
         )
@@ -1235,7 +1221,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("expected cache totals");
-        let want_serves: i64 = sqlx::query_scalar(
+        let want_serves: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM proxy_download_statistics \
              WHERE downloaded_at::date <= $1",
         )
@@ -1246,7 +1232,7 @@ mod tests {
 
         // Migration 215's statement, scoped to this snapshot date so
         // concurrently running DB tests are untouched.
-        sqlx::query(
+        arsenal_store::query(
             "WITH cache_daily AS MATERIALIZED ( \
                  SELECT cached_at::date AS day, COUNT(*)::BIGINT AS objects, \
                         COALESCE(SUM(size_bytes), 0)::BIGINT AS bytes \
@@ -1272,7 +1258,7 @@ mod tests {
         .await
         .expect("run backfill");
 
-        let got: (i64, i64, i64) = sqlx::query_as(
+        let got: (i64, i64, i64) = arsenal_store::query_as(
             "SELECT proxy_artifact_count, proxy_storage_bytes, proxy_download_count \
              FROM storage_metrics WHERE snapshot_date = $1",
         )
@@ -1282,11 +1268,11 @@ mod tests {
         .expect("read back snapshot");
 
         // Cleanup BEFORE asserting so a failure still leaves the DB clean.
-        let _ = sqlx::query("DELETE FROM storage_metrics WHERE snapshot_date = $1")
+        let _ = arsenal_store::query("DELETE FROM storage_metrics WHERE snapshot_date = $1")
             .bind(day)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -1383,7 +1369,7 @@ mod tests {
                 format!("proxy-cache/{remote}/legacy.whl"),
             ),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, $3, '1.0.0', $4, $5, 'application/octet-stream', $6)",
@@ -1404,7 +1390,7 @@ mod tests {
             (oci_b, &digest_shared, BLOB_SHARED),
             (oci_a, &digest_solo, BLOB_SOLO),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                  VALUES ($1, $2, $3, $4)",
             )
@@ -1421,7 +1407,7 @@ mod tests {
         // per-REFERENCE counting would inflate the figure; per-repo-row
         // counting (the ledger's) must not.
         for i in 0..2 {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO manifest_blob_refs \
                  (manifest_digest, blob_digest, repository_id, kind) \
                  VALUES ($1, $2, $3, 'layer')",
@@ -1434,7 +1420,7 @@ mod tests {
             .expect("seed manifest_blob_refs row");
         }
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
              (repository_id, path, storage_key, metadata_key, size_bytes) \
              VALUES ($1, $2, $3, $4, $5)",

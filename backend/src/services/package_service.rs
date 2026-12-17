@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use serde_json::Value as JsonValue;
-use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -194,9 +194,9 @@ END)"#
 /// for a whole listing page. A package missing from the map, or mapped to
 /// `None`, is not tracked (a Remote package with no version digest).
 pub async fn package_download_counts(
-    db: &PgPool,
+    db: &StorePool,
     package_ids: &[Uuid],
-) -> sqlx::Result<std::collections::HashMap<Uuid, Option<i64>>> {
+) -> arsenal_store::Result<std::collections::HashMap<Uuid, Option<i64>>> {
     if package_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -213,10 +213,11 @@ pub async fn package_download_counts(
         count = version_download_count_sql(),
         live = live_package_version_predicate(),
     );
-    let rows: Vec<(Uuid, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(package_ids)
-        .fetch_all(db)
-        .await?;
+    let rows: Vec<(Uuid, Option<i64>)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(package_ids)
+            .fetch_all(db)
+            .await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -224,10 +225,10 @@ pub async fn package_download_counts(
 /// `versions` (#5253: the MCP versions a caller may list). `None` when none of
 /// them is live, or none is tracked, as for a package with no counted version.
 pub async fn package_download_count_over_versions(
-    db: &PgPool,
+    db: &StorePool,
     package_id: Uuid,
     versions: &[String],
-) -> sqlx::Result<Option<i64>> {
+) -> arsenal_store::Result<Option<i64>> {
     if versions.is_empty() {
         return Ok(None);
     }
@@ -244,7 +245,7 @@ pub async fn package_download_count_over_versions(
         count = version_download_count_sql(),
         live = live_package_version_predicate(),
     );
-    sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+    arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*sql))
         .bind(package_id)
         .bind(versions)
         .fetch_one(db)
@@ -301,11 +302,11 @@ pub struct LatestRefresh {
 /// call [`refresh_package_latest_for_artifact`]), since Maven's catalog name is
 /// `groupId:artifactId`, not the artifact name (#5676).
 pub async fn refresh_package_latest(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     name: &str,
-) -> sqlx::Result<LatestRefresh> {
-    let row: Option<(String, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+) -> arsenal_store::Result<LatestRefresh> {
+    let row: Option<(String, String, Option<Uuid>, Option<String>)> = arsenal_store::query_as(
         "SELECT r.format::text, r.repo_type::text, p.id, p.version \
          FROM repositories r \
          LEFT JOIN packages p ON p.repository_id = r.id AND p.name = $2 \
@@ -330,8 +331,9 @@ pub async fn refresh_package_latest(
     }
 
     let live_version = live_package_version_predicate();
-    let live: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        r#"
+    let live: Vec<(String, i64)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+            r#"
         SELECT pv.version, pv.size_bytes
         FROM package_versions pv
         JOIN packages p ON p.id = pv.package_id
@@ -339,17 +341,17 @@ pub async fn refresh_package_latest(
         WHERE pv.package_id = $1
           AND {live_version}
         "#
-    )))
-    .bind(package_id)
-    .fetch_all(db)
-    .await?;
+        )))
+        .bind(package_id)
+        .fetch_all(db)
+        .await?;
     let Some((newest, size)) = newest_catalog_version(&live) else {
         return Ok(out);
     };
     if *newest == current {
         return Ok(out);
     }
-    out.moved = sqlx::query(
+    out.moved = arsenal_store::query(
         "UPDATE packages SET version = $3, size_bytes = $4, updated_at = NOW() \
          WHERE id = $1 AND version = $2",
     )
@@ -384,8 +386,11 @@ pub fn catalog_package_name(format: &str, path: &str, name: &str) -> String {
 
 /// The format (`repository_format` as text) of repository `repository_id`,
 /// `None` when it is gone.
-pub async fn repository_format(db: &PgPool, repository_id: Uuid) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
+pub async fn repository_format(
+    db: &StorePool,
+    repository_id: Uuid,
+) -> arsenal_store::Result<Option<String>> {
+    arsenal_store::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
         .bind(repository_id)
         .fetch_optional(db)
         .await
@@ -395,11 +400,11 @@ pub async fn repository_format(db: &PgPool, repository_id: Uuid) -> sqlx::Result
 /// registers under (#5676): what a trash restore calls, so a restored Maven
 /// version moves its `groupId:artifactId` row's Latest back up.
 pub async fn refresh_package_latest_for_artifact(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     name: &str,
     path: &str,
-) -> sqlx::Result<LatestRefresh> {
+) -> arsenal_store::Result<LatestRefresh> {
     let Some(format) = repository_format(db, repository_id).await? else {
         return Ok(LatestRefresh::default());
     };
@@ -424,17 +429,17 @@ pub async fn refresh_package_latest_for_artifact(
 /// gone. Runs on the caller's connection so it can join the purge's
 /// transaction.
 pub async fn prune_catalog_for_purged_artifact(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repository_id: Uuid,
     checksum_sha256: &str,
-) -> sqlx::Result<CatalogPrune> {
+) -> arsenal_store::Result<CatalogPrune> {
     // Catalog rows written without a usable digest (the streaming Maven proxy
     // path passes an empty string) have no link to prune through.
     if checksum_sha256.trim().len() != 64 {
         return Ok(CatalogPrune::default());
     }
 
-    let package_ids: Vec<Uuid> = sqlx::query_scalar(
+    let package_ids: Vec<Uuid> = arsenal_store::query_scalar(
         r#"
         DELETE FROM package_versions pv
         USING packages p
@@ -462,7 +467,7 @@ pub async fn prune_catalog_for_purged_artifact(
     // Separate statement on purpose: a data-modifying CTE's outer subqueries
     // read the pre-statement snapshot, so an `EXISTS` folded into the delete
     // above would still see the version rows it just removed.
-    let packages_removed = sqlx::query(
+    let packages_removed = arsenal_store::query(
         r#"
         DELETE FROM packages p
         WHERE p.id = ANY($1)
@@ -517,7 +522,7 @@ impl PublishedArtifact {
 /// and logs. `published` is the row that INSERT wrote.
 #[allow(clippy::too_many_arguments)]
 pub async fn register_published_package(
-    db: &PgPool,
+    db: &StorePool,
     event_bus: &Arc<EventBus>,
     published: PublishedArtifact,
     repository_id: Uuid,
@@ -577,7 +582,7 @@ pub async fn register_published_package(
 /// side only.
 #[allow(clippy::too_many_arguments)]
 pub async fn register_published_package_with_metadata(
-    db: &PgPool,
+    db: &StorePool,
     event_bus: &Arc<EventBus>,
     published: PublishedArtifact,
     repository_id: Uuid,
@@ -610,12 +615,12 @@ pub async fn register_published_package_with_metadata(
 
 /// Service for managing package and package_version records.
 pub struct PackageService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PackageService {
     /// Create a new package service.
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -653,7 +658,7 @@ impl PackageService {
         // equal to itself and updates, matching the old `inserted => true`
         // arm). `updated_at` is bumped by the follow-up statement on every
         // path, exactly as before.
-        let (package_id, current_version): (Uuid, String) = sqlx::query_as(
+        let (package_id, current_version): (Uuid, String) = arsenal_store::query_as(
             r#"
             INSERT INTO packages (repository_id, name, version, description, size_bytes, metadata)
             VALUES ($1, $2, $3, $4, $5, $6)
@@ -701,7 +706,7 @@ impl PackageService {
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                let result = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                let result = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                     r#"
                 {VERSION_UPSERT_CTE}
                 UPDATE packages
@@ -740,7 +745,7 @@ impl PackageService {
         } else {
             // Data-modifying CTEs execute exactly once even when
             // unreferenced, so the version upsert still runs.
-            sqlx::query(sqlx::AssertSqlSafe(&*format!(
+            arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                 r#"
                 {VERSION_UPSERT_CTE}
                 UPDATE packages
@@ -794,7 +799,7 @@ impl PackageService {
             // quarantine gets). Cataloguing one would advertise a package the
             // registry refuses to serve, and nothing removes the row when the
             // verdict does not change.
-            let rows: Vec<BackfillRow> = sqlx::query_as(
+            let rows: Vec<BackfillRow> = arsenal_store::query_as(
                 r#"
                 SELECT a.id, a.repository_id, r.format::text AS format, a.path, a.name,
                        a.version, a.size_bytes, a.checksum_sha256
@@ -929,7 +934,7 @@ impl PackageService {
         // The `packages` row carries the representative size for the version
         // it currently points at, so it is synchronized in the same statement
         // -- and only when it still points at THIS version.
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             WITH bumped AS (
                 UPDATE package_versions pv
@@ -1017,9 +1022,9 @@ impl PackageService {
         name: &str,
         version: &str,
         directory: &str,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<(), arsenal_store::Error> {
         let mut tx = self.db.begin().await?;
-        let version_row: Option<Uuid> = sqlx::query_scalar(
+        let version_row: Option<Uuid> = arsenal_store::query_scalar(
             r#"
             SELECT pv.id
               FROM package_versions pv
@@ -1042,7 +1047,7 @@ impl PackageService {
         // `idx_artifacts_repo_path_pattern` (migration 110) serves the
         // left-anchored LIKE; the `strpos` arm keeps only direct children.
         let pattern = format!("{}%", crate::api::handlers::escape_like_literal(directory));
-        sqlx::query(
+        arsenal_store::query(
             r#"
             WITH total AS (
                 SELECT COALESCE(SUM(a.size_bytes), 0)::BIGINT AS size_bytes
@@ -1158,7 +1163,7 @@ pub struct CatalogBackfillReport {
     pub artifacts_failed: i64,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct BackfillRow {
     id: Uuid,
     repository_id: Uuid,
@@ -1338,7 +1343,7 @@ mod tests {
             .find("/// Service for managing package and package_version records.")
             .expect("PackageService follows the registration");
         let registration = &src[start..end];
-        for needle in ["FROM artifacts", "sqlx::query"] {
+        for needle in ["FROM artifacts", "arsenal_store::query"] {
             assert!(
                 !registration.contains(needle),
                 "the publish registration must not query the database for the event \
@@ -1355,7 +1360,7 @@ mod tests {
     // PackageService struct construction
     // -----------------------------------------------------------------------
 
-    // PackageService requires a PgPool, so we can only test the struct shape
+    // PackageService requires a StorePool, so we can only test the struct shape
     // and the logic around parameters. All actual methods are async + DB.
 
     // -----------------------------------------------------------------------
@@ -1462,7 +1467,7 @@ mod tests {
             .await
             .expect("ignore later non-representative asset");
 
-        let row: (i64, i64, String) = sqlx::query_as(
+        let row: (i64, i64, String) = arsenal_store::query_as(
             r#"
             SELECT p.size_bytes, pv.size_bytes, pv.checksum_sha256
             FROM packages p
@@ -1511,19 +1516,20 @@ mod tests {
                 .expect("upsert package from artifact");
         }
 
-        let (pkg_rows, ver_rows, pkg_version, pkg_size): (i64, i64, String, i64) = sqlx::query_as(
-            r#"
+        let (pkg_rows, ver_rows, pkg_version, pkg_size): (i64, i64, String, i64) =
+            arsenal_store::query_as(
+                r#"
                 SELECT COUNT(DISTINCT p.id), COUNT(pv.id), MIN(p.version), MIN(p.size_bytes)
                 FROM packages p
                 JOIN package_versions pv ON pv.package_id = p.id
                 WHERE p.repository_id = $1 AND p.name = $2
                 "#,
-        )
-        .bind(fx.repo_id)
-        .bind(package)
-        .fetch_one(&fx.pool)
-        .await
-        .expect("count catalog rows");
+            )
+            .bind(fx.repo_id)
+            .bind(package)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count catalog rows");
 
         fx.teardown().await;
 
@@ -1557,7 +1563,7 @@ mod tests {
                 .await
                 .expect("upsert package version");
 
-            let latest: (String, i64) = sqlx::query_as(
+            let latest: (String, i64) = arsenal_store::query_as(
                 r#"SELECT version, size_bytes FROM packages WHERE repository_id = $1 AND name = $2"#,
             )
             .bind(fx.repo_id)
@@ -1575,7 +1581,7 @@ mod tests {
             assert_eq!((latest.0.as_str(), latest.1), expected);
         }
 
-        let ver_rows: (i64,) = sqlx::query_as(
+        let ver_rows: (i64,) = arsenal_store::query_as(
             r#"
             SELECT COUNT(*) FROM package_versions pv
             JOIN packages p ON p.id = pv.package_id
@@ -1622,7 +1628,7 @@ mod tests {
             .await
             .expect("a version past the old VARCHAR(128) must still be cataloged");
 
-        let stored: (String, String) = sqlx::query_as(
+        let stored: (String, String) = arsenal_store::query_as(
             r#"
             SELECT p.version, pv.version
             FROM packages p
@@ -1706,7 +1712,7 @@ mod catalog_maintenance_tests {
             ("org/x4633/lib/1a0/lib-1a0.jar", 600000, false),
         ];
         for (i, (path, size, deleted)) in rows.iter().enumerate() {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, is_deleted) \
                  VALUES ($1, $2, 'lib', '1_0', $3, $4, 'application/octet-stream', $2, $5)",
@@ -1741,8 +1747,8 @@ mod catalog_maintenance_tests {
             "org/x4633/lib/1_0/",
         )
         .await;
-        let read = |pool: sqlx::PgPool| async move {
-            sqlx::query_as::<_, (i64, i64)>(
+        let read = |pool: arsenal_store::StorePool| async move {
+            arsenal_store::query_as::<_, (i64, i64)>(
                 "SELECT pv.size_bytes, p.size_bytes FROM packages p \
                  JOIN package_versions pv ON pv.package_id = p.id \
                  WHERE p.repository_id = $1 AND p.name = 'org.x4633:lib' AND pv.version = '1_0'",
@@ -1945,7 +1951,7 @@ mod catalog_maintenance_tests {
         use sha2::{Digest, Sha256};
         let checksum = format!("{:x}", Sha256::digest(format!("{name}@{version}")));
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, $4, 1, $5, 'application/octet-stream', $2)",
@@ -1968,7 +1974,7 @@ mod catalog_maintenance_tests {
     }
 
     async fn catalog_counts(fx: &tdh::Fixture) -> (i64, i64) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT (SELECT COUNT(*) FROM packages WHERE repository_id = $1), \
                     (SELECT COUNT(*) FROM package_versions pv \
                      JOIN packages p ON p.id = pv.package_id WHERE p.repository_id = $1)",
@@ -1997,7 +2003,7 @@ mod catalog_maintenance_tests {
         let checksum = seed(&fx, "pruned-chart", "1.0.0").await;
 
         // Soft delete: the row is still there, so nothing is pruned.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -2006,7 +2012,7 @@ mod catalog_maintenance_tests {
         let after_soft = catalog_counts(&fx).await;
 
         // Hard delete (what the GC does) then prune: both rows go.
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -2042,12 +2048,14 @@ mod catalog_maintenance_tests {
         let old = seed(&fx, "kept-chart", "1.0.0").await;
         let _new = seed(&fx, "kept-chart", "2.0.0").await;
 
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1 AND checksum_sha256 = $2")
-            .bind(fx.repo_id)
-            .bind(&old)
-            .execute(&fx.pool)
-            .await
-            .expect("hard delete one version");
+        arsenal_store::query(
+            "DELETE FROM artifacts WHERE repository_id = $1 AND checksum_sha256 = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&old)
+        .execute(&fx.pool)
+        .await
+        .expect("hard delete one version");
         let pruned = prune(&fx, &old).await;
         let counts = catalog_counts(&fx).await;
 
@@ -2074,7 +2082,7 @@ mod catalog_maintenance_tests {
         };
         // An artifact row with no catalog row at all: exactly what a
         // pre-upgrade publish left behind.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'curl', '8.0-r0', 42, $3, 'application/octet-stream', $2)",
@@ -2120,7 +2128,7 @@ mod catalog_maintenance_tests {
         let Some(fx) = tdh::Fixture::setup("local", "alpine").await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'APKINDEX.tar.gz', 1, $3, 'application/octet-stream', $2)",
@@ -2157,7 +2165,7 @@ mod catalog_maintenance_tests {
             ("doomed", "f", "rejected"),
             ("fine", "a", "released"),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, quarantine_status) \
                  VALUES ($1, $2, $3, '1.0-r0', 7, $4, 'application/octet-stream', $2, $5)",
@@ -2197,7 +2205,7 @@ mod catalog_maintenance_tests {
         let Some(fx) = tdh::Fixture::setup("local", "alpine").await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, quarantine_status, quarantine_until) \
              VALUES ($1, $2, 'expired', '1.0-r0', 7, $3, 'application/octet-stream', $2, \
@@ -2235,7 +2243,7 @@ mod catalog_maintenance_tests {
             ("com/acme/widget/1.2.3/widget-1.2.3.jar", "a"),
             ("com/acme/widget/1.2.3/widget-1.2.3.pom", "b"),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, 'widget', '1.2.3', 9, $3, 'application/octet-stream', $2)",
@@ -2284,7 +2292,7 @@ mod catalog_maintenance_tests {
         let live_versions = live_package_version_predicate();
         // AssertSqlSafe: the interpolated fragment is built from a `const
         // &str` predicate — no runtime input reaches the SQL text.
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*format!(
             r#"
             SELECT pv.version
             FROM package_versions pv
@@ -2308,7 +2316,7 @@ mod catalog_maintenance_tests {
         let live_packages = live_package_predicate();
         // AssertSqlSafe: the interpolated fragment is built from a `const
         // &str` predicate — no runtime input reaches the SQL text.
-        sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*format!(
             r#"
             SELECT EXISTS (
                 SELECT 1
@@ -2330,7 +2338,7 @@ mod catalog_maintenance_tests {
     async fn set_quarantine(fx: &tdh::Fixture, status: Option<&str>, until_sql: &str) {
         // AssertSqlSafe: `until_sql` is a test-local string literal chosen
         // from three constants below; no runtime input reaches the SQL text.
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
             "UPDATE artifacts SET quarantine_status = $1, quarantine_until = {until_sql} \
              WHERE repository_id = $2"
         )))
@@ -2510,7 +2518,7 @@ mod catalog_maintenance_tests {
             ("mod", "0".repeat(64), 350_i64),
             ("zip", "f".repeat(64), 100_000_i64),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts \
                  (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, 'example.com/mod', 'v1.0.0', $3, $4, 'application/octet-stream', $5)",
@@ -2529,7 +2537,7 @@ mod catalog_maintenance_tests {
             .backfill_catalog(Some(fx.repo_id))
             .await
             .expect("backfill");
-        let size: i64 = sqlx::query_scalar(
+        let size: i64 = arsenal_store::query_scalar(
             "SELECT size_bytes FROM packages WHERE repository_id = $1 AND name = 'example.com/mod'",
         )
         .bind(fx.repo_id)
@@ -2576,7 +2584,7 @@ mod catalog_maintenance_tests {
             h.await.expect("publisher task panicked");
         }
 
-        let size: i64 = sqlx::query_scalar(
+        let size: i64 = arsenal_store::query_scalar(
             "SELECT size_bytes FROM packages WHERE repository_id = $1 AND name = 'race-pkg'",
         )
         .bind(fx.repo_id)

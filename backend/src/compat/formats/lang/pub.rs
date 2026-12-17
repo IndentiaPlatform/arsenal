@@ -321,7 +321,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
     if name != folder {
         return Ok(false);
     }
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -336,7 +336,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         return Err(format!("{path} is not stored"));
     };
     let metadata = json!({ "pubspec": pubspec, "filename": store::file_name(path) });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'pub', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -371,7 +371,7 @@ async fn write_index(state: &SharedState, repo: &FmtRepo, name: &str) -> Result<
 
 /// The indexed versions of `name` in repository `repo_id`, in deploy order.
 async fn versions(state: &SharedState, repo_id: Uuid, name: &str) -> Result<Vec<Version>, String> {
-    let rows: Vec<(String, Option<String>, Option<String>, Value)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<String>, Value)> = arsenal_store::query_as(
         "SELECT a.path, a.version, btrim(a.checksum_sha256::text), m.metadata \
          FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND a.name = $2 \
@@ -436,7 +436,7 @@ impl FormatHooks for PubHooks {
         repo: &FmtRepo,
         _scope: &str,
     ) -> Result<(), String> {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE '%.tar.gz' AND a.is_deleted = false \

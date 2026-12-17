@@ -514,7 +514,7 @@ fn text_error(text: &str) -> Response {
     )
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -659,7 +659,7 @@ async fn store(
         return Err(refusal);
     }
     let id = store_bytes(ctx.state, ctx.repo, "terraform", user_id, file, bytes).await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'terraform', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -719,7 +719,7 @@ async fn upload_provider(ctx: &Ctx<'_>, platform: &Platform, request: Request) -
     };
     // One zip per platform: a new upload replaces the old file name.
     let dir = platform.stored_dir();
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE artifacts SET is_deleted = true \
          WHERE repository_id = $1 AND is_deleted = false \
            AND starts_with(path, $2) AND path <> $3",
@@ -752,7 +752,7 @@ async fn upload_provider(ctx: &Ctx<'_>, platform: &Platform, request: Request) -
 
 // ----------------------------------------------------------------- hosted ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     path: String,
     version: Option<String>,
@@ -763,11 +763,11 @@ struct Row {
 }
 
 async fn stored_row(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     path: &str,
-) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT path, version, size_bytes, storage_key, checksum_sha256, created_at \
          FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -779,11 +779,11 @@ async fn stored_row(
 
 /// The live rows of `repository_id` below `prefix` (oldest first).
 async fn rows_below(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     prefix: &str,
-) -> sqlx::Result<Vec<Row>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Vec<Row>> {
+    arsenal_store::query_as(
         "SELECT path, version, size_bytes, storage_key, checksum_sha256, created_at \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND starts_with(path, $2) ORDER BY created_at ASC",
@@ -796,10 +796,10 @@ async fn rows_below(
 
 /// The platform's zip row (one per platform).
 async fn platform_row(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     p: &Platform,
-) -> sqlx::Result<Option<Row>> {
+) -> arsenal_store::Result<Option<Row>> {
     let dir = format!("{}/", p.stored_dir());
     let rows = rows_below(db, repository_id, &dir).await?;
     Ok(rows

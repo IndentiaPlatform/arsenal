@@ -14,9 +14,9 @@ use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
 use crate::services::dependency_track_service::DependencyTrackService;
 use crate::services::event_bus::EventBus;
+use crate::services::indentia_search_service::IndentiaSearchService;
 use crate::services::npm_attestation_cache::NpmAttestationCache;
 use crate::services::npm_packument_cache::NpmPackumentCache;
-use crate::services::opensearch_service::OpenSearchService;
 use crate::services::permission_service::PermissionService;
 use crate::services::plugin_registry::PluginRegistry;
 use crate::services::proxy_service::ProxyService;
@@ -30,9 +30,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use crate::storage::{StorageBackend, StorageLocation, StorageRegistry};
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
-use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -186,13 +186,13 @@ pub const BUILTIN_ADMIN_USERNAME: &str = "admin";
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
-    pub db: PgPool,
+    pub db: StorePool,
     pub storage: Arc<dyn StorageBackend>,
     pub storage_registry: Arc<StorageRegistry>,
     pub plugin_registry: Option<Arc<PluginRegistry>>,
     pub wasm_plugin_service: Option<Arc<WasmPluginService>>,
     pub scanner_service: Option<Arc<ScannerService>>,
-    pub search_service: Option<Arc<OpenSearchService>>,
+    pub search_service: Option<Arc<IndentiaSearchService>>,
     pub dependency_track: Option<Arc<DependencyTrackService>>,
     pub quality_check_service: Option<Arc<QualityCheckService>>,
     pub permission_service: Arc<PermissionService>,
@@ -271,7 +271,10 @@ pub struct AppState {
 
 /// The quota handles every `AppState` constructor installs: the process-wide
 /// storage-quota settings, and this state's transfer meter.
-fn build_quota_state(db: &PgPool, config: &Config) -> Arc<crate::services::quota::TransferMeter> {
+fn build_quota_state(
+    db: &StorePool,
+    config: &Config,
+) -> Arc<crate::services::quota::TransferMeter> {
     crate::services::quota::storage::install(&config.quotas);
     crate::services::quota::TransferMeter::new(db.clone(), &config.quotas)
 }
@@ -289,7 +292,7 @@ fn build_auth_semaphore(max: usize) -> Option<Arc<Semaphore>> {
 /// The runtime guest-access handle every `AppState` constructor installs
 /// (#867): env pin and default from `config`, stored value from `db`.
 fn build_guest_access_policy(
-    db: &PgPool,
+    db: &StorePool,
     config: &Config,
 ) -> Arc<crate::services::guest_access_policy::GuestAccessPolicy> {
     Arc::new(
@@ -303,7 +306,7 @@ fn build_guest_access_policy(
 impl AppState {
     pub fn new(
         config: Config,
-        db: PgPool,
+        db: StorePool,
         storage: Arc<dyn StorageBackend>,
         storage_registry: Arc<StorageRegistry>,
     ) -> Self {
@@ -362,7 +365,7 @@ impl AppState {
     /// Create state with WASM plugin support
     pub fn with_wasm_plugins(
         config: Config,
-        db: PgPool,
+        db: StorePool,
         storage: Arc<dyn StorageBackend>,
         storage_registry: Arc<StorageRegistry>,
         plugin_registry: Arc<PluginRegistry>,
@@ -449,7 +452,7 @@ impl AppState {
         {
             return false;
         }
-        match sqlx::query_scalar::<_, bool>(
+        match arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM users \
              WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
                AND must_change_password = true AND is_active = true)",
@@ -523,8 +526,8 @@ impl AppState {
         self.quality_check_service = Some(qc_service);
     }
 
-    /// Set the OpenSearch service for search indexing.
-    pub fn set_search_service(&mut self, search_service: Arc<OpenSearchService>) {
+    /// Set the IndentiaDB service for search indexing.
+    pub fn set_search_service(&mut self, search_service: Arc<IndentiaSearchService>) {
         self.search_service = Some(search_service);
     }
 

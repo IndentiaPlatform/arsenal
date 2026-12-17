@@ -40,7 +40,7 @@ use super::{
 };
 
 /// A group row with its Artifactory flags.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct GroupRow {
     pub id: Uuid,
     pub name: String,
@@ -92,7 +92,7 @@ impl GroupInput {
 }
 
 pub(crate) async fn find_group(state: &SharedState, name: &str) -> ApiResult<Option<GroupRow>> {
-    sqlx::query_as::<_, GroupRow>(
+    arsenal_store::query_as::<_, GroupRow>(
         "SELECT g.id, g.name, g.description, g.external_source, c.auto_join, c.admin_privileges \
          FROM groups g LEFT JOIN compat_group_config c ON c.group_id = g.id \
          WHERE g.name = $1",
@@ -108,7 +108,7 @@ fn unknown_group(name: &str) -> ArtifactoryError {
 }
 
 pub(crate) async fn member_names(state: &SharedState, group_id: Uuid) -> ApiResult<Vec<String>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT u.username FROM user_group_members m JOIN users u ON u.id = m.user_id \
          WHERE m.group_id = $1 ORDER BY u.username",
     )
@@ -127,17 +127,19 @@ pub(crate) async fn save(
     base: (bool, bool),
 ) -> ApiResult<()> {
     if let Some(d) = &input.description {
-        sqlx::query("UPDATE groups SET description = $2, updated_at = NOW() WHERE id = $1")
-            .bind(group_id)
-            .bind(d)
-            .execute(&state.db)
-            .await
-            .map_err(db_err)?;
+        arsenal_store::query(
+            "UPDATE groups SET description = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(group_id)
+        .bind(d)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
     }
     // An admin group never auto-joins new users (review m1), as in the
     // Access groups API.
     let (auto_join, admin) = crate::compat::access::groups::effective_flags(input, base);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_group_config (group_id, auto_join, admin_privileges) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (group_id) DO UPDATE SET auto_join = $2, admin_privileges = $3, \
@@ -165,7 +167,7 @@ async fn add_users(state: &SharedState, group_id: Uuid, input: &GroupInput) -> A
 /// recreates the group with these users). Every name must exist.
 async fn replace_members(state: &SharedState, group_id: Uuid, names: &[String]) -> ApiResult<()> {
     let ids = user_ids(&state.db, names).await?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM user_group_members m USING groups g \
          WHERE m.group_id = g.id AND g.id = $1 AND g.external_source IS NULL \
            AND NOT (m.user_id = ANY($2))",
@@ -186,7 +188,7 @@ pub async fn list(
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult<Json<Value>> {
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM groups ORDER BY name")
+    let names: Vec<String> = arsenal_store::query_scalar("SELECT name FROM groups ORDER BY name")
         .fetch_all(&state.db)
         .await
         .map_err(db_err)?;

@@ -133,7 +133,7 @@ pub async fn serve(
 }
 
 async fn all_pods(state: &SharedState, user: Option<&AuthExtension>, repo: &str) -> Response {
-    let row: Option<(uuid::Uuid, String, String, RepositoryVisibility)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, String, String, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT id, repo_type::text, format::text, visibility FROM repositories WHERE key = $1",
     )
     .bind(repo)

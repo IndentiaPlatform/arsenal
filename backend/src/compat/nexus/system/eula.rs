@@ -6,6 +6,7 @@
 //! other text is Nexus's `IllegalArgumentException` (500 text) and the
 //! stored status is left alone. The status lives in `nexus_settings`.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::State,
@@ -15,7 +16,6 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -60,9 +60,9 @@ fn accepted_from(input: &EulaInput) -> NexusResult<bool> {
     }
 }
 
-async fn load(db: &PgPool) -> Result<bool, sqlx::Error> {
+async fn load(db: &StorePool) -> Result<bool, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(SETTINGS_KEY)
             .fetch_optional(db)
             .await?;
@@ -71,8 +71,8 @@ async fn load(db: &PgPool) -> Result<bool, sqlx::Error> {
         .unwrap_or(true))
 }
 
-async fn save(db: &PgPool, accepted: bool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn save(db: &StorePool, accepted: bool) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -83,7 +83,7 @@ async fn save(db: &PgPool, accepted: bool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 

@@ -18,16 +18,16 @@
 //!   so the positive assertion is about the config gate, not about some
 //!   unconditional scan.
 //!
-//! DB-gated: run under `--run-ignored ignored-only` with `DATABASE_URL` and
+//! DB-gated: run under `--run-ignored ignored-only` with `INDENTIADB_URL` and
 //! `AK_TESTS_REQUIRE_DB=1`.
 
 mod common;
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -37,8 +37,8 @@ use common::conda_support as cs;
 
 /// Insert the repository's scan configuration with `scan_on_upload` set
 /// either way.
-async fn set_scan_on_upload(pool: &PgPool, repo_id: Uuid, on_upload: bool) {
-    sqlx::query(
+async fn set_scan_on_upload(pool: &StorePool, repo_id: Uuid, on_upload: bool) {
+    arsenal_store::query(
         "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
              scan_on_proxy, block_on_policy_violation, severity_threshold) \
          VALUES ($1, true, $2, false, false, 'high')",
@@ -55,7 +55,7 @@ async fn set_scan_on_upload(pool: &PgPool, repo_id: Uuid, on_upload: bool) {
 /// made-up package is unidentifiable to every feed, so the outcome does not
 /// depend on egress).
 fn build_scan_state(
-    pool: PgPool,
+    pool: StorePool,
     storage_path: &str,
     scan_workspace: &str,
 ) -> arsenal_backend::api::SharedState {
@@ -124,14 +124,14 @@ async fn put_package(app: axum::Router, repo_key: &str, name: &str, auth: &str) 
 /// never lands inside that window. `None` reads every scanner's rows (the
 /// negative control, where no row of any type may appear).
 async fn wait_for_scan(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     scan_type: Option<&str>,
     budget: std::time::Duration,
 ) -> Option<(String, Option<String>)> {
     let deadline = std::time::Instant::now() + budget;
     loop {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
+        let row: Option<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT status, scan_completeness FROM scan_results \
              WHERE repository_id = $1 AND ($2::text IS NULL OR scan_type = $2) \
              ORDER BY created_at DESC LIMIT 1",
@@ -155,8 +155,8 @@ async fn wait_for_scan(
 
 /// The repository's materialized grade row, once the scan pipeline has
 /// recalculated it.
-async fn repo_grade(pool: &PgPool, repo_id: Uuid) -> Option<(i32, String)> {
-    sqlx::query_as::<_, (i32, String)>(
+async fn repo_grade(pool: &StorePool, repo_id: Uuid) -> Option<(i32, String)> {
+    arsenal_store::query_as::<_, (i32, String)>(
         "SELECT score, grade FROM repo_security_scores WHERE repository_id = $1",
     )
     .bind(repo_id)
@@ -290,7 +290,7 @@ async fn native_put_upload_enqueues_nothing_when_scan_on_upload_is_disabled() {
     // whose last scanner failed (grype absent) would slip past it, so also
     // require that no scanner wrote any row at all.
     let any_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM scan_results WHERE repository_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_results WHERE repository_id = $1")
             .bind(repo_id)
             .fetch_one(&pool)
             .await

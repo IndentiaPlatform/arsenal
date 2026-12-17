@@ -57,7 +57,7 @@ pull_request_rules:
 
   - name: Label and review migrations
     conditions:
-      - "files~=^backend/migrations/"
+      - "files~=^backend/store/"
     actions:
       label:
         add:

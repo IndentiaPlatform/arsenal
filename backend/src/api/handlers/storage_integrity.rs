@@ -188,7 +188,7 @@ pub async fn run_storage_scrub(
 /// disconnect), `Drop` writes a `cancelled` row for the same `run_id`, so a
 /// run that repaired objects never goes unaudited.
 pub(crate) struct ScrubRunAudit {
-    db: sqlx::PgPool,
+    db: arsenal_store::StorePool,
     user_id: uuid::Uuid,
     username: String,
     repository_id: Option<uuid::Uuid>,
@@ -199,7 +199,7 @@ pub(crate) struct ScrubRunAudit {
 
 impl ScrubRunAudit {
     pub(crate) async fn start(
-        db: sqlx::PgPool,
+        db: arsenal_store::StorePool,
         auth: &AuthExtension,
         repository_id: Option<uuid::Uuid>,
         params: serde_json::Value,
@@ -574,7 +574,7 @@ pub async fn backfill_debian_packages(
 /// (`repository`, `dry_run`, the counts or `error`), plus `run_id` and
 /// `phase`.
 pub(crate) struct RepairRunAudit {
-    db: sqlx::PgPool,
+    db: arsenal_store::StorePool,
     action: AuditAction,
     user_id: uuid::Uuid,
     username: String,
@@ -586,7 +586,7 @@ pub(crate) struct RepairRunAudit {
 
 impl RepairRunAudit {
     pub(crate) async fn start(
-        db: sqlx::PgPool,
+        db: arsenal_store::StorePool,
         auth: &AuthExtension,
         action: AuditAction,
         repository_id: Option<uuid::Uuid>,
@@ -760,7 +760,7 @@ mod tests {
         };
         let mut phases = Vec::new();
         for _ in 0..50 {
-            phases = sqlx::query_scalar::<_, String>(
+            phases = arsenal_store::query_scalar::<_, String>(
                 "SELECT details->>'phase' FROM audit_log \
                  WHERE action = 'STORAGE_SCRUB_RUN' AND details->'params'->>'repository' = $1 \
                  ORDER BY created_at",
@@ -774,7 +774,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(auth.user_id)
             .execute(&pool)
             .await;
@@ -784,12 +784,12 @@ mod tests {
 
     /// Poll `audit_log` for the phases recorded under `run_id`.
     async fn scrub_audit_phases(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         run_id: uuid::Uuid,
         want: usize,
     ) -> Vec<String> {
         for _ in 0..50 {
-            let phases: Vec<String> = sqlx::query_scalar(
+            let phases: Vec<String> = arsenal_store::query_scalar(
                 "SELECT details->>'phase' FROM audit_log \
                  WHERE action = 'STORAGE_SCRUB_RUN' AND details->>'run_id' = $1 \
                  ORDER BY created_at",
@@ -806,7 +806,7 @@ mod tests {
         Vec::new()
     }
 
-    async fn admin_auth(pool: &sqlx::PgPool) -> AuthExtension {
+    async fn admin_auth(pool: &arsenal_store::StorePool) -> AuthExtension {
         let (user_id, username) = crate::api::handlers::test_db_helpers::create_user(pool).await;
         let mut auth = crate::api::handlers::test_db_helpers::make_auth(user_id, &username);
         auth.is_admin = true;
@@ -855,7 +855,7 @@ mod tests {
         let phases = scrub_audit_phases(&pool, run_id, 2).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let again = scrub_audit_phases(&pool, run_id, 2).await;
-        let repaired: Option<String> = sqlx::query_scalar(
+        let repaired: Option<String> = arsenal_store::query_scalar(
             "SELECT details->'result'->>'repaired' FROM audit_log \
              WHERE details->>'run_id' = $1 AND details->>'phase' = 'completed'",
         )
@@ -923,11 +923,11 @@ mod tests {
     /// Poll for the backfill's audit row: `audit_fire_and_forget` runs in a
     /// detached task, so the handler can return first.
     async fn debian_backfill_audit(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_key: &str,
     ) -> Option<serde_json::Value> {
         for _ in 0..50 {
-            let details: Option<serde_json::Value> = sqlx::query_scalar(
+            let details: Option<serde_json::Value> = arsenal_store::query_scalar(
                 "SELECT details FROM audit_log \
                  WHERE action = 'DEBIAN_BACKFILL_RUN' AND details->>'repository' = $1 \
                    AND details->>'phase' IN ('completed', 'failed') \
@@ -1049,14 +1049,14 @@ mod tests {
 
     /// Poll `audit_log` for the phases one repair run recorded.
     async fn repair_audit_phases(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         action: &str,
         run_id: &str,
         want: usize,
     ) -> Vec<String> {
         let mut phases = Vec::new();
         for _ in 0..50 {
-            phases = sqlx::query_scalar(
+            phases = arsenal_store::query_scalar(
                 "SELECT details->>'phase' FROM audit_log \
                  WHERE action = $1 AND details->>'run_id' = $2 \
                  ORDER BY created_at",
@@ -1106,7 +1106,7 @@ mod tests {
                 vec!["started".to_string(), "cancelled".to_string()],
                 "{name}"
             );
-            let details: serde_json::Value = sqlx::query_scalar(
+            let details: serde_json::Value = arsenal_store::query_scalar(
                 "SELECT details FROM audit_log \
                  WHERE details->>'run_id' = $1 AND details->>'phase' = 'cancelled'",
             )
@@ -1118,7 +1118,7 @@ mod tests {
             assert_eq!(details["dry_run"], false);
             assert_eq!(details["limit"], 5);
         }
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(auth.user_id)
             .execute(&pool)
             .await;
@@ -1145,7 +1145,7 @@ mod tests {
         let phases = repair_audit_phases(&pool, "STORAGE_REINDEX_RUN", &run_id, 2).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let again = repair_audit_phases(&pool, "STORAGE_REINDEX_RUN", &run_id, 2).await;
-        let details: serde_json::Value = sqlx::query_scalar(
+        let details: serde_json::Value = arsenal_store::query_scalar(
             "SELECT details FROM audit_log \
              WHERE details->>'run_id' = $1 AND details->>'phase' = 'completed'",
         )
@@ -1203,7 +1203,7 @@ mod tests {
         ] {
             let mut phases = Vec::new();
             for _ in 0..50 {
-                phases = sqlx::query_scalar::<_, String>(
+                phases = arsenal_store::query_scalar::<_, String>(
                     "SELECT details->>'phase' FROM audit_log \
                      WHERE action = $1 AND details->>'repository' = $2 \
                      ORDER BY created_at",
@@ -1224,7 +1224,7 @@ mod tests {
                 "{action}"
             );
         }
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(auth.user_id)
             .execute(&pool)
             .await;

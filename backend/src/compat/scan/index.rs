@@ -156,13 +156,13 @@ pub async fn on_repo_saved(
 /// the native scanner. A repository without a compat row gets one only to
 /// turn indexing on (off is already its default).
 pub async fn set_indexed(state: &SharedState, view: &RepoView, on: bool) -> Result<()> {
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
-    let repo_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
+    let repo_id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(&view.key)
         .fetch_one(&state.db)
         .await
         .map_err(db_err)?;
-    let updated = sqlx::query(
+    let updated = arsenal_store::query(
         "UPDATE compat_repo_config \
             SET config = jsonb_set(config, '{xrayIndex}', to_jsonb($2::boolean)), \
                 updated_at = now() \

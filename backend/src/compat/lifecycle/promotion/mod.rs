@@ -17,6 +17,7 @@ pub mod reads;
 pub mod rollback;
 pub mod ui;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -27,7 +28,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::PgPool;
 
 use self::plan::{Plan, PlanInput, StageRepo};
 use super::bundles::{self, create::CreateQuery, model::decode_segment, query};
@@ -138,21 +138,12 @@ pub fn parse_promote(body: &[u8]) -> Result<PromoteRequest, ArtifactoryError> {
 /// project's repositories for a project bundle, else the ones outside any
 /// project), with their package types.
 pub async fn stage_repositories(
-    db: &PgPool,
+    db: &StorePool,
     stage: &str,
     project: Option<&str>,
 ) -> Result<Vec<StageRepo>, AppError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT r.key, COALESCE(c.package_type, r.format::text) \
-         FROM repositories r JOIN compat_repo_config c ON c.repository_id = r.id \
-         LEFT JOIN projects p ON p.id = r.project_id \
-         WHERE r.repo_type::text = 'local' \
-           AND EXISTS (SELECT 1 FROM jsonb_array_elements_text( \
-                 CASE WHEN jsonb_typeof(c.config->'environments') = 'array' \
-                      THEN c.config->'environments' ELSE '[]'::jsonb END) e \
-               WHERE lower(e) = lower($1)) \
-           AND COALESCE(NULLIF(c.config->>'projectKey', ''), p.key) IS NOT DISTINCT FROM $2 \
-         ORDER BY r.key",
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
+        r#"SELECT r.key, COALESCE(c.package_type, r.format::text) FROM repositories r JOIN compat_repo_config c ON c.repository_id = r.id LEFT JOIN projects p ON p.id = r.project_id WHERE r.repo_type::text = 'local' AND EXISTS (SELECT 1 FROM jsonb_array_elements_text( CASE WHEN jsonb_typeof(c.config->'environments') = 'array' THEN c.config->'environments' ELSE '[]'::jsonb END) e WHERE lower(e.value) = lower($1)) AND COALESCE(NULLIF(c.config->>'projectKey', ''), p.key) IS NOT DISTINCT FROM $2 ORDER BY r.key"#,
     )
     .bind(stage)
     .bind(project)
@@ -234,7 +225,7 @@ async fn environments(
 }
 
 /// One promotion record of a version.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct RecordRow {
     pub environment: String,
     pub source_environment: Option<String>,
@@ -264,8 +255,8 @@ pub fn record_json(v: &query::VersionRow, r: &RecordRow) -> Value {
 }
 
 /// The promotion records of version `bundle_id`, newest first.
-pub async fn records(db: &PgPool, bundle_id: uuid::Uuid) -> Result<Vec<RecordRow>, AppError> {
-    sqlx::query_as(
+pub async fn records(db: &StorePool, bundle_id: uuid::Uuid) -> Result<Vec<RecordRow>, AppError> {
+    arsenal_store::query_as(
         "SELECT environment, source_environment, status, included_repository_keys, \
          excluded_repository_keys, created_by, created_millis FROM compat_lc_promotions \
          WHERE bundle_id = $1 ORDER BY created_millis DESC",

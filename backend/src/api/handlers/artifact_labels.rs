@@ -148,7 +148,7 @@ fn labels_list_response(labels: Vec<ArtifactLabel>) -> ArtifactLabelsListRespons
 }
 
 /// Re-evaluate sync policies after an artifact's labels change.
-async fn reevaluate_sync_for_artifact(db: &sqlx::PgPool, artifact_id: Uuid) {
+async fn reevaluate_sync_for_artifact(db: &arsenal_store::StorePool, artifact_id: Uuid) {
     let sync_svc = SyncPolicyService::new(db.clone());
     if let Err(e) = sync_svc.evaluate_for_artifact(artifact_id).await {
         tracing::warn!(
@@ -315,8 +315,11 @@ async fn delete_label(
 
 /// Resolve the repository of a live (not deleted) artifact, answering 404 when
 /// the artifact does not exist or has been deleted.
-async fn live_artifact_repository_id(db: &sqlx::PgPool, artifact_id: Uuid) -> Result<Uuid> {
-    let repository_id: Option<Uuid> = sqlx::query_scalar(
+async fn live_artifact_repository_id(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+) -> Result<Uuid> {
+    let repository_id: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT repository_id FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
     .bind(artifact_id)
@@ -848,7 +851,10 @@ mod label_write_authz_4193 {
     }
 
     /// The artifact's labels as `(key, value)` pairs, ordered by key.
-    async fn labels_of(pool: &sqlx::PgPool, artifact_id: Uuid) -> Vec<(String, String)> {
+    async fn labels_of(
+        pool: &arsenal_store::StorePool,
+        artifact_id: Uuid,
+    ) -> Vec<(String, String)> {
         ArtifactLabelService::new(pool.clone())
             .get_labels(artifact_id)
             .await
@@ -1076,7 +1082,7 @@ mod label_write_authz_4193 {
     }
 
     /// Pin the #4193 gate structurally: the DB-backed tests above skip without
-    /// Postgres, so assert in source that every label mutation routes through
+    /// Graph, so assert in source that every label mutation routes through
     /// the repository half, and that the repository half asks the per-action
     /// choke-point for `write`.
     #[test]

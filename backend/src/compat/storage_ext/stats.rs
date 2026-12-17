@@ -22,10 +22,10 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::{extract::FromRequestParts, http::request::Parts};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::middleware::download_telemetry::DownloadContext;
@@ -88,7 +88,10 @@ fn unnest_args(keys: &[ItemKey]) -> (Vec<Uuid>, Vec<String>) {
 
 /// The counters of every item in `keys`; items never served map to the
 /// default (all zero). Keys are normalised with [`stored_path`].
-pub async fn load(db: &PgPool, keys: &[ItemKey]) -> sqlx::Result<HashMap<ItemKey, DownloadStats>> {
+pub async fn load(
+    db: &StorePool,
+    keys: &[ItemKey],
+) -> arsenal_store::Result<HashMap<ItemKey, DownloadStats>> {
     let mut out: HashMap<ItemKey, DownloadStats> = keys
         .iter()
         .map(|(r, p)| ((*r, stored_path(p)), DownloadStats::default()))
@@ -99,7 +102,7 @@ pub async fn load(db: &PgPool, keys: &[ItemKey]) -> sqlx::Result<HashMap<ItemKey
     let (repos, paths) = unnest_args(keys);
     type Row = (Uuid, String, i64, Option<DateTime<Utc>>, Option<String>);
     // One statement for both sources; the latest row of each names the user.
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         r#"
         WITH k AS (
             SELECT DISTINCT * FROM UNNEST($1::uuid[], $2::text[]) AS t(repository_id, path)
@@ -151,13 +154,13 @@ pub async fn load(db: &PgPool, keys: &[ItemKey]) -> sqlx::Result<HashMap<ItemKey
 /// these items (`compat_download_stats`, filled by the formats wave's
 /// statistics receiver, REQ-AF-STORAGE-043 / REQ-AF-FORMATS-JVM-023).
 async fn apply_remote_counters(
-    db: &PgPool,
+    db: &StorePool,
     out: &mut HashMap<ItemKey, DownloadStats>,
     keys: &[ItemKey],
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     let (repos, paths) = unnest_args(keys);
     type Row = (Uuid, String, i64, i64, Option<String>);
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT s.repository_id, s.path, s.remote_download_count, s.remote_last_downloaded, \
                 s.remote_last_downloaded_by \
          FROM compat_download_stats s \
@@ -179,7 +182,11 @@ async fn apply_remote_counters(
 }
 
 /// The counters of one item.
-pub async fn load_one(db: &PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<DownloadStats> {
+pub async fn load_one(
+    db: &StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<DownloadStats> {
     let key = (repository_id, stored_path(path));
     let mut all = load(db, std::slice::from_ref(&key)).await?;
     Ok(all.remove(&key).unwrap_or_default())
@@ -248,7 +255,7 @@ mod tests {
             return;
         };
         let key = format!("dlstats-{}", Uuid::new_v4());
-        let repo: Uuid = sqlx::query_scalar(
+        let repo: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path) \
              VALUES ($1, $1, 'generic', 'local', 'filesystem', '/tmp') RETURNING id",
         )
@@ -256,7 +263,7 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        let art: Uuid = sqlx::query_scalar(
+        let art: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, 'd/a.txt', 'a.txt', 1, $2, 'text/plain', $3) \
              RETURNING id",
@@ -268,7 +275,7 @@ mod tests {
         .await
         .unwrap();
         let admin: Option<(Uuid, String)> =
-            sqlx::query_as("SELECT id, username FROM users ORDER BY created_at LIMIT 1")
+            arsenal_store::query_as("SELECT id, username FROM users ORDER BY created_at LIMIT 1")
                 .fetch_optional(&db)
                 .await
                 .unwrap();
@@ -276,7 +283,7 @@ mod tests {
             Some((id, name)) => (Some(id), Some(name)),
             None => (None, None),
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO download_statistics (artifact_id, user_id, downloaded_at) VALUES \
              ($1, NULL, now() - interval '1 hour'), ($1, $2, now())",
         )
@@ -285,7 +292,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (repository_id, path) VALUES ($1, 'd/r.bin')",
         )
         .bind(repo)
@@ -315,7 +322,7 @@ mod tests {
         assert_eq!(load_one(&db, repo, "d/a.txt").await.unwrap().downloads, 2);
         assert!(load(&db, &[]).await.unwrap().is_empty());
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&db)
             .await

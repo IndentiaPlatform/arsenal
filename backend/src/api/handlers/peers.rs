@@ -1914,7 +1914,7 @@ mod tests {
                 listings.push((caller.username.clone(), s, v["total"].clone(), named));
             }
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;

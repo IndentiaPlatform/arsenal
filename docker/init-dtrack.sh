@@ -49,7 +49,7 @@ KEY_OWNER="${DTRACK_INIT_KEY_OWNER:-1001:0}"
 # matches by purl and aggregates GitHub Security Advisories, PyPA, RustSec, Go
 # and npm advisories, so enabling it lets application-dependency analysis produce
 # real findings. Kept opt-in (default off) because the extra mirror adds
-# memory/CPU/Postgres load -- the same reason the bundled DT is opt-in (#1432).
+# memory/CPU/IndentiaDB load -- the same reason the bundled DT is opt-in (#1432).
 OSV_ENABLED="${DTRACK_INIT_OSV_ENABLED:-false}"
 # OSV ecosystems Artifact Keeper hosts that OSV supports, in OSV's own naming.
 # Overridable so operators can trim the mirror footprint to the ecosystems they

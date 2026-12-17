@@ -1,13 +1,13 @@
 //! Role and permission models.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// Permission type enum
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "permission_type", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "permission_type", rename_all = "lowercase")]
 pub enum PermissionType {
     Read,
     Write,

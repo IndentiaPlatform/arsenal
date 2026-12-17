@@ -591,7 +591,7 @@ pub async fn get_current_user(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<UserResponse>> {
-    let user = sqlx::query!(
+    let user = arsenal_store::query!(
         r#"
         SELECT id, username, email, display_name, is_admin, totp_enabled
         FROM users
@@ -1219,9 +1219,9 @@ mod tests {
     /// app, the pool and the user id (the caller deletes the user, which
     /// cascades to its tokens; tickets do not cascade and are deleted first).
     async fn protected_app_as_user(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         tag: &str,
-    ) -> (axum::Router, sqlx::PgPool, Uuid) {
+    ) -> (axum::Router, arsenal_store::StorePool, Uuid) {
         use crate::api::handlers::test_db_helpers as tdh;
         let dir = std::env::temp_dir().join(format!("ph-{tag}-{}", Uuid::new_v4()));
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
@@ -1248,7 +1248,7 @@ mod tests {
     /// user. The field refuses one at deserialization — the `Json` extractor's
     /// ordinary 400 VALIDATION_ERROR envelope, before the handler and before
     /// the pool checkout. Router-level and DB-backed (no-op without
-    /// `DATABASE_URL`) because the counterfactual *is* the query: with the
+    /// `INDENTIADB_URL`) because the counterfactual *is* the query: with the
     /// hook removed this answers 500.
     #[tokio::test]
     async fn create_api_token_rejects_a_nul_in_name_before_the_query() {
@@ -1299,7 +1299,7 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1311,7 +1311,7 @@ mod tests {
     /// refused every byte below 0x20 with a 400. The field refuses one at
     /// deserialization — the `Json` extractor's ordinary 400 VALIDATION_ERROR
     /// envelope, before the handler and before the pool checkout.
-    /// Router-level and DB-backed (no-op without `DATABASE_URL`) because the
+    /// Router-level and DB-backed (no-op without `INDENTIADB_URL`) because the
     /// counterfactual *is* the query: with the hook removed this answers 500.
     #[tokio::test]
     async fn create_download_ticket_rejects_a_nul_in_purpose_before_the_query() {
@@ -1356,11 +1356,11 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
 
-        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM download_tickets WHERE user_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1376,7 +1376,7 @@ mod tests {
     /// full 7-day TTL after logout. Drive the logout route the way routes.rs
     /// now mounts it (optional auth layer, real Bearer token) and assert the
     /// session's refresh-token family is revoked. DB-backed; no-ops without
-    /// `DATABASE_URL`.
+    /// `INDENTIADB_URL`.
     #[tokio::test]
     async fn logout_with_bearer_revokes_refresh_token_family() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1391,12 +1391,13 @@ mod tests {
             pool.clone(),
             Arc::new(state.config.clone()),
         ));
-        let user =
-            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_one(&pool)
-                .await
-                .expect("fetch user");
+        let user = arsenal_store::query_as::<_, crate::models::user::User>(
+            "SELECT * FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch user");
         let tokens = auth_service.generate_tokens(&user).expect("mint tokens");
         auth_service
             .persist_refresh_jti_from_pair(&tokens, user_id)
@@ -1427,7 +1428,7 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
 
-        let unrevoked: i64 = sqlx::query_scalar(
+        let unrevoked: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
@@ -1455,17 +1456,18 @@ mod tests {
 
     /// Mint and persist one login session (token pair) for `user_id`.
     async fn mint_persisted_session(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         state: &crate::api::SharedState,
         user_id: Uuid,
     ) -> crate::services::auth_service::TokenPair {
         let auth_service = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
-        let user =
-            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_one(pool)
-                .await
-                .expect("fetch user");
+        let user = arsenal_store::query_as::<_, crate::models::user::User>(
+            "SELECT * FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("fetch user");
         let tokens = auth_service.generate_tokens(&user).expect("mint tokens");
         auth_service
             .persist_refresh_jti_from_pair(&tokens, user_id)
@@ -1476,7 +1478,7 @@ mod tests {
 
     /// POST `/logout` through the optional-auth layer, as routes.rs mounts it.
     async fn send_logout(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         state: &crate::api::SharedState,
         req: axum::http::Request<axum::body::Body>,
     ) {
@@ -1501,8 +1503,8 @@ mod tests {
         );
     }
 
-    async fn unrevoked_refresh_jti(pool: &sqlx::PgPool, user_id: Uuid) -> i64 {
-        sqlx::query_scalar(
+    async fn unrevoked_refresh_jti(pool: &arsenal_store::StorePool, user_id: Uuid) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
@@ -1745,7 +1747,7 @@ mod tests {
     /// DB-backed: exercises the full SSO policy enforcement that the `login`
     /// handler delegates to — the enabled-provider lookup, the gate decision,
     /// and the reject-side audit — without standing up the bcrypt/authenticate
-    /// path. Skips cleanly when no DATABASE_URL is configured (try_pool).
+    /// path. Skips cleanly when no INDENTIADB_URL is configured (try_pool).
     #[tokio::test]
     async fn test_enforce_local_login_sso_policy_db() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -1768,7 +1770,7 @@ mod tests {
 
         // Enable one LDAP provider. list_enabled_providers only reads id+name,
         // so the remaining columns can take their schema defaults.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
              VALUES ($1, 'ldap://test.invalid', 'dc=test', true)",
         )
@@ -1791,7 +1793,7 @@ mod tests {
             "admin must keep local login and observe sso_enabled=true"
         );
 
-        let _ = sqlx::query("DELETE FROM ldap_configs WHERE name = $1")
+        let _ = arsenal_store::query("DELETE FROM ldap_configs WHERE name = $1")
             .bind(&provider)
             .execute(&pool)
             .await;
@@ -1823,7 +1825,7 @@ mod tests {
         let username = format!("ph-2805-{user_id}");
         let password = "Correct!Horse9Battery";
         let hash = AuthService::hash_password(password).await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, \
              is_admin) VALUES ($1, $2, $3, $4, 'local', true, false)",
         )
@@ -2961,7 +2963,7 @@ mod tests {
         // assembled at runtime.
         let test_password = ["real", "test", "password"].join("-");
         let pwd_hash = bcrypt::hash(&test_password, 4).expect("bcrypt hash");
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET password_hash = $1 WHERE id = $2")
             .bind(&pwd_hash)
             .bind(user_id)
             .execute(&pool)
@@ -2997,7 +2999,7 @@ mod tests {
 
         // `audit_auth` awaits the INSERT inline, so the row is durable by the
         // time the response is out — no polling needed.
-        let ip: Option<String> = sqlx::query_scalar(
+        let ip: Option<String> = arsenal_store::query_scalar(
             "SELECT ip_address FROM audit_log \
              WHERE user_id = $1 AND action = 'LOGIN' ORDER BY created_at DESC LIMIT 1",
         )
@@ -3055,19 +3057,19 @@ mod admin_scope_policy_tests {
             .layer(AxumExtension::<AuthExtension>(auth))
     }
 
-    async fn setup() -> Option<(sqlx::PgPool, SharedState, Uuid, String)> {
+    async fn setup() -> Option<(arsenal_store::StorePool, SharedState, Uuid, String)> {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
         Some((pool, state, user_id, username))
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    async fn cleanup(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -3291,11 +3293,12 @@ mod admin_scope_policy_tests {
         // Must complete without panic even though the INSERT fails.
         audit_fire_and_forget(pool.clone(), entry).await;
 
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE user_id = $1")
-            .bind(orphan_actor)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let count: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM audit_log WHERE user_id = $1")
+                .bind(orphan_actor)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(count, 0, "FK-violating audit write must not persist a row");
     }
 }
@@ -3330,19 +3333,19 @@ mod mint_scope_validation_tests {
             .layer(AxumExtension::<AuthExtension>(auth))
     }
 
-    async fn setup() -> Option<(sqlx::PgPool, SharedState, Uuid, String)> {
+    async fn setup() -> Option<(arsenal_store::StorePool, SharedState, Uuid, String)> {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
         Some((pool, state, user_id, username))
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    async fn cleanup(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -3505,7 +3508,7 @@ mod personal_token_repo_selector_tests {
     use serde_json::json;
 
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         user_id: Uuid,
         username: String,
@@ -3535,7 +3538,7 @@ mod personal_token_repo_selector_tests {
     }
 
     async fn cleanup(rig: &Rig) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(rig.user_id)
             .execute(&rig.pool)
             .await;
@@ -3615,8 +3618,11 @@ mod personal_token_repo_selector_tests {
         )
     }
 
-    async fn stored_selector(pool: &sqlx::PgPool, id: &str) -> Option<serde_json::Value> {
-        sqlx::query_scalar("SELECT repo_selector FROM api_tokens WHERE id = $1::uuid")
+    async fn stored_selector(
+        pool: &arsenal_store::StorePool,
+        id: &str,
+    ) -> Option<serde_json::Value> {
+        arsenal_store::query_scalar("SELECT repo_selector FROM api_tokens WHERE id = $1::uuid")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -3726,11 +3732,12 @@ mod personal_token_repo_selector_tests {
             let (status, resp) = mint(&rig, body.clone()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {resp}");
         }
-        let minted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
-            .bind(rig.user_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let minted: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+                .bind(rig.user_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         assert_eq!(minted, 0, "a refused request must not leave a token behind");
 
         cleanup(&rig).await;
@@ -3836,8 +3843,8 @@ mod personal_token_repo_selector_tests {
         tdh::make_auth(rig.user_id, &rig.username)
     }
 
-    async fn token_count(pool: &sqlx::PgPool, user_id: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
+    async fn token_count(pool: &arsenal_store::StorePool, user_id: Uuid) -> i64 {
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(pool)
             .await
@@ -3911,12 +3918,14 @@ mod personal_token_repo_selector_tests {
         let (status, legacy) =
             mint(&rig, json!({"name": "rows", "scopes": ["read:artifacts"]})).await;
         assert_eq!(status, StatusCode::OK, "{legacy}");
-        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1::uuid, $2)")
-            .bind(legacy["id"].as_str().unwrap())
-            .bind(rig.repo_a.0)
-            .execute(&rig.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1::uuid, $2)",
+        )
+        .bind(legacy["id"].as_str().unwrap())
+        .bind(rig.repo_a.0)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
         let (status, minted) = post(
             &rig,
             Cred::Token(legacy["token"].as_str().unwrap()),
@@ -4053,7 +4062,7 @@ mod personal_token_repo_selector_tests {
         let Some(rig) = setup().await else {
             return;
         };
-        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_admin = true WHERE id = $1")
             .bind(rig.user_id)
             .execute(&rig.pool)
             .await
@@ -4130,11 +4139,11 @@ mod personal_token_repo_selector_tests {
         );
         assert_eq!(token_count(&rig.pool, sa).await, 3);
 
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(sa)
             .execute(&rig.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(sa)
             .execute(&rig.pool)
             .await;
@@ -4160,7 +4169,7 @@ mod personal_token_repo_selector_tests {
             let (status, minted) =
                 mint(&rig, json!({"name": "t", "scopes": ["read:artifacts"]})).await;
             assert_eq!(status, StatusCode::OK, "{minted}");
-            sqlx::query("UPDATE api_tokens SET repo_selector = $1 WHERE id = $2::uuid")
+            arsenal_store::query("UPDATE api_tokens SET repo_selector = $1 WHERE id = $2::uuid")
                 .bind(&stored)
                 .bind(minted["id"].as_str().unwrap())
                 .execute(&rig.pool)
@@ -4217,7 +4226,7 @@ mod personal_token_repo_selector_tests {
         assert_eq!(token_count(&rig.pool, rig.user_id).await, 0);
         assert_eq!(token_count(&rig.pool, sa).await, 0);
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(sa)
             .execute(&rig.pool)
             .await;

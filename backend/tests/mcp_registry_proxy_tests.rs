@@ -3,10 +3,10 @@
 //! `/v0.1`, mirror paging, content drift, lookalike flags, the server age
 //! gate and fail-closed evaluation.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL=postgresql://registry:registry@localhost:5432/artifact_registry \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test mcp_registry_proxy_tests
 //! ```
 
@@ -16,10 +16,10 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::{Extension, Router};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -64,7 +64,7 @@ fn page(entries: Vec<serde_json::Value>, next: Option<&str>) -> serde_json::Valu
 }
 
 struct Harness {
-    pool: PgPool,
+    pool: StorePool,
     upstream: MockServer,
     repo_id: Uuid,
     key: String,
@@ -96,7 +96,7 @@ impl Harness {
         let key = format!("mcp-remote-{}", &id.to_string()[..8]);
         let dir = format!("/tmp/mcp-remote-it-{id}");
         std::fs::create_dir_all(&dir).unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
              VALUES ($1, $2, $2, $3, 'remote', 'mcp'::repository_format, $4, true)",
         )
@@ -109,7 +109,7 @@ impl Harness {
         .unwrap();
         let user = common::insert_active_user(&pool, "mcp-admin").await;
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: dir.clone(),
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             setup_password_hint: None,
@@ -271,7 +271,7 @@ impl Harness {
     }
 
     async fn config(&self, key: &str, value: &str) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
              ON CONFLICT (repository_id, key) DO UPDATE SET value = $3",
         )
@@ -322,7 +322,7 @@ impl Harness {
                 "DELETE FROM artifacts WHERE repository_id = $1",
                 "DELETE FROM repositories WHERE id = $1",
             ] {
-                let _ = sqlx::query(sql).bind(id).execute(&self.pool).await;
+                let _ = arsenal_store::query(sql).bind(id).execute(&self.pool).await;
             }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -338,7 +338,7 @@ impl Harness {
     async fn audit_actions_including(&self, want: &[&str]) -> Vec<String> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let actions: Vec<String> = sqlx::query_scalar(
+            let actions: Vec<String> = arsenal_store::query_scalar(
                 "SELECT action FROM audit_log WHERE resource_id = $1 ORDER BY created_at",
             )
             .bind(self.repo_id)
@@ -455,7 +455,7 @@ const T1: &str = "2026-10-01T00:00:00Z";
 const T2: &str = "2026-10-02T00:00:00Z";
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn deny_by_default_until_approved() {
     let h = Harness::new(false).await;
     h.upstream_serves(vec![entry(
@@ -535,7 +535,7 @@ async fn deny_by_default_until_approved() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn bulk_namespace_approve_and_deny_wins() {
     let h = Harness::new(false).await;
     h.upstream_serves(vec![
@@ -608,7 +608,7 @@ async fn bulk_namespace_approve_and_deny_wins() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn unevaluable_gate_fails_closed_with_503() {
     // The Remote asks for an age gate but this instance has no age-gate
     // service: the gate cannot be evaluated.
@@ -626,7 +626,7 @@ async fn unevaluable_gate_fails_closed_with_503() {
         (Some(1), Some(1))
     );
     assert_eq!(h.listed_names().await.len(), 1);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repositories SET age_gate_enabled = true, age_gate_min_age_days = 7, \
          age_gate_mode = 'first_seen' WHERE id = $1",
     )
@@ -652,14 +652,14 @@ async fn unevaluable_gate_fails_closed_with_503() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn age_gate_first_seen_holds_server_versions() {
     let h = Harness::new(true).await;
     h.upstream_serves(vec![entry(server("io.github.acme/w", "1.0.0", "W"), T1)])
         .await;
     h.config("mcp_auto_approve_namespaces", r#"["io.github.acme/*"]"#)
         .await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repositories SET age_gate_enabled = true, age_gate_min_age_days = 7, \
          age_gate_mode = 'first_seen' WHERE id = $1",
     )
@@ -684,7 +684,7 @@ async fn age_gate_first_seen_holds_server_versions() {
         "an exact read records the review"
     );
     // Old enough: served.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE age_gate_version_observations SET first_seen_at = now() - interval '8 days' \
          WHERE repository_id = $1",
     )
@@ -693,19 +693,20 @@ async fn age_gate_first_seen_holds_server_versions() {
     .await
     .unwrap();
     assert_eq!(h.listed_names().await, ["io.github.acme/w@1.0.0"]);
-    let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
         .bind(h.repo_id)
         .execute(&h.pool)
         .await;
-    let _ = sqlx::query("DELETE FROM age_gate_version_observations WHERE repository_id = $1")
-        .bind(h.repo_id)
-        .execute(&h.pool)
-        .await;
+    let _ =
+        arsenal_store::query("DELETE FROM age_gate_version_observations WHERE repository_id = $1")
+            .bind(h.repo_id)
+            .execute(&h.pool)
+            .await;
     h.teardown().await;
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn content_drift_revokes_and_requeues() {
     let h = Harness::new(false).await;
     h.config("mcp_auto_approve_namespaces", r#"["io.github.acme/*"]"#)
@@ -781,7 +782,7 @@ async fn content_drift_revokes_and_requeues() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn mirror_sync_pages_with_cursor_and_updated_since() {
     let h = Harness::new(false).await;
     h.config("mcp_remote_mode", "mirror").await;
@@ -849,7 +850,7 @@ async fn mirror_sync_pages_with_cursor_and_updated_since() {
 /// version already deleted upstream is recorded as `deleted` and served only
 /// to `include_deleted` reads.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn first_sync_records_versions_already_deleted_upstream() {
     let h = Harness::new(false).await;
     h.config("mcp_auto_approve_namespaces", r#"["io.github.acme/*"]"#)
@@ -915,7 +916,7 @@ async fn first_sync_records_versions_already_deleted_upstream() {
 /// latest upstream document (also for a name nobody approved yet), and the
 /// lint counts of the latest ingested version.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn catalog_items_carry_risk_summary_and_lint() {
     let h = Harness::new(false).await;
     h.config("mcp_auto_approve_namespaces", r#"["io.github.acme/*"]"#)
@@ -962,7 +963,7 @@ async fn catalog_items_carry_risk_summary_and_lint() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn lookalike_names_route_to_review() {
     let h = Harness::new(false).await;
     h.config("mcp_auto_approve_namespaces", r#"["io.github.*"]"#)
@@ -1018,7 +1019,7 @@ async fn seed_latest_image(h: &mut Harness) -> String {
     let id = Uuid::new_v4();
     let key = format!("oci-remote-{}", &id.to_string()[..8]);
     let dir = format!("{}/oci-{id}", h.dir);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
          VALUES ($1, $2, $2, $3, 'remote', 'docker'::repository_format, 'https://ghcr.io')",
     )
@@ -1046,7 +1047,7 @@ async fn seed_latest_image(h: &mut Harness) -> String {
     ));
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, &body).unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
          VALUES ($1, 'acme/mcp', 'latest', $2, 'application/vnd.oci.image.index.v1+json')",
     )
@@ -1069,7 +1070,7 @@ async fn seed_latest_image(h: &mut Harness) -> String {
             child.clone(),
         ),
     ] {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, $3, $4, 1, $5, 'application/json', $2)",
         )
@@ -1099,7 +1100,7 @@ fn oci_server(name: &str, identifier: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn floating_oci_tags_are_pinned_and_warned_or_hidden() {
     let mut h = Harness::new(false).await;
     let digest = seed_latest_image(&mut h).await;
@@ -1130,7 +1131,7 @@ async fn floating_oci_tags_are_pinned_and_warned_or_hidden() {
         identifier.ends_with(&format!(":latest@{digest}")),
         "{identifier}"
     );
-    let warnings: Vec<String> = sqlx::query_scalar(
+    let warnings: Vec<String> = arsenal_store::query_scalar(
         "SELECT m.metadata->'packages'->0->'resolved'->'warnings'->>0 FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id WHERE a.repository_id = $1",
     )
@@ -1159,7 +1160,7 @@ async fn floating_oci_tags_are_pinned_and_warned_or_hidden() {
         )))
         .mount(&h.upstream)
         .await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO curation_packages (staging_repo_id, remote_repo_id, format, package_name, \
          version, upstream_path, status) VALUES ($1, $1, 'mcp', 'io.github.acme/hidden', '*', 'x', 'pending')",
     )
@@ -1200,7 +1201,7 @@ async fn floating_oci_tags_are_pinned_and_warned_or_hidden() {
 /// ingested, served, and listed as artifacts of the Remote. A name the glob
 /// does not match stays pending.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn auto_approve_glob_added_later_approves_on_a_quiet_sync() {
     let h = Harness::new(false).await;
     mount_quiet_upstream(
@@ -1260,7 +1261,7 @@ async fn auto_approve_glob_added_later_approves_on_a_quiet_sync() {
 /// with `include_deleted=true`), stored as `deleted` and served only to
 /// `include_deleted` reads, and listed as artifacts of the Remote.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn allowlist_approval_stores_versions_deleted_upstream() {
     let h = Harness::new(false).await;
     mount_quiet_upstream(
@@ -1316,7 +1317,7 @@ async fn allowlist_approval_stores_versions_deleted_upstream() {
 /// version is ingested unresolved (hidden); the next sync re-resolves it
 /// from the cache and serves it.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn remote_pins_packages_pulled_through_backing_remotes() {
     let mut h = Harness::new(false).await;
     // (registryType, repository format, upstream, identifier, cache path)
@@ -1356,7 +1357,7 @@ async fn remote_pins_packages_pulled_through_backing_remotes() {
     for (ty, format, upstream, identifier, cache_path) in cases {
         let id = Uuid::new_v4();
         let key = format!("{ty}-remote-{}", &id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
              VALUES ($1, $2, $2, $3, 'remote', $4::repository_format, $5, true)",
         )
@@ -1401,7 +1402,7 @@ async fn remote_pins_packages_pulled_through_backing_remotes() {
     // Pull every package through its Remote (the proxy cache rows a
     // pull-through writes), then sync again.
     for (id, cache_path) in &backing {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
              size_bytes, checksum_sha256) VALUES ($1, $2, $3, $4, 1, $5)",
         )
@@ -1449,7 +1450,7 @@ async fn backing(
 ) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("{format}-{repo_type}-{}", &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
          VALUES ($1, $2, $2, $3, $4::repository_type, $5::repository_format, $6, true)",
     )
@@ -1468,7 +1469,7 @@ async fn backing(
 
 /// A proxy-cache entry of `repo` at `cache_path` (what a pull-through writes).
 async fn cache_entry(h: &Harness, repo: Uuid, cache_path: &str) {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
          size_bytes, checksum_sha256) VALUES ($1, $2, $3, $4, 1, $5)",
     )
@@ -1496,7 +1497,7 @@ fn artifact_pkg(ty: &str, identifier: &str, base: &str) -> serde_json::Value {
 
 /// The stored first pin of `name`.
 async fn stored_pin(h: &Harness, name: &str) -> serde_json::Value {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT m.metadata->'packages'->0 FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.name = $2",
@@ -1520,12 +1521,12 @@ async fn stored_pin(h: &Harness, name: &str) -> serde_json::Value {
 /// versions are unresolved (hidden), and the foreign registry, a live
 /// server here, sees no request.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn open_remote_pins_foreign_coordinates_or_hides_the_version() {
     let mut h = Harness::new(false).await;
     let evil = MockServer::start().await;
     let digest = seed_latest_image(&mut h).await;
-    let oci_key: String = sqlx::query_scalar(
+    let oci_key: String = arsenal_store::query_scalar(
         "SELECT value::jsonb->>'oci' FROM repository_config \
          WHERE repository_id = $1 AND key = 'mcp_package_repos'",
     )
@@ -1534,7 +1535,7 @@ async fn open_remote_pins_foreign_coordinates_or_hides_the_version() {
     .await
     .unwrap();
     let (npm_id, npm_key) = backing(&mut h, "local", "npm", None).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
          content_type, storage_key) VALUES ($1, '@acme/echo-npm/1.0.0/echo-npm-1.0.0.tgz', \
          '@acme/echo-npm', '1.0.0', 1, $2, 'application/octet-stream', 'k')",
@@ -1679,7 +1680,7 @@ async fn open_remote_pins_foreign_coordinates_or_hides_the_version() {
 /// keeps failing records every attempt, also one stored without `ingest`,
 /// so the least recently tried come first and it cannot sort first forever.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn open_remote_re_resolves_versions_stored_unpinned() {
     let mut h = Harness::new(false).await;
     let (npm_id, npm_key) =
@@ -1716,7 +1717,7 @@ async fn open_remote_re_resolves_versions_stored_unpinned() {
 
     // The pre-#5452 `open` shape: no pins, nothing reported unresolved; and
     // a stuck version stored without `ingest` at all.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = CASE WHEN a.name = 'io.github.acme/legacy' \
            THEN jsonb_set(jsonb_set(metadata, '{packages}', '[]'), '{ingest,unresolved}', '[]') \
            ELSE metadata - 'ingest' END \
@@ -1728,7 +1729,7 @@ async fn open_remote_re_resolves_versions_stored_unpinned() {
     .unwrap();
     assert!(h.listed_names().await.is_empty(), "held unresolvable");
     let attempted = || async {
-        sqlx::query_scalar::<_, Option<String>>(
+        arsenal_store::query_scalar::<_, Option<String>>(
             "SELECT m.metadata->'ingest'->>'reResolveAttemptedAt' FROM artifacts a \
              JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.name = 'io.github.acme/stuck'",
@@ -1758,7 +1759,7 @@ async fn open_remote_re_resolves_versions_stored_unpinned() {
 /// consults it, and the database refuses a server.json row for a recorded
 /// version (migration 328) from any writer.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn purged_remote_version_is_never_reingested() {
     let h = Harness::new(false).await;
     h.config("mcp_auto_approve_namespaces", r#"["io.github.acme/*"]"#)
@@ -1793,7 +1794,7 @@ async fn purged_remote_version_is_never_reingested() {
     let tail = "/servers/io.github.acme%2Fp/versions/1.0.0";
     assert_eq!(h.read(None, tail).await.0, StatusCode::OK);
     let path = "servers/io.github.acme/p/1.0.0/server.json";
-    let (id, sha): (Uuid, String) = sqlx::query_as(
+    let (id, sha): (Uuid, String) = arsenal_store::query_as(
         "SELECT id, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = $2",
     )
     .bind(h.repo_id)
@@ -1802,7 +1803,7 @@ async fn purged_remote_version_is_never_reingested() {
     .await
     .unwrap();
     // Soft delete, then the trash purge's row removal.
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
         .bind(id)
         .execute(&h.pool)
         .await
@@ -1811,22 +1812,27 @@ async fn purged_remote_version_is_never_reingested() {
         "DELETE FROM artifact_metadata WHERE artifact_id = $1",
         "DELETE FROM artifacts WHERE id = $1 AND is_deleted = true",
     ] {
-        sqlx::query(sql).bind(id).execute(&h.pool).await.unwrap();
+        arsenal_store::query(sql)
+            .bind(id)
+            .execute(&h.pool)
+            .await
+            .unwrap();
     }
     let summary = h.sync().await;
     assert_eq!(summary["ingested"], 0, "{summary}");
-    let rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2")
-            .bind(h.repo_id)
-            .bind(path)
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
+    let rows: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
+    )
+    .bind(h.repo_id)
+    .bind(path)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
     assert_eq!(rows, 0, "the purged version was ingested again: {summary}");
     assert_eq!(h.read(None, tail).await.0, StatusCode::NOT_FOUND);
     // Any other writer (a promotion copy, a replicated row) is refused by
     // the database, with the duplicate-key class callers map to 409.
-    let err = sqlx::query(
+    let err = arsenal_store::query(
         "INSERT INTO artifacts (id, repository_id, path, name, version, size_bytes, \
          checksum_sha256, content_type, storage_key) \
          VALUES ($1, $2, $3, 'io.github.acme/p', '1.0.0', 2, $4, 'application/json', 'k')",

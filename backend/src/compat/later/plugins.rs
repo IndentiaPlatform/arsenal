@@ -64,12 +64,13 @@ async fn promote(
     State(state): State<SharedState>,
     Path((_promotion, build, number)): Path<(String, String, String)>,
 ) -> Response {
-    let found: Result<Option<i32>, sqlx::Error> =
-        sqlx::query_scalar("SELECT 1 FROM compat_build_info WHERE name = $1 AND number = $2")
-            .bind(&build)
-            .bind(&number)
-            .fetch_optional(&state.db)
-            .await;
+    let found: Result<Option<i32>, arsenal_store::Error> = arsenal_store::query_scalar(
+        "SELECT 1 FROM compat_build_info WHERE name = $1 AND number = $2",
+    )
+    .bind(&build)
+    .bind(&number)
+    .fetch_optional(&state.db)
+    .await;
     match found {
         Ok(row) => promote_answer(row.is_some()),
         Err(e) => {

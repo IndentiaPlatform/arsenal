@@ -382,7 +382,7 @@ async fn recipe_revision_exists(state: &SharedState, key: &str, r: &Ref, rr: &st
         return false;
     };
     let prefix = native_artifact_path(r, rr, None, "");
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 \
          AND is_deleted = false AND starts_with(path, $2))",
     )

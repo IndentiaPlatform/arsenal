@@ -5,7 +5,7 @@
 #   ./scripts/e2e-syspkg/run.sh [all|debian|rpm|alpine|conda|maven]
 #
 # Prerequisites:
-#   docker compose up -d   (backend + postgres must be running)
+#   docker compose up -d   (backend + IndentiaDB must be running)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

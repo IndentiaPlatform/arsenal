@@ -65,7 +65,7 @@ async fn row(
     root: &str,
 ) -> Option<(Option<DateTime<Utc>>, Option<i64>, Option<i64>)> {
     fold_marks_waiting(&f.pool).await.expect("fold dirty marks");
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT dirty_since, built_revision, previous_revision FROM rpm_repodata_roots \
           WHERE repository_id = $1 AND root = $2",
     )
@@ -89,12 +89,13 @@ async fn build(f: &tdh::Fixture, root: &str) -> BuildOutcome {
 }
 
 async fn location(f: &tdh::Fixture) -> StorageLocation {
-    let (backend, path): (String, String) =
-        sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-            .bind(f.repo_id)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
+    let (backend, path): (String, String) = arsenal_store::query_as(
+        "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
     StorageLocation { backend, path }
 }
 
@@ -185,7 +186,7 @@ async fn stored_revision_is_byte_identical_to_the_on_request_render_4544() {
     }
 
     // Opting out renders on request again, with the same bytes.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, 'on_request')",
     )
     .bind(f.repo_id)
@@ -273,7 +274,7 @@ async fn writes_dirty_the_root_and_old_revisions_are_collected_4544() {
 
     // Matches a fresh on-request render of the same state.
     let stored = documents(&f, "").await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, 'on_request')",
     )
     .bind(f.repo_id)
@@ -302,7 +303,7 @@ async fn fold_marks_drops_marks_predating_the_build_5128() {
 
     // A fold that read the mark before the claim cleared it applies it after
     // the swap; `marked_at` is before the claim, so it is already included.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO rpm_repodata_dirty (repository_id, root, marked_at) \
          VALUES ($1, '', now() - interval '1 hour')",
     )
@@ -319,7 +320,7 @@ async fn fold_marks_drops_marks_predating_the_build_5128() {
     // Fold it together with a stale mark: the stale one is dropped per mark,
     // so the fresh one must still dirty the root (filtering the whole group
     // by its earliest mark would drop the fresh one too).
-    let fresh: DateTime<Utc> = sqlx::query_scalar(
+    let fresh: DateTime<Utc> = arsenal_store::query_scalar(
         "INSERT INTO rpm_repodata_dirty (repository_id, root) VALUES ($1, '') \
          RETURNING marked_at",
     )
@@ -327,7 +328,7 @@ async fn fold_marks_drops_marks_predating_the_build_5128() {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO rpm_repodata_dirty (repository_id, root, marked_at) \
          VALUES ($1, '', now() - interval '1 hour')",
     )
@@ -344,12 +345,12 @@ async fn fold_marks_drops_marks_predating_the_build_5128() {
     f.teardown().await;
     // The root row outlives the repository for the GC; drop it so this
     // test's orphan does not crowd the GC's LIMIT 64 for other tests.
-    sqlx::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -365,7 +366,7 @@ async fn tick_fold_still_folds_a_queued_mark_after_the_empty_check() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
         return;
     };
-    let marked: DateTime<Utc> = sqlx::query_scalar(
+    let marked: DateTime<Utc> = arsenal_store::query_scalar(
         "INSERT INTO rpm_repodata_dirty (repository_id, root, marked_at) \
          VALUES ($1, '', now() - interval '5 seconds') RETURNING marked_at",
     )
@@ -379,7 +380,7 @@ async fn tick_fold_still_folds_a_queued_mark_after_the_empty_check() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let dirty = loop {
         let _ = fold_marks(&f.pool).await;
-        let dirty: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        let dirty: Option<Option<DateTime<Utc>>> = arsenal_store::query_scalar(
             "SELECT dirty_since FROM rpm_repodata_roots \
               WHERE repository_id = $1 AND root = ''",
         )
@@ -397,15 +398,16 @@ async fn tick_fold_still_folds_a_queued_mark_after_the_empty_check() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
     assert_eq!(dirty, marked, "dirty_since is the mark's own time");
-    let left: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM rpm_repodata_dirty WHERE repository_id = $1")
-            .bind(f.repo_id)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
+    let left: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM rpm_repodata_dirty WHERE repository_id = $1",
+    )
+    .bind(f.repo_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
     assert_eq!(left, 0, "the mark was consumed");
     f.teardown().await;
-    sqlx::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -423,7 +425,7 @@ async fn metadata_changes_and_reconcile_dirty_the_root_4544() {
     assert!(matches!(build(&f, "").await, BuildOutcome::Built { .. }));
     assert_eq!(row(&f, "").await.unwrap().0, None);
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = metadata || '{\"repodata_heal_failures\": 1}' \
           WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
     )
@@ -433,7 +435,7 @@ async fn metadata_changes_and_reconcile_dirty_the_root_4544() {
     .unwrap();
     assert_eq!(row(&f, "").await.unwrap().0, None, "heal bookkeeping");
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = metadata || '{\"summary\": \"enriched\"}' \
           WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)",
     )
@@ -446,16 +448,18 @@ async fn metadata_changes_and_reconcile_dirty_the_root_4544() {
 
     // Simulate a write whose dirty mark was lost to the snapshot race.
     upload(&f, "packages/two-1.0-1.noarch.rpm", "two", "1.0").await;
-    sqlx::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE rpm_repodata_roots SET dirty_since = NULL WHERE repository_id = $1")
-        .bind(f.repo_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE rpm_repodata_roots SET dirty_since = NULL WHERE repository_id = $1",
+    )
+    .bind(f.repo_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     assert!(reconcile(&f.pool).await.unwrap() >= 1);
     assert!(
         row(&f, "").await.unwrap().0.is_some(),
@@ -498,7 +502,7 @@ async fn depth_roots_build_independently_and_empty_roots_are_dropped_4544() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
         return;
     };
-    sqlx::query("INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'repodata_depth', '1')")
+    arsenal_store::query("INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'repodata_depth', '1')")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -519,7 +523,7 @@ async fn depth_roots_build_independently_and_empty_roots_are_dropped_4544() {
     assert_eq!(documents(&f, "el9").await, el9);
     assert_eq!(documents(&f, "el10").await, el10);
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path LIKE 'el9/%'",
     )
     .bind(f.repo_id)
@@ -544,12 +548,12 @@ async fn depth_roots_build_independently_and_empty_roots_are_dropped_4544() {
 
 /// Delete the fixture's repository and run the GC until its root is gone.
 async fn delete_repository_and_collect(f: &tdh::Fixture) {
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -567,7 +571,7 @@ async fn delete_repository_and_collect(f: &tdh::Fixture) {
     let mut remaining = 1;
     for _ in 0..100 {
         collect_garbage(&f.state).await.unwrap();
-        remaining = sqlx::query_scalar::<_, i64>(
+        remaining = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM rpm_repodata_roots WHERE repository_id = $1",
         )
         .bind(f.repo_id)
@@ -604,7 +608,7 @@ async fn move_storage(f: &tdh::Fixture, dir: &std::path::Path) -> StorageLocatio
         backend: location(f).await.backend,
         path: dir.to_string_lossy().into_owned(),
     };
-    sqlx::query("UPDATE repositories SET storage_path = $1 WHERE id = $2")
+    arsenal_store::query("UPDATE repositories SET storage_path = $1 WHERE id = $2")
         .bind(&moved.path)
         .bind(f.repo_id)
         .execute(&f.pool)
@@ -747,7 +751,7 @@ async fn failed_revision_delete_stays_recorded_5072() {
         BuildOutcome::Built { revision: 1, .. }
     ));
     // Revision 0 is never handed out, so this row only tests the bookkeeping.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO rpm_repodata_revisions \
              (repository_id, root, revision, storage_backend, storage_path) \
          VALUES ($1, '', 0, 'no-such-backend', '/nowhere')",
@@ -768,7 +772,7 @@ async fn failed_revision_delete_stays_recorded_5072() {
         BuildOutcome::Built { revision: 3, .. }
     ));
 
-    let recorded: Vec<i64> = sqlx::query_scalar(
+    let recorded: Vec<i64> = arsenal_store::query_scalar(
         "SELECT revision FROM rpm_repodata_revisions \
           WHERE repository_id = $1 AND root = '' ORDER BY revision",
     )
@@ -795,7 +799,7 @@ async fn emptied_root_drops_revisions_in_every_location_5072() {
     let (old, new) = built_in_two_locations(&f, dir.path()).await;
     assert!(stored_at(&f, &old, "", 1, "primary.xml.gz").await);
 
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -897,7 +901,7 @@ async fn claim_waits_for_fenced_writers_and_crashed_builds_retry_4544() {
     };
     upload(&f, "packages/one-1.0-1.noarch.rpm", "one", "1.0").await;
     let mut writer = f.pool.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(ak_rpm_repodata_fence($1, ''))")
+    arsenal_store::query("SELECT registry_tx_lease(ak_rpm_repodata_fence($1, ''))")
         .bind(f.repo_id)
         .execute(&mut *writer)
         .await
@@ -920,7 +924,7 @@ async fn claim_waits_for_fenced_writers_and_crashed_builds_retry_4544() {
     assert!(matches!(build(&f, "").await, BuildOutcome::Built { .. }));
 
     // A claim whose build never swapped: clean, deadline passed.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE rpm_repodata_roots SET dirty_since = NULL, retry_at = now() - interval '1 second' \
           WHERE repository_id = $1",
     )
@@ -953,7 +957,7 @@ async fn writers_dirtying_two_roots_in_opposite_order_do_not_deadlock_4544() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
         return;
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'repodata_depth', '1')",
     )
     .bind(f.repo_id)
@@ -975,11 +979,11 @@ async fn writers_dirtying_two_roots_in_opposite_order_do_not_deadlock_4544() {
     assert_eq!(row(&f, "b").await.unwrap().0, None, "b is clean");
 
     async fn enrich(
-        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        tx: &mut arsenal_store::Transaction<'static, arsenal_store::Graph>,
         f: &tdh::Fixture,
         path: &str,
     ) {
-        let step = sqlx::query(
+        let step = arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata || '{\"summary\": \"enriched\"}' \
               WHERE artifact_id = (SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2)",
         )

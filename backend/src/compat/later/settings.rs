@@ -10,8 +10,8 @@
 //! off. Typed accessors fall back to [`default_of`] when the row is missing or
 //! the stored value has the wrong JSON type.
 
+use arsenal_store::StorePool;
 use serde_json::Value;
-use sqlx::PgPool;
 
 /// Worker service enabled (LATER; the trial runs none).
 pub const WORKERS_ENABLED: &str = "workers.enabled";
@@ -48,21 +48,21 @@ pub fn as_flag(key: &str, value: Option<Value>) -> bool {
 }
 
 /// The stored value of `key`, `None` when no row exists.
-pub async fn get(db: &PgPool, key: &str) -> sqlx::Result<Option<Value>> {
-    sqlx::query_scalar("SELECT document FROM compat_settings WHERE key = $1")
+pub async fn get(db: &StorePool, key: &str) -> arsenal_store::Result<Option<Value>> {
+    arsenal_store::query_scalar("SELECT document FROM compat_settings WHERE key = $1")
         .bind(key)
         .fetch_optional(db)
         .await
 }
 
 /// The stored value of `key`, or its trial default.
-pub async fn get_or_default(db: &PgPool, key: &str) -> sqlx::Result<Value> {
+pub async fn get_or_default(db: &StorePool, key: &str) -> arsenal_store::Result<Value> {
     Ok(get(db, key).await?.unwrap_or_else(|| default_of(key)))
 }
 
 /// Insert or replace `key`.
-pub async fn set(db: &PgPool, key: &str, value: &Value) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn set(db: &StorePool, key: &str, value: &Value) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO compat_settings (key, document) VALUES ($1, $2) \
          ON CONFLICT (key) DO UPDATE SET document = EXCLUDED.document, updated_at = now()",
     )
@@ -76,8 +76,8 @@ pub async fn set(db: &PgPool, key: &str, value: &Value) -> sqlx::Result<()> {
 }
 
 /// Remove `key` (back to its trial default). Returns whether a row existed.
-pub async fn unset(db: &PgPool, key: &str) -> sqlx::Result<bool> {
-    let existed = sqlx::query("DELETE FROM compat_settings WHERE key = $1")
+pub async fn unset(db: &StorePool, key: &str) -> arsenal_store::Result<bool> {
+    let existed = arsenal_store::query("DELETE FROM compat_settings WHERE key = $1")
         .bind(key)
         .execute(db)
         .await
@@ -88,7 +88,7 @@ pub async fn unset(db: &PgPool, key: &str) -> sqlx::Result<bool> {
 
 /// A boolean switch; a database error reads as the default (fail closed:
 /// every default is "off").
-pub async fn flag(db: &PgPool, key: &str) -> bool {
+pub async fn flag(db: &StorePool, key: &str) -> bool {
     as_flag(key, get(db, key).await.ok().flatten())
 }
 
@@ -114,7 +114,7 @@ fn forget_cached(key: &str) {
 
 /// Whether the worker service is enabled (cached for [`WORKERS_ENABLED_TTL`];
 /// a database error is not cached and reads as off).
-pub async fn workers_enabled(db: &PgPool) -> bool {
+pub async fn workers_enabled(db: &StorePool) -> bool {
     let now = std::time::Instant::now();
     if let Ok(c) = workers_enabled_cache().lock() {
         if let Some((at, on)) = *c {
@@ -136,17 +136,17 @@ pub async fn workers_enabled(db: &PgPool) -> bool {
 }
 
 /// Whether the AI Catalog is entitled.
-pub async fn ai_catalog_enabled(db: &PgPool) -> bool {
+pub async fn ai_catalog_enabled(db: &StorePool) -> bool {
     flag(db, AI_CATALOG_ENABLED).await
 }
 
 /// Whether password expiry is enabled.
-pub async fn password_expiry_enabled(db: &PgPool) -> bool {
+pub async fn password_expiry_enabled(db: &StorePool) -> bool {
     flag(db, PASSWORD_EXPIRY_ENABLED).await
 }
 
 /// The MCP integration record, `None` while MCP is not enabled.
-pub async fn mcp_integration(db: &PgPool) -> Option<Value> {
+pub async fn mcp_integration(db: &StorePool) -> Option<Value> {
     get(db, MCP_INTEGRATION)
         .await
         .ok()

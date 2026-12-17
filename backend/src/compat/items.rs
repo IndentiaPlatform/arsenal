@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use arsenal_store::{Graph, QueryBuilder, StorePool};
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -212,7 +212,7 @@ pub fn like_literal(s: &str) -> String {
 impl ItemFilter {
     /// Append the filter's conditions (each starting with ` AND `) on the
     /// `artifacts a` row to `qb`.
-    pub fn push_sql(&self, qb: &mut QueryBuilder<Postgres>) {
+    pub fn push_sql(&self, qb: &mut QueryBuilder<Graph>) {
         for p in &self.path_like {
             qb.push(format!(" AND ({SQL_PARENT}) LIKE "));
             qb.push_bind(p.as_str());
@@ -304,7 +304,7 @@ pub fn depth_of(path: &str, name: &str) -> usize {
     }
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -337,7 +337,7 @@ type FileRow = (
 /// The live files (and, unless `filter` narrows files only, their derived
 /// folders) of `scope` that pass `filter`, with their properties.
 pub async fn load(
-    db: &PgPool,
+    db: &StorePool,
     scope: &ReadScope,
     filter: &ItemFilter,
 ) -> ApiResult<Vec<LoadedItem>> {
@@ -347,7 +347,7 @@ pub async fn load(
     let ids: Vec<Uuid> = scope.repos.keys().copied().collect();
     let mut props = load_props(db, scope, &ids, filter).await?;
 
-    let mut qb = QueryBuilder::<Postgres>::new(
+    let mut qb = QueryBuilder::<Graph>::new(
         "SELECT a.repository_id, a.path, a.size_bytes, a.checksum_md5::text, \
                 a.checksum_sha1::text, a.checksum_sha256::text, a.created_at, a.updated_at, \
                 u.username, c.md5, c.sha1 \
@@ -452,12 +452,12 @@ pub fn full_path(item: &Item) -> String {
 /// properties are kept (a folder is shown only when it holds a readable
 /// file, see [`eval::with_folders`]).
 async fn load_props(
-    db: &PgPool,
+    db: &StorePool,
     scope: &ReadScope,
     ids: &[Uuid],
     filter: &ItemFilter,
 ) -> ApiResult<FolderProps> {
-    let mut qb = QueryBuilder::<Postgres>::new(
+    let mut qb = QueryBuilder::<Graph>::new(
         "SELECT a.repository_id, a.path, a.key, a.value FROM compat_properties a \
          WHERE a.repository_id = ANY(",
     );
@@ -491,8 +491,8 @@ async fn load_props(
 }
 
 /// `member id -> sorted keys of the virtual repositories containing it`.
-async fn virtual_repos(db: &PgPool, ids: &[Uuid]) -> ApiResult<HashMap<Uuid, Vec<String>>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+async fn virtual_repos(db: &StorePool, ids: &[Uuid]) -> ApiResult<HashMap<Uuid, Vec<String>>> {
+    let rows: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT m.member_repo_id, r.key FROM virtual_repo_members m \
          JOIN repositories r ON r.id = m.virtual_repo_id \
          WHERE m.member_repo_id = ANY($1)",
@@ -634,9 +634,9 @@ mod tests {
     }
 
     fn sql_of(f: &ItemFilter) -> String {
-        let mut qb = QueryBuilder::<Postgres>::new("SELECT 1 FROM artifacts a WHERE true");
+        let mut qb = QueryBuilder::<Graph>::new("SELECT 1 FROM artifacts a WHERE true");
         f.push_sql(&mut qb);
-        qb.sql().as_str().to_string()
+        qb.sql().to_string()
     }
 
     #[test]
@@ -715,7 +715,7 @@ mod tests {
             return;
         };
         let key = format!("items-{}", Uuid::new_v4());
-        let repo: Uuid = sqlx::query_scalar(
+        let repo: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'generic', 'local', '/tmp/items-test') RETURNING id",
         )
@@ -724,7 +724,7 @@ mod tests {
         .await
         .unwrap();
         for (path, sha) in [("dir/sub/a.txt", "a"), ("dir/b.jar", "b")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
                  checksum_md5, content_type, storage_key) \
                  VALUES ($1, $2, $2, 6, repeat($3, 64), repeat($3, 32), 'text/plain', $2)",
@@ -740,7 +740,7 @@ mod tests {
             ("dir/sub/a.txt", "color", "red"),
             ("dir/b.jar", "color", "blue"),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_properties (repository_id, path, key, value) \
                  VALUES ($1, $2, $3, $4)",
             )
@@ -752,7 +752,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_client_checksums (repository_id, path, md5, sha256) \
              VALUES ($1, $2, $3, repeat('a', 64))",
         )
@@ -824,7 +824,7 @@ mod tests {
             ["dir/sub/a.txt"]
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&db)
             .await

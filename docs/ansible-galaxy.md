@@ -201,6 +201,6 @@ All paths are relative to `https://<host>/ansible/<repo-key>`.
   the real client does.
 
 ```sh
-DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+node scripts/indentiadb/registry-e2e.mjs --with-engine \
   cargo test --test ansible_galaxy_tests -- --ignored
 ```

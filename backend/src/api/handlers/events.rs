@@ -142,7 +142,7 @@ impl Audience {
     }
 
     async fn artifact_row(&self, id: Uuid) -> Option<(Uuid, String)> {
-        sqlx::query_as("SELECT repository_id, path FROM artifacts WHERE id = $1")
+        arsenal_store::query_as("SELECT repository_id, path FROM artifacts WHERE id = $1")
             .bind(id)
             .fetch_optional(&self.state.db)
             .await
@@ -183,9 +183,9 @@ mod tests {
     use crate::config::Config;
     use crate::services::event_bus::{DomainEvent, EventBus};
     use crate::storage::filesystem::FilesystemStorage;
+    use arsenal_store::StorePool;
     use axum::body::Body;
     use axum::http::Request;
-    use sqlx::PgPool;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -194,8 +194,8 @@ mod tests {
     }
 
     fn test_state() -> Arc<AppState> {
-        let pool = PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
-            .expect("connect_lazy should not fail");
+        let pool =
+            StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy should not fail");
         let storage: Arc<dyn crate::storage::StorageBackend> =
             Arc::new(FilesystemStorage::new("/tmp/test-events"));
         let registry = Arc::new(crate::storage::StorageRegistry::new(

@@ -4,17 +4,17 @@
 //! All reports are PII-scrubbed before storage or submission.
 //! Strictly opt-in: disabled by default, requires explicit admin toggle.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 
 /// A stored crash report.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct CrashReport {
     pub id: Uuid,
     pub error_type: String,
@@ -61,24 +61,24 @@ impl std::str::FromStr for ScrubLevel {
 }
 
 /// Row returned from telemetry_settings queries.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct TelemetrySettingRow {
     pub key: String,
     pub value: serde_json::Value,
 }
 
 pub struct CrashReportingService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl CrashReportingService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Check if telemetry is enabled.
     pub async fn is_enabled(&self) -> Result<bool> {
-        let enabled = sqlx::query_scalar::<_, serde_json::Value>(
+        let enabled = arsenal_store::query_scalar::<_, serde_json::Value>(
             r#"SELECT value FROM telemetry_settings WHERE key = 'telemetry_enabled'"#,
         )
         .fetch_optional(&self.db)
@@ -92,7 +92,7 @@ impl CrashReportingService {
 
     /// Get the configured scrub level.
     pub async fn get_scrub_level(&self) -> Result<ScrubLevel> {
-        let level = sqlx::query_scalar::<_, serde_json::Value>(
+        let level = arsenal_store::query_scalar::<_, serde_json::Value>(
             r#"SELECT value FROM telemetry_settings WHERE key = 'telemetry_scrub_level'"#,
         )
         .fetch_optional(&self.db)
@@ -126,7 +126,7 @@ impl CrashReportingService {
         let os_info = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
 
         // Try to increment existing report with same signature
-        let existing = sqlx::query_as::<_, CrashReport>(
+        let existing = arsenal_store::query_as::<_, CrashReport>(
             r#"
             UPDATE crash_reports
             SET occurrence_count = occurrence_count + 1,
@@ -153,7 +153,7 @@ impl CrashReportingService {
         }
 
         // Create new crash report
-        let report = sqlx::query_as::<_, CrashReport>(
+        let report = arsenal_store::query_as::<_, CrashReport>(
             r#"
             INSERT INTO crash_reports (
                 error_type, error_message, stack_trace, component,
@@ -186,7 +186,7 @@ impl CrashReportingService {
 
     /// List pending (unsubmitted) crash reports.
     pub async fn list_pending(&self, limit: i64) -> Result<Vec<CrashReport>> {
-        let reports = sqlx::query_as::<_, CrashReport>(
+        let reports = arsenal_store::query_as::<_, CrashReport>(
             r#"
             SELECT
                 id, error_type, error_message, stack_trace, component,
@@ -217,7 +217,7 @@ impl CrashReportingService {
 
     /// List all crash reports with pagination.
     pub async fn list_all(&self, offset: i64, limit: i64) -> Result<(Vec<CrashReport>, i64)> {
-        let reports = sqlx::query_as::<_, CrashReport>(
+        let reports = arsenal_store::query_as::<_, CrashReport>(
             r#"
             SELECT
                 id, error_type, error_message, stack_trace, component,
@@ -236,7 +236,7 @@ impl CrashReportingService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM crash_reports"#)
+        let total = arsenal_store::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM crash_reports"#)
             .fetch_one(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -246,7 +246,7 @@ impl CrashReportingService {
 
     /// Get a single crash report.
     pub async fn get_report(&self, id: Uuid) -> Result<CrashReport> {
-        sqlx::query_as::<_, CrashReport>(
+        arsenal_store::query_as::<_, CrashReport>(
             r#"
             SELECT
                 id, error_type, error_message, stack_trace, component,
@@ -267,7 +267,7 @@ impl CrashReportingService {
 
     /// Mark reports as submitted.
     pub async fn mark_submitted(&self, ids: &[Uuid]) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE crash_reports SET submitted = true, submitted_at = NOW() WHERE id = ANY($1)",
         )
         .bind(ids)
@@ -280,7 +280,7 @@ impl CrashReportingService {
 
     /// Delete a crash report.
     pub async fn delete_report(&self, id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM crash_reports WHERE id = $1")
+        arsenal_store::query("DELETE FROM crash_reports WHERE id = $1")
             .bind(id)
             .execute(&self.db)
             .await
@@ -290,7 +290,7 @@ impl CrashReportingService {
 
     /// Get telemetry settings.
     pub async fn get_settings(&self) -> Result<TelemetrySettings> {
-        let rows = sqlx::query_as::<_, TelemetrySettingRow>(
+        let rows = arsenal_store::query_as::<_, TelemetrySettingRow>(
             r#"SELECT key, value FROM telemetry_settings"#,
         )
         .fetch_all(&self.db)
@@ -338,7 +338,7 @@ impl CrashReportingService {
         ];
 
         for (key, value) in updates {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO telemetry_settings (key, value) VALUES ($1, $2)
                  ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()",
             )
@@ -354,7 +354,7 @@ impl CrashReportingService {
 
     /// Cleanup old crash reports beyond retention.
     pub async fn cleanup(&self, keep_days: i32) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM crash_reports WHERE submitted = true AND created_at < NOW() - make_interval(days => $1)",
         )
         .bind(keep_days)

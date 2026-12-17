@@ -26,9 +26,9 @@
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use reqwest::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH};
 use reqwest::{Method, StatusCode, Url};
-use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -65,7 +65,7 @@ impl UpstreamCaller {
 /// the mode is not `off`, so an unaudited request costs nothing.
 #[derive(Clone)]
 pub(crate) struct UpstreamAuditTarget {
-    pub(crate) db: PgPool,
+    pub(crate) db: StorePool,
     pub(crate) mode: UpstreamFetchAuditMode,
     /// The repository the request was made for; `None` for an instance-level
     /// caller.
@@ -76,7 +76,7 @@ pub(crate) struct UpstreamAuditTarget {
 impl UpstreamAuditTarget {
     /// The target for `mode`, or `None` when `mode` records nothing.
     pub(crate) fn for_mode(
-        db: &PgPool,
+        db: &StorePool,
         mode: UpstreamFetchAuditMode,
         repository_id: Option<Uuid>,
         caller: UpstreamCaller,
@@ -305,7 +305,7 @@ async fn record(target: UpstreamAuditTarget, principal: BlockPrincipal, fetch: U
 }
 
 async fn write(target: &UpstreamAuditTarget, principal: &BlockPrincipal, fetch: &UpstreamFetch) {
-    let (repository, user_id): (Option<String>, Option<Uuid>) = sqlx::query_as(
+    let (repository, user_id): (Option<String>, Option<Uuid>) = arsenal_store::query_as(
         "SELECT (SELECT key FROM repositories WHERE id = $1), \
                 (SELECT id FROM users WHERE username = $2 LIMIT 1)",
     )

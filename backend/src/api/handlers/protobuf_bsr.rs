@@ -895,7 +895,7 @@ mod tests {
             )
             .mount(&upstream)
             .await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri().as_str())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -973,13 +973,13 @@ mod tests {
         let remote = tdh::Fixture::setup("remote", "protobuf")
             .await
             .expect("remote member");
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri().as_str())
             .bind(remote.repo_id)
             .execute(&fx.pool)
             .await
             .expect("set remote upstream");
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id IN ($1, $2, $3)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id IN ($1, $2, $3)")
             .bind(fx.repo_id)
             .bind(hosted.repo_id)
             .bind(remote.repo_id)
@@ -1036,13 +1036,15 @@ mod tests {
         let remote = tdh::Fixture::setup("remote", "protobuf")
             .await
             .expect("private remote member");
-        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2")
-            .bind(upstream.uri().as_str())
-            .bind(remote.repo_id)
-            .execute(&fx.pool)
-            .await
-            .expect("private remote upstream");
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = false WHERE id = $2",
+        )
+        .bind(upstream.uri().as_str())
+        .bind(remote.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("private remote upstream");
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await

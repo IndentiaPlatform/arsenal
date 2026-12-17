@@ -108,7 +108,7 @@ fn empty(status: StatusCode) -> Response {
     resp
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -167,7 +167,7 @@ async fn policy_refusal(
 
 /// Soft-deletes the live rows at the native `path`.
 async fn drop_existing(ctx: &Ctx<'_>, path: &str) -> Result<(), Response> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+    let ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND path IN ($2, '/' || $2)",
     )
@@ -431,11 +431,11 @@ async fn as_json_error(refusal: Response) -> Response {
 
 /// The live rows of `repository_id` whose file name is `file`.
 async fn rows_named(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     file: &str,
-) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
-    sqlx::query_as(
+) -> Result<Vec<(Uuid, String)>, arsenal_store::Error> {
+    arsenal_store::query_as(
         "SELECT id, path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND (ltrim(path, '/') = $2 OR right(path, length($2) + 1) = '/' || $2)",
     )
@@ -465,7 +465,7 @@ async fn delete(ctx: &Ctx<'_>, path: &str) -> Response {
 }
 
 /// One live chart row of a hosted repository.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct ChartRow {
     path: String,
     checksum_sha256: String,
@@ -475,10 +475,10 @@ struct ChartRow {
 
 /// The index entries of the hosted repository `repository_id`.
 async fn hosted_entries(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
 ) -> Result<Vec<IndexEntry>, Response> {
-    let rows: Vec<ChartRow> = sqlx::query_as(
+    let rows: Vec<ChartRow> = arsenal_store::query_as(
         "SELECT a.path, a.checksum_sha256, a.created_at, m.metadata \
            FROM artifacts a LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
           WHERE a.repository_id = $1 AND a.is_deleted = false AND a.path LIKE '%.tgz' \
@@ -787,12 +787,15 @@ pub fn scalar(s: &str) -> String {
 
 /// The helm assets of a repository in Nexus form: at the repository root,
 /// `helm` attributes from Chart.yaml, Nexus content types.
-pub(crate) async fn asset_rows(db: &sqlx::PgPool, mut rows: Vec<AssetRow>) -> Vec<AssetRow> {
+pub(crate) async fn asset_rows(
+    db: &arsenal_store::StorePool,
+    mut rows: Vec<AssetRow>,
+) -> Vec<AssetRow> {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let metadata: HashMap<Uuid, Value> = if ids.is_empty() {
         HashMap::new()
     } else {
-        sqlx::query_as::<_, (Uuid, Value)>(
+        arsenal_store::query_as::<_, (Uuid, Value)>(
             "SELECT artifact_id, metadata FROM artifact_metadata WHERE artifact_id = ANY($1)",
         )
         .bind(&ids)

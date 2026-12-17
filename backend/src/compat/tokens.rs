@@ -300,7 +300,7 @@ async fn is_encrypted_password(
         return Ok(false);
     };
     let password_hash: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        arsenal_store::query_scalar("SELECT password_hash FROM users WHERE id = $1")
             .bind(caller.user_id)
             .fetch_optional(&state.db)
             .await

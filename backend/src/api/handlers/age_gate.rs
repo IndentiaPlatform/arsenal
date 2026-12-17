@@ -1116,7 +1116,7 @@ mod tests {
     // administrative grant — the repository `admin` action or instance admin
     // since #4238, in parity with the PUT. Previously any authenticated caller
     // with the "read" scope could read gate posture for any repository.
-    // DB-backed: skips without DATABASE_URL; the CI coverage job runs these
+    // DB-backed: skips without INDENTIADB_URL; the CI coverage job runs these
     // against Postgres. The external-vantage twin lives in
     // tests/security_regression_tests.rs.
     // -----------------------------------------------------------------------
@@ -1275,8 +1275,8 @@ mod tests {
     // instance admin. These cover the delegated path: who now gets in, who
     // still does not, that a grant held through a GROUP behaves exactly like a
     // direct one, and that a repository admin's authority stops at its own
-    // repository. DB-backed: they skip without DATABASE_URL (CI's coverage job
-    // runs them against Postgres).
+    // repository. DB-backed: they skip without INDENTIADB_URL (CI's coverage job
+    // runs them against Graph).
     // -----------------------------------------------------------------------
 
     /// The repository-scoped review router under a caller, with the age-gate
@@ -1287,15 +1287,15 @@ mod tests {
     }
 
     /// State carrying an `AgeGateService`, which the review routes require.
-    fn gated_state(pool: sqlx::PgPool, dir: &std::path::Path) -> SharedState {
+    fn gated_state(pool: arsenal_store::StorePool, dir: &std::path::Path) -> SharedState {
         let storage = dir.to_string_lossy().to_string();
         let proxy = tdh::build_proxy_service_with_fs(pool.clone(), &storage);
         tdh::build_state_with_proxy_and_age_gate(pool, &storage, proxy)
     }
 
     /// Insert one pending review for `repo_id` and return its id.
-    async fn seed_review(pool: &sqlx::PgPool, repo_id: Uuid, package: &str) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_review(pool: &arsenal_store::StorePool, repo_id: Uuid, package: &str) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO age_gate_reviews \
              (repository_id, package_name, package_version, status) \
              VALUES ($1, $2, '1.0.0', 'pending') RETURNING id",
@@ -1407,7 +1407,7 @@ mod tests {
         let (sa_id, sa_name) = tdh::create_service_account(&pool).await;
         let (group_id, _group_name) = tdh::create_group(&pool).await;
         let (repo_id, key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
             .bind(sa_id)
             .bind(group_id)
             .execute(&pool)
@@ -1429,12 +1429,12 @@ mod tests {
             "a group-held `admin` grant must operate the gate like a direct one"
         );
 
-        let _ = sqlx::query("DELETE FROM user_group_members WHERE group_id = $1")
+        let _ = arsenal_store::query("DELETE FROM user_group_members WHERE group_id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
         tdh::cleanup(&pool, repo_id, sa_id).await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
@@ -1614,11 +1614,12 @@ mod tests {
         )
         .await;
         assert_eq!(code, axum::http::StatusCode::BAD_REQUEST);
-        let still: String = sqlx::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
-            .bind(review_id)
-            .fetch_one(&pool)
-            .await
-            .expect("read review status");
+        let still: String =
+            arsenal_store::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
+                .bind(review_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read review status");
         assert_eq!(
             still, "rejected",
             "an unknown decision must not move the review"
@@ -1632,8 +1633,8 @@ mod tests {
     // keys, and the instance-admin lock on decisions and policy.
     // -----------------------------------------------------------------------
 
-    async fn review_status(pool: &sqlx::PgPool, id: Uuid) -> String {
-        sqlx::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
+    async fn review_status(pool: &arsenal_store::StorePool, id: Uuid) -> String {
+        arsenal_store::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -1673,9 +1674,12 @@ mod tests {
     }
 
     /// The newest `REPOSITORY_UPDATED` details recorded for `repo_id`.
-    async fn latest_repository_update(pool: &sqlx::PgPool, repo_id: Uuid) -> serde_json::Value {
+    async fn latest_repository_update(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+    ) -> serde_json::Value {
         for _ in 0..40 {
-            let details: Option<serde_json::Value> = sqlx::query_scalar(
+            let details: Option<serde_json::Value> = arsenal_store::query_scalar(
                 "SELECT details FROM audit_log \
                  WHERE resource_id = $1 AND action = 'REPOSITORY_UPDATED' \
                  ORDER BY created_at DESC LIMIT 1",
@@ -1998,7 +2002,11 @@ mod tests {
     // #4238 owner decision: tighten-only, with an explicit hand-back.
     // -----------------------------------------------------------------------
 
-    async fn audit_rows(pool: &sqlx::PgPool, repo_id: Uuid, action: AuditAction) -> i64 {
+    async fn audit_rows(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        action: AuditAction,
+    ) -> i64 {
         tdh::audit_count_eventually(pool, repo_id, action.as_str(), 1).await
     }
 

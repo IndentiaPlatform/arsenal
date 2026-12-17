@@ -118,10 +118,13 @@ pub fn asset_path(native: &str) -> String {
 /// `<lower-id>/<version>`, their component named by the `.nuspec` id the
 /// push recorded (the native name is lowercased), the version from the path
 /// for a proxy-cached package.
-pub(crate) async fn asset_rows(db: &sqlx::PgPool, mut rows: Vec<AssetRow>) -> Vec<AssetRow> {
+pub(crate) async fn asset_rows(
+    db: &arsenal_store::StorePool,
+    mut rows: Vec<AssetRow>,
+) -> Vec<AssetRow> {
     let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
     let declared: std::collections::HashMap<uuid::Uuid, String> =
-        sqlx::query_as::<_, (uuid::Uuid, String)>(
+        arsenal_store::query_as::<_, (uuid::Uuid, String)>(
             "SELECT artifact_id, metadata->>'id' FROM artifact_metadata \
           WHERE artifact_id = ANY($1) AND metadata->>'id' IS NOT NULL",
         )

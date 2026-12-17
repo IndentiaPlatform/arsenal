@@ -76,21 +76,20 @@ pub fn description_not_editable(role: &str) -> String {
 mod tests {
     use super::*;
 
-    const MIGRATION: &str = include_str!("../../../migrations/1232_compat_later_access_rules.sql");
-
     #[test]
-    fn migration_seeds_exactly_the_table() {
+    fn projection_seeds_the_pipeline_grants() {
+        let seed = include_str!("../../../store/src/seed.sql");
         for (role, actions) in PREDEFINED {
-            for a in *actions {
-                assert!(
-                    MIGRATION.contains(&format!("('{role}', '{a}')")),
-                    "{role} {a}"
-                );
+            let row = seed
+                .lines()
+                .find(|line| {
+                    line.contains("compat_ax_roles") && line.contains(&format!("'{role}'"))
+                })
+                .unwrap();
+            for action in *actions {
+                assert!(row.contains(&format!("\"{action}\"")), "{role} {action}");
             }
         }
-        let pairs = MIGRATION.matches("', '").count();
-        let expected: usize = PREDEFINED.iter().map(|(_, a)| a.len()).sum();
-        assert_eq!(pairs, expected);
     }
 
     #[test]

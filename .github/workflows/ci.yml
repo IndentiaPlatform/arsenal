@@ -55,7 +55,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  SQLX_OFFLINE: "true"
 
 jobs:
   # ════════════════════════════════════════════════════════════════════════════
@@ -126,7 +125,7 @@ jobs:
   # Complete can treat both alike. A failed listing fails open, as on a PR.
   #
   # `tests` gates the integration job on pull requests: it is "true" when
-  # the PR touches backend/tests/, backend/migrations/ or this workflow.
+  # the PR touches backend/tests/, backend/store/ or this workflow.
   # The integration job also runs for the label `ci:full` (`ci_full`), and
   # always on merge_group and push, so the merged tree is always proven.
   # `ci_image` is the label `ci:image`, which runs the advisory image build
@@ -283,7 +282,7 @@ jobs:
             # also a backend and Rust input). Docs are never tests.
             case "$f" in
               *.md) ;;
-              backend/tests/*|backend/migrations/*|.github/workflows/ci.yml)
+              backend/tests/*|backend/store/*|backend/store-derive/*|scripts/indentiadb/*|registry/*|.github/workflows/ci.yml)
                 tests=true
                 ;;
             esac
@@ -348,7 +347,7 @@ jobs:
                 manifest=true
                 rust=true
                 ;;
-              backend/*|Cargo.toml|Cargo.lock|.sqlx/*|\
+              backend/*|scripts/indentiadb/*|registry/*|Cargo.toml|Cargo.lock|\
               .config/nextest.toml|\
               scripts/ci/run-measured-build.sh)
                 code=true
@@ -361,8 +360,6 @@ jobs:
               scripts/ci/check-no-legacy-admin-scope.sh|\
               scripts/ci/check-token-mint-surface.sh|\
               scripts/ci/check-auth-event-audit.sh|\
-              scripts/ci/check-migration-ledger.sh|\
-              scripts/ci/check-duplicate-migrations.sh|\
               scripts/ci/memory-watch.sh|\
               scripts/ci/apt-install-bounded.sh|\
               scripts/ci/memory-cap.sh)
@@ -690,17 +687,8 @@ jobs:
       - name: Check auth-event audit coverage
         run: ./scripts/ci/check-auth-event-audit.sh
 
-      # Migration-ledger divergence guardrail (#2689): fail the build if `main`
-      # and an active `release/*` branch assign the SAME migration version
-      # number to DIFFERENT content, which bricks upgrades across the fork with
-      # `sqlx migrate run` VersionMismatch (root cause of #2686). Known/handled
-      # divergences (release/1.5.x slots 154/155, reconciled by
-      # migration_repair::repair_release_1_5_x_divergence) are pinned by SHA-384
-      # in scripts/ci/migration-ledger-allowlist.txt; only NEW, unhandled reuse
-      # fails. The script self-fetches the release branches (git fetch
-      # --depth=1), so the shallow default checkout above needs no depth change.
-      - name: Check migration-ledger divergence
-        run: ./scripts/ci/check-migration-ledger.sh
+      - name: Enforce the IndentiaDB dependency boundary
+        run: bash scripts/indentiadb/check-dependencies.sh
 
       # Unit-test shard gates. Errors: a test outside any test module (it
       # would run in every leg), a gate naming a shard that does not exist
@@ -718,7 +706,7 @@ jobs:
       # and a 2 GiB swapfile (`free -g` in this job's memory report). On
       # main's tip the lib-test rustc's peak RSS is 14.3-14.7 GiB in every
       # unit leg and Check Rust's cgroup peak is 15.1 GiB, so the VM has
-      # under 1 GiB left for Postgres, dockerd and the runner agent. Runs
+      # under 1 GiB left for IndentiaDB, dockerd and the runner agent. Runs
       # that go over it are not OOM-killed: the runner stops answering ("lost
       # communication", a shutdown signal and exit 143, or a clippy that
       # crawls past the 30-minute limit), always inside this compile step.
@@ -883,9 +871,8 @@ jobs:
       # 2026-11-18/19: 20 of 66 runs hit the ceiling in it, none in the check
       # (azure.archive runs fetch it in 20 s). x86_64 posix gcc and g++ are
       # ~80 MB and all a check needs: build scripts compile C (openssl-src,
-      # aws-lc-sys, ring, libgit2-sys, zstd-sys, lzma-sys, libz-sys,
-      # libsqlite3-sys) with x86_64-w64-mingw32-gcc; g++ in case a
-      # cmake-driven one enables CXX.
+      # aws-lc-sys, ring, libgit2-sys, zstd-sys, lzma-sys, libz-sys)
+      # with x86_64-w64-mingw32-gcc. g++ covers CMake projects that enable CXX.
       #
       # Only the DOWNLOAD is capped: each attempt runs `apt-get update` and
       # `apt-get install --download-only` under ONE 6-minute timeout, so a
@@ -946,7 +933,6 @@ jobs:
 
       - name: Check the backend compiles for Windows
         env:
-          SQLX_OFFLINE: true
           CARGO_BUILD_JOBS: "4"
           CARGO_INCREMENTAL: "0"
         run: cargo check --locked --workspace --target x86_64-pc-windows-gnu --features vendored-openssl
@@ -963,7 +949,7 @@ jobs:
   # `test-shard-<name>` feature into that cfg), and this matrix builds and
   # runs one shard per leg. Measured peak of the largest leg: see the shard
   # table in scripts/ci/test-shards.py -- it fits a standard 16 GB hosted
-  # runner with room for Postgres.
+  # runner with room for IndentiaDB.
   #
   # Every leg compiles the WHOLE production crate instrumented, so every
   # production line is instrumented in every leg; each test-module line is
@@ -1007,30 +993,10 @@ jobs:
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
       CARGO_NET_RETRY: "10"
-      SQLX_OFFLINE: true
       # The shard whose leg also builds and runs the bin-target tests
       # (main.rs and bin/**; their test modules are gated to it, #6133).
       # test-shards.py `check` fails if this is not the shard they carry.
       BIN_SHARD: router
-    services:
-      # DB-backed lib tests need it; one fresh database per leg also means
-      # the `db-serial` groups in .config/nextest.toml only have to
-      # serialize tests within a shard.
-      postgres:
-        # GHCR mirror (.github/workflows/mirror-images.yml): Docker Hub
-        # anonymous-pull rate limits used to abort jobs before tests compiled.
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: registry
-          POSTGRES_PASSWORD: registry
-          POSTGRES_DB: artifact_registry
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1049,14 +1015,18 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Check standalone IndentiaDB registry and runtime archive
+        if: matrix.shard == 'handlers-1'
+        run: node --test ./registry/*.test.mjs
+
       - name: Install npm regression client
         if: matrix.shard == 'handlers-1'
         run: npm install --global npm@10.9.9
 
-      - name: Install cargo-llvm-cov, cargo-nextest and sqlx-cli
+      - name: Install cargo-llvm-cov, cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov,cargo-nextest,sqlx-cli
+          tool: cargo-llvm-cov,cargo-nextest
 
       # The self-hosted runner image ships protoc; ubuntu-24.04 does not,
       # and build scripts in the dependency tree need it. services-1 also
@@ -1097,19 +1067,19 @@ jobs:
           echo "ERROR: cargo fetch failed after 3 attempts" >&2
           exit 1
 
-      - name: Run database migrations
+      - name: Validate registry plans against the embedded projection
+        if: matrix.shard == 'handlers-1'
         run: |
-          set -euo pipefail
-          for i in $(seq 1 30); do
-            if (echo > /dev/tcp/localhost/5432) >/dev/null 2>&1; then
-              break
-            fi
-            echo "  waiting for postgres... ($i/30)"
-            sleep 1
-          done
-          sqlx migrate run --source backend/migrations
+          cargo test --locked -p arsenal-store --lib --features test-support
+          node scripts/indentiadb/check-plans.cjs
+
+      - name: Check durable transactions, competing workers and offline import
+        if: matrix.shard == 'handlers-1'
         env:
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
+        run: |
+          node scripts/indentiadb/registry-e2e.mjs --with-engine \
+            cargo test --locked -p arsenal-store --lib --features test-support durable_registry -- --ignored
 
       # One step of its own, so a BUILD failure is visibly distinct from a
       # test failure (#3154). The lib-test and bin-test targets are compiled
@@ -1118,7 +1088,7 @@ jobs:
       # and a 2 GiB swapfile (`free -g` in this job's memory report). On
       # main's tip the lib-test rustc's peak RSS is 14.3-14.7 GiB in every
       # unit leg and Check Rust's cgroup peak is 15.1 GiB, so the VM has
-      # under 1 GiB left for Postgres, dockerd and the runner agent. Runs
+      # under 1 GiB left for IndentiaDB, dockerd and the runner agent. Runs
       # that go over it are not OOM-killed: the runner stops answering ("lost
       # communication", a shutdown signal and exit 143, or a clippy that
       # crawls past the 30-minute limit), always inside this compile step.
@@ -1165,7 +1135,7 @@ jobs:
       # 44497657482's handlers-1 died "lost communication" 51 minutes into
       # this step (8-9 minutes normally). memory-cap.sh runs the build in a
       # cgroup with memory.high = MemTotal minus 2.75 GiB, so the kernel
-      # swaps the compiler's pages, not the agent's or Postgres's.
+      # swaps the compiler's pages, not the agent's or IndentiaDB's.
       #
       # 30 minutes (5-19 normally, the router leg's lib + bins the longest):
       # a compile that the cap throttles into a crawl fails here with its
@@ -1206,8 +1176,9 @@ jobs:
       # at target/nextest/ci/junit.xml for the two steps below (#6172).
       - name: Run unit tests
         id: unit
+        shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           # External-tool tests must not skip in the legs that install
           # their required tools.
@@ -1281,7 +1252,7 @@ jobs:
   # INTEGRATION SUITES (backend/tests/), GitHub-hosted.
   #
   # These link the library WITHOUT `cfg(test)`, so the unit-test sharding
-  # above does nothing for them, and they need a Postgres and ~6 min of
+  # above does nothing for them, and they need IndentiaDB and ~6 min of
   # serial execution. They were steps of the single pool job that also built
   # and ran the unit suite (#4208); that job's unit half moved to the hosted
   # matrix, and this is the rest of it. It does not instrument: its counters
@@ -1293,13 +1264,13 @@ jobs:
   # WHERE: ubuntu-24.04, not ak-ci-runners. The required "🧪 Backend Unit
   # Tests" context waits on this job, so while it ran on the pool a stalled
   # or saturated rocky node blocked every merge (queue p90 181 min,
-  # 2026-09-17..24). Nothing here needs the pool: Postgres is a service
+  # 2026-09-17..24). Nothing here needs the pool: IndentiaDB is a service
   # container from the GHCR mirror, and the pool's persistent target
   # directory was an accelerator with an explicit fallback to `target/`.
   #
   # WHEN: always on merge_group and push, so the tree `main` gets is always
   # proven; on a pull request only when it changes what this job reads that
-  # the unit shards do not (backend/tests/, backend/migrations/, this
+  # the unit shards do not (backend/tests/, backend/store/, this
   # workflow: the `changes` job's `tests` output) or carries the label
   # `ci:full`. That is about 60 of 300 backend PR runs a week, and it keeps
   # one hosted slot and ~30 job-minutes off the other 240. A skip here is
@@ -1329,24 +1300,6 @@ jobs:
       # Let cargo retry transient registry errors itself before the fetch
       # step below fails.
       CARGO_NET_RETRY: "10"
-    services:
-      # The Tier 2 integration suites need it outright (#1031), and the
-      # Tier 1 targets open it too.
-      postgres:
-        # GHCR mirror (.github/workflows/mirror-images.yml): Docker Hub
-        # anonymous-pull rate limits used to abort jobs before tests compiled.
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: registry
-          POSTGRES_PASSWORD: registry
-          POSTGRES_DB: artifact_registry
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1357,10 +1310,10 @@ jobs:
       - name: Assert the pinned Rust toolchain is in force
         run: ./scripts/ci/check-toolchain-pin.sh --active
 
-      - name: Install cargo-nextest and sqlx-cli
+      - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest,sqlx-cli
+          tool: cargo-nextest
 
       # The self-hosted image shipped protoc; ubuntu-24.04 does not, and
       # build scripts in the dependency tree need it.
@@ -1402,63 +1355,17 @@ jobs:
           echo "ERROR: cargo fetch failed after 3 attempts" >&2
           exit 1
 
-      # Catch migration-slot collisions before they reach the e2e/nightly job.
-      # The nightly run on 2026-05-09 (#1128) crashed at startup with
-      # `duplicate key value violates unique constraint "_sqlx_migrations_pkey"
-      # Key (version)=(73)` because a forward-port attempted to reuse a slot
-      # already taken on main; #3313 recorded the same shape as a near-miss
-      # (193 renumbered to 195 during review).
-      #
-      # MERGE-RESULT PROPERTY THIS DEPENDS ON (#3313): a duplicate version is
-      # invisible on either PR branch alone — each branch has exactly one file
-      # at the colliding number. The `pull_request` checkout above is the PR's
-      # MERGE COMMIT, which is what makes this step able to see the collision
-      # at all. Do not change this job to check out `pull_request.head`.
-      # A PR that adds a migration always runs this job (`tests` covers
-      # backend/migrations/), and a merge group always does: its checkout is
-      # `main` plus every PR queued ahead, the one place two PRs that each
-      # took the same slot finally meet.
-      #
-      # The check itself (numeric-normalised dedup + sequence-gap warning)
-      # lives in a script so it is self-testable; its self-test runs in
-      # shell-tests.
-      - name: Lint migration slots are unique
-        run: ./scripts/ci/check-duplicate-migrations.sh
-
-      - name: Wait for Postgres
-        run: |
-          set -euo pipefail
-          # The service --health-cmd already runs pg_isready, but the step can
-          # start before health flips to "healthy" on slower runners. A short
-          # TCP readiness loop avoids a flaky first connect.
-          for i in $(seq 1 30); do
-            if (echo > /dev/tcp/localhost/5432) >/dev/null 2>&1; then
-              echo "Postgres reachable on attempt $i"
-              exit 0
-            fi
-            echo "  waiting for postgres... ($i/30)"
-            sleep 1
-          done
-          echo "ERROR: Postgres did not become reachable within 30s"
-          exit 1
-
-      - name: Run database migrations
-        run: sqlx migrate run --source backend/migrations
-        env:
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
-
       # The Tier 1 test crates, compiled in a measured `--no-run` pass of their
       # own so a BUILD failure is visibly distinct from a test failure (#3154)
       # and the peak RSS lands in the job summary (#3856). This also builds
       # the library they link, which the Tier 2 pass below reuses.
       - name: Build pure integration targets
         id: build
-        env:
-          SQLX_OFFLINE: true
         run: |
           if ! ./scripts/ci/run-measured-build.sh integration-tier1 \
               cargo nextest run --workspace --no-run \
               --test workflow_scan_gate_tests \
+              --test finding_acknowledgement_tests \
               --test security_tests \
               --test security_regression_tests \
               --test streaming_invariant \
@@ -1500,6 +1407,8 @@ jobs:
       #     pypi_version_conformance (24) — PyPI conformance-corpus checks.
       #   * scan_dedup_short_circuit_tests (1 of 8) — the pure helper check;
       #     its 7 #[ignore]d DB cases run in the Tier 2 step.
+      #   * finding_acknowledgement_tests checks the scan deletion rule in
+      #     the projection schema. Tier 2 runs its live registry cases.
       #
       # The `every_integration_target_is_wired_into_ci_or_exempt` gate in
       # backend/src/ci_test_surface.rs fails if a target with non-#[ignore]d
@@ -1509,9 +1418,9 @@ jobs:
       # (.config/nextest.toml), so they run one at a time.
       - name: Run workflow contract and pure integration targets
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          SQLX_OFFLINE: true
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
@@ -1519,6 +1428,7 @@ jobs:
           trap 'mkdir -p junit && cp target/nextest/ci/junit.xml junit/tier1.xml 2>/dev/null || true' EXIT
           cargo nextest run --workspace --no-tests=fail --test-threads 8 --profile ci \
             --test workflow_scan_gate_tests \
+            --test finding_acknowledgement_tests \
             --test security_tests \
             --test security_regression_tests \
             --test streaming_invariant \
@@ -1543,11 +1453,11 @@ jobs:
       # this job, and with it the REQUIRED "🧪 Backend Unit Tests" context
       # (`test-backend-unit` below); ci-complete needs no separate rule.
       #
-      # WHAT: `--run-ignored ignored-only` runs the postgres-backed
+      # WHAT: `--run-ignored ignored-only` runs the IndentiaDB-backed
       # `#[ignore]`d suites under `backend/tests/` (#1031). The job provisions
-      # Postgres but NOT a running HTTP backend, Meilisearch, Trivy, or live
+      # IndentiaDB but NOT a running HTTP backend, Meilisearch, Trivy, or live
       # cloud credentials, so the list is restricted to suites that need only
-      # a Postgres connection.
+      # an IndentiaDB connection.
       #
       # #3494 extended the allowlist from 15 targets to every DB-only suite:
       # the allowlist model had quietly left 44 of 61 integration targets
@@ -1595,8 +1505,6 @@ jobs:
       - name: Build integration test binaries
         id: integration-build
         if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.backend != 'false') }}
-        env:
-          SQLX_OFFLINE: true
         run: |
           ./scripts/ci/run-measured-build.sh integration \
           cargo nextest run --workspace --no-run \
@@ -1666,26 +1574,33 @@ jobs:
             --test users_password_routing_tests \
             --test incus_upload_tests
 
+      # Cargo builds the server binary for the backend integration tests.
+      # Each run starts its own engine, then cold-restarts both processes.
+      - name: Verify the registry import and authenticated search with and without the index
+        if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        env:
+          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
+        run: |
+          test -x target/debug/arsenal
+          cargo build --locked -p arsenal-store --bin arsenal-import
+          node scripts/indentiadb/registry-e2e.mjs
+          node scripts/indentiadb/registry-e2e.mjs --with-index
+          cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
+
       # The Tier 2 suites assert instance-wide aggregates (e.g. the scan
       # dashboard totals in scan_latest_per_artifact_tests), so they must not
       # share a database with the Tier 1 targets that ran earlier in this job
       # and may have left rows behind; give them a fresh database on the same
       # service.
-      - name: Create a fresh database for the integration suites
-        if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
-        env:
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry_integ
-        run: |
-          sqlx database create
-          sqlx migrate run --source backend/migrations
+      # Each test step launches a fresh authenticated tenant.
 
-      # AK_TESTS_REQUIRE_DB: Postgres is provisioned, so a connect failure
+      # AK_TESTS_REQUIRE_DB: IndentiaDB is provisioned, so a connect failure
       # must be a loud failure, not a silent skip-and-PASS (#2924).
       - name: Run integration tests
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry_integ
-          SQLX_OFFLINE: true
+          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
@@ -1765,9 +1680,9 @@ jobs:
       # of the test into a red step instead of a silent zero-test pass.
       - name: Run incus cross-repo session regression
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
+        shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry_integ
-          SQLX_OFFLINE: true
+          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
@@ -1980,7 +1895,7 @@ jobs:
             integration_ok=true
           elif [ "$RESULT_INTEGRATION" = "skipped" ] && [ "$INTEGRATION_WANTED" = "false" ]; then
             integration_ok=true
-            echo "integration suites skipped by design: no backend/tests, backend/migrations or ci.yml change and no ci:full label; the merge-group and push runs always run them"
+            echo "integration suites skipped by design: no backend/tests, backend/store or ci.yml change and no ci:full label; the merge-group and push runs always run them"
           fi
           if [ "$RESULT_SHARDS" != "success" ] || [ "$integration_ok" != "true" ]; then
             echo "::error title=Backend tests did not pass::unit-test shards: ${RESULT_SHARDS:-missing}, integration suites: ${RESULT_INTEGRATION:-missing}. Open the failed '🧪 Unit Tests (<shard>)' or '🧪 Backend Integration Tests' job for the failure."
@@ -2084,7 +1999,7 @@ jobs:
         run: ./scripts/ci/check-trivy-gate-severity.sh
 
       # Stock compose image names (#4479): a short name like
-      # `postgres:18-alpine` resolves per host under podman's enforcing
+      # `alpine:3.24` resolves per host under podman's enforcing
       # short-name mode, so the same file could run different images.
       # Pure YAML inspection, ~1s.
       - name: Check the stock compose names every image's registry
@@ -2268,16 +2183,7 @@ jobs:
       - name: Check the image-adoption gate refuses what it must
         run: bash scripts/ci/test-assert-adopted-image-sources.sh
 
-      # Duplicate sqlx migration versions merge CLEAN and abort the backend at
-      # startup (#3313, #1128). The live gate runs in test-backend-unit against
-      # the merge result; this exercises the script's failure modes (numeric
-      # normalisation, gaps, unparseable prefixes) so the gate itself cannot
-      # silently rot. ~1s, no dependencies.
-      - name: Check duplicate-migration gate catches what it must
-        run: bash scripts/ci/test-check-duplicate-migrations.sh
-
-      # Stock compose exposure (#4480): Postgres (fixed login), OpenSearch
-      # (no security plugin), Trivy and OpenSCAP were published on 0.0.0.0.
+      # Stock compose exposure (#4480): Trivy and OpenSCAP were published on 0.0.0.0.
       # Only Caddy may publish beyond loopback in the default stack. Pure
       # YAML inspection, ~1s.
       - name: Check the stock compose publishes only the proxy beyond loopback
@@ -3352,13 +3258,13 @@ jobs:
   # SMOKE E2E — ADVISORY, outside CI Complete (see the container-chain note
   # there). Runs wherever the backend image is built: pushes, and PRs that
   # change docker/ or carry `ci:image`. Never in a merge group.
-  # Spins up fresh backend + postgres, runs native client tests, tears down
+  # Spins up a fresh backend with a dedicated tenant, runs native client tests, tears down
   # ════════════════════════════════════════════════════════════════════════════
 
   smoke-e2e:
     name: 🔥 Smoke E2E Tests
     # GitHub-hosted, like build-backend-image (see there). The stack is small
-    # (Postgres, the backend, three client containers and a proxy check),
+    # (IndentiaDB, the backend, three client containers and a proxy check),
     # and the image arrives as the backend-image artifact, so nothing here
     # needs a pool-local daemon. Measured 2m25s on ubuntu-24.04 (release/1.10.x
     # run 35878583014) against 3.5-6.5 min on ak-e2e-runners the same day.
@@ -3524,13 +3430,9 @@ jobs:
           filters: |
             backend:
               - 'docker/Dockerfile.backend'
-              # Covers backend/src/**, backend/migrations/** and
-              # backend/.sqlx/** (the crate-local query cache; the root
-              # '.sqlx/**' below is the workspace one).
               - 'backend/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
-              - '.sqlx/**'
               # So a change to this gate exercises the gate -- the same
               # reasoning the `changes` job states for its own backend arm.
               # Without this, a ci.yml-only PR (this one included) leaves the
@@ -3667,14 +3569,8 @@ jobs:
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci
 
-      - name: Verify image starts
-        run: |
-          docker run --rm -d --name ak-test -p 8080:8080 \
-            -e DATABASE_URL=postgresql://test:test@localhost/test \
-            arsenal-backend:pr-test || true
-          sleep 2
-          docker logs ak-test 2>&1 | head -20 || true
-          docker rm -f ak-test 2>/dev/null || true
+      - name: Verify backend image contains the server
+        run: docker run --rm arsenal-backend:pr-test --version
 
       - name: Image size
         run: |

@@ -6,7 +6,7 @@
 # cluster-wide state and assert on exact results:
 #
 #   * `scan_result_service.rs` `CLEANUP_TEST_LOCK` — the `cleanup_stuck_scans_*`
-#     tests share the global stuck-scan reap query + `pg_try_advisory_xact_lock(
+#     tests share the global stuck-scan reap query + `registry_try_tx_lease(
 #     STUCK_SCAN_LOCK_ID)`. Concurrent ticks see the lock held by a sibling and
 #     reap 0, failing `assert!(reaped >= 1)`.
 #   * `storage_gc_service.rs` `STORAGE_GC_TEST_LOCK` (via `storage_gc_test_guard`)
@@ -54,7 +54,7 @@
 #     rewrite the WHOLE `repository_path_storage_stats` table, take a lock on
 #     every `repositories` row, and stamp the CLUSTER-WIDE
 #     `instance_storage_stats` singleton and `scheduler_leases` rows they then
-#     assert on. `tdh::path_stats_serial_lock()` is a Postgres *session*
+#     assert on. `tdh::path_stats_serial_lock()` is a tenant-scoped
 #     advisory lock and so does serialize these tests against each OTHER
 #     across nextest processes — but not against the suites that delete
 #     repositories without taking it, above all `storage_gc_service::tests`,
@@ -96,7 +96,7 @@
 # outright rather than degrading one job.
 #
 # CI now runs that suite as a matrix of test shards (scripts/ci/test-shards.py),
-# one leg per shard, each with its own Postgres. A group therefore only has
+# one leg per shard, each with its own IndentiaDB. A group therefore only has
 # to serialize the members that land in the same shard -- members in
 # different legs cannot see each other's rows -- but a local run of the whole
 # suite still has every member in one invocation, so the filters below stay

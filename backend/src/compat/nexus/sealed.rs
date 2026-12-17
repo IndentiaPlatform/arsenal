@@ -9,7 +9,7 @@
 //! written before sealing existed: it reads as-is and is sealed on its next
 //! save ([`reseal_legacy`] does that eagerly at startup).
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 
 use crate::services::auth_config_service::encryption_key;
 use crate::services::encryption::{decrypt_credentials, encrypt_credentials};
@@ -78,8 +78,8 @@ pub fn open_opt(v: Option<String>) -> Option<String> {
 
 /// Re-save the settings rows still holding a clear-text secret, so rows
 /// written before sealing do not stay readable in the database.
-pub async fn reseal_legacy(db: &PgPool) {
-    async fn run(db: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn reseal_legacy(db: &StorePool) {
+    async fn run(db: &StorePool) -> Result<(), arsenal_store::Error> {
         if let Ok(c) = super::system::email::load(db).await {
             if c.password.as_deref().is_some_and(|p| !p.is_empty()) {
                 super::system::email::store(db, &c).await?;

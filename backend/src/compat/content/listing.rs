@@ -221,12 +221,12 @@ fn sidecar_value(body: &[u8]) -> Option<String> {
 }
 
 async fn remember(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     key: &str,
     path: &str,
     column: &'static str,
     value: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let value = value.trim().to_ascii_lowercase();
     let (sha1, md5) = match column {
         "sha1" => (Some(value), None),
@@ -234,7 +234,7 @@ async fn remember(
     };
     // The row belongs to the content stored at `path` now (its SHA-256):
     // a value kept for other content is replaced, not merged (M7).
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_client_checksums AS c (repository_id, path, sha1, md5, sha256) \
          SELECT r.id, $2, $3, $4, btrim(a.checksum_sha256::text) \
          FROM repositories r JOIN artifacts a ON a.repository_id = r.id \
@@ -266,7 +266,7 @@ async fn serve_sidecar(
     let value = match kind.column() {
         None => Some(item.sha256.trim().to_string()),
         Some(col) => {
-            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            let row: Option<(Option<String>, Option<String>)> = arsenal_store::query_as(
                 "SELECT c.sha1, c.md5 FROM compat_client_checksums c \
                  JOIN repositories r ON r.id = c.repository_id \
                  WHERE r.key = $1 AND btrim(c.path, '/') = $2 AND c.sha256 = $3",
@@ -307,7 +307,7 @@ async fn folder_index(state: &SharedState, key: &str, folder: &str) -> Option<Re
     } else {
         format!("{folder}/")
     };
-    let rows: Vec<(String, i64, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, i64, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT a.path, a.size_bytes, a.updated_at FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE r.key = $1 AND a.is_deleted = false \

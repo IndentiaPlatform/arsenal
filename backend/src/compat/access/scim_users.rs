@@ -134,7 +134,7 @@ pub fn user_key(f: &Filter) -> Result<UserKey, String> {
 // ---------------------------------------------------------------- documents
 
 /// A native user as SCIM sees it.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ScimUserRow {
     pub id: Uuid,
     pub username: String,
@@ -307,7 +307,7 @@ const USER_QUERY: &str = "SELECT u.id, u.username, u.email, u.is_active, \
        AND ($2::text IS NULL OR lower(u.email) = lower($2)) \
      GROUP BY u.id ORDER BY u.username";
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     tracing::error!(error = %e, "SCIM user query failed");
     scim_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
@@ -331,7 +331,7 @@ async fn query_users(
     name: Option<&str>,
     email: Option<&str>,
 ) -> ScimResult<Vec<ScimUserRow>> {
-    sqlx::query_as::<_, ScimUserRow>(USER_QUERY)
+    arsenal_store::query_as::<_, ScimUserRow>(USER_QUERY)
         .bind(name)
         .bind(email)
         .fetch_all(&state.db)

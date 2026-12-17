@@ -23,6 +23,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -36,7 +37,6 @@ use flate2::read::GzDecoder;
 use flate2::Compression;
 use flate2::GzBuilder;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 use xz2::read::XzDecoder;
 
@@ -114,7 +114,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_debian_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_debian_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["debian", "apt"], "a Debian").await
 }
 
@@ -136,10 +136,10 @@ async fn resolve_debian_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Re
 /// longer convert a configured request filter into no filter.
 #[allow(clippy::result_large_err)]
 async fn load_debian_filter(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<DebianRepositoryConfig, Response> {
-    let value: Option<String> = sqlx::query_scalar(
+    let value: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)
@@ -793,7 +793,7 @@ fn package_matches_requested_arch(package_arch: &str, requested_arch: &str) -> b
 /// `dists/<dist>/<component>/binary-<arch>/Packages` serves it.
 #[cfg(test)]
 pub(crate) async fn render_packages_index(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     component: &str,
     arch: &str,
@@ -806,12 +806,12 @@ pub(crate) async fn render_packages_index(
 
 /// Fetch all package entries for a given repo, component, and architecture.
 async fn fetch_package_entries(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     component: &str,
     arch: &str,
 ) -> Result<Vec<PackageEntry>, Response> {
-    let artifacts: Vec<DebianArtifactRow> = sqlx::query_as(
+    let artifacts: Vec<DebianArtifactRow> = arsenal_store::query_as(
         r#"
         SELECT a.path, a.size_bytes, a.checksum_sha256,
                a.checksum_sha1, a.checksum_md5, am.metadata
@@ -932,10 +932,10 @@ fn format_deb822_description(desc: &str) -> String {
 /// defaults on a transient DB fault would flip `Origin:`/`Label:` between the
 /// `Release` and `Release.gpg` renders and break the detached signature.
 async fn fetch_apt_release_metadata(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<(String, String, Option<String>, Option<String>), Response> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT key, value FROM repository_config \
          WHERE repository_id = $1 \
            AND key IN ('apt_origin', 'apt_label', 'apt_release_version', 'apt_description')",
@@ -1052,10 +1052,10 @@ fn take_first_line(s: &str) -> String {
 /// — reintroducing the `BAD signature` this function exists to prevent, and
 /// doing so under load, exactly when the inter-request gap is widest.
 async fn release_publish_timestamp(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<chrono::DateTime<chrono::Utc>, Response> {
-    let stamp: Option<(Option<chrono::DateTime<chrono::Utc>>,)> = sqlx::query_as(
+    let stamp: Option<(Option<chrono::DateTime<chrono::Utc>>,)> = arsenal_store::query_as(
         r#"
         SELECT GREATEST(
                  (SELECT MAX(GREATEST(a.created_at, a.updated_at))
@@ -1249,10 +1249,10 @@ async fn generate_release_content(
 }
 
 async fn discover_release_layout(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), Response> {
-    let artifacts: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+    let artifacts: Vec<(String, Option<serde_json::Value>)> = arsenal_store::query_as(
         r#"
         SELECT a.path, am.metadata
         FROM artifacts a
@@ -1826,7 +1826,7 @@ fn read_index_capped<R: Read>(reader: R) -> Option<String> {
 /// (#2561), which sheds the request with a retryable 503 before any upstream
 /// fetch or cache write — the resolve fails cleanly, no partial state.
 async fn resolve_pool_expected_checksum(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &ProxyService,
     repo_id: uuid::Uuid,
     repo_key: &str,
@@ -1953,7 +1953,7 @@ async fn pool_entry_in_indexes(
 /// [`resolve_pool_expected_checksum`] plus the distribution of the cached
 /// Packages index that lists the file.
 async fn resolve_pool_index_entry(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &ProxyService,
     repo_id: uuid::Uuid,
     repo_key: &str,
@@ -2136,7 +2136,7 @@ fn is_gated_packages_index(cache_path: &str, component: &str, arch: &str) -> boo
 /// The file's SHA-256 and the release named by the very `Release` text its
 /// index was checked against (#5695).
 async fn resolve_gated_pool_index_entry(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &ProxyService,
     (repo_id, repo_key, upstream_url): (uuid::Uuid, &str, &str),
     component: &str,
@@ -4058,7 +4058,7 @@ async fn pool_download(
 
     let artifact_path = format!("pool/{}/{}", component, path);
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256
         FROM artifacts
@@ -4498,7 +4498,7 @@ async fn cached_apt_release(
 
 /// The cached proxy paths under `dists/`, from the catalog when it has rows.
 async fn cached_dists_paths(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &ProxyService,
     repo_id: uuid::Uuid,
     repo_key: &str,
@@ -4858,7 +4858,7 @@ async fn persist_debian_upload(
     user_id: Option<uuid::Uuid>,
     enqueue_sync_tasks: bool,
 ) -> Result<crate::models::artifact::Artifact, Response> {
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         upload.artifact_path
@@ -4972,7 +4972,7 @@ pub(crate) async fn record_debian_package(
 /// transaction and calls this once it commits, so a migrated `.deb` ends up
 /// with exactly the records a native upload has.
 pub(crate) async fn record_debian_package_extras(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     artifact_id: uuid::Uuid,
     size_bytes: i64,
@@ -5013,7 +5013,7 @@ pub(crate) async fn record_debian_package_extras(
         )
         .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo_id,
     )
@@ -7118,8 +7118,8 @@ mod tests {
     /// Build a state whose signature expiry is `expiry_seconds`.
     fn cache_test_state(expiry_seconds: u64) -> (SharedState, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
-            .expect("connect_lazy");
+        let pool =
+            arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy");
         let state = crate::api::handlers::test_db_helpers::build_state_with(
             pool,
             dir.path().to_str().expect("utf-8 temp path"),
@@ -7463,15 +7463,16 @@ mod upload_db_tests {
             String::from_utf8_lossy(&body)
         );
 
-        let artifact: (uuid::Uuid, String, String, Option<String>, String) = sqlx::query_as(
-            "SELECT id, path, name, version, checksum_sha256 FROM artifacts \
+        let artifact: (uuid::Uuid, String, String, Option<String>, String) =
+            arsenal_store::query_as(
+                "SELECT id, path, name, version, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND name = $2 AND is_deleted = false",
-        )
-        .bind(f.repo_id)
-        .bind(package)
-        .fetch_one(&f.pool)
-        .await
-        .expect("query uploaded artifact");
+            )
+            .bind(f.repo_id)
+            .bind(package)
+            .fetch_one(&f.pool)
+            .await
+            .expect("query uploaded artifact");
         assert_eq!(
             artifact.1,
             format!("pool/main/a/{package}/{package}_{version}_{arch}.deb")
@@ -7480,12 +7481,13 @@ mod upload_db_tests {
         assert_eq!(artifact.3.as_deref(), Some(version));
         assert_eq!(artifact.4.len(), 64);
 
-        let metadata: (serde_json::Value,) =
-            sqlx::query_as("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact.0)
-                .fetch_one(&f.pool)
-                .await
-                .expect("query Debian artifact metadata");
+        let metadata: (serde_json::Value,) = arsenal_store::query_as(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact.0)
+        .fetch_one(&f.pool)
+        .await
+        .expect("query Debian artifact metadata");
         assert_eq!(metadata.0["format"], "debian");
         assert_eq!(metadata.0["component"], "main");
         assert_eq!(metadata.0["architecture"], arch);
@@ -7493,7 +7495,7 @@ mod upload_db_tests {
         assert_eq!(metadata.0["control"]["version"], version);
         assert_eq!(metadata.0["control"]["depends"][0], "libc6 (>= 2.36)");
 
-        let pkg: (String, Option<String>, Option<serde_json::Value>) = sqlx::query_as(
+        let pkg: (String, Option<String>, Option<serde_json::Value>) = arsenal_store::query_as(
             "SELECT version, description, metadata FROM packages \
              WHERE repository_id = $1 AND name = $2",
         )
@@ -7512,7 +7514,7 @@ mod upload_db_tests {
         assert_eq!(pkg_meta["architecture"], arch);
         assert_eq!(pkg_meta["component"], "main");
 
-        let version_rows: (i64,) = sqlx::query_as(
+        let version_rows: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*)::bigint FROM package_versions pv \
              JOIN packages p ON p.id = pv.package_id \
              WHERE p.repository_id = $1 AND p.name = $2 AND pv.version = $3",
@@ -7705,7 +7707,7 @@ mod upload_db_tests {
         );
 
         let (artifact_id, name, row_version): (uuid::Uuid, String, Option<String>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT id, name, version FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
@@ -7717,18 +7719,19 @@ mod upload_db_tests {
         assert_eq!(name, package, "named by the control Package, not the file");
         assert_eq!(row_version.as_deref(), Some(version));
 
-        let (format, metadata): (String, serde_json::Value) =
-            sqlx::query_as("SELECT format, metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("chunked upload must write the debian artifact_metadata row");
+        let (format, metadata): (String, serde_json::Value) = arsenal_store::query_as(
+            "SELECT format, metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("chunked upload must write the debian artifact_metadata row");
         assert_eq!(format, "debian");
         assert_eq!(metadata["component"], "main");
         assert_eq!(metadata["control"]["package"], package);
         assert_eq!(metadata["control"]["depends"][0], "libc6 (>= 2.36)");
 
-        let catalog: (String, Option<serde_json::Value>) = sqlx::query_as(
+        let catalog: (String, Option<serde_json::Value>) = arsenal_store::query_as(
             "SELECT version, metadata FROM packages WHERE repository_id = $1 AND name = $2",
         )
         .bind(f.repo_id)
@@ -7779,7 +7782,7 @@ mod upload_db_tests {
             String::from_utf8_lossy(&body)
         );
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -7828,7 +7831,7 @@ mod upload_db_tests {
         let (status, body) =
             replicated_mismatched_deb(&f, tdh::admin_auth(f.user_id, &f.username)).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let (name, metadata): (String, serde_json::Value) = sqlx::query_as(
+        let (name, metadata): (String, serde_json::Value) = arsenal_store::query_as(
             "SELECT a.name, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1",
@@ -7961,13 +7964,13 @@ mod virtual_dists_cap_tests {
 
     /// Insert a Remote Debian repo pointing at `upstream_url`. Returns its id.
     async fn insert_remote_debian_member(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         storage_path: &str,
         upstream_url: &str,
     ) -> Uuid {
         let member_id = Uuid::new_v4();
         let member_key = format!("dbg-mem-{}", member_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
              VALUES ($1, $2, $3, $4, 'remote'::repository_type, 'debian'::repository_format, $5)",
         )
@@ -7985,13 +7988,13 @@ mod virtual_dists_cap_tests {
     /// Insert a Virtual Debian repo and enrol `members` (as `(id, priority)`).
     /// Returns `(virtual_id, virtual_key)`.
     async fn insert_virtual_debian(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         storage_path: &str,
         members: &[(Uuid, i32)],
     ) -> (Uuid, String) {
         let virtual_id = Uuid::new_v4();
         let virtual_key = format!("dbg-virt-{}", virtual_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'debian'::repository_format)",
         )
@@ -8003,7 +8006,7 @@ mod virtual_dists_cap_tests {
         .await
         .expect("insert virtual repo");
         for (member_id, priority) in members {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, $3)",
             )
@@ -8023,8 +8026,12 @@ mod virtual_dists_cap_tests {
     }
 
     /// Set a member's P2 Debian proxy filter (dist/component/arch allowlist).
-    async fn set_member_debian_filter(pool: &sqlx::PgPool, member_id: Uuid, json: &str) {
-        sqlx::query(
+    async fn set_member_debian_filter(
+        pool: &arsenal_store::StorePool,
+        member_id: Uuid,
+        json: &str,
+    ) {
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
         )
         .bind(member_id)
@@ -8039,7 +8046,7 @@ mod virtual_dists_cap_tests {
     /// member of a fresh Virtual repo. Returns `(virtual_id, virtual_key,
     /// member_id)`; callers clean up via [`cleanup`].
     async fn virtual_with_remote_member(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         storage_path: &str,
         upstream_url: &str,
     ) -> (Uuid, String, Uuid) {
@@ -8049,22 +8056,22 @@ mod virtual_dists_cap_tests {
         (virtual_id, virtual_key, member_id)
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, virtual_id: Uuid, member_id: Uuid) {
+    async fn cleanup(pool: &arsenal_store::StorePool, virtual_id: Uuid, member_id: Uuid) {
         cleanup_members(pool, virtual_id, &[member_id]).await;
     }
 
-    async fn cleanup_members(pool: &sqlx::PgPool, virtual_id: Uuid, members: &[Uuid]) {
-        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = ANY($1)")
+    async fn cleanup_members(pool: &arsenal_store::StorePool, virtual_id: Uuid, members: &[Uuid]) {
+        let _ = arsenal_store::query("DELETE FROM repository_config WHERE repository_id = ANY($1)")
             .bind(members)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(pool)
             .await;
         let mut ids = members.to_vec();
         ids.push(virtual_id);
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(ids)
             .execute(pool)
             .await;
@@ -8634,11 +8641,12 @@ mod virtual_dists_cap_tests {
         let root = tmp.to_str().unwrap();
         let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
         let repo_id = insert_remote_debian_member(&pool, root, &server.uri()).await;
-        let repo_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_one(&pool)
-            .await
-            .expect("repo key");
+        let repo_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("repo key");
         let repo = proxy_helpers::build_remote_repo_with_format(
             repo_id,
             &repo_key,
@@ -8668,18 +8676,20 @@ mod virtual_dists_cap_tests {
         .await
         .expect("unlisted");
 
-        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2")
-            .bind(repo_id)
-            .bind(index_path)
-            .execute(&pool)
-            .await
-            .expect("drop index row");
+        arsenal_store::query(
+            "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo_id)
+        .bind(index_path)
+        .execute(&pool)
+        .await
+        .expect("drop index row");
         let not_in_catalog =
             resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
                 .await
                 .expect("not in catalog");
 
-        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -8689,7 +8699,7 @@ mod virtual_dists_cap_tests {
                 .await
                 .expect("pre-catalog cache");
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -8868,12 +8878,12 @@ mod apt_release_metadata_db_tests {
     use uuid::Uuid;
 
     /// Insert a hosted (local) Debian repo and return its id + storage dir.
-    async fn insert_hosted_debian(pool: &sqlx::PgPool) -> (Uuid, std::path::PathBuf) {
+    async fn insert_hosted_debian(pool: &arsenal_store::StorePool) -> (Uuid, std::path::PathBuf) {
         let id = Uuid::new_v4();
         let key = format!("apt-meta-{}", id.simple());
         let dir = std::env::temp_dir().join(format!("apt-meta-{id}"));
         std::fs::create_dir_all(&dir).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'local'::repository_type, 'debian'::repository_format)",
         )
@@ -8887,8 +8897,8 @@ mod apt_release_metadata_db_tests {
         (id, dir)
     }
 
-    async fn set_cfg(pool: &sqlx::PgPool, repo_id: Uuid, key: &str, value: &str) {
-        sqlx::query(
+    async fn set_cfg(pool: &arsenal_store::StorePool, repo_id: Uuid, key: &str, value: &str) {
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
         )
         .bind(repo_id)
@@ -8899,12 +8909,12 @@ mod apt_release_metadata_db_tests {
         .expect("insert repository_config");
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, repo_id: Uuid, dir: &std::path::Path) {
-        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+    async fn cleanup(pool: &arsenal_store::StorePool, repo_id: Uuid, dir: &std::path::Path) {
+        let _ = arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -9167,7 +9177,7 @@ mod apt_release_metadata_db_tests {
         let (repo_id, dir) = insert_hosted_debian(&pool).await;
 
         let (created_at,): (chrono::DateTime<chrono::Utc>,) =
-            sqlx::query_as("SELECT created_at FROM repositories WHERE id = $1")
+            arsenal_store::query_as("SELECT created_at FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -9200,9 +9210,9 @@ mod apt_release_metadata_db_tests {
     /// Needs no live Postgres: an unreachable lazy pool fails on connect.
     #[tokio::test]
     async fn release_publish_timestamp_errors_when_the_database_is_unreachable() {
-        let dead = sqlx::postgres::PgPoolOptions::new()
+        let dead = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(2))
-            .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool");
 
         let result = release_publish_timestamp(&dead, Uuid::new_v4()).await;
@@ -9237,11 +9247,13 @@ mod apt_release_metadata_db_tests {
         // Deploy-shape state: a quiescent repo whose newest mutation is far
         // older than this binary. No artifacts, so the repo's own created_at
         // is the raw state stamp.
-        sqlx::query("UPDATE repositories SET created_at = '2001-02-03T04:05:06Z' WHERE id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await
-            .expect("backdate repository");
+        arsenal_store::query(
+            "UPDATE repositories SET created_at = '2001-02-03T04:05:06Z' WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("backdate repository");
 
         let floor = release_date_floor();
         assert!(
@@ -9302,8 +9314,8 @@ mod apt_release_metadata_db_tests {
     /// pool pointed at an unreachable server errors on first query.
     #[tokio::test]
     async fn test_load_debian_filter_db_error_fails_closed() {
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
-            .expect("connect_lazy");
+        let pool =
+            arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy");
         let result = load_debian_filter(&pool, Uuid::new_v4()).await;
         let resp =
             result.expect_err("a DB error must fail closed (Err), not fall open to allow-all");
@@ -9586,7 +9598,7 @@ mod dists_package_content_tests {
 
         let (user_id, _username) = tdh::create_user(&pool).await;
         let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "remote", "debian").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(&upstream_url)
             .bind(repo_id)
             .execute(&pool)
@@ -10226,7 +10238,7 @@ mod flat_repository_tests {
             .expect(0)
             .mount(&up.server)
             .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
         )
         .bind(fx.repo_id)
@@ -10261,7 +10273,7 @@ mod flat_repository_tests {
         std::fs::create_dir_all(&tmp).expect("tmp");
         let root = tmp.to_str().unwrap();
         let (member_id, member_key, _) = tdh::create_repo(&pool, "remote", "debian").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(format!("{}{BASE}", up.server.uri()))
             .bind(member_id)
             .execute(&pool)
@@ -10269,7 +10281,7 @@ mod flat_repository_tests {
             .expect("member upstream");
         tdh::publish_repo(&pool, member_id).await;
         let (virtual_id, virtual_key, _) = tdh::create_repo(&pool, "virtual", "debian").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -10285,11 +10297,11 @@ mod flat_repository_tests {
         let (status, body) = tdh::send(app(), tdh::get(format!("/{virtual_key}/InRelease"))).await;
         let (deb_status, deb) = tdh::send(app(), tdh::get(format!("/{virtual_key}/{DEB}"))).await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(vec![virtual_id, member_id])
             .execute(&pool)
             .await;
@@ -11337,7 +11349,7 @@ mod scan_on_proxy_4111 {
         let Some(rig) = Rig::new(unmarked_case, Some("fail_closed")).await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'cache_ttl_secs', '1')",
         )
@@ -11709,12 +11721,12 @@ mod signing_key_capability_tests {
     }
 
     async fn delete_key(f: &tdh::Fixture, repo_id: Uuid, key_id: Uuid) {
-        sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&f.pool)
             .await
             .expect("delete signing config");
-        sqlx::query("DELETE FROM signing_keys WHERE id = $1")
+        arsenal_store::query("DELETE FROM signing_keys WHERE id = $1")
             .bind(key_id)
             .execute(&f.pool)
             .await
@@ -11759,7 +11771,7 @@ mod signing_key_capability_tests {
     async fn insert_remote_member(f: &tdh::Fixture, upstream_url: &str) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("deb-5198-mem-{}", id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories \
              (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
              VALUES ($1, $2, $2, $3, 'remote'::repository_type, 'debian'::repository_format, \
@@ -11772,7 +11784,7 @@ mod signing_key_capability_tests {
         .execute(&f.pool)
         .await
         .expect("insert remote member");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -11821,7 +11833,7 @@ mod signing_key_capability_tests {
         let (status, body) = anon_get(&f.state, &f.repo_key, "dists/stable/InRelease").await;
         assert_eq!(status, StatusCode::OK, "control: {body}");
 
-        sqlx::query("UPDATE signing_keys SET private_key_enc = '\\x00' WHERE id = $1")
+        arsenal_store::query("UPDATE signing_keys SET private_key_enc = '\\x00' WHERE id = $1")
             .bind(key_id)
             .execute(&f.pool)
             .await

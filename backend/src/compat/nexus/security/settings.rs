@@ -18,6 +18,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use axum::{
     async_trait,
     extract::State,
@@ -26,7 +27,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::auth::{AnonymousSettings, AnonymousSource};
@@ -154,9 +154,9 @@ fn set_cached(settings: &AnonymousSettings) {
 }
 
 /// The stored setting (the install default when no row exists).
-pub async fn load(db: &PgPool) -> Result<AnonymousSettings, sqlx::Error> {
+pub async fn load(db: &StorePool) -> Result<AnonymousSettings, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(ANONYMOUS_KEY)
             .fetch_optional(db)
             .await?;
@@ -168,9 +168,9 @@ pub async fn load(db: &PgPool) -> Result<AnonymousSettings, sqlx::Error> {
     Ok(settings)
 }
 
-async fn save(db: &PgPool, settings: &AnonymousSettings) -> Result<(), sqlx::Error> {
+async fn save(db: &StorePool, settings: &AnonymousSettings) -> Result<(), arsenal_store::Error> {
     let value = serde_json::to_value(AnonymousXo::from(settings.clone())).unwrap_or_default();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -185,7 +185,7 @@ async fn save(db: &PgPool, settings: &AnonymousSettings) -> Result<(), sqlx::Err
 /// The setting in force: the cached copy while fresh, else the store. A
 /// failed read falls back to the last known value, then the (closed)
 /// install default.
-pub async fn current(db: &PgPool) -> AnonymousSettings {
+pub async fn current(db: &StorePool) -> AnonymousSettings {
     if let Some(s) = cached() {
         return s;
     }
@@ -205,11 +205,11 @@ pub async fn current(db: &PgPool) -> AnonymousSettings {
 
 /// [`AnonymousSource`] over `nexus_settings`.
 pub struct StoredAnonymous {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl StoredAnonymous {
-    pub fn new(db: PgPool) -> Arc<Self> {
+    pub fn new(db: StorePool) -> Arc<Self> {
         Arc::new(Self { db })
     }
 }
@@ -244,7 +244,7 @@ async fn put_anonymous(
     Ok(Json(AnonymousXo::from(settings)).into_response())
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Cross-tenant read/write proof for #2504.
-# Usage: prove.sh <BASE_URL> <DB_CONTAINER> <LABEL>
+# Usage: prove.sh <BASE_URL> <LABEL>
 set -uo pipefail
-BASE="$1"; DBC="$2"; LABEL="$3"
+BASE="$1"; LABEL="${3:-$2}"
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/indentiadb/fixture.sh"
 # Throwaway e2e admin credential: the value is defined once, in the
 # repository-root .env.test (#3490). Absent inside an e2e container, where
 # compose has already injected the same variables from the same file.
@@ -43,18 +44,11 @@ for k in "$MVA" "$MVB"; do
     -d "{\"key\":\"$k\",\"name\":\"$k\",\"format\":\"maven\",\"repo_type\":\"local\"}" >/dev/null
 done
 # grant alice developer(write) on MVA only; NO grant on MVB
-docker exec "$DBC" psql -U registry -d artifact_registry -tAc "
-  INSERT INTO role_assignments (user_id, role_id, repository_id)
-  SELECT u.id, r.id, repo.id FROM users u, roles r, repositories repo
-  WHERE u.username='alice-$SUF' AND r.name='developer' AND repo.key='$MVA'
-  ON CONFLICT DO NOTHING;" >/dev/null
+registry_fixture maven-proof "$SUF" grant || exit 1
 ATOK=$(login "alice-$SUF" "$APASS"); [ -z "$ATOK" ] && { echo "alice login FAILED"; exit 1; }
 
 echo "-- backend storage_backend of repos:"
-docker exec "$DBC" psql -U registry -d artifact_registry -tAc \
-  "SELECT key||' -> '||storage_backend FROM repositories WHERE key IN ('$MVA','$MVB');" 2>/dev/null || \
-docker exec "$DBC" psql -U registry -d artifact_registry -tAc \
-  "SELECT key||' -> '||storage_backend FROM repositories WHERE key LIKE 'mvn-%-$SUF';"
+registry_fixture maven-proof "$SUF" storage || exit 1
 
 # admin uploads the private secret into MVB at COORD
 UP_B=$(code PUT "/maven/$MVB/$COORD" "$TOK" "$SECRET")
@@ -112,10 +106,8 @@ echo "== E. WRITE soft-delete carve-out =="
 SDCOORD="com/victim/mod/3.0-$SUF/mod-3.0-$SUF.jar"; SDB="VICTIM-BYTES-$SUF"
 echo "   [setup] admin PUT $MVB/$SDCOORD => $(code PUT "/maven/$MVB/$SDCOORD" "$TOK" "$SDB")"
 # soft-delete B's row (physical object persists)
-docker exec "$DBC" psql -U registry -d artifact_registry -tAc \
-  "UPDATE artifacts SET is_deleted=true WHERE storage_key='maven/$SDCOORD';" >/dev/null
-DELCNT=$(docker exec "$DBC" psql -U registry -d artifact_registry -tAc \
-  "SELECT count(*) FROM artifacts WHERE storage_key='maven/$SDCOORD' AND is_deleted=true;")
+DELCNT=$(registry_fixture maven-proof "$SUF" delete) || exit 1
+[ "$DELCNT" = 1 ] || exit 1
 echo "   [setup] soft-deleted B rows at key: $DELCNT"
 SDC=$(code PUT "/maven/$MVA/$SDCOORD" "$ATOK" "ALICE-POISON-$SUF")
 echo "   E1 alice PUT colliding $MVA/$SDCOORD (B soft-deleted) => HTTP $SDC"

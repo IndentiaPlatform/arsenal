@@ -4,7 +4,7 @@
 //! Database required. Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test scan_dedup_zero_findings_ttl_tests -- --ignored
 //! ```
 //!
@@ -40,7 +40,7 @@
 //! * Same coverage repeated for `find_existing_scan_for_artifact`, since
 //!   `prepare_artifact_scan` reads through that method.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::scan_result_service::ScanResultService;
@@ -52,11 +52,11 @@ const ZERO_TTL: i32 = 1;
 // Fixtures
 // ---------------------------------------------------------------------------
 
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-zero-findings-{}", id);
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
@@ -70,10 +70,10 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
     id
 }
 
-async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str, checksum: &str) -> Uuid {
+async fn insert_artifact(pool: &StorePool, repo_id: Uuid, name: &str, checksum: &str) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -96,7 +96,7 @@ async fn insert_artifact(pool: &PgPool, repo_id: Uuid, name: &str, checksum: &st
 /// in the past and whose findings_count is set explicitly (so the test can
 /// distinguish zero-finding rows from rows that carry real scanner output).
 async fn insert_completed_scan(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     checksum: &str,
@@ -121,7 +121,7 @@ async fn insert_completed_scan(
         "#,
         offset_days,
     );
-    sqlx::query(sqlx::AssertSqlSafe(&*query))
+    arsenal_store::query(arsenal_store::AssertSqlSafe(&*query))
         .bind(scan_id)
         .bind(artifact_id)
         .bind(repo_id)
@@ -134,8 +134,8 @@ async fn insert_completed_scan(
     scan_id
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query(
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query(
         "DELETE FROM scan_findings WHERE scan_result_id IN \
          (SELECT id FROM scan_results WHERE repository_id = $1)",
     )
@@ -143,17 +143,17 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
     .execute(pool)
     .await
     .ok();
-    sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -183,7 +183,7 @@ async fn test_find_reusable_skips_zero_finding_row_older_than_short_ttl() {
     // window, causing the rescan to silently inherit the (potentially false)
     // empty-findings result. With the short TTL = 1 day, the row falls
     // outside the window for zero-finding rows and the rescan proceeds.
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -235,7 +235,7 @@ async fn test_find_reusable_skips_zero_finding_row_older_than_short_ttl() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_reusable_keeps_zero_finding_row_inside_short_ttl() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -281,7 +281,7 @@ async fn test_find_reusable_keeps_non_zero_finding_row_inside_standard_ttl() {
     // A row with findings_count > 0 is unambiguous (the scanner did emit
     // output for these bytes), so the standard 30-day TTL applies and a
     // 5-day-old row must still be returned as reusable.
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 
@@ -343,7 +343,7 @@ async fn test_find_reusable_keeps_non_zero_finding_row_inside_standard_ttl() {
 #[tokio::test]
 #[ignore] // Requires database
 async fn test_find_reusable_prefers_real_finding_when_newer_zero_is_stale() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 

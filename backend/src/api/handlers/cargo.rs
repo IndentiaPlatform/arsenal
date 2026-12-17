@@ -14,6 +14,7 @@ use crate::api::handlers::upload_body::UploadBody;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
@@ -24,7 +25,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
@@ -1033,7 +1033,7 @@ async fn enforce_cargo_download_age_gate(
 /// `age_gate_mode` and gate policy is enforcement input (#2264).
 #[allow(clippy::result_large_err)]
 async fn member_age_gate_params(
-    db: &PgPool,
+    db: &StorePool,
     member: &crate::models::repository::Repository,
 ) -> Result<Option<crate::services::age_gate_service::AgeGateRepoParams>, Response> {
     use crate::services::age_gate_service::{resolve_repo_params, AgeGateService};
@@ -1056,10 +1056,10 @@ async fn member_age_gate_params(
 /// to each member's `upstream_url` — the same behavior as before the override
 /// existed.
 async fn fetch_index_upstream_overrides(
-    db: &PgPool,
+    db: &StorePool,
     member_ids: &[uuid::Uuid],
 ) -> HashMap<uuid::Uuid, String> {
-    sqlx::query_as::<_, (uuid::Uuid, String)>(
+    arsenal_store::query_as::<_, (uuid::Uuid, String)>(
         "SELECT repository_id, value FROM repository_config \
          WHERE repository_id = ANY($1) AND key = 'index_upstream_url' AND value IS NOT NULL",
     )
@@ -1321,7 +1321,7 @@ impl RepoInfo {
 }
 
 async fn resolve_cargo_repo(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     repo_cache: &RepoCache,
 ) -> Result<RepoInfo, Response> {
@@ -1353,10 +1353,10 @@ async fn resolve_cargo_repo(
     }
 
     // Cache miss (e.g. direct access bypassing the middleware): fall back to
-    // a DB lookup and populate the cache for next time.  Uses sqlx::query()
+    // a DB lookup and populate the cache for next time.  Uses arsenal_store::query()
     // (not the macro) so no offline-cache update is needed.
-    use sqlx::Row;
-    let repo = sqlx::query(
+    use arsenal_store::Row;
+    let repo = arsenal_store::query(
         "SELECT id, storage_backend, storage_path, format::text as format, repo_type::text as repo_type, \
          upstream_url, visibility, \
          promotion_only, age_gate_enabled, age_gate_min_age_days, age_gate_mode, \
@@ -1507,7 +1507,7 @@ async fn search_crates(
     // independently of the paginated (LIMIT-truncated) result set, otherwise
     // `meta.total` reports the page size rather than the real match count and
     // cargo's search pagination breaks.
-    let total_matches: i64 = sqlx::query_scalar!(
+    let total_matches: i64 = arsenal_store::query_scalar!(
         r#"
         SELECT COUNT(DISTINCT a.name)
         FROM artifacts a
@@ -1524,7 +1524,7 @@ async fn search_crates(
     .unwrap_or(0);
 
     // Search for crates matching the query
-    let crates = sqlx::query!(
+    let crates = arsenal_store::query!(
         r#"
         SELECT DISTINCT a.name,
                MAX(a.version) as "max_version?",
@@ -1700,12 +1700,12 @@ pub(crate) fn build_cargo_metadata(
 
 /// Check whether a crate version already exists and return a CONFLICT error if so.
 async fn check_duplicate_crate(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     name: &str,
     version: &str,
 ) -> Result<(), Response> {
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false",
         repo_id,
         name,
@@ -1824,7 +1824,7 @@ async fn store_crate_artifact(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -1858,7 +1858,7 @@ async fn store_crate_artifact(
     )
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'cargo', $2)
@@ -1886,7 +1886,7 @@ async fn store_crate_artifact(
     )
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -1928,7 +1928,7 @@ async fn publish(
     // artifacts only via the promotion path, not direct `cargo publish`. The
     // cargo handler owns its own repo struct/cache, so query the flag directly
     // at this commit choke point (stale-proof, no admin exemption).
-    let promotion_only = sqlx::query_scalar!(
+    let promotion_only = arsenal_store::query_scalar!(
         "SELECT promotion_only FROM repositories WHERE id = $1",
         repo.id
     )
@@ -2064,7 +2064,7 @@ async fn download(
         None => None,
     };
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes, checksum_sha256
         FROM artifacts
@@ -3208,7 +3208,7 @@ async fn try_virtual_index(
     cache_key: &str,
     index_cache_usable: bool,
 ) -> Option<Result<Response, Response>> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     if repo.repo_type != "virtual" {
         return None;
@@ -3359,7 +3359,7 @@ async fn try_virtual_index(
                 }
             }
             RepositoryType::Local | RepositoryType::Staging => {
-                let rows = sqlx::query(
+                let rows = arsenal_store::query(
                     r#"
                     SELECT a.name, a.version, a.checksum_sha256,
                            am.metadata
@@ -3614,7 +3614,7 @@ async fn serve_index(
     }
 
     // Fetch all versions of this crate with their metadata
-    let versions = sqlx::query!(
+    let versions = arsenal_store::query!(
         r#"
         SELECT a.name, a.version as "version?", a.checksum_sha256,
                am.metadata as "metadata?"
@@ -3752,8 +3752,8 @@ mod tests {
 
     #[tokio::test]
     async fn index_cksum_reads_the_cached_index_first() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        let pool = arsenal_store::driver::PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool");
         let dir = std::env::temp_dir().join(format!("cksum-cache-{}", uuid::Uuid::new_v4()));
         let state = crate::api::handlers::test_db_helpers::build_state(pool, dir.to_str().unwrap());
@@ -4442,7 +4442,7 @@ mod tests {
         // The canonical proxy-cache key the handler records under, which is
         // also the `proxy_cache_artifacts.path` the listing renders.
         let cache_path = format!("api/v1/crates/{name}/{version}/download");
-        let counted = |pool: sqlx::PgPool, repo_id: uuid::Uuid, path: String| async move {
+        let counted = |pool: arsenal_store::StorePool, repo_id: uuid::Uuid, path: String| async move {
             crate::services::proxy_catalog::download_counts_by_paths(
                 &pool,
                 repo_id,
@@ -4713,7 +4713,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -4730,7 +4730,7 @@ mod tests {
         // anonymous caller was served a PRIVATE member's bytes, which is
         // exactly the bug; that behaviour is now asserted (inverted) in
         // `repositories::virtual_member_authz_tests`.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![virt.repo_id, member.repo_id])
             .execute(&virt.pool)
             .await
@@ -7226,7 +7226,7 @@ mod catalog_registration_tests {
         let Some(fx) = tdh::Fixture::setup("local", "cargo").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET quota_bytes = 10 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 10 WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -7241,7 +7241,7 @@ mod catalog_registration_tests {
         )
         .await;
         let rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
                 .bind(fx.repo_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -7284,7 +7284,7 @@ mod catalog_registration_tests {
             String::from_utf8_lossy(&body)
         );
 
-        let artifact_id: Option<uuid::Uuid> = sqlx::query_scalar(
+        let artifact_id: Option<uuid::Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3",
         )
         .bind(fx.repo_id)
@@ -7321,9 +7321,9 @@ mod repo_scoped_keys_5609 {
     use crate::api::handlers::test_db_helpers as tdh;
     use crate::api::SharedState;
     use crate::storage::StorageBackend;
+    use arsenal_store::StorePool;
     use axum::http::StatusCode;
     use bytes::Bytes;
-    use sqlx::PgPool;
     use uuid::Uuid;
 
     const CRATE: &[u8] = b"one crate version two registries both carry (#5609)";
@@ -7339,9 +7339,12 @@ mod repo_scoped_keys_5609 {
         Bytes::from(payload)
     }
 
-    async fn cloud_cargo_repo(pool: &PgPool, user_id: Uuid) -> (Uuid, String, std::path::PathBuf) {
+    async fn cloud_cargo_repo(
+        pool: &StorePool,
+        user_id: Uuid,
+    ) -> (Uuid, String, std::path::PathBuf) {
         let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "cargo").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -7353,7 +7356,7 @@ mod repo_scoped_keys_5609 {
     }
 
     struct Rig {
-        pool: PgPool,
+        pool: StorePool,
         state: SharedState,
         mem: std::sync::Arc<tdh::MemStorage>,
         auth: crate::api::middleware::auth::AuthExtension,
@@ -7397,7 +7400,7 @@ mod repo_scoped_keys_5609 {
         }
 
         async fn row_key(&self, repo_id: Uuid) -> Option<String> {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
             )
             .bind(repo_id)
@@ -7476,7 +7479,7 @@ mod repo_scoped_keys_5609 {
         let other = cloud_cargo_repo(&rig.pool, rig.user_id).await;
         let path = format!("{name}/1.0.0/{name}-1.0.0.crate");
         let legacy_key = format!("cargo/{path}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, '1.0.0', $4, $5, 'application/x-tar', $6)",
@@ -7634,7 +7637,7 @@ mod age_gate_tests {
         }
 
         async fn set_age_gate_enabled(&self, enabled: bool) {
-            sqlx::query("UPDATE repositories SET age_gate_enabled = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET age_gate_enabled = $1 WHERE id = $2")
                 .bind(enabled)
                 .bind(self.fx.repo_id)
                 .execute(&self.fx.pool)
@@ -7643,7 +7646,7 @@ mod age_gate_tests {
         }
 
         async fn review_id(&self, package: &str, version: &str) -> uuid::Uuid {
-            sqlx::query_scalar::<_, uuid::Uuid>(
+            arsenal_store::query_scalar::<_, uuid::Uuid>(
                 "SELECT id FROM age_gate_reviews \
                  WHERE repository_id = $1 AND package_name = $2 AND package_version = $3",
             )
@@ -7685,7 +7688,7 @@ mod age_gate_tests {
             .mount(&server)
             .await;
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET upstream_url = $1, age_gate_enabled = $2, \
              age_gate_min_age_days = $3, age_gate_mode = 'upstream_publish_time' \
              WHERE id = $4",
@@ -7991,7 +7994,7 @@ mod age_gate_tests {
         // Precondition: the row is exactly what the handler's own lookup
         // matches on, so a 451 below really is the gate winning a race it could
         // have lost, not the row being invisible.
-        let warm: i64 = sqlx::query_scalar(
+        let warm: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false",
         )
@@ -8476,7 +8479,7 @@ mod age_gate_tests {
             return;
         };
         gated.mount_download(name, "1.0.0", &body, 0).await;
-        sqlx::query("UPDATE repositories SET age_gate_mode = 'first_seen' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET age_gate_mode = 'first_seen' WHERE id = $1")
             .bind(gated.fx.repo_id)
             .execute(&gated.fx.pool)
             .await
@@ -8550,7 +8553,7 @@ mod age_gate_tests {
         async fn add_remote(&mut self, priority: i32, gated: bool, public: bool) -> usize {
             let (id, _key, dir) = tdh::create_repo(&self.virt.pool, "remote", "cargo").await;
             let server = MockServer::start().await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET upstream_url = $1, age_gate_enabled = $2, \
                  age_gate_min_age_days = $3, age_gate_mode = 'upstream_publish_time' \
                  WHERE id = $4",
@@ -8626,7 +8629,7 @@ mod age_gate_tests {
         }
 
         async fn set_member_gate(&self, member: usize, enabled: bool) {
-            sqlx::query("UPDATE repositories SET age_gate_enabled = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET age_gate_enabled = $1 WHERE id = $2")
                 .bind(enabled)
                 .bind(self.remotes[member].id)
                 .execute(&self.virt.pool)
@@ -9642,7 +9645,7 @@ mod age_gate_tests {
         /// Seed `verdict` for `digest` as the gate records it: graded as the
         /// crate `name@version` it is served as (#3396).
         async fn seed_verdict(
-            pool: &PgPool,
+            pool: &StorePool,
             digest: &str,
             verdict: &str,
             repo_id: uuid::Uuid,
@@ -9678,7 +9681,7 @@ mod age_gate_tests {
         }
 
         /// Proxy downloads recorded for `path` on `repo_id` (#3446).
-        async fn recorded(pool: &PgPool, repo_id: uuid::Uuid, path: &str) -> i64 {
+        async fn recorded(pool: &StorePool, repo_id: uuid::Uuid, path: &str) -> i64 {
             crate::services::proxy_catalog::download_counts_by_paths(
                 pool,
                 repo_id,
@@ -9913,7 +9916,7 @@ mod age_gate_tests {
                             assert_eq!(scan_header(&headers), Some("pending"), "{action}");
                             assert_eq!(&served[..], &body[..]);
                         }
-                        let queued: i64 = sqlx::query_scalar(
+                        let queued: i64 = arsenal_store::query_scalar(
                             "SELECT COUNT(*) FROM scan_queue WHERE repository_id = $1",
                         )
                         .bind(rig.fx.repo_id)

@@ -81,7 +81,7 @@ async fn backup_opens_each_artifact_only_when_the_writer_is_ready_for_it_5858() 
         backend.put(&key, Bytes::from(bytes.clone())).await.unwrap();
         objects.push((key, bytes));
     }
-    let pool = PgPool::connect_lazy("postgres://fake:fake@localhost/fake").unwrap();
+    let pool = StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
     let service = BackupService::new(pool, Arc::new(StorageService::new(Arc::new(backend))));
     let backup = Backup {
         id: Uuid::new_v4(),

@@ -17,6 +17,7 @@
 //! when none is installed (as on the trial); `DELETE` removes it and answers
 //! the status of the built-in licence. The licence changes no behaviour.
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -24,7 +25,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::XrayError;
@@ -92,13 +92,13 @@ pub fn deleted_doc() -> Value {
     json!({ "status": LICENSE_TYPE })
 }
 
-fn db_error(e: sqlx::Error) -> XrayError {
+fn db_error(e: arsenal_store::Error) -> XrayError {
     tracing::warn!(error = %e, "compat xray licence query failed");
     XrayError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-async fn load_license(db: &PgPool) -> Result<Option<Value>, XrayError> {
-    sqlx::query_scalar("SELECT value FROM compat_xr_settings WHERE name = $1")
+async fn load_license(db: &StorePool) -> Result<Option<Value>, XrayError> {
+    arsenal_store::query_scalar("SELECT value FROM compat_xr_settings WHERE name = $1")
         .bind(LICENSE_KEY_ROW)
         .fetch_optional(db)
         .await
@@ -124,7 +124,7 @@ async fn license_get(_admin: XrayAdmin, State(state): State<SharedState>) -> Res
 async fn license_put(_admin: XrayAdmin, State(state): State<SharedState>, body: Bytes) -> Response {
     let run = async {
         let config = Value::Object(license_config(&body)?);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_settings (name, value) VALUES ($1, $2)
              ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
         )
@@ -139,7 +139,7 @@ async fn license_put(_admin: XrayAdmin, State(state): State<SharedState>, body: 
 }
 
 async fn license_delete(_admin: XrayAdmin, State(state): State<SharedState>) -> Response {
-    let res = sqlx::query("DELETE FROM compat_xr_settings WHERE name = $1")
+    let res = arsenal_store::query("DELETE FROM compat_xr_settings WHERE name = $1")
         .bind(LICENSE_KEY_ROW)
         .execute(&state.db)
         .await;

@@ -51,7 +51,7 @@ pub fn fetch_error_trips_breaker(err: &AppError) -> bool {
     if classify_member_fetch_failure(err) != MemberFetchFailure::Unavailable {
         return false;
     }
-    if matches!(err, AppError::Database(_) | AppError::Sqlx(_)) {
+    if matches!(err, AppError::Database(_) | AppError::Store(_)) {
         return false;
     }
     match upstream_error_status(err) {

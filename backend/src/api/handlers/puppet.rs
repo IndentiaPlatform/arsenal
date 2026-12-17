@@ -10,6 +10,7 @@
 //!   GET  /puppet/{repo_key}/v3/files/{owner}-{name}-{version}.tar.gz   - Download
 //!   POST /puppet/{repo_key}/v3/releases                                - Publish module
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, RawQuery, State};
 use axum::http::header::CONTENT_TYPE;
@@ -20,7 +21,6 @@ use axum::Extension;
 use axum::Router;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -55,7 +55,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_puppet_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_puppet_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["puppet"], "a Puppet").await
 }
 
@@ -383,7 +383,7 @@ fn paginate_releases(
 /// Every stored release of `owner-name` in one hosted repository, newest
 /// published first, in the Forge release shape.
 async fn hosted_releases(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     owner: &str,
     name: &str,
@@ -553,7 +553,7 @@ async fn release_info(
             .await?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "Release not found").into_response())?;
 
-    let download_count: i64 = sqlx::query_scalar!(
+    let download_count: i64 = arsenal_store::query_scalar!(
         "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
         artifact.id
     )

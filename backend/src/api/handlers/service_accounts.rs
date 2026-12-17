@@ -558,7 +558,7 @@ pub async fn list_tokens(
 
     // Batch-fetch explicit repo restrictions from the join table
     let token_ids: Vec<Uuid> = tokens.iter().map(|t| t.id).collect();
-    let repo_rows = sqlx::query!(
+    let repo_rows = arsenal_store::query!(
         "SELECT token_id, repo_id FROM api_token_repositories WHERE token_id = ANY($1)",
         &token_ids
     )
@@ -574,7 +574,7 @@ pub async fn list_tokens(
     );
 
     // Fetch repo_selector values from the tokens table
-    let selector_rows = sqlx::query_as::<_, (Uuid, Option<serde_json::Value>, bool)>(
+    let selector_rows = arsenal_store::query_as::<_, (Uuid, Option<serde_json::Value>, bool)>(
         "SELECT id, repo_selector, repository_restricted FROM api_tokens WHERE id = ANY($1)",
     )
     .bind(&token_ids)
@@ -735,13 +735,13 @@ pub async fn create_token(
         // between the mint and the first pin row must leave a deny-all
         // token, not an unrestricted one the backfill cannot tell apart from
         // a never-restricted token. See `repo_tokens::create_repo_token`.
-        sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+        arsenal_store::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
             .bind(token_id)
             .execute(&state.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
         for repo_id in repo_ids {
-            sqlx::query!(
+            arsenal_store::query!(
                 "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
                 token_id,
                 repo_id
@@ -753,7 +753,7 @@ pub async fn create_token(
     }
 
     // Update the created_by_user_id and description
-    sqlx::query!(
+    arsenal_store::query!(
         "UPDATE api_tokens SET created_by_user_id = $1, description = $2 WHERE id = $3",
         auth.user_id,
         payload.description,
@@ -876,7 +876,7 @@ pub async fn token_scope_analysis(
     // The token must belong to the account in the path, or one account's id
     // would answer for another's token.
     let (token_selector, repository_restricted) =
-        sqlx::query_as::<_, (Option<serde_json::Value>, bool)>(
+        arsenal_store::query_as::<_, (Option<serde_json::Value>, bool)>(
             "SELECT repo_selector, repository_restricted FROM api_tokens WHERE id = $1 AND user_id = $2",
         )
         .bind(token_id)
@@ -886,7 +886,7 @@ pub async fn token_scope_analysis(
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Token not found".to_string()))?;
 
-    let explicit: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
+    let explicit: Vec<Uuid> = arsenal_store::query_scalar::<_, Uuid>(
         "SELECT repo_id FROM api_token_repositories WHERE token_id = $1",
     )
     .bind(token_id)
@@ -1026,7 +1026,7 @@ mod tests {
         let Some(f) = tdh::Fixture::setup("local", "nuget").await else {
             return;
         };
-        sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_service_account = true WHERE id = $1")
             .bind(f.user_id)
             .execute(&f.pool)
             .await
@@ -1053,7 +1053,7 @@ mod tests {
                 .generate_api_token(f.user_id, name, vec!["read:artifacts".to_string()], None)
                 .await
                 .unwrap();
-            let token_id: Uuid = sqlx::query_scalar("UPDATE api_tokens SET repo_selector = $1, repository_restricted = $2 WHERE user_id = $3 AND name = $4 RETURNING id")
+            let token_id: Uuid = arsenal_store::query_scalar("UPDATE api_tokens SET repo_selector = $1, repository_restricted = $2 WHERE user_id = $3 AND name = $4 RETURNING id")
                 .bind(&selector).bind(restricted).bind(f.user_id).bind(name).fetch_one(&f.pool).await.unwrap();
             let (status, body) = tdh::send(
                 super::router()
@@ -1134,7 +1134,7 @@ mod tests {
         // Only a service account's entitlements are analysed.
         let (status, _) = preview(person_id).await;
         assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(person_id)
             .execute(&f.pool)
             .await;
@@ -2637,11 +2637,11 @@ mod audit_db_tests {
             "revoked token must not remain in the service-account token count"
         );
 
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE id = ANY($1)")
             .bind([old_token_id, replacement_token_id])
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = ANY($1)")
             .bind([sa.id, admin_id])
             .execute(&pool)
             .await;
@@ -2715,11 +2715,11 @@ mod audit_db_tests {
         let validated = auth_service.validate_api_token(&value).await;
         assert!(validated.is_ok(), "re-minted value refused: {validated:?}");
 
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE id = ANY($1)")
             .bind([first_id, second_id])
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = ANY($1)")
             .bind([sa.id, admin_id])
             .execute(&pool)
             .await;
@@ -2785,15 +2785,15 @@ mod audit_db_tests {
         );
 
         // Cleanup: token, service account, admin.
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE id = $1")
             .bind(token_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(sa.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(admin_id)
             .execute(&pool)
             .await;

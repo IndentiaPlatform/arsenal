@@ -14,24 +14,24 @@
 //! transactional structure (e.g. someone reintroducing a per-row loop
 //! without a tx) would also break the assertions here.
 //!
-//! Requires PostgreSQL with the backend migrations applied. Run with:
+//! Requires an isolated IndentiaDB tenant with the backend migrations applied. Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test virtual_members_atomicity_test -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use std::collections::HashSet;
 use uuid::Uuid;
 
 use arsenal_backend::services::repository_service::RepositoryService;
 
 /// Insert a hosted repository row directly. Returns the new repo id.
-async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
+async fn insert_repo(pool: &StorePool, key: &str, repo_type: &str) -> Uuid {
     let id = Uuid::new_v4();
     let storage_path = format!("/tmp/test-vmembers/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, $5::text::repository_type, 'generic'::repository_format)",
     )
@@ -47,8 +47,8 @@ async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
 }
 
 /// Insert a virtual_repo_members row with the given priority.
-async fn insert_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
-    sqlx::query(
+async fn insert_member(pool: &StorePool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
+    arsenal_store::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
          VALUES ($1, $2, $3)",
     )
@@ -61,8 +61,8 @@ async fn insert_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priorit
 }
 
 /// Read back the priority of a single (virtual, member) pair.
-async fn read_priority(pool: &PgPool, virtual_id: Uuid, member_id: Uuid) -> Option<i32> {
-    sqlx::query_scalar::<_, i32>(
+async fn read_priority(pool: &StorePool, virtual_id: Uuid, member_id: Uuid) -> Option<i32> {
+    arsenal_store::query_scalar::<_, i32>(
         "SELECT priority FROM virtual_repo_members \
          WHERE virtual_repo_id = $1 AND member_repo_id = $2",
     )
@@ -74,9 +74,9 @@ async fn read_priority(pool: &PgPool, virtual_id: Uuid, member_id: Uuid) -> Opti
 }
 
 /// Tear down rows created by a single test. Cascades from repositories.
-async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
+async fn cleanup(pool: &StorePool, ids: &[Uuid]) {
     for id in ids {
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -91,7 +91,7 @@ async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
 /// regression that drops the advisory lock -- which reopens the concurrent-PUT
 /// deadlock (B2) -- would also break the concurrency test below.
 async fn run_bulk_update(
-    pool: &PgPool,
+    pool: &StorePool,
     virtual_id: Uuid,
     member_ids: &[Uuid],
     priorities: &[i32],
@@ -109,7 +109,7 @@ async fn run_bulk_update(
 #[tokio::test]
 #[ignore]
 async fn test_bulk_update_commits_all_priorities() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("connect");
 
@@ -159,7 +159,7 @@ async fn test_bulk_update_commits_all_priorities() {
 #[tokio::test]
 #[ignore]
 async fn test_bulk_update_returning_set_signals_missing_member() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("connect");
 
@@ -225,8 +225,8 @@ async fn test_bulk_update_returning_set_signals_missing_member() {
 #[tokio::test]
 #[ignore]
 async fn concurrent_puts_produce_deterministic_state() {
-    let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let setup_pool = PgPool::connect(&db_url).await.expect("connect");
+    let db_url = std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL");
+    let setup_pool = StorePool::connect(&db_url).await.expect("connect");
 
     let suffix = Uuid::new_v4();
     let virt = insert_repo(&setup_pool, &format!("vm-virt-conc-{}", suffix), "virtual").await;
@@ -243,19 +243,21 @@ async fn concurrent_puts_produce_deterministic_state() {
     // pool would not exercise the cross-connection serialisation we care
     // about because a single pool may serialise statements at the
     // connection layer.
-    let pool_a = PgPool::connect(&db_url).await.expect("connect a");
-    let pool_b = PgPool::connect(&db_url).await.expect("connect b");
+    let pool_a = StorePool::connect(&db_url).await.expect("connect a");
+    let pool_b = StorePool::connect(&db_url).await.expect("connect b");
 
     // Fire 50 rounds of contending PUTs. Each round resets the priorities
     // and races two PUTs with disjoint priority spaces (10s vs 100s) so we
     // can detect any row-level mix.
     for round in 0..50 {
         // Reset to a known baseline.
-        sqlx::query("UPDATE virtual_repo_members SET priority = 1 WHERE virtual_repo_id = $1")
-            .bind(virt)
-            .execute(&setup_pool)
-            .await
-            .expect("reset");
+        arsenal_store::query(
+            "UPDATE virtual_repo_members SET priority = 1 WHERE virtual_repo_id = $1",
+        )
+        .bind(virt)
+        .execute(&setup_pool)
+        .await
+        .expect("reset");
 
         let ids_a = ids.clone();
         let ids_b = ids.clone();
@@ -311,8 +313,8 @@ async fn concurrent_puts_produce_deterministic_state() {
 #[tokio::test]
 #[ignore]
 async fn concurrent_overlapping_puts_do_not_deadlock() {
-    let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let setup_pool = PgPool::connect(&db_url).await.expect("connect");
+    let db_url = std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL");
+    let setup_pool = StorePool::connect(&db_url).await.expect("connect");
 
     let suffix = Uuid::new_v4();
     let virt = insert_repo(&setup_pool, &format!("vm-virt-ovl-{}", suffix), "virtual").await;
@@ -323,13 +325,13 @@ async fn concurrent_overlapping_puts_do_not_deadlock() {
     insert_member(&setup_pool, virt, m_b, 1).await;
     insert_member(&setup_pool, virt, m_c, 1).await;
 
-    let pool_a = PgPool::connect(&db_url).await.expect("connect a");
-    let pool_b = PgPool::connect(&db_url).await.expect("connect b");
+    let pool_a = StorePool::connect(&db_url).await.expect("connect a");
+    let pool_b = StorePool::connect(&db_url).await.expect("connect b");
 
     let work = async {
         for round in 0..50 {
             // Reset B to a sentinel so each round is a true race.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE virtual_repo_members SET priority = 1 \
                  WHERE virtual_repo_id = $1 AND member_repo_id = $2",
             )
@@ -400,8 +402,8 @@ async fn concurrent_overlapping_puts_do_not_deadlock() {
 #[tokio::test]
 #[ignore]
 async fn concurrent_reverse_order_puts_do_not_deadlock() {
-    let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-    let setup_pool = PgPool::connect(&db_url).await.expect("connect");
+    let db_url = std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL");
+    let setup_pool = StorePool::connect(&db_url).await.expect("connect");
 
     let suffix = Uuid::new_v4();
     let virt = insert_repo(&setup_pool, &format!("vm-virt-rev-{}", suffix), "virtual").await;
@@ -414,8 +416,8 @@ async fn concurrent_reverse_order_puts_do_not_deadlock() {
     let forward: Vec<Uuid> = members.clone();
     let reverse: Vec<Uuid> = members.iter().rev().copied().collect();
 
-    let pool_a = PgPool::connect(&db_url).await.expect("connect a");
-    let pool_b = PgPool::connect(&db_url).await.expect("connect b");
+    let pool_a = StorePool::connect(&db_url).await.expect("connect a");
+    let pool_b = StorePool::connect(&db_url).await.expect("connect b");
 
     let work = async {
         for round in 0..40 {

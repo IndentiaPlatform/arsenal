@@ -715,7 +715,7 @@ fn otel_endpoint_if_set(endpoint: Option<&str>) -> Option<&str> {
 }
 
 /// The filter used when `RUST_LOG` is unset or invalid.
-const DEFAULT_RUST_LOG: &str = "arsenal_backend=debug,tower_http=debug,sqlx::query=info";
+const DEFAULT_RUST_LOG: &str = "arsenal_backend=debug,tower_http=debug,arsenal_store::query=info";
 
 /// The `RUST_LOG` filter, or [`DEFAULT_RUST_LOG`].
 fn rust_log_filter() -> EnvFilter {
@@ -730,7 +730,7 @@ fn rust_log_filter() -> EnvFilter {
 /// the DB span layer sees every statement, and `RUST_LOG` itself becomes the
 /// per-layer filter of the stdout layer and of the OTel log layer, so neither
 /// shows a statement `RUST_LOG` did not ask for. The span export layer needs
-/// none: the only events the extra directive admits are `sqlx::query`
+/// none: the only events the extra directive admits are `arsenal_store::query`
 /// events, which [`db_spans::otel_export_layer`] already drops.
 struct SubscriberFilters {
     global: EnvFilter,
@@ -793,7 +793,7 @@ fn otel_path_subscriber(
         // sqlx's per-statement events carry SQL text and stay out of the OTel
         // export; stdout and the DB span layer below still see them (#4455).
         .with(db_spans::otel_export_layer(tracer))
-        // Per-query DB `CLIENT` spans from sqlx's `sqlx::query` events (#4455).
+        // Per-query DB `CLIENT` spans from sqlx's `arsenal_store::query` events (#4455).
         .with(layer_or_identity(
             db_tracer.map(db_spans::DbQuerySpanLayer::new),
         ))
@@ -935,7 +935,7 @@ fn init_with_otel(
 
     let tracer = tracer_provider.tracer("artifact-keeper");
     // The DB span layer sees what the global filter lets through: slow
-    // statements by default, every statement with `sqlx::query=debug` or
+    // statements by default, every statement with `arsenal_store::query=debug` or
     // `DB_QUERY_SPANS=all` (#3954); none with `DB_QUERY_SPANS=off`.
     let db_tracer = db_query_spans
         .enabled()
@@ -1290,7 +1290,7 @@ mod tests {
             let request = tracing::info_span!("http_request");
             let _entered = request.enter();
             tracing::event!(
-                target: "sqlx::query",
+                target: "arsenal_store::query",
                 tracing::Level::DEBUG,
                 summary = "SELECT id FROM …",
                 db.statement = "SELECT id FROM repositories WHERE key = $1",
@@ -1305,7 +1305,7 @@ mod tests {
     }
 
     const DEFAULT_FILTER_WITH_OTHER_AT_INFO: &str =
-        "arsenal_backend=debug,tower_http=debug,sqlx::query=info,other_crate=info";
+        "arsenal_backend=debug,tower_http=debug,arsenal_store::query=info,other_crate=info";
 
     #[test]
     fn all_mode_exports_every_statement_without_logging_it() {
@@ -1320,7 +1320,7 @@ mod tests {
         );
         assert!(
             !stdout.contains("SELECT"),
-            "stdout must still follow RUST_LOG (sqlx::query=info): {stdout}"
+            "stdout must still follow RUST_LOG (arsenal_store::query=info): {stdout}"
         );
         assert!(stdout.contains("kept at info"), "{stdout}");
         assert!(!stdout.contains("dropped at debug"), "{stdout}");
@@ -1337,7 +1337,7 @@ mod tests {
         assert!(!stdout.contains("SELECT"), "{stdout}");
 
         let (stdout, exported) = run_db_query_spans(
-            "arsenal_backend=info,sqlx::query=debug,other_crate=info",
+            "arsenal_backend=info,arsenal_store::query=debug,other_crate=info",
             db_spans::DbQuerySpans::Log,
         );
         assert_eq!(exported.named("SELECT repositories").len(), 1);
@@ -1347,7 +1347,7 @@ mod tests {
     #[test]
     fn off_mode_exports_no_db_spans() {
         let (stdout, exported) = run_db_query_spans(
-            "arsenal_backend=info,sqlx::query=debug,other_crate=info",
+            "arsenal_backend=info,arsenal_store::query=debug,other_crate=info",
             db_spans::DbQuerySpans::Off,
         );
         assert!(exported.named("SELECT repositories").is_empty());

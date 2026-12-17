@@ -188,7 +188,7 @@ async fn a_withdrawal_reaches_the_jlap_tail_by_range_request_4175() {
     // What conda saves: the footer's offset and the chain before it.
     let (pos, iv) = (read1[n - 2].0, read1[n - 3].2.clone());
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'rejected' \
           WHERE repository_id = $1 AND path = $2",
     )
@@ -300,7 +300,7 @@ async fn every_visibility_change_reaches_the_jlap_tail_4175() {
     ];
     let (_, mut have, _) = get(&fx, "noarch/repodata.json").await;
     for (what, sql, file, listed) in steps {
-        sqlx::query(sql)
+        arsenal_store::query(sql)
             .bind(fx.repo_id)
             .bind(path(&file))
             .execute(&fx.pool)

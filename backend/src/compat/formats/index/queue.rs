@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::SharedState;
-use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{lease_object_id, ClusterLock, RegistryLock};
 
 /// Quiet time after the last change before a scope is rebuilt.
 pub const DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -134,7 +134,7 @@ fn with<T>(f: impl FnOnce(&mut Debouncer) -> T) -> T {
 
 /// Mark `(repo_id, scope)` dirty and make sure a worker will rebuild it.
 pub async fn enqueue(state: &SharedState, repo_id: Uuid, scope: &str) {
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "INSERT INTO compat_fmt_index_state (repository_id, scope, dirty_at) \
          VALUES ($1, $2, now()) \
          ON CONFLICT (repository_id, scope) DO UPDATE SET dirty_at = now()",
@@ -156,7 +156,7 @@ fn schedule(state: &SharedState, key: Key) {
 }
 
 async fn work(state: SharedState, key: Key) {
-    let lock = PgAdvisoryLock::new(state.db.clone());
+    let lock = RegistryLock::new(state.db.clone());
     let obj = lease_object_id(&format!("{}:{}", key.0, key.1));
     loop {
         match with(|d| d.poll(&key, Instant::now())) {
@@ -188,7 +188,7 @@ async fn build(state: &SharedState, (repo_id, scope): &Key) {
     let started = chrono::Utc::now();
     match crate::compat::formats::hooks::build(state, *repo_id, scope).await {
         Ok(()) => {
-            let done = sqlx::query(
+            let done = arsenal_store::query(
                 "UPDATE compat_fmt_index_state SET built_at = $3 \
                  WHERE repository_id = $1 AND scope = $2 AND dirty_at <= $3",
             )
@@ -213,7 +213,7 @@ pub fn resume(state: &SharedState) {
     }
     let state = state.clone();
     tokio::spawn(async move {
-        let dirty: Vec<(Uuid, String)> = match sqlx::query_as(
+        let dirty: Vec<(Uuid, String)> = match arsenal_store::query_as(
             "SELECT repository_id, scope FROM compat_fmt_index_state \
              WHERE built_at IS NULL OR dirty_at > built_at",
         )

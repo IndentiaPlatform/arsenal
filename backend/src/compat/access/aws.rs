@@ -95,7 +95,7 @@ pub fn parse_mapping(body: &[u8]) -> Result<(String, String), AccessError> {
 }
 
 async fn user_id(state: &SharedState, name: &str) -> Result<Option<(Uuid, String)>, AccessError> {
-    sqlx::query_as::<_, (Uuid, String)>(
+    arsenal_store::query_as::<_, (Uuid, String)>(
         "SELECT id, username FROM users WHERE lower(username) = lower($1) \
          ORDER BY (username = $1) DESC LIMIT 1",
     )
@@ -119,7 +119,7 @@ async fn put_role(
     let (id, username) = user_id(&state, &name).await?.ok_or_else(|| {
         AccessError::new(StatusCode::NOT_FOUND, format!("User '{name}' not found"))
     })?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_ax_iam_roles (user_id, iam_role) VALUES ($1, $2) \
          ON CONFLICT (user_id) DO UPDATE SET iam_role = $2, updated_at = now()",
     )
@@ -140,7 +140,7 @@ async fn get_role(
     let (id, username) = user_id(&state, &name)
         .await?
         .ok_or_else(|| no_mapping(&name))?;
-    let role = sqlx::query_scalar::<_, String>(
+    let role = arsenal_store::query_scalar::<_, String>(
         "SELECT iam_role FROM compat_ax_iam_roles WHERE user_id = $1",
     )
     .bind(id)
@@ -160,7 +160,7 @@ async fn delete_role(
     let (id, _) = user_id(&state, &name)
         .await?
         .ok_or_else(|| no_mapping(&name))?;
-    let gone = sqlx::query("DELETE FROM compat_ax_iam_roles WHERE user_id = $1")
+    let gone = arsenal_store::query("DELETE FROM compat_ax_iam_roles WHERE user_id = $1")
         .bind(id)
         .execute(&state.db)
         .await

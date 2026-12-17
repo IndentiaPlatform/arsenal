@@ -41,7 +41,7 @@ pub(crate) async fn serve(
     request: &mut Request,
 ) -> Option<Response> {
     let bare = path.trim_start_matches('/');
-    let row: Option<Row> = sqlx::query_as(
+    let row: Option<Row> = arsenal_store::query_as(
         "SELECT storage_key, content_type, size_bytes, checksum_sha1, checksum_sha256, updated_at \
            FROM artifacts \
           WHERE repository_id = $1 AND path IN ($2, '/' || $2) AND is_deleted = false \

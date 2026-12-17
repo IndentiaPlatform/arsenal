@@ -1,10 +1,10 @@
 //! Shared harness of the MCP registry integration targets (#5253): an
 //! administrator with a bearer token and one-request-through-the-full-router.
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use serde_json::Value;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -14,7 +14,7 @@ use arsenal_backend::models::user::User;
 use arsenal_backend::services::auth_service::AuthService;
 
 pub struct McpHarness {
-    pub pool: PgPool,
+    pub pool: StorePool,
     pub state: SharedState,
     pub admin: Uuid,
     pub bearer: String,
@@ -40,7 +40,7 @@ impl McpHarness {
         let state = super::sso_support::build_state(pool.clone());
         let admin = Uuid::new_v4();
         let tag = admin.simple().to_string()[..10].to_string();
-        let user: User = sqlx::query_as(
+        let user: User = arsenal_store::query_as(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
                                 is_active, must_change_password, password_changed_at) \
              VALUES ($1, $2, $3, 'unused', 'local', true, true, false, NOW() - INTERVAL '2 seconds') \
@@ -136,7 +136,7 @@ impl McpHarness {
     }
 
     pub async fn set_config(&self, key: &str, k: &str, v: &str) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              SELECT id, $2, $3 FROM repositories WHERE key = $1 \
              ON CONFLICT (repository_id, key) DO UPDATE SET value = $3",
@@ -172,13 +172,13 @@ impl McpHarness {
                 "DELETE FROM packages WHERE repository_id IN (SELECT id FROM repositories WHERE key = $1)",
                 "DELETE FROM repositories WHERE key = $1",
             ] {
-                let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                     .bind(key)
                     .execute(&self.pool)
                     .await;
             }
         }
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(self.admin)
             .execute(&self.pool)
             .await;

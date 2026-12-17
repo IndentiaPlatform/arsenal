@@ -179,7 +179,7 @@ async fn oauth_rows(
     state: &SharedState,
     name: Option<&str>,
 ) -> AccessResult<Vec<(String, String, String, bool)>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT name, issuer_url, client_id, is_enabled FROM oidc_configs \
          WHERE ($1::text IS NULL OR name = $1) ORDER BY name",
     )

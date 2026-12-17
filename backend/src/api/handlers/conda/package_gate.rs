@@ -20,9 +20,9 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use arsenal_store::pool::PoolConnection;
+use arsenal_store::{Graph, StorePool};
 use axum::response::{IntoResponse, Response};
-use sqlx::pool::PoolConnection;
-use sqlx::{PgPool, Postgres};
 
 use crate::error::AppError;
 
@@ -66,15 +66,15 @@ fn configured_wait() -> Option<Duration> {
 }
 
 /// A pooled connection for the package route's lookup, or the shed response.
-pub(super) async fn acquire(db: &PgPool) -> Result<PoolConnection<Postgres>, Response> {
+pub(super) async fn acquire(db: &StorePool) -> Result<PoolConnection<Graph>, Response> {
     acquire_within(db, configured_wait()).await
 }
 
 /// [`acquire`] with an explicit wait (`None`: no gate).
 pub(super) async fn acquire_within(
-    db: &PgPool,
+    db: &StorePool,
     wait: Option<Duration>,
-) -> Result<PoolConnection<Postgres>, Response> {
+) -> Result<PoolConnection<Graph>, Response> {
     let Some(wait) = wait else {
         return db.acquire().await.map_err(map_acquire_err);
     };
@@ -94,8 +94,8 @@ pub(super) async fn acquire_within(
 
 /// A pool error keeps its usual classification (a pool timeout is
 /// `503 POOL_EXHAUSTED`).
-fn map_acquire_err(e: sqlx::Error) -> Response {
-    AppError::Sqlx(e).into_response()
+fn map_acquire_err(e: arsenal_store::Error) -> Response {
+    AppError::Store(e).into_response()
 }
 
 /// `503` with `Retry-After: 1` (added by `AppError` for every 503).

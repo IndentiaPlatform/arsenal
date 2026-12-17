@@ -364,13 +364,13 @@ pub(crate) mod tests {
     /// Shared state over a never-dialed pool: building the router must not
     /// touch the database.
     pub(crate) fn test_state() -> SharedState {
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         test_state_with_pool(pool)
     }
 
     /// [`test_state`] over a real pool, for DB-backed handler tests.
-    pub(crate) fn test_state_with_pool(pool: sqlx::PgPool) -> SharedState {
+    pub(crate) fn test_state_with_pool(pool: arsenal_store::StorePool) -> SharedState {
         use std::sync::Arc;
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(
             crate::storage::filesystem::FilesystemStorage::new("/tmp/test-compat"),

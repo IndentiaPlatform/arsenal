@@ -6,14 +6,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::error::{AppError, Result};
-use crate::models::user::{AuthProvider, User};
+use crate::models::user::User;
 use crate::services::federated_email::OIDC_NO_EMAIL_DOMAIN;
 use crate::services::http_client::{read_json_capped, MAX_OIDC_RESPONSE_BYTES};
 
@@ -189,7 +189,7 @@ pub struct AuthorizationParams {
 
 /// OIDC authentication service
 pub struct OidcService {
-    db: PgPool,
+    db: StorePool,
     config: OidcConfig,
     http_client: Client,
     discovery: Option<OidcDiscovery>,
@@ -197,7 +197,7 @@ pub struct OidcService {
 
 impl OidcService {
     /// Create a new OIDC service
-    pub fn new(db: PgPool, app_config: Arc<Config>) -> Result<Self> {
+    pub fn new(db: StorePool, app_config: Arc<Config>) -> Result<Self> {
         let config = OidcConfig::from_config(&app_config)
             .ok_or_else(|| AppError::Config("OIDC configuration not set".into()))?;
 
@@ -212,7 +212,7 @@ impl OidcService {
     }
 
     /// Create OIDC service from explicit config
-    pub fn with_config(db: PgPool, config: OidcConfig) -> Self {
+    pub fn with_config(db: StorePool, config: OidcConfig) -> Self {
         Self {
             db,
             config,
@@ -536,7 +536,7 @@ impl OidcService {
         }
 
         // Check if user already exists by external_id (sub)
-        let existing_user = sqlx::query_as!(
+        let existing_user = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -559,7 +559,7 @@ impl OidcService {
             // Update user info from OIDC
             let is_admin = self.is_admin_from_groups(&oidc_user.groups);
 
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 UPDATE users
                 SET email = $1, display_name = $2, is_admin = $3,
@@ -596,7 +596,7 @@ impl OidcService {
         // Generate unique username if conflict exists
         let username = self.generate_unique_username(&oidc_user.username).await?;
 
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             INSERT INTO users (id, username, email, display_name, auth_provider, external_id, is_admin, is_active, is_service_account)
@@ -636,7 +636,7 @@ impl OidcService {
         let mut suffix = 1;
 
         loop {
-            let exists = sqlx::query_scalar!(
+            let exists = arsenal_store::query_scalar!(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)",
                 username
             )
@@ -792,7 +792,7 @@ mod tests {
 
     // Profile sync (#2107): within the 5-minute throttle window a CHANGED
     // is_admin (privilege sync) must still be written, while an unchanged
-    // profile must be throttled. DB-backed; no-ops without DATABASE_URL.
+    // profile must be throttled. DB-backed; no-ops without INDENTIADB_URL.
     #[tokio::test]
     async fn test_sso_profile_sync_throttles_but_still_writes_privilege_change() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
@@ -805,7 +805,7 @@ mod tests {
         let email = format!("{id}@example.com");
         // Seed an existing OIDC user, non-admin, last_login well inside the
         // throttle window.
-        sqlx::query!(
+        arsenal_store::query!(
             "INSERT INTO users (id, username, email, display_name, auth_provider, external_id, \
                  is_active, is_admin, last_login_at) \
              VALUES ($1, $2, $3, 'Old Name', 'oidc', $4, true, false, NOW())",
@@ -819,7 +819,7 @@ mod tests {
         .unwrap();
 
         let t0: Option<chrono::DateTime<chrono::Utc>> =
-            sqlx::query_scalar!("SELECT last_login_at FROM users WHERE id = $1", id)
+            arsenal_store::query_scalar!("SELECT last_login_at FROM users WHERE id = $1", id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -835,7 +835,7 @@ mod tests {
             extra_claims: std::collections::HashMap::new(),
         };
         svc.get_or_create_user(&unchanged).await.unwrap();
-        let after_unchanged = sqlx::query!(
+        let after_unchanged = arsenal_store::query!(
             "SELECT is_admin, last_login_at FROM users WHERE id = $1",
             id
         )
@@ -854,7 +854,7 @@ mod tests {
             ..unchanged.clone()
         };
         svc.get_or_create_user(&promoted).await.unwrap();
-        let after_promote = sqlx::query!(
+        let after_promote = arsenal_store::query!(
             "SELECT is_admin, last_login_at FROM users WHERE id = $1",
             id
         )
@@ -866,7 +866,7 @@ mod tests {
             "privilege change must be written even within throttle window"
         );
 
-        sqlx::query!("DELETE FROM users WHERE id = $1", id)
+        arsenal_store::query!("DELETE FROM users WHERE id = $1", id)
             .execute(&pool)
             .await
             .unwrap();
@@ -900,7 +900,7 @@ mod tests {
             scan_worker_concurrency: None,
             scan_worker_trivy_adapter_url: None,
             scan_rescan_max_per_day: 0,
-            database_url: "postgres://localhost/test".into(),
+            database_url: "http://127.0.0.1:1".into(),
             bind_address: "0.0.0.0:8080".into(),
             log_level: "info".into(),
             storage_backend: "filesystem".into(),
@@ -929,11 +929,11 @@ mod tests {
             trivy_ignore_embedded_pom_declarations: false,
             openscap_url: None,
             openscap_profile: "xccdf_org.ssgproject.content_profile_standard".into(),
-            opensearch_url: None,
-            opensearch_username: None,
-            opensearch_password: None,
-            opensearch_allow_invalid_certs: false,
-            opensearch_index_prefix: String::new(),
+            indentiadb_search_url: None,
+            indentiadb_search_username: None,
+            indentiadb_search_password: None,
+            indentiadb_search_allow_invalid_certs: false,
+            indentiadb_search_index_prefix: String::new(),
             scan_workspace_path: "/scan-workspace".into(),
             demo_mode: false,
             guest_access_enabled: true,
@@ -986,11 +986,7 @@ mod tests {
             grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             database_max_connections: 20,
-            database_min_connections: 5,
             database_acquire_timeout_secs: 30,
-            database_idle_timeout_secs: 600,
-            database_max_lifetime_secs: 1800,
-            database_tcp_keepalives: true,
             auth_max_concurrency: crate::services::auth_service::TEST_AUTH_MAX_CONCURRENCY,
             global_max_concurrency: 512,
             global_request_timeout_secs: 120,
@@ -1090,7 +1086,7 @@ mod tests {
             scan_worker_concurrency: None,
             scan_worker_trivy_adapter_url: None,
             scan_rescan_max_per_day: 0,
-            database_url: "postgres://localhost/test".into(),
+            database_url: "http://127.0.0.1:1".into(),
             bind_address: "0.0.0.0:8080".into(),
             log_level: "info".into(),
             storage_backend: "filesystem".into(),
@@ -1119,11 +1115,11 @@ mod tests {
             trivy_ignore_embedded_pom_declarations: false,
             openscap_url: None,
             openscap_profile: "xccdf_org.ssgproject.content_profile_standard".into(),
-            opensearch_url: None,
-            opensearch_username: None,
-            opensearch_password: None,
-            opensearch_allow_invalid_certs: false,
-            opensearch_index_prefix: String::new(),
+            indentiadb_search_url: None,
+            indentiadb_search_username: None,
+            indentiadb_search_password: None,
+            indentiadb_search_allow_invalid_certs: false,
+            indentiadb_search_index_prefix: String::new(),
             scan_workspace_path: "/scan-workspace".into(),
             demo_mode: false,
             guest_access_enabled: true,
@@ -1176,11 +1172,7 @@ mod tests {
             grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             database_max_connections: 20,
-            database_min_connections: 5,
             database_acquire_timeout_secs: 30,
-            database_idle_timeout_secs: 600,
-            database_max_lifetime_secs: 1800,
-            database_tcp_keepalives: true,
             auth_max_concurrency: crate::services::auth_service::TEST_AUTH_MAX_CONCURRENCY,
             global_max_concurrency: 512,
             global_request_timeout_secs: 120,
@@ -1477,8 +1469,8 @@ mod tests {
     /// An `OidcService` that never reaches a database. `connect_lazy` defers the
     /// connection, and the claim-extraction paths under test issue no queries.
     fn offline_service() -> OidcService {
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
-            .expect("connect_lazy");
+        let pool =
+            arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").expect("connect_lazy");
         OidcService::with_config(pool, test_oidc_config())
     }
 
@@ -1664,7 +1656,7 @@ mod tests {
     // federated users whose IdP released no email claim. Before the fix the
     // second INSERT failed with
     //   duplicate key value violates unique constraint "users_email_key"
-    // DB-backed; no-ops without DATABASE_URL.
+    // DB-backed; no-ops without INDENTIADB_URL.
     #[tokio::test]
     async fn two_oidc_users_without_email_claim_both_provision() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
@@ -1694,7 +1686,7 @@ mod tests {
         );
 
         for user in &created {
-            sqlx::query!("DELETE FROM users WHERE id = $1", user.id)
+            arsenal_store::query!("DELETE FROM users WHERE id = $1", user.id)
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -1723,7 +1715,7 @@ mod tests {
         // the foreign keys to `users(id)` are ON DELETE CASCADE -- so against
         // the local Postgres loop this repo documents, it would silently take
         // that user's dependent rows with it.
-        sqlx::query!(
+        arsenal_store::query!(
             "DELETE FROM users WHERE email = '' AND auth_provider = 'oidc' \
              AND username LIKE 'stranded\\_%'"
         )
@@ -1731,7 +1723,7 @@ mod tests {
         .await
         .unwrap();
 
-        sqlx::query!(
+        arsenal_store::query!(
             "INSERT INTO users (id, username, email, auth_provider, external_id, \
                  is_active, is_admin, last_login_at) \
              VALUES ($1, $2, '', 'oidc', $3, true, false, NOW())",
@@ -1746,17 +1738,18 @@ mod tests {
         let info = user_from_token(&sub, &format!("stranded_{}", id), None);
         svc.get_or_create_user(&info).await.unwrap();
 
-        let stored: String = sqlx::query_scalar!("SELECT email FROM users WHERE id = $1", id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let stored: String =
+            arsenal_store::query_scalar!("SELECT email FROM users WHERE id = $1", id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(
             !stored.is_empty(),
             "an already-stranded empty email must be repaired on next login, \
              even inside the 5-minute profile-sync throttle window"
         );
 
-        sqlx::query!("DELETE FROM users WHERE id = $1", id)
+        arsenal_store::query!("DELETE FROM users WHERE id = $1", id)
             .execute(&pool)
             .await
             .unwrap();
@@ -1767,7 +1760,7 @@ mod tests {
     /// enforces that. The extraction path deliberately passes an empty `sub`
     /// through (asserted below as a fixture guard), so `get_or_create_user`
     /// must refuse it before the `WHERE external_id = $1` lookup can collapse
-    /// two such users into one account. DB-backed; no-ops without DATABASE_URL.
+    /// two such users into one account. DB-backed; no-ops without INDENTIADB_URL.
     #[tokio::test]
     async fn empty_sub_never_reaches_the_external_id_lookup() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
@@ -1789,7 +1782,7 @@ mod tests {
 
         // Cleanup before asserting, in case the guard is absent and the row
         // was created (scoped to this run's username prefix).
-        sqlx::query!(
+        arsenal_store::query!(
             "DELETE FROM users WHERE auth_provider = 'oidc' AND username LIKE $1",
             format!("sub3204\\_{}\\_%", run)
         )
@@ -1824,7 +1817,7 @@ mod tests {
         let collapsed = alice.id == bob.id;
 
         for id in [alice.id, bob.id] {
-            let _ = sqlx::query!("DELETE FROM users WHERE id = $1", id)
+            let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", id)
                 .execute(&pool)
                 .await;
         }

@@ -65,7 +65,7 @@ pub(super) async fn archive_tables(
         .put(job.storage_path.as_ref().unwrap(), Bytes::from(tar))
         .await
         .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE backups SET status='completed',size_bytes=$2,payload_checksum=$3 WHERE id=$1",
     )
     .bind(job.id)
@@ -78,9 +78,9 @@ pub(super) async fn archive_tables(
 }
 
 /// Rows of `table` matching `filter` (bound to `id`), as a backup dumps them.
-async fn dump(pool: &PgPool, table: &str, filter: &str, id: Uuid) -> Vec<serde_json::Value> {
+async fn dump(pool: &StorePool, table: &str, filter: &str, id: Uuid) -> Vec<serde_json::Value> {
     let query = format!("SELECT row_to_json(t) FROM {table} t WHERE {filter}");
-    sqlx::query_scalar(sqlx::AssertSqlSafe(&*query))
+    arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*query))
         .bind(id)
         .fetch_all(pool)
         .await
@@ -116,7 +116,7 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
         .await
         .unwrap();
     let artifact_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, checksum_sha256, \
          content_type, storage_key, uploaded_by) \
          VALUES ($1, $2, 'owned/a.bin', 'a.bin', $3, $4, 'application/octet-stream', $5, $6)",
@@ -130,14 +130,14 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE repositories SET created_by = $1 WHERE id = $2")
+    arsenal_store::query("UPDATE repositories SET created_by = $1 WHERE id = $2")
         .bind(source_admin)
         .bind(f.repo_id)
         .execute(pool)
         .await
         .unwrap();
     let webhook_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO webhooks (id, name, url, events, repository_id, created_by) \
          VALUES ($1, $2, 'https://hooks.example.test/5856', ARRAY['artifact_uploaded'], $3, $4)",
     )
@@ -148,11 +148,12 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     .execute(pool)
     .await
     .unwrap();
-    let developer: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name = 'developer'")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+    let developer: Uuid =
+        arsenal_store::query_scalar("SELECT id FROM roles WHERE name = 'developer'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    arsenal_store::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
         .bind(source_admin)
         .bind(developer)
         .execute(pool)
@@ -162,7 +163,7 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     // A fine-grained grant names its principal by type and id, with no
     // foreign key to follow.
     let permission_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO permissions (id, principal_type, principal_id, target_type, target_id, actions) \
          VALUES ($1, 'user', $2, 'repository', $3, ARRAY['read'])",
     )
@@ -173,7 +174,7 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     .await
     .unwrap();
     let permissions = dump(pool, "permissions", "id = $1", permission_id).await;
-    sqlx::query("DELETE FROM permissions WHERE id = $1")
+    arsenal_store::query("DELETE FROM permissions WHERE id = $1")
         .bind(permission_id)
         .execute(pool)
         .await
@@ -244,19 +245,19 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
         } else {
             f.repo_id
         };
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
             .bind(id)
             .execute(pool)
             .await
             .unwrap();
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(source_admin)
         .execute(pool)
         .await
         .unwrap();
     let target_admin = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin) \
          VALUES ($1, $2, $3, 'unused', 'local', true)",
     )
@@ -271,27 +272,27 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     let restored = service.restore(backup, options()).await.unwrap();
 
     let repo_owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT created_by FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT created_by FROM repositories WHERE id = $1")
             .bind(f.repo_id)
             .fetch_optional(pool)
             .await
             .unwrap()
             .flatten();
     let uploader: Option<Uuid> =
-        sqlx::query_scalar("SELECT uploaded_by FROM artifacts WHERE id = $1")
+        arsenal_store::query_scalar("SELECT uploaded_by FROM artifacts WHERE id = $1")
             .bind(artifact_id)
             .fetch_optional(pool)
             .await
             .unwrap()
             .flatten();
     let hook_owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT created_by FROM webhooks WHERE id = $1")
+        arsenal_store::query_scalar("SELECT created_by FROM webhooks WHERE id = $1")
             .bind(webhook_id)
             .fetch_optional(pool)
             .await
             .unwrap()
             .flatten();
-    let has_developer: bool = sqlx::query_scalar(
+    let has_developer: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM user_roles WHERE user_id = $1 AND role_id = $2)",
     )
     .bind(target_admin)
@@ -299,7 +300,7 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     .fetch_one(pool)
     .await
     .unwrap();
-    let repo_roles: i64 = sqlx::query_scalar(
+    let repo_roles: i64 = arsenal_store::query_scalar(
         "SELECT count(*) FROM role_assignments ra JOIN roles r ON r.id = ra.role_id \
          WHERE ra.user_id = $1 AND ra.repository_id = $2",
     )
@@ -309,7 +310,7 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     .await
     .unwrap();
     let grantee: Option<Uuid> =
-        sqlx::query_scalar("SELECT principal_id FROM permissions WHERE id = $1")
+        arsenal_store::query_scalar("SELECT principal_id FROM permissions WHERE id = $1")
             .bind(permission_id)
             .fetch_optional(pool)
             .await
@@ -317,15 +318,15 @@ async fn restore_into_a_fresh_server_keeps_rows_owned_by_archived_users_and_role
     let restored_bytes = service.storage.get(&key).await.ok();
 
     // Clean up before asserting, so a failure leaves no rows behind.
-    let _ = sqlx::query("DELETE FROM webhooks WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM webhooks WHERE id = $1")
         .bind(webhook_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM permissions WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM permissions WHERE id = $1")
         .bind(permission_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM user_roles WHERE user_id = $1")
+    let _ = arsenal_store::query("DELETE FROM user_roles WHERE user_id = $1")
         .bind(target_admin)
         .execute(pool)
         .await;
@@ -387,7 +388,7 @@ async fn a_row_that_fails_makes_the_restore_partial_and_is_named_by_its_key_5856
     let bytes = b"bytes of an artifact whose repository is gone".to_vec();
     // Rows as the database writes them, then pointed at ids no server has.
     let pool = &f.pool;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, checksum_sha256, \
          content_type, storage_key) VALUES ($1, $2, $3, 'orphan.bin', $4, $5, \
          'application/octet-stream', $6)",
@@ -401,7 +402,7 @@ async fn a_row_that_fails_makes_the_restore_partial_and_is_named_by_its_key_5856
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, scopes) \
          VALUES ($1, $2, 'orphan-token', $3, 'ak5856xx', ARRAY['read'])",
     )
@@ -413,12 +414,12 @@ async fn a_row_that_fails_makes_the_restore_partial_and_is_named_by_its_key_5856
     .unwrap();
     let mut artifacts = dump(pool, "artifacts", "id = $1", artifact_id).await;
     let mut tokens = dump(pool, "api_tokens", "id = $1", token_id).await;
-    sqlx::query("DELETE FROM artifacts WHERE id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
         .bind(artifact_id)
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+    arsenal_store::query("DELETE FROM api_tokens WHERE id = $1")
         .bind(token_id)
         .execute(pool)
         .await

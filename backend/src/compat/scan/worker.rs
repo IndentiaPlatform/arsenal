@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -98,7 +98,7 @@ pub fn start(state: &SharedState) {
 /// batch), until `stop` is cancelled. `storage` lets findings read a Maven
 /// pom; without `feeds` no advisory feed is asked.
 pub async fn run(
-    db: PgPool,
+    db: StorePool,
     storage: Option<Arc<StorageRegistry>>,
     feeds: Option<findings::Feeds>,
     stop: CancellationToken,
@@ -136,10 +136,10 @@ pub async fn run(
 /// One round: read the scans finished past the watermark, handle them,
 /// store the new watermark. Returns how many scans were read.
 pub async fn round(
-    db: &PgPool,
+    db: &StorePool,
     storage: Option<&StorageRegistry>,
     osv_fallback: bool,
-) -> sqlx::Result<usize> {
+) -> arsenal_store::Result<usize> {
     evaluate::lapse_ignores(db).await?;
     if let Some(mark) = evaluate::pending_change(db).await? {
         evaluate::reevaluate_all(db).await?;
@@ -160,15 +160,15 @@ pub async fn round(
 /// evaluated into violations (plan task 4.1) and the evaluation time
 /// recorded, which turns `violations` `DONE` (plan task 2.2).
 async fn handle_batch(
-    db: &PgPool,
+    db: &StorePool,
     storage: Option<&StorageRegistry>,
     osv_fallback: bool,
     batch: &[Finished],
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     tracing::debug!(scans = batch.len(), "compat xray scan worker batch");
     let artifacts = distinct_artifacts(batch);
     let ids: Vec<Uuid> = artifacts.iter().map(|(a, _)| *a).collect();
-    let runs = state::latest_runs(db, &ids).await.map_err(app_to_sqlx)?;
+    let runs = state::latest_runs(db, &ids).await.map_err(app_to_store)?;
     let watches = evaluate::active_watches(db).await?;
     let ignore = evaluate::ignore_rules(db).await?;
     for (artifact_id, repository_id) in artifacts {
@@ -187,7 +187,7 @@ async fn handle_batch(
         }
         state::mark_evaluated(db, artifact_id, repository_id, state::scanned_at(runs))
             .await
-            .map_err(app_to_sqlx)?;
+            .map_err(app_to_store)?;
     }
     Ok(())
 }
@@ -202,23 +202,24 @@ pub fn distinct_artifacts(batch: &[Finished]) -> Vec<(Uuid, Uuid)> {
         .collect()
 }
 
-fn app_to_sqlx(e: crate::error::AppError) -> sqlx::Error {
-    sqlx::Error::Protocol(e.to_string())
+fn app_to_store(e: crate::error::AppError) -> arsenal_store::Error {
+    arsenal_store::Error::Protocol(e.to_string())
 }
 
 /// The stored watermark, or the start of time.
-pub async fn load(db: &PgPool) -> sqlx::Result<Watermark> {
-    let row: Option<(DateTime<Utc>, Uuid)> =
-        sqlx::query_as("SELECT watermark_at, watermark_id FROM compat_xr_state WHERE worker = $1")
-            .bind(WORKER)
-            .fetch_optional(db)
-            .await?;
+pub async fn load(db: &StorePool) -> arsenal_store::Result<Watermark> {
+    let row: Option<(DateTime<Utc>, Uuid)> = arsenal_store::query_as(
+        "SELECT watermark_at, watermark_id FROM compat_xr_state WHERE worker = $1",
+    )
+    .bind(WORKER)
+    .fetch_optional(db)
+    .await?;
     Ok(row.map(|(at, id)| Watermark { at, id }).unwrap_or_default())
 }
 
 /// Store `mark` as the watermark.
-pub async fn store(db: &PgPool, mark: Watermark) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn store(db: &StorePool, mark: Watermark) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO compat_xr_state (worker, watermark_at, watermark_id, updated_at) \
          VALUES ($1, $2, $3, now()) \
          ON CONFLICT (worker) DO UPDATE SET watermark_at = EXCLUDED.watermark_at, \
@@ -233,8 +234,11 @@ pub async fn store(db: &PgPool, mark: Watermark) -> sqlx::Result<()> {
 }
 
 /// Native scans that finished after `mark`, oldest first.
-pub async fn finished_after(db: &PgPool, mark: Watermark) -> sqlx::Result<Vec<Finished>> {
-    let rows: Vec<(Uuid, Uuid, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+pub async fn finished_after(
+    db: &StorePool,
+    mark: Watermark,
+) -> arsenal_store::Result<Vec<Finished>> {
+    let rows: Vec<(Uuid, Uuid, Uuid, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT id, artifact_id, repository_id, status::text, completed_at FROM scan_results \
          WHERE status IN ('completed', 'failed', 'not_applicable') AND completed_at IS NOT NULL \
          AND (completed_at, id) > ($1, $2) \
@@ -321,9 +325,9 @@ mod tests {
     async fn run_returns_once_cancelled() {
         // A pool that never connects: the round fails, the loop then waits
         // on the token, which is already cancelled.
-        let db = sqlx::postgres::PgPoolOptions::new()
+        let db = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(Duration::from_millis(50))
-            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .unwrap();
         let stop = CancellationToken::new();
         stop.cancel();

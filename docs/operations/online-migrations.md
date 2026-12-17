@@ -1,5 +1,7 @@
 # Writing a migration that does not stop uploads
 
+> Historical procedure for the retired database. For current installations, follow [IndentiaDB cutover and recovery](../registry-store.md#offline-import). Do not apply these steps to an IndentiaDB tenant.
+
 **The short version:** at a million artifacts, a `CREATE INDEX` on `artifacts`
 is an outage. Put the index in a migration of its own whose **first line** is
 `-- no-transaction` and whose **only statement** is `CREATE INDEX CONCURRENTLY`.

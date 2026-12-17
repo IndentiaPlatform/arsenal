@@ -3,7 +3,7 @@
 use crate::grpc::auth_interceptor::authorize_grpc_scope;
 use crate::models::sbom::{CveStatus, SbomFormat};
 use crate::services::sbom_service::{DependencyInfo, SbomService};
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -69,7 +69,7 @@ pub struct SbomGrpcServer {
 }
 
 impl SbomGrpcServer {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             service: Arc::new(SbomService::new(db)),
         }
@@ -323,7 +323,7 @@ pub struct CveHistoryGrpcServer {
 }
 
 impl CveHistoryGrpcServer {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             service: Arc::new(SbomService::new(db)),
         }
@@ -384,7 +384,7 @@ impl CveHistoryServiceTrait for CveHistoryGrpcServer {
             .await
             .map_err(|e| match e {
                 crate::error::AppError::NotFound(message) => Status::not_found(message),
-                crate::error::AppError::Sqlx(sqlx::Error::RowNotFound) => {
+                crate::error::AppError::Store(arsenal_store::Error::RowNotFound) => {
                     Status::not_found("CVE history entry not found")
                 }
                 crate::error::AppError::Authorization(message) => {
@@ -455,11 +455,11 @@ impl CveHistoryServiceTrait for CveHistoryGrpcServer {
 
 /// gRPC server for Security Policy operations.
 pub struct SecurityPolicyGrpcServer {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl SecurityPolicyGrpcServer {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 }
@@ -504,7 +504,7 @@ impl SecurityPolicyServiceTrait for SecurityPolicyGrpcServer {
             Some(parse_uuid(&policy.repository_id)?)
         };
 
-        let result = sqlx::query_as::<_, crate::models::sbom::LicensePolicy>(
+        let result = arsenal_store::query_as::<_, crate::models::sbom::LicensePolicy>(
             r#"
             INSERT INTO license_policies (
                 repository_id, name, description, allowed_licenses,
@@ -546,7 +546,7 @@ impl SecurityPolicyServiceTrait for SecurityPolicyGrpcServer {
         let req = request.into_inner();
         let id = parse_uuid(&req.id)?;
 
-        sqlx::query("DELETE FROM license_policies WHERE id = $1")
+        arsenal_store::query("DELETE FROM license_policies WHERE id = $1")
             .bind(id)
             .execute(&self.db)
             .await
@@ -563,13 +563,13 @@ impl SecurityPolicyServiceTrait for SecurityPolicyGrpcServer {
         let req = request.into_inner();
 
         let policies: Vec<crate::models::sbom::LicensePolicy> = if req.repository_id.is_empty() {
-            sqlx::query_as("SELECT * FROM license_policies ORDER BY name")
+            arsenal_store::query_as("SELECT * FROM license_policies ORDER BY name")
                 .fetch_all(&self.db)
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?
         } else {
             let repo_id = parse_uuid(&req.repository_id)?;
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT * FROM license_policies WHERE repository_id = $1 OR repository_id IS NULL ORDER BY name"
             )
             .bind(repo_id)

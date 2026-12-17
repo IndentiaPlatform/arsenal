@@ -7,17 +7,17 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use quick_xml::escape::{resolve_predefined_entity, unescape};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::error::{AppError, Result};
-use crate::models::user::{AuthProvider, User};
+use crate::models::user::User;
 use crate::services::federated_email::{resolve_federated_email, SAML_NO_EMAIL_DOMAIN};
 
 /// The SAML 2.0 transient NameID format URI (SAML 2.0 Core §8.3.8).
@@ -651,7 +651,7 @@ impl SamlResponseParser {
 
 /// SAML authentication service
 pub struct SamlService {
-    db: PgPool,
+    db: StorePool,
     config: SamlConfig,
     #[allow(dead_code)]
     http_client: Client,
@@ -659,7 +659,7 @@ pub struct SamlService {
 
 impl SamlService {
     /// Create a new SAML service
-    pub fn new(db: PgPool, _app_config: Arc<Config>) -> Result<Self> {
+    pub fn new(db: StorePool, _app_config: Arc<Config>) -> Result<Self> {
         let config = SamlConfig::from_env()
             .ok_or_else(|| AppError::Config("SAML configuration not set".into()))?;
 
@@ -673,7 +673,7 @@ impl SamlService {
     /// Create SAML service from database-stored config
     #[allow(clippy::too_many_arguments)]
     pub fn from_db_config(
-        db: PgPool,
+        db: StorePool,
         entity_id: &str,
         sso_url: &str,
         _slo_url: Option<&str>,
@@ -723,7 +723,7 @@ impl SamlService {
     }
 
     /// Create SAML service from explicit config
-    pub fn with_config(db: PgPool, config: SamlConfig) -> Self {
+    pub fn with_config(db: StorePool, config: SamlConfig) -> Self {
         Self {
             db,
             config,
@@ -1235,7 +1235,7 @@ impl SamlService {
         }
 
         // Check if user already exists by external_id (NameID)
-        let existing_user = sqlx::query_as!(
+        let existing_user = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -1258,7 +1258,7 @@ impl SamlService {
             // Update user info from SAML
             let is_admin = self.is_admin_from_groups(&saml_user.groups);
 
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 UPDATE users
                 SET email = $1, display_name = $2, is_admin = $3,
@@ -1295,7 +1295,7 @@ impl SamlService {
         // Generate unique username if conflict exists
         let username = self.generate_unique_username(&saml_user.username).await?;
 
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             INSERT INTO users (id, username, email, display_name, auth_provider, external_id, is_admin, is_active, is_service_account)
@@ -1335,7 +1335,7 @@ impl SamlService {
         let mut suffix = 1;
 
         loop {
-            let exists = sqlx::query_scalar!(
+            let exists = arsenal_store::query_scalar!(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)",
                 username
             )
@@ -1799,7 +1799,7 @@ mod tests {
     fn make_test_saml_service() -> SamlService {
         let config = make_test_saml_config();
         SamlService::with_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
         )
     }
@@ -2384,7 +2384,7 @@ mod tests {
         config.require_signed_assertions = true;
         config.idp_certificate = None;
         let service = SamlService::with_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
         );
         let response = SamlResponse {
@@ -2409,7 +2409,7 @@ mod tests {
         config.require_signed_assertions = false;
         config.idp_certificate = None;
         let service = SamlService::with_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
         );
         let response = SamlResponse {
@@ -2474,7 +2474,7 @@ mod tests {
         config.username_attr = "uid".to_string();
 
         let service = SamlService {
-            db: PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
             http_client: Client::new(),
         };
@@ -2507,7 +2507,7 @@ mod tests {
         config.username_attr = "nonexistent".to_string();
 
         let service = SamlService {
-            db: PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
             http_client: Client::new(),
         };
@@ -2680,7 +2680,7 @@ mod tests {
         config.admin_group = None;
 
         let service = SamlService {
-            db: PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
             http_client: Client::new(),
         };
@@ -2785,7 +2785,7 @@ mod tests {
         config.idp_sso_url = String::new();
 
         let service = SamlService {
-            db: PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
             http_client: Client::new(),
         };
@@ -2799,7 +2799,7 @@ mod tests {
         config.idp_issuer = String::new();
 
         let service = SamlService {
-            db: PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            db: StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
             http_client: Client::new(),
         };
@@ -2951,7 +2951,7 @@ mod tests {
         });
 
         let service = SamlService::from_db_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             "https://idp.example.com",
             "https://idp.example.com/sso",
             Some("https://idp.example.com/slo"),
@@ -2982,7 +2982,7 @@ mod tests {
         let attr_mapping = serde_json::json!({});
 
         let service = SamlService::from_db_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             "https://idp.example.com",
             "https://idp.example.com/sso",
             None,
@@ -3942,7 +3942,7 @@ mod tests {
         let mut config = make_test_saml_config();
         config.sp_acs_url = expected.map(String::from);
         SamlService::with_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
         )
     }
@@ -4124,7 +4124,7 @@ mod tests {
         )
     }
 
-    fn make_db_saml_service(pool: PgPool) -> SamlService {
+    fn make_db_saml_service(pool: StorePool) -> SamlService {
         // sp_acs_url None so these tests isolate the InResponseTo machinery.
         let config = make_test_saml_config();
         SamlService::with_config(pool, config)
@@ -4255,7 +4255,7 @@ mod tests {
         let mut config = make_test_saml_config();
         config.username_attr = "uid".to_string();
         SamlService::with_config(
-            PgPool::connect_lazy("postgres://invalid:invalid@localhost/invalid").unwrap(),
+            StorePool::connect_lazy("http://127.0.0.1:1").unwrap(),
             config,
         )
     }
@@ -4441,7 +4441,7 @@ mod tests {
     ///
     /// Before the fix the second `get_or_create_user` failed with
     ///   duplicate key value violates unique constraint "users_email_key"
-    /// DB-backed; no-ops without `DATABASE_URL`.
+    /// DB-backed; no-ops without `INDENTIADB_URL`.
     #[tokio::test]
     async fn two_saml_users_sharing_a_username_attribute_both_provision() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
@@ -4471,7 +4471,7 @@ mod tests {
                 Ok(user) => created.push(user),
                 Err(e) => {
                     for user in &created {
-                        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user.id)
+                        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user.id)
                             .execute(&pool)
                             .await;
                     }
@@ -4493,7 +4493,7 @@ mod tests {
         assert_ne!(created[0].email, created[1].email);
 
         for user in &created {
-            sqlx::query!("DELETE FROM users WHERE id = $1", user.id)
+            arsenal_store::query!("DELETE FROM users WHERE id = $1", user.id)
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -4619,7 +4619,7 @@ mod tests {
     /// refuse an empty key even when handed a `SamlUserInfo` that bypassed
     /// `extract_user_info`. Before the fix this test provisioned a row with
     /// `external_id = ''` and a second empty-NameID "user" resolved to the
-    /// SAME row — identity collapse. DB-backed; no-ops without DATABASE_URL.
+    /// SAME row — identity collapse. DB-backed; no-ops without INDENTIADB_URL.
     #[tokio::test]
     async fn empty_name_id_never_reaches_the_external_id_lookup() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
@@ -4645,7 +4645,7 @@ mod tests {
 
         // Cleanup before asserting, in case the guard is absent and rows were
         // created (scoped to this run's username prefix, never a real user).
-        sqlx::query!(
+        arsenal_store::query!(
             "DELETE FROM users WHERE auth_provider = 'saml' AND username LIKE $1",
             format!("nameid3204\\_{}\\_%", run)
         )
@@ -4676,7 +4676,7 @@ mod tests {
         let collapsed = alice.id == bob.id;
 
         for id in [alice.id, bob.id] {
-            let _ = sqlx::query!("DELETE FROM users WHERE id = $1", id)
+            let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", id)
                 .execute(&pool)
                 .await;
         }

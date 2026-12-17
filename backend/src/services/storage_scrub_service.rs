@@ -39,14 +39,14 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
-use crate::services::cluster_lock::{ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{ClusterLock, RegistryLock};
 use crate::storage::verify::{
     checksum_is_content_digest, hash_stream, parse_sha256_hex, spool_and_verify,
 };
@@ -159,7 +159,7 @@ pub struct ScrubResult {
 }
 
 /// A row to verify.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ScrubTarget {
     id: Uuid,
     repository_id: Uuid,
@@ -171,7 +171,7 @@ struct ScrubTarget {
     /// `oci_manifests.size_bytes`, the manifest body length (#4666). See
     /// [`artifact_page_sql`]. Defaults to `None` for donor rows, which are
     /// only read, never judged by length.
-    #[sqlx(default)]
+    #[store(default)]
     stored_len: Option<i64>,
     storage_backend: String,
     storage_path: String,
@@ -203,7 +203,7 @@ enum ObjectCheck {
 }
 
 pub struct StorageScrubService {
-    db: PgPool,
+    db: StorePool,
     storage_registry: Arc<StorageRegistry>,
 }
 
@@ -280,7 +280,7 @@ enum RepairOutcome {
 }
 
 impl StorageScrubService {
-    pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>) -> Self {
+    pub fn new(db: StorePool, storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             db,
             storage_registry,
@@ -290,7 +290,7 @@ impl StorageScrubService {
     /// Run one bounded scrub pass. Returns [`AppError::Conflict`] when another
     /// scrub holds the cluster-wide lock.
     pub async fn run(&self, opts: &ScrubOptions) -> Result<ScrubResult> {
-        let lease = PgAdvisoryLock::new(self.db.clone())
+        let lease = RegistryLock::new(self.db.clone())
             .try_acquire(STORAGE_SCRUB_LOCK_CLASS, 0)
             .await?
             .ok_or_else(|| AppError::Conflict("A storage scrub is already running".into()))?;
@@ -376,7 +376,7 @@ impl StorageScrubService {
     /// scoped runs. Runs under the scrub lock, once per run; both tables are
     /// small and the probes are primary-key lookups.
     async fn prune_bookkeeping(&self) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM storage_scrub_findings f WHERE \
                (f.object_kind = 'artifact' \
                  AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id = f.object_id)) \
@@ -386,7 +386,7 @@ impl StorageScrubService {
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM storage_scrub_state s WHERE s.scope <> $1 \
              AND NOT EXISTS (SELECT 1 FROM repositories r WHERE r.id::text = s.scope)",
         )
@@ -407,7 +407,7 @@ impl StorageScrubService {
         cursor: Option<Uuid>,
         opts: &ScrubOptions,
     ) -> Result<Vec<ScrubTarget>> {
-        let mut q = sqlx::query_as::<_, ScrubTarget>(sqlx::AssertSqlSafe(sql))
+        let mut q = arsenal_store::query_as::<_, ScrubTarget>(arsenal_store::AssertSqlSafe(sql))
             .bind(cursor)
             .bind(PAGE_SIZE);
         if let Some(repo) = opts.repository_id {
@@ -419,7 +419,7 @@ impl StorageScrubService {
     }
 
     async fn load_cursors(&self, scope: &str) -> Result<(Option<Uuid>, Option<Uuid>)> {
-        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        let row: Option<(Option<Uuid>, Option<Uuid>)> = arsenal_store::query_as(
             "SELECT artifact_cursor, oci_blob_cursor FROM storage_scrub_state WHERE scope = $1",
         )
         .bind(scope)
@@ -436,7 +436,7 @@ impl StorageScrubService {
         oci_blob_cursor: Option<Uuid>,
         cycle_completed: bool,
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO storage_scrub_state (scope, artifact_cursor, oci_blob_cursor, \
                  last_run_at, last_cycle_completed_at) \
              VALUES ($4, $1, $2, NOW(), CASE WHEN $3 THEN NOW() END) \
@@ -550,7 +550,7 @@ impl StorageScrubService {
 
         // Confirm the row still references this key and digest: a concurrent
         // republish, delete, or GC reap is not corruption.
-        let live: bool = sqlx::query_scalar(still_live_sql(kind))
+        let live: bool = arsenal_store::query_scalar(still_live_sql(kind))
             .bind(t.id)
             .bind(&t.storage_key)
             .bind(&t.checksum)
@@ -641,7 +641,7 @@ impl StorageScrubService {
             return Ok(RepairOutcome::NoVerifiedCopy);
         };
         let hex_digest = hex::encode(expected);
-        let donors: Vec<ScrubTarget> = sqlx::query_as(
+        let donors: Vec<ScrubTarget> = arsenal_store::query_as(
             "SELECT id, repository_id, storage_key, checksum, storage_backend, \
                     storage_path, format, path FROM ( \
                SELECT a.id, a.repository_id, a.storage_key, a.checksum_sha256 AS checksum, \
@@ -706,7 +706,7 @@ impl StorageScrubService {
             }
             // Re-check the target row right before writing so a key that was
             // deleted or re-pointed meanwhile is not resurrected.
-            let live: bool = sqlx::query_scalar(still_live_sql(kind))
+            let live: bool = arsenal_store::query_scalar(still_live_sql(kind))
                 .bind(t.id)
                 .bind(&t.storage_key)
                 .bind(&t.checksum)
@@ -733,7 +733,7 @@ impl StorageScrubService {
     }
 
     async fn clear_finding(&self, kind: ScrubObjectKind, id: Uuid) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM storage_scrub_findings WHERE object_kind = $1 AND object_id = $2 \
              AND status <> 'repaired'",
         )
@@ -754,7 +754,7 @@ impl StorageScrubService {
         actual_size: Option<i64>,
         detail: Option<String>,
     ) -> Result<ScrubFinding> {
-        let (detected_at, updated_at): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        let (detected_at, updated_at): (DateTime<Utc>, DateTime<Utc>) = arsenal_store::query_as(
             "INSERT INTO storage_scrub_findings (object_kind, object_id, repository_id, \
                  storage_key, expected_sha256, actual_sha256, expected_size, actual_size, \
                  status, detail) \
@@ -803,7 +803,7 @@ impl StorageScrubService {
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ScrubFinding>> {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct Row {
             object_kind: String,
             object_id: Uuid,
@@ -818,7 +818,7 @@ impl StorageScrubService {
             detected_at: DateTime<Utc>,
             updated_at: DateTime<Utc>,
         }
-        let rows: Vec<Row> = sqlx::query_as(
+        let rows: Vec<Row> = arsenal_store::query_as(
             "SELECT object_kind, object_id, repository_id, storage_key, expected_sha256, \
                     actual_sha256, expected_size, actual_size, status, detail, detected_at, \
                     updated_at \
@@ -942,13 +942,15 @@ mod db_tests {
             fx.user_id,
         )
         .await;
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1, size_bytes = $2 WHERE id = $3")
-            .bind(sha_hex(original))
-            .bind(original.len() as i64)
-            .bind(id)
-            .execute(&fx.pool)
-            .await
-            .expect("record checksum");
+        arsenal_store::query(
+            "UPDATE artifacts SET checksum_sha256 = $1, size_bytes = $2 WHERE id = $3",
+        )
+        .bind(sha_hex(original))
+        .bind(original.len() as i64)
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("record checksum");
         (id, key)
     }
 
@@ -961,8 +963,8 @@ mod db_tests {
         }
     }
 
-    async fn finding_status(pool: &PgPool, id: Uuid) -> Option<String> {
-        sqlx::query_scalar(
+    async fn finding_status(pool: &StorePool, id: Uuid) -> Option<String> {
+        arsenal_store::query_scalar(
             "SELECT status FROM storage_scrub_findings WHERE object_kind = 'artifact' \
              AND object_id = $1",
         )
@@ -1070,32 +1072,19 @@ mod db_tests {
             b"double-count-originaX",
         )
         .await;
-        for sql in [
-            format!(
-                "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS \
-                 $$BEGIN IF NEW.storage_key = '{key}' THEN RAISE EXCEPTION 'test'; END IF; \
-                 RETURN NEW; END$$"
-            ),
-            format!(
-                "CREATE TRIGGER {func} BEFORE INSERT ON storage_scrub_findings \
-                 FOR EACH ROW EXECUTE FUNCTION {func}()"
-            ),
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
-                .execute(&fx.pool)
-                .await
-                .expect("install trigger");
-        }
+        fx.pool
+            .fixture_sql(&format!(
+                "CREATE TRIGGER {func} BEFORE INSERT ON storage_scrub_findings
+            WHEN NEW.storage_key = '{key}' BEGIN SELECT RAISE(ABORT,'test'); END"
+            ))
+            .await
+            .unwrap();
         let svc = StorageScrubService::new(fx.pool.clone(), fx.state.storage_registry.clone());
         let res = svc.run(&opts(&fx, false)).await;
-        for sql in [
-            format!("DROP TRIGGER {func} ON storage_scrub_findings"),
-            format!("DROP FUNCTION {func}()"),
-        ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*sql))
-                .execute(&fx.pool)
-                .await;
-        }
+        fx.pool
+            .fixture_sql(&format!("DROP TRIGGER {func}"))
+            .await
+            .unwrap();
         fx.teardown().await;
         let res = res.expect("scrub run");
         assert_eq!(res.errors.len(), 1, "{res:?}");
@@ -1174,7 +1163,7 @@ mod db_tests {
             })
             .await
             .expect("scrub run");
-        let detail: Option<String> = sqlx::query_scalar(
+        let detail: Option<String> = arsenal_store::query_scalar(
             "SELECT detail FROM storage_scrub_findings WHERE object_kind = 'artifact' \
              AND object_id = $1",
         )
@@ -1185,13 +1174,13 @@ mod db_tests {
 
         // A later run with room for every copy reads them all and reports
         // that none verified.
-        sqlx::query("DELETE FROM storage_scrub_state WHERE scope = $1")
+        arsenal_store::query("DELETE FROM storage_scrub_state WHERE scope = $1")
             .bind(fx.repo_id.to_string())
             .execute(&fx.pool)
             .await
             .expect("reset cursor");
         let full = svc.run(&opts(&fx, true)).await.expect("full run");
-        let full_detail: Option<String> = sqlx::query_scalar(
+        let full_detail: Option<String> = arsenal_store::query_scalar(
             "SELECT detail FROM storage_scrub_findings WHERE object_kind = 'artifact' \
              AND object_id = $1",
         )
@@ -1266,7 +1255,7 @@ mod db_tests {
         };
         let gone_artifact = Uuid::new_v4();
         let gone_scope = Uuid::new_v4().to_string();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO storage_scrub_findings (object_kind, object_id, repository_id, \
                  storage_key, expected_sha256, status) \
              VALUES ('artifact', $1, $2, 'gone/key', 'x', 'corrupt')",
@@ -1276,7 +1265,7 @@ mod db_tests {
         .execute(&fx.pool)
         .await
         .expect("seed finding");
-        sqlx::query("INSERT INTO storage_scrub_state (scope) VALUES ($1)")
+        arsenal_store::query("INSERT INTO storage_scrub_state (scope) VALUES ($1)")
             .bind(&gone_scope)
             .execute(&fx.pool)
             .await
@@ -1284,18 +1273,20 @@ mod db_tests {
         let svc = StorageScrubService::new(fx.pool.clone(), fx.state.storage_registry.clone());
         svc.run(&opts(&fx, false)).await.expect("scrub run");
         let finding = finding_status(&fx.pool, gone_artifact).await;
-        let state: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM storage_scrub_state WHERE scope = $1")
-                .bind(&gone_scope)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("count state");
-        let own: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM storage_scrub_state WHERE scope = $1")
-                .bind(fx.repo_id.to_string())
-                .fetch_one(&fx.pool)
-                .await
-                .expect("count own state");
+        let state: i64 = arsenal_store::query_scalar(
+            "SELECT count(*) FROM storage_scrub_state WHERE scope = $1",
+        )
+        .bind(&gone_scope)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count state");
+        let own: i64 = arsenal_store::query_scalar(
+            "SELECT count(*) FROM storage_scrub_state WHERE scope = $1",
+        )
+        .bind(fx.repo_id.to_string())
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count own state");
         fx.teardown().await;
         assert_eq!(finding, None, "a finding of a hard-deleted row is pruned");
         assert_eq!(state, 0, "a deleted repository's cursor is pruned");
@@ -1363,7 +1354,7 @@ mod db_tests {
             path: fx.storage_dir.to_string_lossy().into_owned(),
         });
         // A GC pass claimed the key for delete just now.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, \
                  source_repository_id, leased_at) VALUES ($1, $2, $3, $4, NOW())",
         )
@@ -1379,7 +1370,7 @@ mod db_tests {
         let leased = svc.run(&opts(&fx, true)).await.expect("scrub run");
         let leased_status = finding_status(&fx.pool, bad).await;
         let leased_bytes = fs_storage(&fx).get(&cas).await.expect("object");
-        let detail: Option<String> = sqlx::query_scalar(
+        let detail: Option<String> = arsenal_store::query_scalar(
             "SELECT detail FROM storage_scrub_findings WHERE object_kind = 'artifact' \
              AND object_id = $1",
         )
@@ -1390,7 +1381,7 @@ mod db_tests {
         .flatten();
 
         // The GC delete failed and released its lease (#5168).
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_gc_candidates SET leased_at = NULL \
              WHERE storage_key = $1 AND storage_backend = $2 AND storage_path = $3",
         )
@@ -1402,7 +1393,7 @@ mod db_tests {
         .expect("release lease");
         let released = svc.run(&opts(&fx, true)).await.expect("second run");
         let fixed = fs_storage(&fx).get(&cas).await.expect("object");
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM oci_gc_candidates \
              WHERE storage_key = $1 AND storage_backend = $2 AND storage_path = $3",
         )
@@ -1512,14 +1503,14 @@ mod db_tests {
             stored,
         )
         .await;
-        sqlx::query("UPDATE artifacts SET size_bytes = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE artifacts SET size_bytes = $1 WHERE id = $2")
             .bind(image_size)
             .bind(id)
             .execute(&fx.pool)
             .await
             .expect("record image size");
         if recorded {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes) \
                  VALUES ($1, $2, 'application/vnd.oci.image.manifest.v1+json', $3)",
             )
@@ -1609,7 +1600,7 @@ mod db_tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let lease = PgAdvisoryLock::new(pool.clone())
+        let lease = RegistryLock::new(pool.clone())
             .try_acquire(STORAGE_SCRUB_LOCK_CLASS, 0)
             .await
             .expect("lock")

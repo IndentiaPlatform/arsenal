@@ -178,12 +178,13 @@ async fn all_users_groups(
 }
 
 async fn target_doc(state: &SharedState, name: &str) -> ViewResult<Value> {
-    let doc: Option<Value> =
-        sqlx::query_scalar("SELECT document FROM compat_permission_targets WHERE name = $1")
-            .bind(name)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db)?;
+    let doc: Option<Value> = arsenal_store::query_scalar(
+        "SELECT document FROM compat_permission_targets WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db)?;
     doc.ok_or_else(|| {
         flat(
             StatusCode::NOT_FOUND,
@@ -271,7 +272,7 @@ async fn locked_users(
     State(state): State<SharedState>,
     _a: CompatAdmin,
 ) -> ViewResult<Json<Vec<String>>> {
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = arsenal_store::query_scalar(
         "SELECT username FROM users WHERE locked_until > now() ORDER BY username",
     )
     .fetch_all(&state.db)

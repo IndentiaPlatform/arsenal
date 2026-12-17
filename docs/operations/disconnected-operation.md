@@ -72,7 +72,7 @@ services the operator configured inside the deployment, not an upstream:
 - Webhook delivery retries (`scheduler_service.rs`). They go to endpoints that
   an administrator registered.
 - Health monitor (`scheduler_service.rs`). It probes the configured Trivy,
-  OpenSearch, OpenSCAP and Dependency-Track sidecars.
+  IndentiaDB, OpenSCAP and Dependency-Track sidecars.
 - LDAP directory reconcile, password-expiry email (SMTP), scheduled backups,
   storage scrub, and OpenTelemetry export (`OTEL_*`). These go to services
   configured for the deployment.

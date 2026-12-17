@@ -435,7 +435,7 @@ fn prepare_build(req: &CreateImageBuildRequest, settings: &ImageBuildSettings) -
 /// exist anywhere. A Virtual repository records no manifests of its own, so
 /// neither tags nor digests resolve on one.
 async fn resolve_manifest_digest(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: Uuid,
     repo_key: &str,
     image: &str,
@@ -449,7 +449,7 @@ async fn resolve_manifest_digest(
             "no manifest {reference} for image {image}"
         )));
     }
-    let digest = sqlx::query_scalar::<_, String>(
+    let digest = arsenal_store::query_scalar::<_, String>(
         "SELECT manifest_digest FROM oci_tags WHERE repository_id = $1 AND name = $2 AND tag = $3",
     )
     .bind(repo_id)
@@ -537,7 +537,7 @@ const ANCESTOR_CATALOG_PATHS_SQL: &str = concat!(
 /// second arm matters because pushing an index records a reference to every
 /// digest it lists, whether or not this repository holds that manifest.
 async fn digest_belongs_to_image(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: Uuid,
     repo_key: &str,
     image: &str,
@@ -549,7 +549,7 @@ async fn digest_belongs_to_image(
     if !manifest_recorded_in_repository(db, repo_id, digest).await? {
         return Ok(false);
     }
-    let tagged: bool = sqlx::query_scalar(ANCESTOR_TAGGED_UNDER_IMAGE_SQL)
+    let tagged: bool = arsenal_store::query_scalar(ANCESTOR_TAGGED_UNDER_IMAGE_SQL)
         .bind(repo_id)
         .bind(digest)
         .bind(MAX_OWNING_INDEX_DEPTH)
@@ -559,7 +559,7 @@ async fn digest_belongs_to_image(
     if tagged {
         return Ok(true);
     }
-    let paths: Vec<String> = sqlx::query_scalar(ANCESTOR_CATALOG_PATHS_SQL)
+    let paths: Vec<String> = arsenal_store::query_scalar(ANCESTOR_CATALOG_PATHS_SQL)
         .bind(repo_id)
         .bind(digest)
         .bind(MAX_OWNING_INDEX_DEPTH)
@@ -577,11 +577,11 @@ async fn digest_belongs_to_image(
 /// it). Used for the children an index lists, which are read only when this
 /// repository holds them.
 pub(crate) async fn manifest_recorded_in_repository(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: Uuid,
     digest: &str,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+    Ok(arsenal_store::query_scalar(
         concat!(
             "SELECT EXISTS (SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = $2) \
                  OR EXISTS (SELECT 1 FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2) \
@@ -605,11 +605,11 @@ pub(crate) async fn manifest_recorded_in_repository(
 /// repositories the object of a blob recorded only for another repository is
 /// readable by its digest key.
 pub(crate) async fn blob_recorded_in_repository(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: Uuid,
     digest: &str,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+    Ok(arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2)",
     )
     .bind(repo_id)
@@ -622,13 +622,13 @@ pub(crate) async fn blob_recorded_in_repository(
 /// names `digest`, or a live manifest-shaped catalog row of the repository
 /// with those bytes is attributed to `image` by its path.
 async fn digest_directly_owned(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: Uuid,
     repo_key: &str,
     image: &str,
     digest: &str,
 ) -> Result<bool> {
-    let tagged: bool = sqlx::query_scalar(
+    let tagged: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_tags \
          WHERE repository_id = $1 AND name = $2 AND manifest_digest = $3)",
     )
@@ -646,7 +646,7 @@ async fn digest_directly_owned(
     else {
         return Ok(false);
     };
-    let paths: Vec<String> = sqlx::query_scalar(SELECT_LIVE_MANIFEST_ROW_PATHS_SQL)
+    let paths: Vec<String> = arsenal_store::query_scalar(SELECT_LIVE_MANIFEST_ROW_PATHS_SQL)
         .bind(repo_id)
         .bind(hex)
         .fetch_all(db)
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     fn test_state() -> SharedState {
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(
             crate::storage::filesystem::FilesystemStorage::new("/tmp/test-image-builds"),
@@ -1366,7 +1366,7 @@ mod tests {
     /// digest.
     async fn store_config(
         storage: &dyn crate::storage::StorageBackend,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         marker: &str,
     ) -> String {
@@ -1383,7 +1383,7 @@ mod tests {
     /// Store `bytes` as a blob recorded for `repo_id`; returns its digest.
     async fn store_blob(
         storage: &dyn crate::storage::StorageBackend,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         bytes: Vec<u8>,
     ) -> String {
@@ -1394,7 +1394,7 @@ mod tests {
             .put(&blob_storage_key(&digest), bytes.into())
             .await
             .expect("put blob");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
         )
@@ -1439,7 +1439,7 @@ mod tests {
     /// carries `marker`. Returns the manifest bytes and digest.
     async fn store_image(
         storage: &dyn crate::storage::StorageBackend,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         marker: &str,
     ) -> (Vec<u8>, String) {
@@ -1452,7 +1452,7 @@ mod tests {
     /// recorded for `repo_id`. Returns the index digest.
     async fn store_attested_index(
         storage: &dyn crate::storage::StorageBackend,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         child: &str,
         attestation_config: &str,
@@ -1502,8 +1502,14 @@ mod tests {
         .unwrap()
     }
 
-    async fn tag(pool: &sqlx::PgPool, repo_id: Uuid, image: &str, tag: &str, digest: &str) {
-        sqlx::query(
+    async fn tag(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        image: &str,
+        tag: &str,
+        digest: &str,
+    ) {
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, $2, $3, $4, $5)",
         )
@@ -1520,13 +1526,13 @@ mod tests {
     /// A manifest catalog row (`v2/<image>/manifests/<digest>`) with no tag, as
     /// data migrated from another registry can carry.
     async fn catalog_manifest(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         image: &str,
         digest: &str,
         size: usize,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
@@ -1542,8 +1548,13 @@ mod tests {
         .expect("insert manifest row");
     }
 
-    async fn record_manifest(pool: &sqlx::PgPool, repo_id: Uuid, digest: &str, media: &str) {
-        sqlx::query(
+    async fn record_manifest(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        digest: &str,
+        media: &str,
+    ) {
+        arsenal_store::query(
             "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes) \
              VALUES ($1, $2, $3, 1) ON CONFLICT DO NOTHING",
         )
@@ -1555,8 +1566,8 @@ mod tests {
         .expect("insert oci_manifests row");
     }
 
-    async fn reference(pool: &sqlx::PgPool, repo_id: Uuid, parent: &str, child: &str) {
-        sqlx::query(
+    async fn reference(pool: &arsenal_store::StorePool, repo_id: Uuid, parent: &str, child: &str) {
+        arsenal_store::query(
             "INSERT INTO oci_manifest_refs (repository_id, parent_digest, child_digest) \
              VALUES ($1, $2, $3)",
         )
@@ -1600,7 +1611,7 @@ mod tests {
     /// as two repositories on a shared cloud bucket are. Both hold an image
     /// named `team/app`, so only the repository scope separates them.
     struct SharedStoragePair {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         dir: std::path::PathBuf,
         private_id: Uuid,
         public_id: Uuid,
@@ -1648,7 +1659,7 @@ mod tests {
                 tdh::create_repo(&pool, "local", "docker").await;
             let _ = std::fs::remove_dir_all(&public_dir);
             tdh::publish_repo(&pool, public_id).await;
-            sqlx::query("UPDATE repositories SET storage_path = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET storage_path = $1 WHERE id = $2")
                 .bind(dir.to_string_lossy().to_string())
                 .bind(public_id)
                 .execute(&pool)
@@ -1700,7 +1711,7 @@ mod tests {
             let (bytes, owned_deleted) =
                 store_image(storage, &pool, public_id, "public-deleted").await;
             catalog_manifest(&pool, public_id, app, &owned_deleted, bytes.len()).await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
             )
             .bind(public_id)
@@ -1855,7 +1866,7 @@ mod tests {
 
         async fn cleanup(self) {
             for id in [self.private_id, self.public_id] {
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await;
@@ -2090,7 +2101,7 @@ mod tests {
             )
         };
         let builds = || async {
-            sqlx::query_scalar::<_, i64>(
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM image_builds WHERE repository_id = $1",
             )
             .bind(repo_id)
@@ -2111,7 +2122,7 @@ mod tests {
         tdh::grant_repo_access(&pool, repo_id, user_id).await;
         assert_eq!(render().await, StatusCode::OK, "render, developer");
 
-        let _ = sqlx::query("DELETE FROM image_builds WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM image_builds WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;

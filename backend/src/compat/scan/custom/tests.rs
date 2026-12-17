@@ -185,7 +185,7 @@ async fn store_round_trip_and_findings() {
     assert_eq!(CustomIssue::from_row(&row), issue);
 
     // An npm artifact `pkg@1.0.0` derives a finding of the custom issue.
-    let repo: Uuid = sqlx::query_scalar(
+    let repo: Uuid = arsenal_store::query_scalar(
         "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path) \
          VALUES ($1, $1, 'npm'::repository_format, 'local', 'filesystem', '/tmp/none') RETURNING id",
     )
@@ -193,7 +193,7 @@ async fn store_round_trip_and_findings() {
     .fetch_one(&db)
     .await
     .unwrap();
-    let art: Uuid = sqlx::query_scalar(
+    let art: Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
          content_type, storage_key) VALUES ($1, $2, $3, '1.0.0', 6, $4, 'application/octet-stream', $2) \
          RETURNING id",
@@ -205,7 +205,7 @@ async fn store_round_trip_and_findings() {
     .fetch_one(&db)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'npm', $2)",
     )
     .bind(art)
@@ -216,12 +216,13 @@ async fn store_round_trip_and_findings() {
     crate::compat::scan::findings::ingest(&db, None, art, false)
         .await
         .unwrap();
-    let found: Vec<(String, String)> =
-        sqlx::query_as("SELECT issue_id, severity FROM compat_xr_findings WHERE artifact_id = $1")
-            .bind(art)
-            .fetch_all(&db)
-            .await
-            .unwrap();
+    let found: Vec<(String, String)> = arsenal_store::query_as(
+        "SELECT issue_id, severity FROM compat_xr_findings WHERE artifact_id = $1",
+    )
+    .bind(art)
+    .fetch_all(&db)
+    .await
+    .unwrap();
     assert_eq!(found, vec![(id.clone(), "High".to_string())]);
 
     // An update re-rates the finding and marks the artifact stale.
@@ -235,7 +236,7 @@ async fn store_round_trip_and_findings() {
         (row.severity.as_str(), row.summary.as_str()),
         ("Critical", "s2")
     );
-    let (sev, stale): (String, bool) = sqlx::query_as(
+    let (sev, stale): (String, bool) = arsenal_store::query_as(
         "SELECT f.severity, x.findings_at IS NULL FROM compat_xr_findings f \
          JOIN compat_xr_artifacts x USING (artifact_id) WHERE f.artifact_id = $1",
     )
@@ -248,17 +249,18 @@ async fn store_round_trip_and_findings() {
     assert!(delete(&db, &id).await.unwrap());
     assert!(!delete(&db, &id).await.unwrap());
     assert!(get(&db, &id).await.unwrap().is_none());
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM compat_xr_findings WHERE artifact_id = $1")
-            .bind(art)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let left: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM compat_xr_findings WHERE artifact_id = $1",
+    )
+    .bind(art)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(left, 0);
     let mut upd2 = upd.clone();
     upd2.id = "EP-NOSUCH-X".into();
     assert!(!update(&db, &upd2).await.unwrap());
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo)
         .execute(&db)
         .await

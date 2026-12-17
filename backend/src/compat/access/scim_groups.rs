@@ -58,7 +58,7 @@ pub fn routes() -> Router<SharedState> {
 // ---------------------------------------------------------------- documents
 
 /// A native group as SCIM sees it.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ScimGroupRow {
     pub id: Uuid,
     pub name: String,
@@ -324,7 +324,7 @@ const GROUP_QUERY: &str = "SELECT g.id, g.name, \
      WHERE ($1::text IS NULL OR lower(g.name) = lower($1)) \
      GROUP BY g.id ORDER BY g.name";
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     tracing::error!(error = %e, "SCIM group query failed");
     scim_error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
@@ -334,7 +334,7 @@ fn bad_request(detail: impl Into<String>) -> Response {
 }
 
 async fn query_groups(state: &SharedState, name: Option<&str>) -> ScimResult<Vec<ScimGroupRow>> {
-    sqlx::query_as::<_, ScimGroupRow>(GROUP_QUERY)
+    arsenal_store::query_as::<_, ScimGroupRow>(GROUP_QUERY)
         .bind(name)
         .fetch_all(&state.db)
         .await

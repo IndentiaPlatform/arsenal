@@ -75,7 +75,7 @@ const BLOCKED_HOSTS: &[&str] = &[
     "backend",
     "postgres",
     "redis",
-    "opensearch",
+    "indentiadb_search",
     "trivy",
 ];
 

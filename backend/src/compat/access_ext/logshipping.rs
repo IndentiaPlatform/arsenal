@@ -10,6 +10,7 @@
 //! in `compat_settings` (migration 1109) under [`SETTING_KEY`]; without a
 //! row log shipping is disabled. Nothing ships logs: the flag is recorded.
 
+use arsenal_store::{Row, StorePool};
 use axum::{
     body::Bytes,
     extract::State,
@@ -19,7 +20,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sqlx::{PgPool, Row};
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatAdmin;
@@ -63,14 +63,14 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-fn db_err(e: sqlx::Error) -> Response {
+fn db_err(e: arsenal_store::Error) -> Response {
     tracing::error!(error = %e, "compat logshipping: database error");
     error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 /// The stored `enabled` flag (`false` without a row).
-pub async fn load(db: &PgPool) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query("SELECT document FROM compat_settings WHERE key = $1")
+pub async fn load(db: &StorePool) -> Result<bool, arsenal_store::Error> {
+    let row = arsenal_store::query("SELECT document FROM compat_settings WHERE key = $1")
         .bind(SETTING_KEY)
         .fetch_optional(db)
         .await?;
@@ -80,8 +80,8 @@ pub async fn load(db: &PgPool) -> Result<bool, sqlx::Error> {
 }
 
 /// Store `enabled`.
-pub async fn store(db: &PgPool, enabled: bool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn store(db: &StorePool, enabled: bool) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO compat_settings (key, document) VALUES ($1, $2) \
          ON CONFLICT (key) DO UPDATE SET document = EXCLUDED.document, updated_at = NOW()",
     )

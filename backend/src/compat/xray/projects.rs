@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
-use sqlx::PgPool;
 
 use crate::api::middleware::auth::AuthExtension;
 use crate::compat::auth::is_unscoped_admin;
@@ -59,11 +59,11 @@ pub enum Caller {
 }
 
 impl Caller {
-    pub async fn load(db: &PgPool, user: &AuthExtension) -> sqlx::Result<Self> {
+    pub async fn load(db: &StorePool, user: &AuthExtension) -> arsenal_store::Result<Self> {
         if is_unscoped_admin(user) {
             return Ok(Self::Admin);
         }
-        let rows: Vec<(String, String, Vec<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, Vec<String>)> = arsenal_store::query_as(
             "SELECT p.key, r.type, r.actions
                FROM compat_ax_project_members m
                JOIN projects p ON p.id = m.project_id
@@ -138,8 +138,8 @@ pub fn is_role_action(action: &str) -> bool {
 }
 
 /// Whether the project `key` exists.
-pub async fn project_exists(db: &PgPool, key: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
+pub async fn project_exists(db: &StorePool, key: &str) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
         .bind(key)
         .fetch_one(db)
         .await
@@ -154,7 +154,7 @@ pub fn project_not_found(key: &str) -> XrayError {
 }
 
 /// A database failure as an Xray `500`.
-pub fn db_error(e: sqlx::Error) -> XrayError {
+pub fn db_error(e: arsenal_store::Error) -> XrayError {
     tracing::warn!(error = %e, "compat xray database error");
     XrayError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }

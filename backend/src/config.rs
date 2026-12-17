@@ -84,7 +84,7 @@ mod test_env {
     //! that with [`std::env::set_var`], which mutates state shared by the
     //! *entire process*. Under `cargo test` the whole suite runs in **one**
     //! process across many threads, so while a config test held the sentinel
-    //! `DATABASE_URL=postgresql://127.0.0.1:1/testdb` (a deliberately dead
+    //! `INDENTIADB_URL=http://127.0.0.1:1` (a deliberately dead
     //! port), every DB-backed test that happened to start during that window
     //! read the sentinel and failed with `Connection refused (os error 111)`.
     //! Restoring the saved value promptly narrowed the window but could never
@@ -95,7 +95,7 @@ mod test_env {
     //! gets its own map; [`set_var`] and [`remove_var`] write only to that map,
     //! and [`var`] consults it before falling back to [`std::env::var`]. A
     //! config test therefore sees exactly the environment it asked for, while a
-    //! DB-backed test on another thread keeps seeing the real `DATABASE_URL`.
+    //! DB-backed test on another thread keeps seeing the real `INDENTIADB_URL`.
     //! No mutation is ever visible off-thread, so there is no window to lose.
     //!
     //! Note this is why the fix is *not* a connect retry: port 1 is not
@@ -113,7 +113,7 @@ mod test_env {
     thread_local! {
         /// This thread's overrides. `Some(v)` shadows the process value with
         /// `v`; `None` masks the variable as unset even when the process
-        /// defines it (so the "`DATABASE_URL` not set" error paths stay
+        /// defines it (so the "`INDENTIADB_URL` not set" error paths stay
         /// testable without unsetting it for anyone else).
         static OVERLAY: RefCell<HashMap<String, Option<String>>> =
             RefCell::new(HashMap::new());
@@ -160,16 +160,16 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-/// The `DATABASE_URL` value backend images up to 1.11.x baked into their
-/// environment (`ENV DATABASE_URL=set-database-url-at-runtime`). The
+/// The `INDENTIADB_URL` value backend images up to 1.11.x baked into their
+/// environment (`ENV INDENTIADB_URL=set-database-url-at-runtime`). The
 /// Dockerfiles no longer set it (#4819); an environment copied from an older
 /// container (`docker inspect`, a rendered pod spec) can still carry it, so
 /// it counts as unset rather than as a connection string. Scoped to
-/// `DATABASE_URL`: for any other setting it is an ordinary value.
+/// `INDENTIADB_URL`: for any other setting it is an ordinary value.
 const LEGACY_DATABASE_URL_PLACEHOLDER: &str = "set-database-url-at-runtime";
 
 fn is_legacy_image_placeholder(name: &str, value: &str) -> bool {
-    name == "DATABASE_URL" && value.trim() == LEGACY_DATABASE_URL_PLACEHOLDER
+    name == "INDENTIADB_URL" && value.trim() == LEGACY_DATABASE_URL_PLACEHOLDER
 }
 
 /// Resolve a sensitive setting from the environment (#4142).
@@ -981,24 +981,24 @@ pub struct Config {
     /// that exist; it is never silently replaced.
     pub openscap_profile: String,
 
-    /// OpenSearch URL for search indexing (optional)
-    pub opensearch_url: Option<String>,
+    /// IndentiaDB URL for search indexing (optional)
+    pub indentiadb_search_url: Option<String>,
 
-    /// OpenSearch username for authentication (optional)
-    pub opensearch_username: Option<String>,
+    /// IndentiaDB username for authentication (optional)
+    pub indentiadb_search_username: Option<String>,
 
-    /// OpenSearch password for authentication (optional)
-    pub opensearch_password: Option<String>,
+    /// IndentiaDB password for authentication (optional)
+    pub indentiadb_search_password: Option<String>,
 
-    /// Allow invalid TLS certificates when connecting to OpenSearch (default: false)
-    pub opensearch_allow_invalid_certs: bool,
+    /// Allow invalid TLS certificates when connecting to IndentiaDB (default: false)
+    pub indentiadb_search_allow_invalid_certs: bool,
 
-    /// Prefix prepended to both OpenSearch index names (`artifacts`,
+    /// Prefix prepended to both IndentiaDB index names (`artifacts`,
     /// `repositories`). Empty by default, which preserves the historical
     /// unprefixed names. Set this when more than one Artifact Keeper instance
-    /// shares an OpenSearch cluster, so the instances do not read and write
-    /// each other's documents (#3669). Env var: `OPENSEARCH_INDEX_PREFIX`.
-    pub opensearch_index_prefix: String,
+    /// shares an IndentiaDB cluster, so the instances do not read and write
+    /// each other's documents (#3669). Env var: `INDENTIADB_SEARCH_INDEX_PREFIX`.
+    pub indentiadb_search_index_prefix: String,
 
     /// Path for scan workspace shared with Trivy
     pub scan_workspace_path: String,
@@ -1041,7 +1041,7 @@ pub struct Config {
     /// endpoints regardless of this flag.
     pub expose_detailed_health: bool,
 
-    /// When true, `/readyz` answers 503 while OpenSearch is unhealthy (or not
+    /// When true, `/readyz` answers 503 while IndentiaDB is unhealthy (or not
     /// configured), naming it under `failing`. Default false: ready means
     /// "can serve artifacts" (database + migrations), and search status is
     /// only reported under `dependencies` (#4610). Set it where search is part
@@ -1269,7 +1269,7 @@ pub struct Config {
     /// Env var: `STUCK_SCAN_REAP_LIMIT`. Default: 1000. PR #1212 audit M1.
     pub stuck_scan_reap_limit: i64,
 
-    /// Run proxy file scans and `POST /security/scan` from the durable Postgres
+    /// Run proxy file scans and `POST /security/scan` from the durable IndentiaDB
     /// queue rather than in this process (#5231's in-flight table and a spawned task).
     /// Env var: `SCAN_QUEUE_ENABLED`. Default: false.
     pub scan_queue_enabled: bool,
@@ -1393,22 +1393,9 @@ pub struct Config {
     /// value fails startup.
     pub metrics_bind_ip: std::net::IpAddr,
 
-    /// Maximum number of connections in the PostgreSQL pool, per replica.
-    /// Defaults to 50. Increase for higher concurrency, decrease for
-    /// databases with restricted connection budgets (e.g., shared RDS).
-    ///
-    /// Size the whole fleet, not one replica (#4549):
-    /// `DATABASE_MAX_CONNECTIONS × replicas` + the single-flight lock/wait
-    /// connections held outside the pool (capped per replica by
-    /// `PROXY_SINGLEFLIGHT_MAX_LOCK_WAITERS`) + headroom for one
-    /// rolling-update surge replica must stay below Postgres
-    /// `max_connections`. The defaults give 3 × 50 = 150 against a stock
-    /// server's 100; see the Database section of `.env.example`.
+    /// Concurrent registry handles permitted per replica. They share a
+    /// working view of the current tenant. Default 50.
     pub database_max_connections: u32,
-
-    /// Minimum number of idle connections kept in the PostgreSQL pool.
-    /// Defaults to 5. Set to 0 to allow the pool to scale down completely.
-    pub database_min_connections: u32,
 
     /// Timeout in seconds for acquiring a connection from the pool before
     /// returning an error. Defaults to 5. Kept short so that callers fail fast
@@ -1505,26 +1492,6 @@ pub struct Config {
     /// (GHSA-9f9r-c4w8-rjv9). Env var: `UPLOAD_MAX_IN_FLIGHT_PER_PRINCIPAL`.
     /// Default 64. Set to 0 to disable the cap.
     pub upload_max_in_flight_per_principal: usize,
-
-    /// Idle timeout in seconds. Connections idle longer than this will be
-    /// closed. Defaults to 600 (10 minutes).
-    pub database_idle_timeout_secs: u64,
-
-    /// Maximum lifetime in seconds for a pooled connection. Connections
-    /// older than this are recycled even if still healthy. Defaults to
-    /// 1800 (30 minutes). Useful when the database has a connection
-    /// lifetime policy or when running behind a TCP load balancer with an
-    /// idle disconnect.
-    pub database_max_lifetime_secs: u64,
-
-    /// Arm server-side TCP keepalives (15 s idle, 5 s interval, 3 probes) on
-    /// every new pool connection with an `after_connect` `set_config` query
-    /// (#4549), so Postgres reaps a force-killed pod's sessions in about 30 s.
-    /// Defaults to `true`; `DATABASE_TCP_KEEPALIVES=false` (or `0`) skips the
-    /// hook. A failure of that query is logged once and never fails the
-    /// connection; a pooler in transaction mode may not carry the setting to
-    /// the server session that ends up serving a query.
-    pub database_tcp_keepalives: bool,
 
     /// Master on/off switch for HTTP rate limiting. When `false`, none of
     /// the per-IP / per-user rate-limit middleware layers are installed, so
@@ -1754,7 +1721,7 @@ pub struct Config {
 
     // -- Proxy pull-through cache cross-replica single-flight (#1609) --
     /// Enable the cross-replica single-flight coordinator for pull-through cache
-    /// fills: a PostgreSQL advisory lock keyed on the cache key so exactly ONE
+    /// fills: an IndentiaDB lease keyed on the cache key so exactly ONE
     /// replica cold-fetches a given object cluster-wide instead of up to N (which
     /// flaps the storage ETag under readers → `Stale file handle` / truncated
     /// `.sha1`, #1606). Opt-in HA feature (like `presigned_downloads_enabled`):
@@ -1974,11 +1941,11 @@ redacted_debug!(Config {
     show scan_token_ttl_seconds,
     show openscap_url,
     show openscap_profile,
-    show opensearch_url,
-    show opensearch_username,
-    redact_option opensearch_password,
-    show opensearch_allow_invalid_certs,
-    show opensearch_index_prefix,
+    show indentiadb_search_url,
+    show indentiadb_search_username,
+    redact_option indentiadb_search_password,
+    show indentiadb_search_allow_invalid_certs,
+    show indentiadb_search_index_prefix,
     show scan_workspace_path,
     show demo_mode,
     show guest_access_enabled,
@@ -2031,11 +1998,7 @@ redacted_debug!(Config {
     show grpc_bind_ip,
     show metrics_bind_ip,
     show database_max_connections,
-    show database_min_connections,
     show database_acquire_timeout_secs,
-    show database_idle_timeout_secs,
-    show database_max_lifetime_secs,
-    show database_tcp_keepalives,
     show auth_max_concurrency,
     show global_max_concurrency,
     show global_request_timeout_secs,
@@ -2145,11 +2108,11 @@ impl Default for Config {
             scan_token_ttl_seconds: 300,
             openscap_url: None,
             openscap_profile: crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into(),
-            opensearch_url: None,
-            opensearch_username: None,
-            opensearch_password: None,
-            opensearch_allow_invalid_certs: false,
-            opensearch_index_prefix: String::new(),
+            indentiadb_search_url: None,
+            indentiadb_search_username: None,
+            indentiadb_search_password: None,
+            indentiadb_search_allow_invalid_certs: false,
+            indentiadb_search_index_prefix: String::new(),
             scan_workspace_path: "/tmp/scan-workspace".into(),
             demo_mode: false,
             guest_access_enabled: true,
@@ -2208,11 +2171,7 @@ impl Default for Config {
             grpc_bind_ip: DEFAULT_LISTENER_BIND_IP,
             metrics_bind_ip: DEFAULT_LISTENER_BIND_IP,
             database_max_connections: 50,
-            database_min_connections: 5,
             database_acquire_timeout_secs: 5,
-            database_idle_timeout_secs: 600,
-            database_max_lifetime_secs: 1800,
-            database_tcp_keepalives: true,
             auth_max_concurrency: default_auth_max_concurrency(),
             global_max_concurrency: 512,
             global_request_timeout_secs: 120,
@@ -2327,9 +2286,9 @@ impl Config {
                 .as_deref(),
         );
         let config = Self {
-            database_url: secret_or_env("DATABASE_URL")
+            database_url: secret_or_env("INDENTIADB_URL")
                 .map_err(AppError::Config)?
-                .ok_or_else(|| AppError::Config("DATABASE_URL not set".into()))?,
+                .ok_or_else(|| AppError::Config("INDENTIADB_URL not set".into()))?,
             bind_address: env::var("BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0:8080".into()),
             log_level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".into()),
             environment: env::var("ENVIRONMENT").unwrap_or_else(|_| "development".into()),
@@ -2391,15 +2350,17 @@ impl Config {
                 .unwrap_or_else(|| {
                     crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into()
                 }),
-            opensearch_url: env::var("OPENSEARCH_URL").ok(),
-            opensearch_username: env::var("OPENSEARCH_USERNAME").ok(),
-            opensearch_password: secret_or_env("OPENSEARCH_PASSWORD").map_err(AppError::Config)?,
+            indentiadb_search_url: env::var("INDENTIADB_SEARCH_URL").ok(),
+            indentiadb_search_username: env::var("INDENTIADB_SEARCH_USERNAME").ok(),
+            indentiadb_search_password: secret_or_env("INDENTIADB_SEARCH_PASSWORD")
+                .map_err(AppError::Config)?,
 
-            opensearch_allow_invalid_certs: matches!(
-                env::var("OPENSEARCH_ALLOW_INVALID_CERTS").as_deref(),
+            indentiadb_search_allow_invalid_certs: matches!(
+                env::var("INDENTIADB_SEARCH_ALLOW_INVALID_CERTS").as_deref(),
                 Ok("true" | "1")
             ),
-            opensearch_index_prefix: env::var("OPENSEARCH_INDEX_PREFIX").unwrap_or_default(),
+            indentiadb_search_index_prefix: env::var("INDENTIADB_SEARCH_INDEX_PREFIX")
+                .unwrap_or_default(),
             scan_workspace_path: env::var("SCAN_WORKSPACE_PATH").unwrap_or_else(|_| {
                 if cfg!(windows) {
                     r"C:\ProgramData\ArtifactKeeper\scan-workspace".into()
@@ -2423,7 +2384,7 @@ impl Config {
             expose_detailed_health: parse_opt_in_flag(
                 env::var("EXPOSE_DETAILED_HEALTH").ok().as_deref(),
             ),
-            // #4610: OpenSearch gates /readyz only when an operator opts in.
+            // #4610: IndentiaDB gates /readyz only when an operator opts in.
             readyz_require_search: parse_opt_in_flag(
                 env::var("READYZ_REQUIRE_SEARCH").ok().as_deref(),
             ),
@@ -2635,16 +2596,7 @@ impl Config {
                 env::var("METRICS_BIND_IP").ok().as_deref(),
             )?,
             database_max_connections: env_parse("DATABASE_MAX_CONNECTIONS", 50),
-            database_min_connections: env_parse("DATABASE_MIN_CONNECTIONS", 5),
             database_acquire_timeout_secs: env_parse("DATABASE_ACQUIRE_TIMEOUT_SECS", 5),
-            database_idle_timeout_secs: env_parse("DATABASE_IDLE_TIMEOUT_SECS", 600),
-            database_max_lifetime_secs: env_parse("DATABASE_MAX_LIFETIME_SECS", 1800),
-            database_tcp_keepalives: !matches!(
-                env::var("DATABASE_TCP_KEEPALIVES")
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .as_deref(),
-                Ok("false" | "0" | "no" | "off")
-            ),
             auth_max_concurrency: env_parse("AUTH_MAX_CONCURRENCY", default_auth_max_concurrency()),
             global_max_concurrency: env_parse("GLOBAL_MAX_CONCURRENCY", 512_usize),
             global_request_timeout_secs: env_parse("GLOBAL_REQUEST_TIMEOUT_SECS", 120_u64),
@@ -3281,7 +3233,7 @@ mod tests {
     // the first place. Removing this mutex would be a safe, separate cleanup.
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
-    // These tests point the sentinel `DATABASE_URL` at `127.0.0.1:1` — a port
+    // These tests point the sentinel `INDENTIADB_URL` at `127.0.0.1:1` — a port
     // nothing listens on, so a connect is refused instantly rather than
     // hanging against whatever squats on :5432.
     //
@@ -3367,10 +3319,10 @@ mod tests {
     #[test]
     fn test_config_incus_scanner_defaults_enabled_and_can_be_disabled() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("INCUS_SCANNER_ENABLED").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::remove_var("INCUS_SCANNER_ENABLED");
@@ -3378,7 +3330,7 @@ mod tests {
         env::set_var("INCUS_SCANNER_ENABLED", "false");
         let disabled_config = Config::from_env().expect("config should load");
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("INCUS_SCANNER_ENABLED", saved_flag);
 
@@ -3397,10 +3349,10 @@ mod tests {
     #[test]
     fn test_config_trivy_ignore_embedded_pom_declarations_is_opt_in_6233() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::remove_var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS");
@@ -3408,7 +3360,7 @@ mod tests {
         env::set_var("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS", "true");
         let enabled_config = Config::from_env().expect("config should load");
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS", saved_flag);
 
@@ -3423,11 +3375,11 @@ mod tests {
     fn test_config_upstream_jobs_paused_is_opt_in() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let saved: Vec<(&str, Option<String>)> =
-            ["DATABASE_URL", "JWT_SECRET", "UPSTREAM_JOBS_PAUSED"]
+            ["INDENTIADB_URL", "JWT_SECRET", "UPSTREAM_JOBS_PAUSED"]
                 .into_iter()
                 .map(|k| (k, env::var(k).ok()))
                 .collect();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         let mut observed = Vec::new();
         for value in [None, Some("false"), Some("yes"), Some("TRUE"), Some("1")] {
@@ -3447,17 +3399,17 @@ mod tests {
     #[test]
     fn test_config_rate_limit_enabled_by_default() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("RATE_LIMIT_ENABLED").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("RATE_LIMIT_ENABLED");
         let config = Config::from_env().expect("config should load");
-        // Restore BEFORE asserting: a leaked `DATABASE_URL` outlives this
+        // Restore BEFORE asserting: a leaked `INDENTIADB_URL` outlives this
         // test and re-routes every later DB-gated test in the process from
         // "skip cleanly" to "connect to a bogus localhost database" (#2986).
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("RATE_LIMIT_ENABLED", saved_flag);
         assert!(
@@ -3469,14 +3421,14 @@ mod tests {
     #[test]
     fn test_config_rate_limit_disabled_via_env() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("RATE_LIMIT_ENABLED").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("RATE_LIMIT_ENABLED", "false");
         let config = Config::from_env().expect("config should load");
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("RATE_LIMIT_ENABLED", saved_flag);
         assert!(
@@ -3488,14 +3440,14 @@ mod tests {
     #[test]
     fn test_config_login_rate_limit_env_override() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("RATE_LIMIT_LOGIN_PER_WINDOW", "3");
         env::set_var("RATE_LIMIT_LOGIN_WINDOW_SECS", "600");
         let config = Config::from_env().expect("config should load");
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         env::remove_var("RATE_LIMIT_LOGIN_PER_WINDOW");
         env::remove_var("RATE_LIMIT_LOGIN_WINDOW_SECS");
@@ -3512,11 +3464,11 @@ mod tests {
     #[test]
     fn test_config_blob_gc_disabled_by_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("BLOB_GC_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("BLOB_GC_ENABLED");
 
@@ -3535,9 +3487,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -3558,11 +3510,11 @@ mod tests {
     #[test]
     fn test_config_maven_flat_gc_disabled_by_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("MAVEN_FLAT_GC_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("MAVEN_FLAT_GC_ENABLED");
 
@@ -3592,9 +3544,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -3622,7 +3574,6 @@ mod tests {
         assert_eq!(config.jwt_refresh_token_expiry_days, 7);
         assert!(!config.demo_mode);
         assert_eq!(config.database_max_connections, 50);
-        assert_eq!(config.database_min_connections, 5);
         assert!(config.auth_max_concurrency >= 8);
         assert_eq!(config.rate_limit_api_per_window, 10000);
         assert_eq!(config.rate_limit_search_per_window, 300);
@@ -3668,12 +3619,12 @@ mod tests {
     #[test]
     fn test_global_backstop_zero_disables_each_layer() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_conc = env::var("GLOBAL_MAX_CONCURRENCY").ok();
         let saved_to = env::var("GLOBAL_REQUEST_TIMEOUT_SECS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("GLOBAL_MAX_CONCURRENCY", "0");
         env::set_var("GLOBAL_REQUEST_TIMEOUT_SECS", "0");
@@ -3693,9 +3644,9 @@ mod tests {
             env::set_var("GLOBAL_REQUEST_TIMEOUT_SECS", v);
         }
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -3708,10 +3659,10 @@ mod tests {
     #[test]
     fn test_http_listen_backlog_parsing_4647() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved = env::var("HTTP_LISTEN_BACKLOG").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         let cases: [(Option<&str>, Option<u32>); 4] = [
@@ -3735,8 +3686,8 @@ mod tests {
             None => env::remove_var("HTTP_LISTEN_BACKLOG"),
         }
         match saved_db {
-            Some(v) => env::set_var("DATABASE_URL", v),
-            None => env::remove_var("DATABASE_URL"),
+            Some(v) => env::set_var("INDENTIADB_URL", v),
+            None => env::remove_var("INDENTIADB_URL"),
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -3747,10 +3698,10 @@ mod tests {
     #[test]
     fn test_http_header_read_timeout_parsing() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved = env::var("HTTP_HEADER_READ_TIMEOUT_SECS").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         let cases: [(Option<&str>, u64, Option<std::time::Duration>); 4] = [
@@ -3778,8 +3729,8 @@ mod tests {
             None => env::remove_var("HTTP_HEADER_READ_TIMEOUT_SECS"),
         }
         match saved_db {
-            Some(v) => env::set_var("DATABASE_URL", v),
-            None => env::remove_var("DATABASE_URL"),
+            Some(v) => env::set_var("INDENTIADB_URL", v),
+            None => env::remove_var("INDENTIADB_URL"),
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -3789,12 +3740,12 @@ mod tests {
     #[test]
     fn test_global_backstop_parses_custom_values() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_conc = env::var("GLOBAL_MAX_CONCURRENCY").ok();
         let saved_to = env::var("GLOBAL_REQUEST_TIMEOUT_SECS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("GLOBAL_MAX_CONCURRENCY", "1024");
         env::set_var("GLOBAL_REQUEST_TIMEOUT_SECS", "300");
@@ -3812,9 +3763,9 @@ mod tests {
             env::set_var("GLOBAL_REQUEST_TIMEOUT_SECS", v);
         }
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4027,34 +3978,34 @@ mod tests {
         });
     }
 
-    /// #4819: the placeholder older images baked into `DATABASE_URL` must not
-    /// shadow `DATABASE_URL_FILE`; a real `DATABASE_URL` still wins over the
+    /// #4819: the placeholder older images baked into `INDENTIADB_URL` must not
+    /// shadow `INDENTIADB_URL_FILE`; a real `INDENTIADB_URL` still wins over the
     /// file (#4775 precedence), and the placeholder alone reads as unset, so
-    /// startup says "DATABASE_URL not set" instead of failing to parse it.
+    /// startup says "INDENTIADB_URL not set" instead of failing to parse it.
     #[test]
     fn secret_or_env_database_url_placeholder_yields_to_file_4819() {
-        let file_url = "postgresql://u:p@db:5432/from_file";
+        let file_url = "http://127.0.0.1:1";
         with_secret_file(&format!("{file_url}\n"), |path| {
-            env::set_var("DATABASE_URL", LEGACY_DATABASE_URL_PLACEHOLDER);
-            env::set_var("DATABASE_URL_FILE", path);
+            env::set_var("INDENTIADB_URL", LEGACY_DATABASE_URL_PLACEHOLDER);
+            env::set_var("INDENTIADB_URL_FILE", path);
             assert_eq!(
-                secret_or_env("DATABASE_URL").unwrap().as_deref(),
+                secret_or_env("INDENTIADB_URL").unwrap().as_deref(),
                 Some(file_url)
             );
 
-            env::set_var("DATABASE_URL", "postgresql://u:p@db:5432/direct");
+            env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
             assert_eq!(
-                secret_or_env("DATABASE_URL").unwrap().as_deref(),
-                Some("postgresql://u:p@db:5432/direct")
+                secret_or_env("INDENTIADB_URL").unwrap().as_deref(),
+                Some("http://127.0.0.1:1")
             );
         });
 
-        env::set_var("DATABASE_URL", LEGACY_DATABASE_URL_PLACEHOLDER);
-        env::remove_var("DATABASE_URL_FILE");
-        assert_eq!(secret_or_env("DATABASE_URL").unwrap(), None);
+        env::set_var("INDENTIADB_URL", LEGACY_DATABASE_URL_PLACEHOLDER);
+        env::remove_var("INDENTIADB_URL_FILE");
+        assert_eq!(secret_or_env("INDENTIADB_URL").unwrap(), None);
     }
 
-    /// The placeholder is special for `DATABASE_URL` only.
+    /// The placeholder is special for `INDENTIADB_URL` only.
     #[test]
     fn secret_or_env_placeholder_is_a_plain_value_for_other_settings() {
         with_secret_file("from-file", |path| {
@@ -4067,9 +4018,9 @@ mod tests {
         });
     }
 
-    /// #4819: the shipped images must not bake a `DATABASE_URL` into their
+    /// #4819: the shipped images must not bake a `INDENTIADB_URL` into their
     /// environment at all; an image-level value is a direct value and would
-    /// win over `DATABASE_URL_FILE`.
+    /// win over `INDENTIADB_URL_FILE`.
     #[test]
     fn backend_images_do_not_bake_database_url_4819() {
         for (name, dockerfile) in [
@@ -4084,9 +4035,12 @@ mod tests {
         ] {
             let baked = dockerfile.lines().map(str::trim_start).any(|l| {
                 !l.starts_with('#')
-                    && (l.starts_with("DATABASE_URL=") || l.starts_with("ENV DATABASE_URL"))
+                    && (l.starts_with("INDENTIADB_URL=") || l.starts_with("ENV INDENTIADB_URL"))
             });
-            assert!(!baked, "{name} sets DATABASE_URL in the image environment");
+            assert!(
+                !baked,
+                "{name} sets INDENTIADB_URL in the image environment"
+            );
         }
     }
 
@@ -4350,19 +4304,19 @@ mod tests {
     fn test_config_from_env_missing_database_url_errors() {
         let _lock = ENV_MUTEX.lock().unwrap();
         // Save and remove required vars
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
-        env::remove_var("DATABASE_URL");
+        env::remove_var("INDENTIADB_URL");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         let result = Config::from_env();
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(err.to_string().contains("DATABASE_URL"));
+        assert!(err.to_string().contains("INDENTIADB_URL"));
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4374,9 +4328,9 @@ mod tests {
     #[test]
     fn test_config_from_env_missing_jwt_secret_errors() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/test");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::remove_var("JWT_SECRET");
 
         let result = Config::from_env();
@@ -4386,9 +4340,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4398,15 +4352,15 @@ mod tests {
     #[test]
     fn test_config_from_env_secrets_from_file_4142() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
-        let saved_db_file = env::var("DATABASE_URL_FILE").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
+        let saved_db_file = env::var("INDENTIADB_URL_FILE").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_jwt_file = env::var("JWT_SECRET_FILE").ok();
         let saved_oidc = env::var("OIDC_CLIENT_SECRET").ok();
         let saved_oidc_file = env::var("OIDC_CLIENT_SECRET_FILE").ok();
 
         let db_file = tempfile::NamedTempFile::new().expect("temp file");
-        std::io::Write::write_all(&mut db_file.as_file(), b"postgresql://127.0.0.1:1/testdb\n")
+        std::io::Write::write_all(&mut db_file.as_file(), b"http://127.0.0.1:1\n")
             .expect("write db url");
         let jwt_file = tempfile::NamedTempFile::new().expect("temp file");
         std::io::Write::write_all(&mut jwt_file.as_file(), STRONG_SECRET.as_bytes())
@@ -4415,11 +4369,11 @@ mod tests {
         std::io::Write::write_all(&mut oidc_file.as_file(), b"oidc-secret-from-file\n")
             .expect("write oidc secret");
 
-        env::remove_var("DATABASE_URL");
+        env::remove_var("INDENTIADB_URL");
         env::remove_var("JWT_SECRET");
         env::remove_var("OIDC_CLIENT_SECRET");
         env::set_var(
-            "DATABASE_URL_FILE",
+            "INDENTIADB_URL_FILE",
             db_file.path().to_str().expect("utf-8 path"),
         );
         env::set_var(
@@ -4432,15 +4386,15 @@ mod tests {
         );
 
         let config = Config::from_env().expect("Config should load secrets from _FILE vars");
-        assert_eq!(config.database_url, "postgresql://127.0.0.1:1/testdb");
+        assert_eq!(config.database_url, "http://127.0.0.1:1");
         assert_eq!(config.jwt_secret, STRONG_SECRET);
         assert_eq!(
             config.oidc_client_secret.as_deref(),
             Some("oidc-secret-from-file")
         );
 
-        restore_env("DATABASE_URL", saved_db);
-        restore_env("DATABASE_URL_FILE", saved_db_file);
+        restore_env("INDENTIADB_URL", saved_db);
+        restore_env("INDENTIADB_URL_FILE", saved_db_file);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("JWT_SECRET_FILE", saved_jwt_file);
         restore_env("OIDC_CLIENT_SECRET", saved_oidc);
@@ -4450,19 +4404,19 @@ mod tests {
     #[test]
     fn test_config_from_env_unreadable_secret_file_is_hard_error_4142() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
-        let saved_db_file = env::var("DATABASE_URL_FILE").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
+        let saved_db_file = env::var("INDENTIADB_URL_FILE").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
 
-        env::remove_var("DATABASE_URL");
-        env::set_var("DATABASE_URL_FILE", "/nonexistent/db-secret-4142");
+        env::remove_var("INDENTIADB_URL");
+        env::set_var("INDENTIADB_URL_FILE", "/nonexistent/db-secret-4142");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         let err = Config::from_env().unwrap_err().to_string();
-        assert!(err.contains("DATABASE_URL_FILE"), "got: {err}");
+        assert!(err.contains("INDENTIADB_URL_FILE"), "got: {err}");
 
-        restore_env("DATABASE_URL", saved_db);
-        restore_env("DATABASE_URL_FILE", saved_db_file);
+        restore_env("INDENTIADB_URL", saved_db);
+        restore_env("INDENTIADB_URL_FILE", saved_db_file);
         restore_env("JWT_SECRET", saved_jwt);
     }
 
@@ -4470,7 +4424,7 @@ mod tests {
     fn test_config_from_env_defaults() {
         let _lock = ENV_MUTEX.lock().unwrap();
         // Save existing env vars
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_bind = env::var("BIND_ADDRESS").ok();
         let saved_log = env::var("LOG_LEVEL").ok();
@@ -4478,7 +4432,7 @@ mod tests {
         let saved_demo = env::var("DEMO_MODE").ok();
 
         // Set only required vars
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         // Remove optional vars to test defaults
@@ -4495,7 +4449,7 @@ mod tests {
 
         let config = Config::from_env().expect("Config should load with required vars");
 
-        assert_eq!(config.database_url, "postgresql://127.0.0.1:1/testdb");
+        assert_eq!(config.database_url, "http://127.0.0.1:1");
         assert_eq!(config.jwt_secret, STRONG_SECRET);
         assert_eq!(config.bind_address, "0.0.0.0:8080");
         assert_eq!(config.log_level, "info");
@@ -4518,10 +4472,7 @@ mod tests {
 
         // Database pool defaults (#678, raised for perf bundle #991/#1088)
         assert_eq!(config.database_max_connections, 50);
-        assert_eq!(config.database_min_connections, 5);
         assert_eq!(config.database_acquire_timeout_secs, 5);
-        assert_eq!(config.database_idle_timeout_secs, 600);
-        assert_eq!(config.database_max_lifetime_secs, 1800);
         assert!(config.auth_max_concurrency >= 8);
 
         // Password expiration defaults (#679)
@@ -4544,9 +4495,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4574,35 +4525,26 @@ mod tests {
     #[test]
     fn test_config_database_pool_env_overrides() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_max = env::var("DATABASE_MAX_CONNECTIONS").ok();
-        let saved_min = env::var("DATABASE_MIN_CONNECTIONS").ok();
         let saved_acq = env::var("DATABASE_ACQUIRE_TIMEOUT_SECS").ok();
-        let saved_idle = env::var("DATABASE_IDLE_TIMEOUT_SECS").ok();
-        let saved_life = env::var("DATABASE_MAX_LIFETIME_SECS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("DATABASE_MAX_CONNECTIONS", "50");
-        env::set_var("DATABASE_MIN_CONNECTIONS", "10");
         env::set_var("DATABASE_ACQUIRE_TIMEOUT_SECS", "15");
-        env::set_var("DATABASE_IDLE_TIMEOUT_SECS", "300");
-        env::set_var("DATABASE_MAX_LIFETIME_SECS", "900");
 
         let config = Config::from_env().expect("Config should load");
 
         assert_eq!(config.database_max_connections, 50);
-        assert_eq!(config.database_min_connections, 10);
         assert_eq!(config.database_acquire_timeout_secs, 15);
-        assert_eq!(config.database_idle_timeout_secs, 300);
-        assert_eq!(config.database_max_lifetime_secs, 900);
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4611,10 +4553,7 @@ mod tests {
         }
         for (k, v) in [
             ("DATABASE_MAX_CONNECTIONS", saved_max),
-            ("DATABASE_MIN_CONNECTIONS", saved_min),
             ("DATABASE_ACQUIRE_TIMEOUT_SECS", saved_acq),
-            ("DATABASE_IDLE_TIMEOUT_SECS", saved_idle),
-            ("DATABASE_MAX_LIFETIME_SECS", saved_life),
         ] {
             match v {
                 Some(val) => env::set_var(k, val),
@@ -4626,11 +4565,11 @@ mod tests {
     #[test]
     fn test_config_database_pool_invalid_value_falls_back_to_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_max = env::var("DATABASE_MAX_CONNECTIONS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("DATABASE_MAX_CONNECTIONS", "not-a-number");
 
@@ -4641,9 +4580,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4660,11 +4599,11 @@ mod tests {
     #[test]
     fn test_config_demo_mode_true() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_demo = env::var("DEMO_MODE").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("DEMO_MODE", "true");
 
@@ -4683,9 +4622,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4705,11 +4644,11 @@ mod tests {
         // server must keep behaving exactly as it did before, which means
         // anonymous (guest) access stays enabled.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("AK_GUEST_ACCESS_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("AK_GUEST_ACCESS_ENABLED");
 
@@ -4718,9 +4657,9 @@ mod tests {
         assert!(!config.guest_access_env_pinned, "unset never pins (#867)");
 
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4741,11 +4680,11 @@ mod tests {
         // UI keeps its built-in default text; a real value is trimmed and
         // passed through verbatim.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_hint = env::var("SETUP_PASSWORD_HINT").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         // Unset -> None (default behavior unchanged).
@@ -4767,9 +4706,9 @@ mod tests {
         );
 
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4791,11 +4730,11 @@ mod tests {
         // so a typo in deployment does not lock administrators out without
         // warning.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("AK_GUEST_ACCESS_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::set_var("AK_GUEST_ACCESS_ENABLED", "false");
@@ -4835,9 +4774,9 @@ mod tests {
         }
 
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -4865,17 +4804,17 @@ mod tests {
         // hide commit SHA + db-pool internals unless explicitly opted in, so
         // the flag defaults to false when the env var is unset.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("EXPOSE_DETAILED_HEALTH").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("EXPOSE_DETAILED_HEALTH");
 
         assert!(!Config::from_env().unwrap().expose_detailed_health);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("EXPOSE_DETAILED_HEALTH", saved_flag);
     }
@@ -4885,11 +4824,11 @@ mod tests {
         // Only an explicit, recognized affirmative enables the detail; garbage,
         // empty, and "false"/"0" all keep it off (safe-by-default opt-in).
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("EXPOSE_DETAILED_HEALTH").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::set_var("EXPOSE_DETAILED_HEALTH", "true");
@@ -4905,7 +4844,7 @@ mod tests {
         env::set_var("EXPOSE_DETAILED_HEALTH", "");
         assert!(!Config::from_env().unwrap().expose_detailed_health);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("EXPOSE_DETAILED_HEALTH", saved_flag);
     }
@@ -4915,17 +4854,17 @@ mod tests {
         // Info-disclosure hardening (#2226): gRPC reflection is off by default
         // so an anonymous peer cannot enumerate the service catalog in prod.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("GRPC_REFLECTION_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("GRPC_REFLECTION_ENABLED");
 
         assert!(!Config::from_env().unwrap().grpc_reflection_enabled);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("GRPC_REFLECTION_ENABLED", saved_flag);
     }
@@ -4934,11 +4873,11 @@ mod tests {
     fn test_config_grpc_reflection_enabled_explicit_values() {
         // Only "true"/"1" enable reflection; everything else keeps it disabled.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("GRPC_REFLECTION_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::set_var("GRPC_REFLECTION_ENABLED", "true");
@@ -4952,7 +4891,7 @@ mod tests {
         env::set_var("GRPC_REFLECTION_ENABLED", "garbage");
         assert!(!Config::from_env().unwrap().grpc_reflection_enabled);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("GRPC_REFLECTION_ENABLED", saved_flag);
     }
@@ -4965,12 +4904,12 @@ mod tests {
         // surface map to anonymous callers on any deployment that had not set
         // ENVIRONMENT=production. ENVIRONMENT must no longer enable them.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("ENABLE_SWAGGER").ok();
         let saved_env = env::var("ENVIRONMENT").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("ENABLE_SWAGGER");
 
@@ -4979,7 +4918,7 @@ mod tests {
         env::set_var("ENVIRONMENT", "development");
         assert!(!Config::from_env().unwrap().swagger_enabled);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("ENABLE_SWAGGER", saved_flag);
         restore_env("ENVIRONMENT", saved_env);
@@ -4999,11 +4938,11 @@ mod tests {
     #[test]
     fn test_config_terraform_default_repo_from_env() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_repo = env::var("TERRAFORM_DEFAULT_REPO").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::remove_var("TERRAFORM_DEFAULT_REPO");
@@ -5019,7 +4958,7 @@ mod tests {
             Some("tf-hosted")
         );
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("TERRAFORM_DEFAULT_REPO", saved_repo);
     }
@@ -5030,11 +4969,11 @@ mod tests {
         // bare `ENABLE_SWAGGER=false` that the old presence-only check
         // treated as "enabled" — keeps it off.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("ENABLE_SWAGGER").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::set_var("ENABLE_SWAGGER", "true");
@@ -5050,7 +4989,7 @@ mod tests {
         env::set_var("ENABLE_SWAGGER", "");
         assert!(!Config::from_env().unwrap().swagger_enabled);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("ENABLE_SWAGGER", saved_flag);
     }
@@ -5068,17 +5007,17 @@ mod tests {
     #[test]
     fn test_config_plugins_enabled_default_true() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("PLUGINS_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://localhost/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("PLUGINS_ENABLED");
 
         assert!(Config::from_env().unwrap().plugins_enabled);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("PLUGINS_ENABLED", saved_flag);
     }
@@ -5086,11 +5025,11 @@ mod tests {
     #[test]
     fn test_config_plugins_enabled_explicit_values() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("PLUGINS_ENABLED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://localhost/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         for value in ["false", "FALSE", "  false  ", "0"] {
@@ -5102,7 +5041,7 @@ mod tests {
             assert!(Config::from_env().unwrap().plugins_enabled);
         }
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("PLUGINS_ENABLED", saved_flag);
     }
@@ -5112,17 +5051,17 @@ mod tests {
         // Fail-closed: when PLUGINS_REQUIRE_SIGNED is unset, plugin signature
         // verification is required so an unsigned WASM cannot be installed.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("PLUGINS_REQUIRE_SIGNED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("PLUGINS_REQUIRE_SIGNED");
 
         assert!(Config::from_env().unwrap().plugins_require_signed);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("PLUGINS_REQUIRE_SIGNED", saved_flag);
     }
@@ -5133,11 +5072,11 @@ mod tests {
         // unset, a CEP-27 attestation must cryptographically verify before it
         // is accepted — shape-checking alone is what the issue was filed about.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("CONDA_ATTESTATION_REQUIRE_VERIFIED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("CONDA_ATTESTATION_REQUIRE_VERIFIED");
 
@@ -5168,7 +5107,7 @@ mod tests {
             );
         }
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("CONDA_ATTESTATION_REQUIRE_VERIFIED", saved_flag);
     }
@@ -5178,11 +5117,11 @@ mod tests {
         // Only an explicit, recognized negative disables the requirement;
         // garbage/empty/affirmative all keep it required (fail-closed).
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("PLUGINS_REQUIRE_SIGNED").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::set_var("PLUGINS_REQUIRE_SIGNED", "false");
@@ -5203,7 +5142,7 @@ mod tests {
         env::set_var("PLUGINS_REQUIRE_SIGNED", "");
         assert!(Config::from_env().unwrap().plugins_require_signed);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("PLUGINS_REQUIRE_SIGNED", saved_flag);
     }
@@ -5212,11 +5151,11 @@ mod tests {
     fn test_config_plugins_trusted_pubkey() {
         // Unset -> None; set non-empty -> Some(trimmed); empty/whitespace -> None.
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_key = env::var("PLUGINS_TRUSTED_PUBKEY").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         env::remove_var("PLUGINS_TRUSTED_PUBKEY");
@@ -5234,7 +5173,7 @@ mod tests {
         env::set_var("PLUGINS_TRUSTED_PUBKEY", "   ");
         assert_eq!(Config::from_env().unwrap().plugins_trusted_pubkey, None);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("PLUGINS_TRUSTED_PUBKEY", saved_key);
     }
@@ -5273,11 +5212,11 @@ mod tests {
     #[test]
     fn test_config_allow_local_admin_login() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("ALLOW_LOCAL_ADMIN_LOGIN").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         // Default is false
@@ -5302,9 +5241,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5321,11 +5260,11 @@ mod tests {
     #[test]
     fn test_config_sso_disable_admin_break_glass() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("SSO_DISABLE_ADMIN_BREAK_GLASS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         // Default is false: the admin break-glass stays enabled (#2018).
@@ -5348,7 +5287,7 @@ mod tests {
         let config = Config::from_env().unwrap();
         assert!(!config.sso_disable_admin_break_glass);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("SSO_DISABLE_ADMIN_BREAK_GLASS", saved_flag);
     }
@@ -5356,11 +5295,11 @@ mod tests {
     #[test]
     fn test_config_oidc_silent_sso_kill_switch() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_flag = env::var("OIDC_SILENT_SSO").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         // Default is ON: existing deployments get silent SSO without new
@@ -5385,7 +5324,7 @@ mod tests {
         let config = Config::from_env().unwrap();
         assert!(config.oidc_silent_sso_enabled);
 
-        restore_env("DATABASE_URL", saved_db);
+        restore_env("INDENTIADB_URL", saved_db);
         restore_env("JWT_SECRET", saved_jwt);
         restore_env("OIDC_SILENT_SSO", saved_flag);
     }
@@ -5497,13 +5436,13 @@ mod tests {
     #[test]
     fn test_config_custom_jwt_expiry() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_exp = env::var("JWT_EXPIRATION_SECS").ok();
         let saved_access = env::var("JWT_ACCESS_TOKEN_EXPIRY_MINUTES").ok();
         let saved_refresh = env::var("JWT_REFRESH_TOKEN_EXPIRY_DAYS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("JWT_EXPIRATION_SECS", "3600");
         env::set_var("JWT_ACCESS_TOKEN_EXPIRY_MINUTES", "15");
@@ -5516,9 +5455,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5545,11 +5484,11 @@ mod tests {
     #[test]
     fn test_config_gc_schedule_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_gc = env::var("GC_SCHEDULE").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("GC_SCHEDULE");
 
@@ -5558,9 +5497,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5575,11 +5514,11 @@ mod tests {
     #[test]
     fn test_config_gc_schedule_custom() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_gc = env::var("GC_SCHEDULE").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("GC_SCHEDULE", "0 30 2 * * *");
 
@@ -5588,9 +5527,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5607,11 +5546,11 @@ mod tests {
     #[test]
     fn test_config_lifecycle_check_interval_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_lc = env::var("LIFECYCLE_CHECK_INTERVAL_SECS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("LIFECYCLE_CHECK_INTERVAL_SECS");
 
@@ -5620,9 +5559,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5637,11 +5576,11 @@ mod tests {
     #[test]
     fn test_config_lifecycle_check_interval_custom() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_lc = env::var("LIFECYCLE_CHECK_INTERVAL_SECS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("LIFECYCLE_CHECK_INTERVAL_SECS", "300");
 
@@ -5650,9 +5589,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5669,13 +5608,13 @@ mod tests {
     #[test]
     fn test_config_optional_s3_fields() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_bucket = env::var("S3_BUCKET").ok();
         let saved_region = env::var("S3_REGION").ok();
         let saved_endpoint = env::var("S3_ENDPOINT").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("S3_BUCKET", "my-bucket");
         env::set_var("S3_REGION", "us-east-1");
@@ -5688,9 +5627,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5717,11 +5656,11 @@ mod tests {
     #[test]
     fn test_config_backup_s3_bucket_env() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_backup_bucket = env::var("BACKUP_S3_BUCKET").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
         // Unset => None (default behavior, backups reuse the primary bucket).
@@ -5736,9 +5675,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5755,11 +5694,11 @@ mod tests {
     #[test]
     fn test_config_max_upload_size_default() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_max = env::var("MAX_UPLOAD_SIZE").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("MAX_UPLOAD_SIZE");
 
@@ -5768,9 +5707,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5785,11 +5724,11 @@ mod tests {
     #[test]
     fn test_config_max_upload_size_custom() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_max = env::var("MAX_UPLOAD_SIZE").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("MAX_UPLOAD_SIZE", "1073741824"); // 1 GB
 
@@ -5798,9 +5737,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5822,7 +5761,7 @@ mod tests {
     fn test_config_blob_gc_min_age_from_env() {
         use crate::services::storage_gc_service::MIN_BLOB_AGE_SECS;
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         let cases: [(Option<&str>, u64); 6] = [
             (None, MIN_BLOB_AGE_SECS),
@@ -5896,7 +5835,7 @@ mod tests {
     #[test]
     fn test_config_listener_bind_ips_from_env() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("GRPC_BIND_IP");
         env::remove_var("METRICS_BIND_IP");
@@ -5930,11 +5869,11 @@ mod tests {
     #[test]
     fn test_config_metrics_port_unset_is_none() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_port = env::var("METRICS_PORT").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("METRICS_PORT");
 
@@ -5943,9 +5882,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5960,11 +5899,11 @@ mod tests {
     #[test]
     fn test_config_metrics_port_set() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_port = env::var("METRICS_PORT").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("METRICS_PORT", "9091");
 
@@ -5973,9 +5912,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -5992,11 +5931,11 @@ mod tests {
     #[test]
     fn test_config_metrics_port_invalid_is_none() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_port = env::var("METRICS_PORT").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("METRICS_PORT", "not-a-port");
 
@@ -6005,9 +5944,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6024,11 +5963,11 @@ mod tests {
     #[test]
     fn test_config_max_upload_size_zero_disables() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_max = env::var("MAX_UPLOAD_SIZE").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("MAX_UPLOAD_SIZE", "0");
 
@@ -6037,9 +5976,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6160,7 +6099,7 @@ mod tests {
     #[test]
     fn test_proxy_singleflight_advisory_locks_disabled_by_default() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED");
         env::remove_var("PROXY_SINGLEFLIGHT_LOCK_POLL_INTERVAL_MS");
@@ -6174,7 +6113,7 @@ mod tests {
     #[test]
     fn test_proxy_singleflight_advisory_locks_opt_in() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED", "true");
         env::set_var("PROXY_SINGLEFLIGHT_LOCK_POLL_INTERVAL_MS", "125");
@@ -6198,7 +6137,7 @@ mod tests {
     #[test]
     fn test_oci_virtual_negative_cache_config_from_env() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS", "1234");
         env::set_var("OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES", "17");
@@ -6215,7 +6154,7 @@ mod tests {
     #[test]
     fn test_oci_virtual_negative_cache_invalid_values_fall_back_to_defaults() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS", "invalid");
         env::set_var("OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES", "-1");
@@ -6238,7 +6177,7 @@ mod tests {
     #[test]
     fn test_oci_virtual_negative_cache_explicit_zero_is_preserved() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS", "0");
         env::set_var("OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES", "0");
@@ -6255,7 +6194,7 @@ mod tests {
     #[test]
     fn test_oci_virtual_negative_cache_enormous_values_are_clamped() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         // An hour-long TTL would hold a 404 on a freshly published tag for the
         // whole hour, and at the cap the insert path (which only evicts
@@ -6302,7 +6241,7 @@ mod tests {
     #[test]
     fn test_npm_virtual_negative_cache_config_from_env() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("NPM_VIRTUAL_NEGATIVE_CACHE_TTL_MS", "1234");
         env::set_var("NPM_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES", "17");
@@ -6319,7 +6258,7 @@ mod tests {
     #[test]
     fn test_npm_virtual_negative_cache_enormous_values_are_clamped() {
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("NPM_VIRTUAL_NEGATIVE_CACHE_TTL_MS", "3600000");
         env::set_var("NPM_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES", "100000000");
@@ -6366,11 +6305,11 @@ mod tests {
     #[test]
     fn test_config_rate_limit_api_default_is_10000() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_rate = env::var("RATE_LIMIT_API_PER_MIN").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::remove_var("RATE_LIMIT_API_PER_MIN");
 
@@ -6382,9 +6321,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6400,11 +6339,11 @@ mod tests {
     #[test]
     fn test_config_rate_limit_api_env_override() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_rate = env::var("RATE_LIMIT_API_PER_MIN").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("RATE_LIMIT_API_PER_MIN", "25000");
 
@@ -6413,9 +6352,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6435,11 +6374,11 @@ mod tests {
     #[test]
     fn test_config_password_expiry_warning_days_custom() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_warn = env::var("PASSWORD_EXPIRY_WARNING_DAYS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("PASSWORD_EXPIRY_WARNING_DAYS", "30,14,7,3,1");
 
@@ -6449,9 +6388,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6467,11 +6406,11 @@ mod tests {
     #[test]
     fn test_config_password_expiry_warning_days_dedup_and_sort() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_warn = env::var("PASSWORD_EXPIRY_WARNING_DAYS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("PASSWORD_EXPIRY_WARNING_DAYS", "7,7,3,14,3");
 
@@ -6481,9 +6420,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6499,11 +6438,11 @@ mod tests {
     #[test]
     fn test_config_password_expiry_warning_days_filters_zero() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_warn = env::var("PASSWORD_EXPIRY_WARNING_DAYS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("PASSWORD_EXPIRY_WARNING_DAYS", "0,7,0,1");
 
@@ -6513,9 +6452,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6531,11 +6470,11 @@ mod tests {
     #[test]
     fn test_config_password_expiry_warning_days_ignores_invalid() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_warn = env::var("PASSWORD_EXPIRY_WARNING_DAYS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("PASSWORD_EXPIRY_WARNING_DAYS", "abc,7,,1,xyz");
 
@@ -6545,9 +6484,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6563,11 +6502,11 @@ mod tests {
     #[test]
     fn test_config_password_expiry_check_interval_custom() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_interval = env::var("PASSWORD_EXPIRY_CHECK_INTERVAL_SECS").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("PASSWORD_EXPIRY_CHECK_INTERVAL_SECS", "1800");
 
@@ -6576,9 +6515,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6598,11 +6537,11 @@ mod tests {
     #[test]
     fn test_config_rate_limit_search_per_window_env_override() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_search = env::var("RATE_LIMIT_SEARCH_PER_MIN").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("RATE_LIMIT_SEARCH_PER_MIN", "500");
 
@@ -6611,9 +6550,9 @@ mod tests {
 
         // Restore
         if let Some(v) = saved_db {
-            env::set_var("DATABASE_URL", v);
+            env::set_var("INDENTIADB_URL", v);
         } else {
-            env::remove_var("DATABASE_URL");
+            env::remove_var("INDENTIADB_URL");
         }
         if let Some(v) = saved_jwt {
             env::set_var("JWT_SECRET", v);
@@ -6640,10 +6579,10 @@ mod tests {
     /// the env-mutated tests below from leaking state into other tests.
     fn with_dt_env<F: FnOnce()>(value: Option<&str>, f: F) {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_dt = env::var("DEPENDENCY_TRACK_ENABLED").ok();
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         match value {
             Some(v) => env::set_var("DEPENDENCY_TRACK_ENABLED", v),
@@ -6651,8 +6590,8 @@ mod tests {
         }
         f();
         match saved_db {
-            Some(v) => env::set_var("DATABASE_URL", v),
-            None => env::remove_var("DATABASE_URL"),
+            Some(v) => env::set_var("INDENTIADB_URL", v),
+            None => env::remove_var("INDENTIADB_URL"),
         }
         match saved_jwt {
             Some(v) => env::set_var("JWT_SECRET", v),
@@ -6744,12 +6683,12 @@ mod tests {
     #[test]
     fn test_dt_enabled_independent_of_url() {
         let _lock = ENV_MUTEX.lock().unwrap();
-        let saved_db = env::var("DATABASE_URL").ok();
+        let saved_db = env::var("INDENTIADB_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
         let saved_dt = env::var("DEPENDENCY_TRACK_ENABLED").ok();
         let saved_url = env::var("DEPENDENCY_TRACK_URL").ok();
 
-        env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
+        env::set_var("INDENTIADB_URL", "http://127.0.0.1:1");
         env::set_var("JWT_SECRET", STRONG_SECRET);
         env::set_var("DEPENDENCY_TRACK_URL", "http://dt.example.com:8081");
         env::remove_var("DEPENDENCY_TRACK_ENABLED");
@@ -6766,8 +6705,8 @@ mod tests {
 
         // Restore
         match saved_db {
-            Some(v) => env::set_var("DATABASE_URL", v),
-            None => env::remove_var("DATABASE_URL"),
+            Some(v) => env::set_var("INDENTIADB_URL", v),
+            None => env::remove_var("INDENTIADB_URL"),
         }
         match saved_jwt {
             Some(v) => env::set_var("JWT_SECRET", v),

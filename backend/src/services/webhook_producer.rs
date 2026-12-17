@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use arsenal_store::{Row, StorePool};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -183,7 +183,7 @@ fn record_batch_enqueue_outcome(mapped_event: &str, batch_size: usize, success: 
 /// if reviewers determine in-process broadcast is insufficient.
 pub fn start_webhook_producer(
     event_bus: Arc<EventBus>,
-    db: PgPool,
+    db: StorePool,
     shutdown_token: CancellationToken,
 ) {
     let mut rx = event_bus.subscribe();
@@ -247,9 +247,9 @@ pub fn start_webhook_producer(
 /// category error for non-repo events whose `entity_id` is the user/group
 /// UUID rather than the owning repo's UUID.
 ///
-/// Uses `sqlx::query()` (not the macro) to avoid contention on the offline
+/// Uses `arsenal_store::query()` (not the macro) to avoid contention on the offline
 /// SQLx query cache while parallel webhook PRs are in flight (E1, E2, E4).
-async fn enqueue_for_event(db: &PgPool, event: &DomainEvent) -> std::result::Result<(), String> {
+async fn enqueue_for_event(db: &StorePool, event: &DomainEvent) -> std::result::Result<(), String> {
     let mapped_event = match map_event_type(&event.event_type) {
         Some(m) => m,
         None => {
@@ -260,7 +260,7 @@ async fn enqueue_for_event(db: &PgPool, event: &DomainEvent) -> std::result::Res
 
     let repo_id: Option<uuid::Uuid> = event.repository_id;
 
-    let raw_rows = sqlx::query(
+    let raw_rows = arsenal_store::query(
         r#"
         SELECT id
         FROM webhooks
@@ -301,7 +301,7 @@ async fn enqueue_for_event(db: &PgPool, event: &DomainEvent) -> std::result::Res
     let webhook_ids = collect_webhook_ids(&webhooks);
     let batch_size = webhook_ids.len();
 
-    let result = sqlx::query(BATCH_INSERT_DELIVERIES_SQL)
+    let result = arsenal_store::query(BATCH_INSERT_DELIVERIES_SQL)
         .bind(&webhook_ids)
         .bind(mapped_event)
         .bind(&payload)
@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn writes_artifacts_matches_the_table_not_its_neighbours() {
         assert!(writes_artifacts(
-            "sqlx::query(\"INSERT INTO artifacts (id) VALUES ($1)\")"
+            "arsenal_store::query(\"INSERT INTO artifacts (id) VALUES ($1)\")"
         ));
         assert!(writes_artifacts("INSERT INTO artifacts\n"));
         assert!(writes_artifacts("proxy_helpers::insert_artifact(&db, art)"));

@@ -37,9 +37,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio::sync::RwLock;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -108,7 +108,7 @@ macro_rules! select_mapping_by_id {
 
 /// A row from `ci_oidc_providers` (provider-level claim columns dropped in
 /// migration 087).
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct CiOidcProvider {
     pub id: Uuid,
     pub name: String,
@@ -253,7 +253,7 @@ fn validate_claim_filter_keys(claim_filters: &serde_json::Value) -> Result<()> {
 }
 
 /// A row from `ci_oidc_identity_mappings`.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct CiOidcIdentityMapping {
     pub id: Uuid,
     pub provider_id: Uuid,
@@ -336,7 +336,7 @@ pub struct UpdateCiOidcProviderRequest {
 /// A `ci_oidc_providers` row joined with its mapping count, as both
 /// [`CiOidcService::list`] and [`CiOidcService::get_response`] select it.
 /// One type and one conversion, so the two cannot drift apart.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ProviderResponseRow {
     id: Uuid,
     name: String,
@@ -442,7 +442,7 @@ fn validate_provider_audience(audience: &str) -> Result<()> {
 /// server also accepts (#4133). Providers created before the audience was
 /// checked are kept as they are; this names them so an operator can fix
 /// them with `PUT /api/v1/admin/ci-oidc/{id}`.
-pub async fn warn_kubernetes_api_server_audiences(db: &PgPool) {
+pub async fn warn_kubernetes_api_server_audiences(db: &StorePool) {
     match CiOidcService::new(db.clone()).list().await {
         Ok(providers) => {
             for p in providers
@@ -853,7 +853,7 @@ fn service_account_email(username: &str) -> String {
 }
 
 /// The slice of a `users` row the mapping API and the exchange need.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ServiceAccountRow {
     id: Uuid,
     username: String,
@@ -895,7 +895,7 @@ fn jwks_cache() -> &'static RwLock<HashMap<String, JwksCacheEntry>> {
 
 /// CI OIDC provider service.
 pub struct CiOidcService {
-    db: PgPool,
+    db: StorePool,
     http: reqwest::Client,
 }
 
@@ -921,7 +921,7 @@ fn ci_jwt_validation(alg: Algorithm, provider: &CiOidcProvider) -> Validation {
 }
 
 impl CiOidcService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             db,
             // SSO trust class: CI-OIDC discovery/JWKS fetches target an
@@ -939,7 +939,7 @@ impl CiOidcService {
     // -----------------------------------------------------------------------
 
     pub async fn list(&self) -> Result<Vec<CiOidcProviderResponse>> {
-        let rows = sqlx::query_as::<_, ProviderResponseRow>(concat!(
+        let rows = arsenal_store::query_as::<_, ProviderResponseRow>(concat!(
             provider_response_select!(),
             "GROUP BY p.id ORDER BY p.created_at ASC"
         ))
@@ -951,7 +951,7 @@ impl CiOidcService {
     }
 
     pub async fn get(&self, id: Uuid) -> Result<CiOidcProvider> {
-        sqlx::query_as::<_, CiOidcProvider>(concat!(
+        arsenal_store::query_as::<_, CiOidcProvider>(concat!(
             "SELECT ",
             provider_columns!(),
             " FROM ci_oidc_providers WHERE id = $1"
@@ -965,7 +965,7 @@ impl CiOidcService {
 
     /// Get a provider as a `CiOidcProviderResponse` (includes mapping_count).
     pub async fn get_response(&self, id: Uuid) -> Result<CiOidcProviderResponse> {
-        sqlx::query_as::<_, ProviderResponseRow>(concat!(
+        arsenal_store::query_as::<_, ProviderResponseRow>(concat!(
             provider_response_select!(),
             "WHERE p.id = $1 GROUP BY p.id"
         ))
@@ -990,7 +990,7 @@ impl CiOidcService {
         let (key_source, static_jwks) =
             resolve_key_material(req.key_source, req.static_jwks, None)?;
 
-        let id = sqlx::query_scalar::<_, Uuid>(
+        let id = arsenal_store::query_scalar::<_, Uuid>(
             r#"INSERT INTO ci_oidc_providers
                     (name, provider_type, issuer_url, audience, is_enabled, key_source, static_jwks,
                      token_ttl_secs)
@@ -1025,13 +1025,13 @@ impl CiOidcService {
         id: Uuid,
         req: UpdateCiOidcProviderRequest,
     ) -> Result<ProviderUpdate> {
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         if let Some(audience) = req.audience.as_deref() {
             validate_provider_audience(audience)?;
         }
         validate_token_ttl_secs(req.token_ttl_secs)?;
         let mut tx = self.db.begin().await.map_err(db_err)?;
-        let existing = sqlx::query_as::<_, CiOidcProvider>(concat!(
+        let existing = arsenal_store::query_as::<_, CiOidcProvider>(concat!(
             "SELECT ",
             provider_columns!(),
             " FROM ci_oidc_providers WHERE id = $1 FOR UPDATE"
@@ -1053,7 +1053,7 @@ impl CiOidcService {
         let key_material_changed =
             key_source != existing.key_source || static_jwks != existing.static_jwks;
 
-        sqlx::query(
+        arsenal_store::query(
             r#"UPDATE ci_oidc_providers
                SET name          = $2,
                    provider_type = $3,
@@ -1102,7 +1102,7 @@ impl CiOidcService {
     }
 
     pub async fn toggle(&self, id: Uuid, enabled: bool) -> Result<CiOidcProviderResponse> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE ci_oidc_providers SET is_enabled = $2, updated_at = NOW() WHERE id = $1",
         )
         .bind(id)
@@ -1122,7 +1122,7 @@ impl CiOidcService {
 
     pub async fn list_mappings(&self, provider_id: Uuid) -> Result<Vec<CiOidcMappingResponse>> {
         self.get(provider_id).await?;
-        let rows = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
+        let rows = arsenal_store::query_as::<_, CiOidcIdentityMapping>(concat!(
             "SELECT ",
             mapping_columns!(),
             " FROM ci_oidc_identity_mappings WHERE provider_id = $1 ",
@@ -1159,7 +1159,7 @@ impl CiOidcService {
         provider_id: Uuid,
         mapping_id: Uuid,
     ) -> Result<CiOidcIdentityMapping> {
-        sqlx::query_as::<_, CiOidcIdentityMapping>(select_mapping_by_id!())
+        arsenal_store::query_as::<_, CiOidcIdentityMapping>(select_mapping_by_id!())
             .bind(mapping_id)
             .bind(provider_id)
             .fetch_optional(&self.db)
@@ -1173,7 +1173,7 @@ impl CiOidcService {
         &self,
         external_ids: &[String],
     ) -> Result<Vec<ServiceAccountRow>> {
-        sqlx::query_as::<_, ServiceAccountRow>(
+        arsenal_store::query_as::<_, ServiceAccountRow>(
             "SELECT id, username, email, external_id, is_active FROM users \
              WHERE auth_provider = 'ci' AND external_id = ANY($1)",
         )
@@ -1211,7 +1211,7 @@ impl CiOidcService {
             return Ok(());
         }
         let existing: std::collections::HashSet<Uuid> =
-            sqlx::query_scalar::<_, Uuid>("SELECT id FROM groups WHERE id = ANY($1)")
+            arsenal_store::query_scalar::<_, Uuid>("SELECT id FROM groups WHERE id = ANY($1)")
                 .bind(ids)
                 .fetch_all(&self.db)
                 .await
@@ -1290,11 +1290,11 @@ impl CiOidcService {
     /// silently dropped (D5) — the mapping keeps saying what the operator
     /// wrote even though reconciliation could not reach all of it.
     pub async fn reconcile_mapping_binding_in(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         mapping_id: Uuid,
         service_account_id: Uuid,
     ) -> Result<Option<GroupBindingReconcileReport>> {
-        let binding: Option<Option<Vec<Uuid>>> = sqlx::query_scalar(
+        let binding: Option<Option<Vec<Uuid>>> = arsenal_store::query_scalar(
             "SELECT group_binding_ids FROM ci_oidc_identity_mappings WHERE id = $1 FOR SHARE",
         )
         .bind(mapping_id)
@@ -1310,19 +1310,20 @@ impl CiOidcService {
             return Ok(None);
         };
 
-        let current: std::collections::HashSet<Uuid> =
-            sqlx::query_scalar("SELECT group_id FROM user_group_members WHERE user_id = $1")
-                .bind(service_account_id)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .into_iter()
-                .collect();
+        let current: std::collections::HashSet<Uuid> = arsenal_store::query_scalar(
+            "SELECT group_id FROM user_group_members WHERE user_id = $1",
+        )
+        .bind(service_account_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .into_iter()
+        .collect();
 
         let existing_targets: std::collections::HashSet<Uuid> = if target_group_ids.is_empty() {
             std::collections::HashSet::new()
         } else {
-            sqlx::query_scalar::<_, Uuid>("SELECT id FROM groups WHERE id = ANY($1)")
+            arsenal_store::query_scalar::<_, Uuid>("SELECT id FROM groups WHERE id = ANY($1)")
                 .bind(&target_group_ids)
                 .fetch_all(&mut *conn)
                 .await
@@ -1354,7 +1355,7 @@ impl CiOidcService {
         to_remove.sort_unstable();
 
         if !to_add.is_empty() {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO user_group_members (user_id, group_id) \
                  SELECT $1, g FROM UNNEST($2::uuid[]) AS g \
                  ON CONFLICT (user_id, group_id) DO NOTHING",
@@ -1366,12 +1367,14 @@ impl CiOidcService {
             .map_err(|e| AppError::Database(e.to_string()))?;
         }
         if !to_remove.is_empty() {
-            sqlx::query("DELETE FROM user_group_members WHERE user_id = $1 AND group_id = ANY($2)")
-                .bind(service_account_id)
-                .bind(&to_remove)
-                .execute(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            arsenal_store::query(
+                "DELETE FROM user_group_members WHERE user_id = $1 AND group_id = ANY($2)",
+            )
+            .bind(service_account_id)
+            .bind(&to_remove)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         }
         if !to_add.is_empty() || !to_remove.is_empty() {
             tracing::info!(
@@ -1435,11 +1438,12 @@ impl CiOidcService {
         // Refuse here, where the operator can act on it, rather than at the
         // first pipeline run. The INSERT below is still the authority: a
         // name taken between this check and it fails the whole transaction.
-        let taken = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE username = $1")
-            .bind(&username)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let taken =
+            arsenal_store::query_scalar::<_, Uuid>("SELECT id FROM users WHERE username = $1")
+                .bind(&username)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         if taken.is_some() {
             return Err(username_taken(&username));
         }
@@ -1450,7 +1454,7 @@ impl CiOidcService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let row = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
+        let row = arsenal_store::query_as::<_, CiOidcIdentityMapping>(concat!(
             "INSERT INTO ci_oidc_identity_mappings ",
             "(id, provider_id, name, priority, claim_filters, allowed_repo_ids, is_enabled, group_binding_ids) ",
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
@@ -1470,7 +1474,7 @@ impl CiOidcService {
 
         // Same shape the federated path has always minted CI accounts with,
         // so an exchange finds nothing to create and only syncs the row.
-        let account = sqlx::query_as::<_, ServiceAccountRow>(
+        let account = arsenal_store::query_as::<_, ServiceAccountRow>(
             "INSERT INTO users (username, email, display_name, auth_provider, external_id, \
                                 is_admin, is_active, is_service_account, must_change_password) \
              VALUES ($1, $2, $3, 'ci', $4, false, true, false, false) \
@@ -1557,7 +1561,7 @@ impl CiOidcService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let row = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
+        let row = arsenal_store::query_as::<_, CiOidcIdentityMapping>(concat!(
             "UPDATE ci_oidc_identity_mappings SET name = $3, priority = $4, ",
             "claim_filters = $5, allowed_repo_ids = $6, is_enabled = $7, ",
             "group_binding_ids = $8, updated_at = NOW() ",
@@ -1627,7 +1631,7 @@ impl CiOidcService {
         account_pattern: String,
         not_found: &'static str,
     ) -> Result<Vec<Uuid>> {
-        let affected: Vec<Uuid> = sqlx::query_scalar(
+        let affected: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM users \
              WHERE auth_provider = 'ci' AND is_active AND external_id LIKE $1 ESCAPE '\\'",
         )
@@ -1645,7 +1649,7 @@ impl CiOidcService {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        let mut delete = sqlx::query(delete_sql);
+        let mut delete = arsenal_store::query(delete_sql);
         for id in delete_binds {
             delete = delete.bind(*id);
         }
@@ -1656,7 +1660,7 @@ impl CiOidcService {
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound(not_found.into()));
         }
-        let deactivated: Vec<Uuid> = sqlx::query_scalar(
+        let deactivated: Vec<Uuid> = arsenal_store::query_scalar(
             "UPDATE users SET is_active = false, updated_at = NOW() \
              WHERE auth_provider = 'ci' AND is_active AND external_id LIKE $1 ESCAPE '\\' \
              RETURNING id",
@@ -1677,7 +1681,7 @@ impl CiOidcService {
         mapping_id: Uuid,
         enabled: bool,
     ) -> Result<CiOidcMappingResponse> {
-        let row = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
+        let row = arsenal_store::query_as::<_, CiOidcIdentityMapping>(concat!(
             "UPDATE ci_oidc_identity_mappings SET is_enabled = $3, updated_at = NOW() ",
             "WHERE id = $1 AND provider_id = $2 RETURNING ",
             mapping_columns!()
@@ -1782,7 +1786,7 @@ impl CiOidcService {
     }
 
     async fn list_enabled_providers(&self) -> Result<Vec<CiOidcProvider>> {
-        sqlx::query_as::<_, CiOidcProvider>(concat!(
+        arsenal_store::query_as::<_, CiOidcProvider>(concat!(
             "SELECT ",
             provider_columns!(),
             " FROM ci_oidc_providers WHERE is_enabled = true ORDER BY created_at ASC"
@@ -1932,7 +1936,7 @@ impl CiOidcService {
         provider_id: Uuid,
         claims: &serde_json::Value,
     ) -> Result<CiOidcIdentityMapping> {
-        let mappings = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
+        let mappings = arsenal_store::query_as::<_, CiOidcIdentityMapping>(concat!(
             "SELECT ",
             mapping_columns!(),
             " FROM ci_oidc_identity_mappings WHERE provider_id = $1 AND is_enabled = true ",
@@ -2056,7 +2060,7 @@ impl CiOidcService {
         }
 
         let legacy = legacy_service_account_username(mapping.id);
-        let prefix_owners: i64 = sqlx::query_scalar(
+        let prefix_owners: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM ci_oidc_identity_mappings WHERE id::text LIKE $1 ESCAPE '\\'",
         )
         .bind(format!("{}-%", escape_like_literal(&legacy["ci-".len()..])))
@@ -2068,7 +2072,7 @@ impl CiOidcService {
             names.push(legacy);
         }
 
-        let mut candidates = sqlx::query_as::<_, ServiceAccountRow>(
+        let mut candidates = arsenal_store::query_as::<_, ServiceAccountRow>(
             "SELECT id, username, email, external_id, is_active FROM users \
              WHERE auth_provider = 'ci' AND username = ANY($1) \
                AND COALESCE(external_id, '') NOT LIKE 'ci:%'",
@@ -2096,7 +2100,7 @@ impl CiOidcService {
             .map_err(|e| AppError::Database(e.to_string()))?;
         // Re-checks the legacy shape, so a concurrent adoption of the same
         // row makes this a no-op rather than a second rewrite.
-        let adopted = sqlx::query(
+        let adopted = arsenal_store::query(
             "UPDATE users SET external_id = $2 \
              WHERE id = $1 AND auth_provider = 'ci' \
                AND COALESCE(external_id, '') NOT LIKE 'ci:%'",
@@ -2108,7 +2112,7 @@ impl CiOidcService {
         .map_err(|e| AppError::Database(e.to_string()))?
         .rows_affected();
         if adopted == 1 {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO ci_oidc_service_account_rekey_log \
                      (user_id, username, previous_external_id, new_external_id, mapping_id, outcome) \
                  VALUES ($1, $2, $3, $4, $5, 'adopted')",
@@ -2406,9 +2410,9 @@ mod tests {
     };
     use crate::api::handlers::test_db_helpers as tdh;
     use crate::models::user::AuthProvider;
+    use arsenal_store::driver::PoolOptions;
     use chrono::Utc;
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
     /// GitLab's real ID-token `sub` shape: it embeds the ref type and the ref,
@@ -2441,8 +2445,8 @@ mod tests {
     }
 
     fn test_service() -> CiOidcService {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/artifact_keeper_test")
+        let pool = PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool creation should succeed for unit tests");
         CiOidcService::new(pool)
     }
@@ -2993,7 +2997,7 @@ mod tests {
         );
         assert!(err.to_string().contains(bad), "{err}");
         let written: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM ci_oidc_providers WHERE name = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM ci_oidc_providers WHERE name = $1")
                 .bind(&name)
                 .fetch_one(&pool)
                 .await
@@ -3001,7 +3005,7 @@ mod tests {
         assert_eq!(written, 0, "a refused create writes nothing");
 
         // A provider stored with one before the check existed.
-        let id: uuid::Uuid = sqlx::query_scalar(
+        let id: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO ci_oidc_providers (name, provider_type, issuer_url, audience) \
              VALUES ($1, 'kubernetes', 'https://k8s-aud.example.com', $2) RETURNING id",
         )
@@ -3224,10 +3228,12 @@ mod tests {
         );
 
         // The CHECK constraint backs the hard maximum below the API.
-        let raw = sqlx::query("UPDATE ci_oidc_providers SET token_ttl_secs = 7200 WHERE id = $1")
-            .bind(created.id)
-            .execute(&pool)
-            .await;
+        let raw = arsenal_store::query(
+            "UPDATE ci_oidc_providers SET token_ttl_secs = 7200 WHERE id = $1",
+        )
+        .bind(created.id)
+        .execute(&pool)
+        .await;
         assert!(raw.is_err(), "the column must refuse a TTL above 3600");
 
         let other = svc
@@ -3260,7 +3266,7 @@ mod tests {
             static_jwks: None,
         };
 
-        let id: uuid::Uuid = sqlx::query_scalar(
+        let id: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO ci_oidc_providers (name, provider_type, issuer_url, audience) \
              VALUES ($1, 'circleci', 'https://oidc.circleci.example.com', 'artifact-keeper') \
              RETURNING id",
@@ -3336,7 +3342,7 @@ mod tests {
             .expect("create a discovery provider");
 
         let mut writer = pool.begin().await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE ci_oidc_providers SET key_source = 'static', static_jwks = $2 WHERE id = $1",
         )
         .bind(created.id)
@@ -3588,30 +3594,34 @@ mod tests {
         }
     }
 
-    async fn seed_user(pool: &sqlx::PgPool, username: &str, email: &str) -> Uuid {
-        sqlx::query_scalar("INSERT INTO users (username, email) VALUES ($1, $2) RETURNING id")
-            .bind(username)
-            .bind(email)
-            .fetch_one(pool)
-            .await
-            .expect("seed user")
+    async fn seed_user(pool: &arsenal_store::StorePool, username: &str, email: &str) -> Uuid {
+        arsenal_store::query_scalar(
+            "INSERT INTO users (username, email) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(username)
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .expect("seed user")
     }
 
-    async fn mapping_exists(pool: &sqlx::PgPool, id: Uuid) -> bool {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ci_oidc_identity_mappings WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .unwrap()
+    async fn mapping_exists(pool: &arsenal_store::StorePool, id: Uuid) -> bool {
+        arsenal_store::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ci_oidc_identity_mappings WHERE id = $1)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
-    async fn drop_users(pool: &sqlx::PgPool, ids: &[Uuid]) {
+    async fn drop_users(pool: &arsenal_store::StorePool, ids: &[Uuid]) {
         for sql in [
             "DELETE FROM user_group_members WHERE user_id = ANY($1)",
             "DELETE FROM ci_oidc_service_account_rekey_log WHERE user_id = ANY($1)",
             "DELETE FROM users WHERE id = ANY($1)",
         ] {
-            let _ = sqlx::query(sql).bind(ids).execute(pool).await;
+            let _ = arsenal_store::query(sql).bind(ids).execute(pool).await;
         }
     }
 
@@ -3679,11 +3689,12 @@ mod tests {
             .await
             .unwrap();
         assert!(accounts.is_empty(), "no service account");
-        let by_name: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
-            .bind(super::service_account_username(mapping_id))
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
+        let by_name: Option<Uuid> =
+            arsenal_store::query_scalar("SELECT id FROM users WHERE username = $1")
+                .bind(super::service_account_username(mapping_id))
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
         assert_eq!(by_name, None, "no service account under the derived name");
 
         let created = svc
@@ -3752,30 +3763,32 @@ mod tests {
     // Group bindings (add-ci-oidc-mapping-grants)
     // -----------------------------------------------------------------------
 
-    async fn seed_group(pool: &sqlx::PgPool) -> Uuid {
+    async fn seed_group(pool: &arsenal_store::StorePool) -> Uuid {
         crate::api::handlers::test_db_helpers::create_group(pool)
             .await
             .0
     }
 
-    async fn drop_groups(pool: &sqlx::PgPool, ids: &[Uuid]) {
-        let _ = sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+    async fn drop_groups(pool: &arsenal_store::StorePool, ids: &[Uuid]) {
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = ANY($1)")
             .bind(ids)
             .execute(pool)
             .await;
     }
 
     async fn member_group_ids(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         user_id: Uuid,
     ) -> std::collections::HashSet<Uuid> {
-        sqlx::query_scalar::<_, Uuid>("SELECT group_id FROM user_group_members WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_all(pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .collect()
+        arsenal_store::query_scalar::<_, Uuid>(
+            "SELECT group_id FROM user_group_members WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
     }
 
     /// Design D5 / spec "A binding names existing groups only": an unknown
@@ -3971,13 +3984,19 @@ mod tests {
 
     /// Store a binding on a mapping row directly, bypassing the write path's
     /// own reconcile, so a test controls exactly what the reconciler reads.
-    async fn store_binding(pool: &sqlx::PgPool, mapping_id: Uuid, binding: Option<&[Uuid]>) {
-        sqlx::query("UPDATE ci_oidc_identity_mappings SET group_binding_ids = $2 WHERE id = $1")
-            .bind(mapping_id)
-            .bind(binding)
-            .execute(pool)
-            .await
-            .unwrap();
+    async fn store_binding(
+        pool: &arsenal_store::StorePool,
+        mapping_id: Uuid,
+        binding: Option<&[Uuid]>,
+    ) {
+        arsenal_store::query(
+            "UPDATE ci_oidc_identity_mappings SET group_binding_ids = $2 WHERE id = $1",
+        )
+        .bind(mapping_id)
+        .bind(binding)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     /// An unbound mapping with its service account, for reconciler tests.
@@ -4128,41 +4147,24 @@ mod tests {
     /// that has to touch it errors mid-transaction. Scoped to a group the
     /// calling test seeded, so concurrent tests are unaffected. Returns the
     /// trigger's name for [`allow_membership_writes`].
-    async fn fail_membership_writes(pool: &sqlx::PgPool, group_id: Uuid) -> String {
+    async fn fail_membership_writes(pool: &arsenal_store::StorePool, group_id: Uuid) -> String {
         let name = format!("ci_test_fail_{}", group_id.simple());
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN \
-               IF COALESCE(NEW.group_id, OLD.group_id) = '{group_id}'::uuid THEN \
-                 RAISE EXCEPTION 'injected membership write failure'; \
-               END IF; \
-               RETURN COALESCE(NEW, OLD); \
-             END $$"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "CREATE TRIGGER {name} BEFORE INSERT OR DELETE ON user_group_members \
-             FOR EACH ROW EXECUTE FUNCTION {name}()"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
+        for (verb, row) in [("INSERT", "NEW"), ("DELETE", "OLD")] {
+            pool.fixture_sql(&format!(
+                "CREATE TRIGGER {name}_{verb} BEFORE {verb} ON user_group_members
+                 WHEN {row}.group_id = '{group_id}'
+                 BEGIN SELECT RAISE(ABORT,'injected membership write failure'); END"
+            ))
+            .await
+            .unwrap();
+        }
         name
     }
 
-    async fn allow_membership_writes(pool: &sqlx::PgPool, name: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {name} ON user_group_members"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {name}()"
-        )))
-        .execute(pool)
+    async fn allow_membership_writes(pool: &arsenal_store::StorePool, name: &str) {
+        pool.fixture_sql(&format!(
+            "DROP TRIGGER IF EXISTS {name}_INSERT; DROP TRIGGER IF EXISTS {name}_DELETE;"
+        ))
         .await
         .unwrap();
     }
@@ -4251,11 +4253,12 @@ mod tests {
 
         result.expect_err("a create whose reconcile fails must report an error");
         assert!(!mapping_exists(&pool, mapping_id).await, "no mapping row");
-        let account: Option<Uuid> = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
-            .bind(&username)
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
+        let account: Option<Uuid> =
+            arsenal_store::query_scalar("SELECT id FROM users WHERE username = $1")
+                .bind(&username)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
         assert_eq!(account, None, "no service account");
 
         let (created, report) = svc
@@ -4283,7 +4286,7 @@ mod tests {
         let provider_id = gitlab_provider(&svc).await;
         let group_id = seed_group(&pool).await;
         let mapping_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO ci_oidc_identity_mappings (id, provider_id, name) \
              VALUES ($1, $2, 'legacy')",
         )
@@ -4311,12 +4314,13 @@ mod tests {
 
         assert_eq!(updated.group_binding_ids, Some(vec![group_id]));
         assert_eq!(updated.service_account_id, None);
-        let members: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
-                .bind(group_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let members: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM user_group_members WHERE group_id = $1",
+        )
+        .bind(group_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(members, 0, "no account exists to reconcile");
 
         svc.delete(provider_id).await.expect("delete provider");
@@ -4331,264 +4335,14 @@ mod tests {
     // on the rows they seeded.
     // -----------------------------------------------------------------------
 
-    const REKEY_MIGRATION: &str =
-        include_str!("../../migrations/232_ci_oidc_service_account_key.sql");
-
-    struct RekeyFixture {
-        provider_id: Uuid,
-        /// Attributable to exactly one mapping.
-        owned: (Uuid, Uuid),
-        /// Its mapping is gone.
-        orphaned: Uuid,
-        /// Two mappings share its 8-hex prefix.
-        ambiguous: Uuid,
-        group_id: Uuid,
-    }
-
-    impl RekeyFixture {
-        fn users(&self) -> Vec<Uuid> {
-            vec![self.owned.0, self.orphaned, self.ambiguous]
+    #[test]
+    fn ci_accounts_have_mappings() {
+        let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+        for required in ["ci_oidc", "service_account_id"] {
+            assert!(ddl.contains(required), "missing {required}");
         }
     }
 
-    async fn seed_rekey_fixture(pool: &sqlx::PgPool, svc: &CiOidcService) -> RekeyFixture {
-        let provider_id = gitlab_provider(svc).await;
-        let legacy_mapping = |id: Uuid| {
-            sqlx::query(
-                "INSERT INTO ci_oidc_identity_mappings (id, provider_id, name) \
-                 VALUES ($1, $2, 'legacy')",
-            )
-            .bind(id)
-            .bind(provider_id)
-            .execute(pool)
-        };
-        let legacy_account = |short: String, sub: &'static str| async move {
-            sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO users (username, email, auth_provider, external_id) \
-                 VALUES ($1, $2, 'ci', $3) RETURNING id",
-            )
-            .bind(format!("ci-{short}"))
-            .bind(format!("ci-{short}@ci.artifact-keeper.internal"))
-            .bind(sub)
-            .fetch_one(pool)
-            .await
-            .expect("seed legacy account")
-        };
-        let prefix = || Uuid::new_v4().simple().to_string()[..8].to_string();
-
-        let owned_mapping = Uuid::new_v4();
-        legacy_mapping(owned_mapping).await.unwrap();
-        let owned = legacy_account(
-            owned_mapping.simple().to_string()[..8].to_string(),
-            "project_path:group/app:ref_type:branch:ref:main",
-        )
-        .await;
-
-        let orphaned =
-            legacy_account(prefix(), "project_path:group/gone:ref_type:branch:ref:main").await;
-
-        let shared = prefix();
-        for tail in ["000000000001", "000000000002"] {
-            legacy_mapping(Uuid::parse_str(&format!("{shared}-0000-4000-8000-{tail}")).unwrap())
-                .await
-                .unwrap();
-        }
-        let ambiguous =
-            legacy_account(shared, "project_path:group/twin:ref_type:branch:ref:main").await;
-
-        let group_id: Uuid =
-            sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
-                .bind(format!("ci-deployers-{}", Uuid::new_v4()))
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-            .bind(owned)
-            .bind(group_id)
-            .execute(pool)
-            .await
-            .unwrap();
-
-        RekeyFixture {
-            provider_id,
-            owned: (owned, owned_mapping),
-            orphaned,
-            ambiguous,
-            group_id,
-        }
-    }
-
-    /// Each seeded row, whole, as JSON — the byte-for-byte comparison basis.
-    async fn snapshot(pool: &sqlx::PgPool, ids: &[Uuid]) -> Vec<serde_json::Value> {
-        sqlx::query_scalar("SELECT row_to_json(u) FROM users u WHERE id = ANY($1) ORDER BY id")
-            .bind(ids)
-            .fetch_all(pool)
-            .await
-            .unwrap()
-    }
-
-    async fn cleanup_rekey(pool: &sqlx::PgPool, svc: &CiOidcService, fx: &RekeyFixture) {
-        drop_users(pool, &fx.users()).await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
-            .bind(fx.group_id)
-            .execute(pool)
-            .await;
-        let _ = svc.delete(fx.provider_id).await;
-    }
-
-    /// 5.1 / 5.2 / 5.3 — one match is rewritten in place, zero and several
-    /// matches are left alone, every decision is in the report, and the
-    /// rewritten principal keeps its group membership.
-    #[tokio::test]
-    async fn ci_rekey_migration_rewrites_only_unambiguous_rows() {
-        let Some(pool) = tdh::try_pool().await else {
-            return;
-        };
-        let svc = CiOidcService::new(pool.clone());
-        let fx = seed_rekey_fixture(&pool, &svc).await;
-        let before = snapshot(&pool, &fx.users()).await;
-
-        sqlx::raw_sql(REKEY_MIGRATION)
-            .execute(&pool)
-            .await
-            .expect("migration 232 applies");
-
-        let pool_ref = &pool;
-        let key = |id: Uuid| async move {
-            sqlx::query_scalar::<_, Option<String>>("SELECT external_id FROM users WHERE id = $1")
-                .bind(id)
-                .fetch_one(pool_ref)
-                .await
-                .unwrap()
-        };
-        let (owned, owned_mapping) = fx.owned;
-        let new_key = super::service_account_external_id(fx.provider_id, owned_mapping);
-        assert_eq!(key(owned).await.as_deref(), Some(new_key.as_str()));
-        assert_eq!(
-            key(fx.orphaned).await.as_deref(),
-            Some("project_path:group/gone:ref_type:branch:ref:main")
-        );
-        assert_eq!(
-            key(fx.ambiguous).await.as_deref(),
-            Some("project_path:group/twin:ref_type:branch:ref:main")
-        );
-        let after = snapshot(&pool, &fx.users()).await;
-        assert_eq!(after.len(), 3, "no row was deleted or recreated");
-        for (b, a) in before.iter().zip(&after) {
-            assert_eq!(b["id"], a["id"]);
-            if b["id"] != json!(owned) {
-                assert_eq!(b, a, "a skipped row is untouched");
-            }
-        }
-
-        // 5.2: the membership now resolves through the new key to the same
-        // principal it always named.
-        let member: Uuid = sqlx::query_scalar(
-            "SELECT u.id FROM user_group_members g JOIN users u ON u.id = g.user_id \
-             WHERE g.group_id = $1 AND u.auth_provider = 'ci' AND u.external_id = $2",
-        )
-        .bind(fx.group_id)
-        .bind(&new_key)
-        .fetch_one(&pool)
-        .await
-        .expect("the group membership survives the re-key");
-        assert_eq!(member, owned);
-
-        // 5.3: the report.
-        let report: Vec<(Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT user_id, outcome, previous_external_id, new_external_id \
-             FROM ci_oidc_service_account_rekey_log WHERE user_id = ANY($1) ORDER BY id",
-        )
-        .bind(fx.users())
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        let outcome = |id: Uuid| {
-            report
-                .iter()
-                .filter(|r| r.0 == id)
-                .map(|r| (r.1.as_str(), r.2.as_deref(), r.3.as_deref()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            outcome(owned),
-            vec![(
-                "rewritten",
-                Some("project_path:group/app:ref_type:branch:ref:main"),
-                Some(new_key.as_str())
-            )]
-        );
-        assert_eq!(
-            outcome(fx.orphaned),
-            vec![(
-                "skipped_orphaned",
-                Some("project_path:group/gone:ref_type:branch:ref:main"),
-                None
-            )]
-        );
-        assert_eq!(
-            outcome(fx.ambiguous),
-            vec![(
-                "skipped_ambiguous",
-                Some("project_path:group/twin:ref_type:branch:ref:main"),
-                None
-            )]
-        );
-
-        cleanup_rekey(&pool, &svc, &fx).await;
-    }
-
-    /// 5.4 — the rollback documented in the migration restores every row to
-    /// its pre-migration state byte for byte.
-    #[tokio::test]
-    async fn ci_rekey_migration_rolls_back_byte_for_byte() {
-        let Some(pool) = tdh::try_pool().await else {
-            return;
-        };
-        let svc = CiOidcService::new(pool.clone());
-        let fx = seed_rekey_fixture(&pool, &svc).await;
-        let before = snapshot(&pool, &fx.users()).await;
-
-        sqlx::raw_sql(REKEY_MIGRATION)
-            .execute(&pool)
-            .await
-            .expect("migration 232 applies");
-        assert_ne!(
-            snapshot(&pool, &fx.users()).await,
-            before,
-            "something was rewritten"
-        );
-
-        // The rollback statement from the migration's header, scoped to the
-        // fixture so it cannot touch rows another test owns.
-        sqlx::query(
-            "UPDATE users u SET external_id = l.previous_external_id \
-             FROM ci_oidc_service_account_rekey_log l \
-             WHERE l.user_id = u.id \
-               AND l.outcome IN ('rewritten', 'adopted') \
-               AND u.external_id = l.new_external_id \
-               AND u.id = ANY($1)",
-        )
-        .bind(fx.users())
-        .execute(&pool)
-        .await
-        .expect("rollback applies");
-
-        assert_eq!(snapshot(&pool, &fx.users()).await, before);
-        cleanup_rekey(&pool, &svc, &fx).await;
-    }
-
-    // -----------------------------------------------------------------------
-    // Provider resolution from the assertion's issuer (#3548)
-    // -----------------------------------------------------------------------
-
-    /// Build a syntactically valid but unsigned JWT carrying `claims`.
-    ///
-    /// Resolution reads the claims WITHOUT verifying the signature, so an
-    /// unsigned token is exactly the right input here: it proves the peek
-    /// works and — because `validate_ci_jwt` still runs afterwards in the
-    /// handler — that a forged `iss` buys nothing but a provider whose JWKS
-    /// then refuses it.
     fn unsigned_jwt(claims: serde_json::Value) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;

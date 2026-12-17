@@ -1,5 +1,6 @@
 //! Permission management handlers.
 
+use arsenal_store::FromRow;
 use axum::{
     body::Bytes,
     extract::{Extension, Path, Query, State},
@@ -7,7 +8,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -187,8 +187,8 @@ const LIVE_PRINCIPAL_PREDICATE: &str = "(p.principal_type = 'anonymous'
 ///
 /// The substring match still fires from inside a data-modifying CTE: wrapping
 /// the INSERT/UPDATE in `WITH p AS (...)` does not change the driver's primary
-/// message, which is what `sqlx::Error::Database`'s `Display` renders.
-fn map_permission_write_error(e: sqlx::Error) -> AppError {
+/// message, which is what `arsenal_store::Error::Database`'s `Display` renders.
+fn map_permission_write_error(e: arsenal_store::Error) -> AppError {
     let msg = e.to_string();
     if msg.contains("duplicate key") {
         AppError::Conflict("Permission already exists".to_string())
@@ -231,9 +231,9 @@ async fn audit_permission_rule(
 
 async fn fetch_permission_row<'e, E>(executor: E, id: Uuid) -> Result<Option<PermissionRow>>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    E: arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
 {
-    sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "{} WHERE p.id = $1",
         hydrate_select("permissions p")
     )))
@@ -287,7 +287,7 @@ pub async fn list_permissions(
     let offset = ((page - 1) * per_page) as i64;
 
     // Check if permissions table exists first
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'permissions')",
     )
     .fetch_one(&state.db)
@@ -306,8 +306,9 @@ pub async fn list_permissions(
         }));
     }
 
-    let permissions: Vec<PermissionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "{} WHERE ($1::text IS NULL OR p.principal_type = $1)
+    let permissions: Vec<PermissionRow> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+            "{} WHERE ($1::text IS NULL OR p.principal_type = $1)
           AND ($2::uuid IS NULL OR p.principal_id = $2)
           AND ($3::text IS NULL OR p.target_type = $3)
           AND ($4::uuid IS NULL OR p.target_id = $4)
@@ -315,20 +316,20 @@ pub async fn list_permissions(
         ORDER BY p.created_at DESC
         OFFSET $5
         LIMIT $6",
-        hydrate_select("permissions p"),
-        LIVE_PRINCIPAL_PREDICATE
-    )))
-    .bind(&query.principal_type)
-    .bind(query.principal_id)
-    .bind(&query.target_type)
-    .bind(query.target_id)
-    .bind(offset)
-    .bind(per_page as i64)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+            hydrate_select("permissions p"),
+            LIVE_PRINCIPAL_PREDICATE
+        )))
+        .bind(&query.principal_type)
+        .bind(query.principal_id)
+        .bind(&query.target_type)
+        .bind(query.target_id)
+        .bind(offset)
+        .bind(per_page as i64)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+    let total: i64 = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*format!(
         r#"
         SELECT COUNT(*)
         FROM permissions p
@@ -410,7 +411,7 @@ fn validate_anonymous_rule(payload: &CreatePermissionRequest) -> Result<()> {
 /// MCP repository. On any other target it would be inert, so refuse it (400)
 /// rather than persist a rule that looks like it grants something.
 async fn validate_mcp_namespace_target(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     payload: &CreatePermissionRequest,
 ) -> Result<()> {
     let carries = payload
@@ -421,7 +422,7 @@ async fn validate_mcp_namespace_target(
         return Ok(());
     }
     let is_mcp_repo = payload.target_type == "repository"
-        && sqlx::query_scalar::<_, bool>(
+        && arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM repositories WHERE id = $1 AND format::text = 'mcp')",
         )
         .bind(payload.target_id)
@@ -546,7 +547,7 @@ pub async fn create_permission(
         .as_ref()
         .map(crate::services::permission_service::PermissionConditions::to_json)
         .unwrap_or_else(|| serde_json::json!({}));
-    let permission: PermissionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*query))
+    let permission: PermissionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
         .bind(&payload.principal_type)
         .bind(payload.principal_id)
         .bind(&payload.target_type)
@@ -612,7 +613,7 @@ pub async fn get_permission(
     let _ = auth;
 
     // Check if permissions table exists first
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'permissions')",
     )
     .fetch_one(&state.db)
@@ -713,7 +714,7 @@ pub async fn update_permission(
         .as_ref()
         .map(crate::services::permission_service::PermissionConditions::to_json)
         .unwrap_or_else(|| serde_json::json!({}));
-    let permission: PermissionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*query))
+    let permission: PermissionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
         .bind(id)
         .bind(&payload.principal_type)
         .bind(payload.principal_id)
@@ -795,7 +796,7 @@ pub async fn delete_permission(
     // The rule being removed, for the audit row (#4710).
     let removed = fetch_permission_row(&state.db, id).await?;
 
-    let result = sqlx::query("DELETE FROM permissions WHERE id = $1")
+    let result = arsenal_store::query("DELETE FROM permissions WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
@@ -862,7 +863,7 @@ mod tests {
     /// general form; `tdh::grant_repo_admin`/`grant_repo_actions` are the
     /// `user` + `repository` specializations these tests don't want).
     async fn seed_permission(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         principal_type: &str,
         principal_id: Uuid,
         target_type: &str,
@@ -906,7 +907,7 @@ mod tests {
     /// `target_type = "global"` fixture) and group rows -- isn't covered by
     /// either shared helper, so it stays local.
     async fn cleanup_permission_fixtures(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         admin_id: Uuid,
         extra_user_ids: &[Uuid],
@@ -915,12 +916,12 @@ mod tests {
         let mut principal_ids: Vec<Uuid> = extra_user_ids.to_vec();
         principal_ids.push(admin_id);
         principal_ids.extend_from_slice(group_ids);
-        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = ANY($1)")
             .bind(&principal_ids)
             .execute(pool)
             .await;
         if !group_ids.is_empty() {
-            let _ = sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM groups WHERE id = ANY($1)")
                 .bind(group_ids)
                 .execute(pool)
                 .await;
@@ -1050,17 +1051,18 @@ mod tests {
         let tag = Uuid::new_v4().simple().to_string();
 
         let project_name = format!("Project {}", &tag[..8]);
-        let project_id: Uuid =
-            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $2) RETURNING id")
-                .bind(format!("t4639{}", &tag[..10]))
-                .bind(&project_name)
-                .fetch_one(&pool)
-                .await
-                .expect("seed project");
+        let project_id: Uuid = arsenal_store::query_scalar(
+            "INSERT INTO projects (key, name) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(format!("t4639{}", &tag[..10]))
+        .bind(&project_name)
+        .fetch_one(&pool)
+        .await
+        .expect("seed project");
         let seed_artifact = |path: String, version: Option<&'static str>, deleted: bool| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, Uuid>(
+                arsenal_store::query_scalar::<_, Uuid>(
                     "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key, is_deleted) \
                      VALUES ($1, $2, 'left-pad', $3, 1, $4, 'application/octet-stream', $2, $5) \
@@ -1126,11 +1128,11 @@ mod tests {
             assert_eq!(fetched["target_name"], expected);
         }
 
-        let _ = sqlx::query("DELETE FROM artifacts WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE id = ANY($1)")
             .bind(vec![versioned, unversioned, soft_deleted])
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM projects WHERE id = $1")
             .bind(project_id)
             .execute(&pool)
             .await;
@@ -1488,8 +1490,12 @@ mod tests {
                 .to_string(),
             )
         };
-        async fn grants(pool: &sqlx::PgPool, principal_id: Uuid, target_id: Uuid) -> i64 {
-            sqlx::query_scalar::<_, i64>(
+        async fn grants(
+            pool: &arsenal_store::StorePool,
+            principal_id: Uuid,
+            target_id: Uuid,
+        ) -> i64 {
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM permissions WHERE principal_id = $1 AND target_id = $2",
             )
             .bind(principal_id)
@@ -1601,8 +1607,8 @@ mod tests {
             .expect("delete request")
     }
 
-    async fn permission_row_count(pool: &sqlx::PgPool, id: Uuid) -> i64 {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permissions WHERE id = $1")
+    async fn permission_row_count(pool: &arsenal_store::StorePool, id: Uuid) -> i64 {
+        arsenal_store::query_scalar::<_, i64>("SELECT COUNT(*) FROM permissions WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -2351,7 +2357,7 @@ mod tests {
             "an update without conditions persists the unconditional default"
         );
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -2403,7 +2409,7 @@ mod tests {
                 String::from_utf8_lossy(&body)
             );
         }
-        let persisted: i64 = sqlx::query_scalar(
+        let persisted: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM permissions WHERE principal_id = $1 AND target_id = $2",
         )
         .bind(user_id)
@@ -2484,20 +2490,20 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let persisted: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
                 .bind(user_id)
                 .fetch_one(&pool)
                 .await
                 .expect("count permissions");
         assert_eq!(persisted, 1, "only the MCP repository rule persists");
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
         tdh::cleanup_user(&pool, user_id).await;
         tdh::cleanup(&pool, mcp_id, admin_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(generic_id)
             .execute(&pool)
             .await;
@@ -2584,7 +2590,7 @@ mod tests {
             );
         }
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE principal_type = 'anonymous'")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_type = 'anonymous'")
             .execute(&pool)
             .await;
         tdh::cleanup(&pool, repo_id, admin_id).await;

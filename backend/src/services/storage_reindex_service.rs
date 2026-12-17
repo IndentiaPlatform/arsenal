@@ -37,16 +37,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::formats::maven::MavenHandler;
 use crate::models::repository::{Repository, RepositoryFormat};
-use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{lease_object_id, ClusterLock, RegistryLock};
 use crate::storage::{ListedKey, StorageBackend, StorageKeyScheme, StorageRegistry};
 
 /// Advisory-lock class for the per-repository reindex.
@@ -125,7 +125,7 @@ pub fn maven_namespace_prefix(
 }
 
 pub struct StorageReindexService {
-    db: PgPool,
+    db: StorePool,
     storage_registry: Arc<StorageRegistry>,
 }
 
@@ -151,7 +151,7 @@ fn classify_key(key: &str, prefix: &str) -> Candidate {
 }
 
 impl StorageReindexService {
-    pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>) -> Self {
+    pub fn new(db: StorePool, storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             db,
             storage_registry,
@@ -207,7 +207,7 @@ impl StorageReindexService {
             ))
         })?;
 
-        let lease = PgAdvisoryLock::new(self.db.clone())
+        let lease = RegistryLock::new(self.db.clone())
             .try_acquire(
                 STORAGE_REINDEX_LOCK_CLASS,
                 lease_object_id(&repo.id.to_string()),
@@ -251,7 +251,7 @@ impl StorageReindexService {
 
         // Every path with a row (live or soft-deleted), and the live rows'
         // keys inside this namespace for the missing-object report.
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        let rows: Vec<(String, String, bool)> = arsenal_store::query_as(
             "SELECT path, storage_key, is_deleted FROM artifacts WHERE repository_id = $1",
         )
         .bind(repo_id)
@@ -348,7 +348,7 @@ impl StorageReindexService {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        let id: Option<Uuid> = sqlx::query_scalar(
+        let id: Option<Uuid> = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, checksum_sha1, checksum_md5, content_type, storage_key, \
                  uploaded_by) \
@@ -382,7 +382,7 @@ impl StorageReindexService {
         if let Some(classifier) = &coords.classifier {
             metadata["classifier"] = serde_json::Value::String(classifier.clone());
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'maven', $2) \
              ON CONFLICT (artifact_id) DO NOTHING",
         )
@@ -518,7 +518,7 @@ mod db_tests {
             .reindex_at(&repo, false, 100, Some(fx.user_id), later)
             .await
             .expect("reindex");
-        let registered: Vec<String> = sqlx::query_scalar(
+        let registered: Vec<String> = arsenal_store::query_scalar(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -561,7 +561,7 @@ mod db_tests {
             .await
             .expect("put sidecar");
         // A live row whose object never existed.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'com/example/gone/1.0/gone-1.0.jar', 'gone', '1.0', 1, 'x', \
@@ -588,7 +588,7 @@ mod db_tests {
             .reindex_at(&repo, true, 100, None, later)
             .await
             .expect("dry run");
-        let rows_after_dry: i64 = sqlx::query_scalar(
+        let rows_after_dry: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -601,7 +601,7 @@ mod db_tests {
             .reindex_at(&repo, false, 100, Some(fx.user_id), later)
             .await
             .expect("live run");
-        let row: (String, i64, String, Option<String>) = sqlx::query_as(
+        let row: (String, i64, String, Option<String>) = arsenal_store::query_as(
             "SELECT checksum_sha256, size_bytes, storage_key, checksum_sha1 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -674,7 +674,7 @@ mod db_tests {
             )
             .await
             .expect("reindex");
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)

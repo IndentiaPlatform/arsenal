@@ -40,7 +40,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use arsenal_store::{Row, StorePool};
 use uuid::Uuid;
 
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
@@ -89,7 +89,7 @@ impl BackfillStats {
 /// function boundary (backfill failures are logged and counted in
 /// `candidates_failed`). Server startup must not be blocked by a single
 /// corrupted manifest.
-pub async fn run_backfill(db: &PgPool, registry: Arc<StorageRegistry>) -> BackfillStats {
+pub async fn run_backfill(db: &StorePool, registry: Arc<StorageRegistry>) -> BackfillStats {
     let candidates = match select_unbackfilled_manifests(db).await {
         Ok(v) => v,
         Err(e) => {
@@ -364,8 +364,10 @@ fn blocker_query_sql() -> String {
 /// under multiple names in the same repository; the first row wins, and since
 /// all rows for the same (digest, repo) point at the same manifest body, that
 /// is fine.
-async fn select_unbackfilled_manifests(db: &PgPool) -> sqlx::Result<Vec<BackfillCandidate>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*candidate_query_sql()))
+async fn select_unbackfilled_manifests(
+    db: &StorePool,
+) -> arsenal_store::Result<Vec<BackfillCandidate>> {
+    let rows = arsenal_store::query(arsenal_store::AssertSqlSafe(&*candidate_query_sql()))
         .fetch_all(db)
         .await?;
 
@@ -402,8 +404,8 @@ async fn select_unbackfilled_manifests(db: &PgPool) -> sqlx::Result<Vec<Backfill
 /// This is evaluated over exactly [`LIVE_IMAGE_MANIFEST_SET_SQL`], the same
 /// set [`select_unbackfilled_manifests`] enumerates, so every manifest that
 /// can close this gate is also one the backfill can open it with (#3285).
-pub async fn any_live_manifest_missing_refs(db: &PgPool) -> sqlx::Result<bool> {
-    sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(&*gate_query_sql()))
+pub async fn any_live_manifest_missing_refs(db: &StorePool) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar::<_, bool>(arsenal_store::AssertSqlSafe(&*gate_query_sql()))
         .fetch_one(db)
         .await
 }
@@ -416,10 +418,10 @@ pub async fn any_live_manifest_missing_refs(db: &PgPool) -> sqlx::Result<bool> {
 /// at `limit` rows so a large stuck corpus cannot produce an unbounded log
 /// line or an unbounded result set.
 pub async fn list_live_manifests_missing_refs(
-    db: &PgPool,
+    db: &StorePool,
     limit: i64,
-) -> sqlx::Result<Vec<(String, Uuid)>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(&*blocker_query_sql()))
+) -> arsenal_store::Result<Vec<(String, Uuid)>> {
+    let rows = arsenal_store::query(arsenal_store::AssertSqlSafe(&*blocker_query_sql()))
         .bind(limit)
         .fetch_all(db)
         .await?;
@@ -466,7 +468,7 @@ pub(crate) const MAX_IMAGE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 /// Load one image manifest from storage, parse it, and insert the
 /// resulting (manifest, blob, repo, kind) edges into `manifest_blob_refs`.
 async fn process_candidate(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     candidate: &BackfillCandidate,
 ) -> Result<usize, String> {
@@ -646,7 +648,7 @@ mod tests {
         assert_eq!(msg, "insert manifest_blob_refs rows: connection reset");
     }
 
-    // -- readiness gate (#1408; DB-backed, skips without DATABASE_URL) -------
+    // -- readiness gate (#1408; DB-backed, skips without INDENTIADB_URL) -------
 
     /// `any_live_manifest_missing_refs` is the blob-GC readiness gate
     /// (design from #1409 review, finding 3). A live tagged image manifest
@@ -663,7 +665,7 @@ mod tests {
 
         // A tagged image manifest (non-index) with NO manifest_blob_refs.
         let manifest_digest = format!("sha256:{}", "4".repeat(64));
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
             VALUES ($1, 'gate/app', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')
@@ -680,7 +682,7 @@ mod tests {
             .expect("gate query runs");
 
         // Now record refs for it; the gate must clear (for this manifest).
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind)
             VALUES ($1, $2, $3, 'config')
@@ -696,7 +698,7 @@ mod tests {
         // Other concurrent test repos may still be unbackfilled, so we can
         // only assert this specific tag no longer appears as a candidate,
         // not the global flag. Re-scope via the candidate predicate.
-        let still_candidate: i64 = sqlx::query_scalar(
+        let still_candidate: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COUNT(*) FROM oci_tags ot
             WHERE ot.repository_id = $1
@@ -748,7 +750,7 @@ mod tests {
         // Tag the index with a NON-index content-type, so only the structural
         // guard (its oci_manifest_refs children), not the content-type filter,
         // can keep it out of the candidate set.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
             VALUES ($1, 'c1/index', 'latest', $2, 'application/octet-stream')
@@ -759,7 +761,7 @@ mod tests {
         .execute(&fixture.pool)
         .await
         .expect("insert mislabeled index tag");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id)
             VALUES ($1, $2, $3)
@@ -812,7 +814,7 @@ mod tests {
         // the locality proof that this repository committed the body. It must
         // become a candidate WITHOUT needing a tag of its own (index children
         // never carry one), and it must gate until its refs are recorded.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts
                 (repository_id, path, name, version, size_bytes, checksum_sha256,

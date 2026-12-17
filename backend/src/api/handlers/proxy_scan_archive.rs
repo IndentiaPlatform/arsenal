@@ -1355,13 +1355,13 @@ pub(crate) mod test_support {
                     "DELETE FROM scan_configs WHERE repository_id = $1",
                     "DELETE FROM repositories WHERE id = $1",
                 ] {
-                    let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                         .bind(id)
                         .execute(&pool)
                         .await;
                 }
             }
-            let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
                 .bind(self.fx.repo_id)
                 .execute(&pool)
                 .await;
@@ -1526,7 +1526,7 @@ pub(crate) mod test_support {
             let pool = pool.clone();
             let repo_id = rig.fx.repo_id;
             async move {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE scan_configs SET proxy_scan_action = $2 WHERE repository_id = $1",
                 )
                 .bind(repo_id)
@@ -1548,7 +1548,7 @@ pub(crate) mod test_support {
         let (pending, pending_body, pending_headers) = rig.pull_remote().await;
 
         rig.seed("vulnerable").await;
-        sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
             .bind(rig.fx.repo_id)
             .execute(&pool)
             .await
@@ -1557,7 +1557,7 @@ pub(crate) mod test_support {
 
         let fetches = rig.package_fetches().await;
         tdh::drop_proxy_verdicts(&pool, &[rig.digest()]).await;
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM audit_log WHERE action = 'PROXY_SCAN_BLOCKED' AND resource_id = $1",
         )
         .bind(rig.fx.repo_id)
@@ -1602,7 +1602,7 @@ pub(crate) mod test_support {
         let (status, body, _) = rig.pull_virtual().await;
         assert_eq!(status, StatusCode::FORBIDDEN, "vulnerable via the virtual");
         assert_eq!(json(&body)["error"], "scan_blocked");
-        sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(rig.digest())
             .execute(&rig.fx.pool)
             .await

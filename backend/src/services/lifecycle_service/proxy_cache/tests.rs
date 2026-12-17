@@ -236,7 +236,7 @@ impl RemoteCache {
     ) -> Entry {
         write_object(&self.fx.storage_dir, content, b"body");
         write_object(&self.fx.storage_dir, metadata, b"{}");
-        let id = sqlx::query_scalar(
+        let id = arsenal_store::query_scalar(
             "INSERT INTO proxy_cache_artifacts \
                (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256, \
                 cached_at, last_accessed_at) \
@@ -273,7 +273,7 @@ impl RemoteCache {
     }
 
     async fn row_exists(&self, entry: &Entry) -> bool {
-        sqlx::query_scalar::<_, bool>(
+        arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM proxy_cache_artifacts WHERE id = $1)",
         )
         .bind(entry.id)
@@ -345,7 +345,7 @@ async fn no_downloads_evicts_idle_cache_entries_and_keeps_fresh_ones_3734() {
     let never_served = cache.entry("simple/old/old-1.whl", 60, None).await;
     let served = cache.entry("simple/hot/hot-1.whl", 90, Some(2)).await;
     let downloaded = cache.entry("simple/dl/dl-1.whl", 90, Some(45)).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO proxy_download_statistics (proxy_cache_id, downloaded_at) \
          VALUES ($1, NOW() - INTERVAL '1 day')",
     )
@@ -497,7 +497,7 @@ async fn eviction_keeps_proxy_download_history_4539() {
     assert_eq!(run.proxy_cache.entries_removed, 1);
     cache.assert_entry(&old, false, "evicted").await;
 
-    let detached: (i64, i64) = sqlx::query_as(
+    let detached: (i64, i64) = arsenal_store::query_as(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE proxy_cache_id IS NULL) \
          FROM proxy_download_statistics WHERE repository_id = $1 AND path = $2",
     )
@@ -581,7 +581,7 @@ async fn renamed_repository_entries_are_kept_and_reported_3734() {
     };
     let entry = cache.entry("simple/a/a-1.whl", 90, Some(90)).await;
     let renamed = format!("{}-renamed", cache.fx.repo_key);
-    sqlx::query("UPDATE repositories SET key = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET key = $2 WHERE id = $1")
         .bind(cache.fx.repo_id)
         .bind(&renamed)
         .execute(&cache.fx.pool)
@@ -977,7 +977,7 @@ async fn legacy_inert_assignment_can_be_renamed_and_disabled_3734() {
         .create_policy(create("tag_pattern_delete", config.clone(), vec![]))
         .await
         .expect("dormant policy");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO lifecycle_policy_repositories (policy_id, repository_id) VALUES ($1, $2)",
     )
     .bind(policy.id)

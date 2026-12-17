@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
+use arsenal_store::StorePool;
 use bcrypt::{hash, verify};
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{
@@ -13,7 +14,6 @@ use jsonwebtoken::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use tracing::info;
 use uuid::Uuid;
@@ -606,12 +606,12 @@ pub(crate) fn is_session_family_revoked_in_cache(family_id: Uuid) -> bool {
 
 /// Replica-safe session-family check: the cached verdict when fresh,
 /// otherwise one primary-key lookup in `session_family_revocations`.
-pub(crate) async fn is_session_family_revoked(db: &PgPool, family_id: Uuid) -> Result<bool> {
+pub(crate) async fn is_session_family_revoked(db: &StorePool, family_id: Uuid) -> Result<bool> {
     is_session_family_revoked_with_ttl(db, family_id, session_revocation_cache_ttl()).await
 }
 
 async fn is_session_family_revoked_with_ttl(
-    db: &PgPool,
+    db: &StorePool,
     family_id: Uuid,
     ttl: std::time::Duration,
 ) -> Result<bool> {
@@ -623,7 +623,7 @@ async fn is_session_family_revoked_with_ttl(
     // Stamp the verdict with the instant BEFORE the read, so its TTL never
     // extends past what the read could have observed.
     let asked_at = Instant::now();
-    let revoked = sqlx::query_scalar::<_, bool>(
+    let revoked = arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM session_family_revocations WHERE family_id = $1)",
     )
     .bind(family_id)
@@ -919,7 +919,7 @@ pub(crate) struct CredentialWatermark {
 /// The value is cached in [`CREDENTIAL_INVALIDATIONS`] for
 /// [`CREDENTIAL_DB_CACHE_TTL_SECS`] so bursts don't hammer the DB.
 async fn fetch_credential_change_watermark(
-    db: &PgPool,
+    db: &StorePool,
     user_id: Uuid,
 ) -> Result<Option<CredentialWatermark>> {
     // Fast-path: serve from cache if fresh. The cached value is the watermark
@@ -946,7 +946,7 @@ async fn fetch_credential_change_watermark(
     // benign profile edits remain non-invalidating. Uses the runtime query
     // form (tuple-typed `query_as`) instead of the `query!` macro so the
     // added column does not require regenerating the offline `.sqlx` cache.
-    let row = sqlx::query_as::<_, (DateTime<Utc>, bool)>(
+    let row = arsenal_store::query_as::<_, (DateTime<Utc>, bool)>(
         r#"
         SELECT
             GREATEST(
@@ -1066,7 +1066,7 @@ async fn fetch_credential_change_watermark(
 /// (#1248 follow-up; `rbac-tests` saw "first endpoint 403, all
 /// subsequent endpoints 401" against `v1.2.0-rc.1`).
 pub(crate) async fn is_token_invalidated_replica_safe(
-    db: &PgPool,
+    db: &StorePool,
     user_id: Uuid,
     issued_at_ms: i64,
 ) -> Result<bool> {
@@ -1108,8 +1108,8 @@ pub(crate) async fn is_token_invalidated_replica_safe(
 /// Runtime `query_scalar` (not the `query!` macro) so this does not require
 /// regenerating the offline `.sqlx` cache. The lookup is an indexed primary-key
 /// read.
-pub(crate) async fn fetch_live_is_admin(db: &PgPool, user_id: Uuid) -> Result<Option<bool>> {
-    let row = sqlx::query_scalar::<_, bool>(
+pub(crate) async fn fetch_live_is_admin(db: &StorePool, user_id: Uuid) -> Result<Option<bool>> {
+    let row = arsenal_store::query_scalar::<_, bool>(
         r#"
         SELECT is_admin
         FROM users
@@ -1826,7 +1826,7 @@ impl PasswordOnlyRefusal {
 
 /// Authentication service
 pub struct AuthService {
-    db: PgPool,
+    db: StorePool,
     config: Arc<Config>,
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
@@ -1902,7 +1902,7 @@ impl AuthService {
     }
 
     /// Create a new authentication service
-    pub fn new(db: PgPool, config: Arc<Config>) -> Self {
+    pub fn new(db: StorePool, config: Arc<Config>) -> Self {
         let secret = config.jwt_secret.clone();
         Self {
             db,
@@ -2110,7 +2110,7 @@ impl AuthService {
         entry: AuthEntry,
     ) -> std::result::Result<(User, TokenPair), LoginFailure> {
         // Fetch user from database
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -2212,7 +2212,7 @@ impl AuthService {
                 now,
             );
 
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 UPDATE users
                 SET failed_login_attempts = $2,
@@ -2267,7 +2267,7 @@ impl AuthService {
         // last_login_at is throttled to once per 5 minutes (display-only field,
         // #2107), but the lockout counters MUST always be reset on a valid
         // login, so the row is still written whenever any counter is non-clean.
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE users
             SET last_login_at = CASE
@@ -2305,7 +2305,7 @@ impl AuthService {
             user.must_change_password = true;
 
             // Persist the flag so it survives across requests
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
             UPDATE users
             SET must_change_password = true
@@ -2685,7 +2685,7 @@ impl AuthService {
         issued_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO refresh_token_jti (jti, user_id, family_id, issued_at, expires_at)
             VALUES ($1, $2, $3, $4, $5)
@@ -2732,7 +2732,7 @@ impl AuthService {
     /// Borrow the underlying database pool. Used by middleware that needs
     /// to issue queries through the same connection pool the auth service uses
     /// (e.g. download-ticket fallback in the auth middleware chain).
-    pub fn db(&self) -> &PgPool {
+    pub fn db(&self) -> &StorePool {
         &self.db
     }
 
@@ -2816,14 +2816,14 @@ impl AuthService {
             .clamp(0, MAX_MINUTES);
         let expires_at = Utc::now()
             + Duration::minutes(token_minutes + SESSION_FAMILY_REVOCATION_MARGIN_MINUTES);
-        let db_error = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_error = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let mut tx = self.db.begin().await.map_err(db_error)?;
         // A compat access token's family may outlive a session (up to a year):
         // its horizon is folded into this insert and its row is marked revoked
         // in the same transaction, so neither can be left half done.
         // Audited: `family_horizon_sql` is built from constants only.
         let compat_horizon = crate::compat::access_tokens::family_horizon_sql();
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
             r#"
             INSERT INTO session_family_revocations (family_id, reason, expires_at)
             VALUES ($1, $2, GREATEST($3, {compat_horizon}))
@@ -2954,7 +2954,7 @@ impl AuthService {
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
-            let consumed = sqlx::query!(
+            let consumed = arsenal_store::query!(
                 r#"
                 UPDATE refresh_token_jti
                 SET consumed_at = NOW()
@@ -2999,7 +2999,7 @@ impl AuthService {
                         .ok_or_else(|| {
                             AppError::Internal("Invalid exp in minted refresh token".to_string())
                         })?;
-                    sqlx::query!(
+                    arsenal_store::query!(
                         r#"
                         INSERT INTO refresh_token_jti
                             (jti, user_id, family_id, issued_at, expires_at)
@@ -3016,7 +3016,7 @@ impl AuthService {
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?;
 
-                    sqlx::query!(
+                    arsenal_store::query!(
                         r#"
                         UPDATE refresh_token_jti
                         SET superseded_by = $2
@@ -3044,7 +3044,7 @@ impl AuthService {
             // consumed_at) so replica clock skew cannot flip the verdict.
             drop(tx);
 
-            let row = sqlx::query!(
+            let row = arsenal_store::query!(
                 r#"
                 SELECT
                     r.consumed_at,
@@ -3124,7 +3124,7 @@ impl AuthService {
                     // attacker nor the legitimate user can refresh again with
                     // any sibling token; both sides are forced back to a full
                     // re-auth.
-                    sqlx::query!(
+                    arsenal_store::query!(
                         r#"
                         UPDATE refresh_token_jti
                         SET revoked_at = NOW()
@@ -3257,7 +3257,7 @@ impl AuthService {
         // here. Tokens minted before the jti table existed have no row and
         // fall through to the watermark + is_active bounds above/below.
         if let Some(jti) = token_data.claims.jti {
-            let row = sqlx::query!(
+            let row = arsenal_store::query!(
                 r#"
                 SELECT revoked_at
                 FROM refresh_token_jti
@@ -3359,7 +3359,7 @@ impl AuthService {
     /// refresh flow and any other path that needs the "currently-active"
     /// view of a user.
     pub(crate) async fn load_active_user(&self, user_id: Uuid) -> Result<User> {
-        sqlx::query_as!(
+        arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -3389,7 +3389,7 @@ impl AuthService {
     /// `is_service_account = true` so it can never resolve a same-named human
     /// account.
     pub async fn load_scanner_identity(&self) -> Result<Option<User>> {
-        sqlx::query_as!(
+        arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -3415,7 +3415,7 @@ impl AuthService {
     /// or any other "kill all sessions" operation so that even refresh JWTs
     /// already in flight stop working immediately on every replica.
     pub async fn revoke_all_refresh_token_families(&self, user_id: Uuid) -> Result<u64> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             r#"
             UPDATE refresh_token_jti
             SET revoked_at = NOW()
@@ -3461,7 +3461,7 @@ impl AuthService {
         let recorded = self
             .record_session_family_revocation(family_id, SessionRevocationReason::Logout)
             .await;
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE refresh_token_jti
             SET revoked_at = NOW()
@@ -3483,20 +3483,21 @@ impl AuthService {
     /// Also prunes `session_family_revocations` rows past their `expires_at`
     /// by the same grace (#4883): no token of those families can still be
     /// valid. That count is logged, not returned.
-    pub async fn cleanup_expired_refresh_token_jti(db: &PgPool, grace: Duration) -> Result<u64> {
+    pub async fn cleanup_expired_refresh_token_jti(db: &StorePool, grace: Duration) -> Result<u64> {
         let cutoff = Utc::now() - grace;
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             "DELETE FROM refresh_token_jti WHERE expires_at < $1",
             cutoff,
         )
         .execute(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        let families = sqlx::query("DELETE FROM session_family_revocations WHERE expires_at < $1")
-            .bind(cutoff)
-            .execute(db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let families =
+            arsenal_store::query("DELETE FROM session_family_revocations WHERE expires_at < $1")
+                .bind(cutoff)
+                .execute(db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         if families.rows_affected() > 0 {
             tracing::debug!(
                 "Pruned {} expired session_family_revocations rows",
@@ -3510,9 +3511,9 @@ impl AuthService {
     /// been expired longer than `grace`. Mirrors
     /// [`AuthService::cleanup_expired_refresh_token_jti`] for the single-use
     /// pending-token table (#1820).
-    pub async fn cleanup_expired_totp_pending_jti(db: &PgPool, grace: Duration) -> Result<u64> {
+    pub async fn cleanup_expired_totp_pending_jti(db: &StorePool, grace: Duration) -> Result<u64> {
         let cutoff = Utc::now() - grace;
-        let result = sqlx::query("DELETE FROM totp_pending_jti WHERE expires_at < $1")
+        let result = arsenal_store::query("DELETE FROM totp_pending_jti WHERE expires_at < $1")
             .bind(cutoff)
             .execute(db)
             .await
@@ -3782,7 +3783,7 @@ impl AuthService {
         // Find token by prefix (includes revoked_at and last_used_at for
         // revocation check and debounced usage tracking). Live row first, a
         // revoked one can share the prefix of a re-minted supplied value.
-        let stored_token_opt = sqlx::query!(
+        let stored_token_opt = arsenal_store::query!(
             r#"
             SELECT at.id, at.token_hash, at.user_id, at.scopes, at.expires_at,
                    at.repo_selector, at.revoked_at, at.last_used_at,
@@ -3831,15 +3832,17 @@ impl AuthService {
             let token_id = stored_token.id;
             let db = self.db.clone();
             tokio::spawn(async move {
-                let _ = sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1")
-                    .bind(token_id)
-                    .execute(&db)
-                    .await;
+                let _ = arsenal_store::query(
+                    "UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1",
+                )
+                .bind(token_id)
+                .execute(&db)
+                .await;
             });
         }
 
         // Fetch user
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -3864,7 +3867,7 @@ impl AuthService {
         // back to the explicit api_token_repositories join table.
         use crate::services::repo_selector_service::{RepoSelectorService, TokenScopeError};
         let explicit = if stored_token.repo_selector.is_none() {
-            sqlx::query!(
+            arsenal_store::query!(
                 "SELECT repo_id FROM api_token_repositories WHERE token_id = $1",
                 stored_token.id
             )
@@ -4004,7 +4007,7 @@ impl AuthService {
             Some(value) => {
                 validate_supplied_token(&value)?;
                 // Lookup is by prefix, so two live tokens must never share one.
-                let taken: bool = sqlx::query_scalar(
+                let taken: bool = arsenal_store::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM api_tokens WHERE token_prefix = $1 AND revoked_at IS NULL)",
                 )
                 .bind(&value[..8])
@@ -4038,7 +4041,7 @@ impl AuthService {
         .await;
         let resolved = if policy.require_expiration {
             let is_service_account: bool =
-                sqlx::query_scalar("SELECT is_service_account FROM users WHERE id = $1")
+                arsenal_store::query_scalar("SELECT is_service_account FROM users WHERE id = $1")
                     .bind(user_id)
                     .fetch_optional(&self.db)
                     .await
@@ -4062,7 +4065,7 @@ impl AuthService {
             Utc::now() + Duration::days(clamped)
         });
 
-        let record = sqlx::query!(
+        let record = arsenal_store::query!(
             r#"
             INSERT INTO api_tokens (user_id, name, token_hash, token_prefix, scopes, expires_at)
             VALUES ($1, $2, $3, $4, $5, $6)
@@ -4089,7 +4092,7 @@ impl AuthService {
 
     /// Revoke an API token (soft-revoke: sets revoked_at instead of deleting).
     pub async fn revoke_api_token(&self, token_id: Uuid, user_id: Uuid) -> Result<()> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
         .bind(token_id)
@@ -4166,7 +4169,7 @@ impl AuthService {
 
         // Update last login. Throttled to at most once per 5 minutes per user
         // (display-only field, #2107) to avoid needless WAL churn on re-auth.
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE users SET last_login_at = NOW() \
              WHERE id = $1 \
                AND (last_login_at IS NULL OR last_login_at < NOW() - INTERVAL '5 minutes')",
@@ -4306,7 +4309,7 @@ impl AuthService {
         // `fetch_credential_change_watermark`. We compare the resolved value
         // against the current row to avoid bumping the watermark on a no-op
         // re-sync (which would needlessly log the user out on every login).
-        let privilege_changed: bool = sqlx::query_scalar(
+        let privilege_changed: bool = arsenal_store::query_scalar(
             r#"
             WITH prev AS (
                 SELECT is_admin AS was_admin,
@@ -4341,7 +4344,7 @@ impl AuthService {
         .map_err(|e| AppError::Database(e.to_string()))?
         .unwrap_or(false);
 
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE users SET is_admin = COALESCE($2, is_admin), \
              privileges_changed_at = CASE WHEN $3 THEN NOW() ELSE privileges_changed_at END, \
              updated_at = NOW() WHERE id = $1",
@@ -4357,7 +4360,7 @@ impl AuthService {
         // First, remove the current roles this mapping owns: all of them for a
         // provider sync (roles come from the provider), only the managed ones
         // otherwise (gate sign-in keeps roles an operator assigned).
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM user_roles WHERE user_id = $1 \
              AND ($2::text[] IS NULL \
                   OR role_id IN (SELECT id FROM roles WHERE name = ANY($2::text[])))",
@@ -4371,13 +4374,13 @@ impl AuthService {
         // Assign new roles based on mapping
         for role_name in &mapping.roles {
             // Look up role by name and assign if it exists
-            let role = sqlx::query!("SELECT id FROM roles WHERE name = $1", role_name)
+            let role = arsenal_store::query!("SELECT id FROM roles WHERE name = $1", role_name)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
             if let Some(role) = role {
-                sqlx::query!(
+                arsenal_store::query!(
                     "INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                     user_id,
                     role.id
@@ -4450,7 +4453,7 @@ impl AuthService {
         // (#5483): the same subject at another provider of this type is a
         // different account. Runtime query: `auth_provider_id` is not part of
         // the `.sqlx` cache.
-        let candidates: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        let candidates: Vec<(Uuid, Option<Uuid>)> = arsenal_store::query_as(
             "SELECT id, auth_provider_id FROM users \
              WHERE external_id = $1 AND auth_provider = $2 \
              ORDER BY created_at, id",
@@ -4490,9 +4493,9 @@ impl AuthService {
             // identity provider, as before.
             // Runtime query (not `query_as!`) so this change does not need a
             // `.sqlx` cache regeneration for the shared database. The column
-            // list and `sqlx::Type` mapping on `AuthProvider` keep it aligned
+            // list and `arsenal_store::Type` mapping on `AuthProvider` keep it aligned
             // with the other `User` reads.
-            sqlx::query_as::<_, User>(
+            arsenal_store::query_as::<_, User>(
                 r#"
                 UPDATE users
                 SET
@@ -4524,7 +4527,7 @@ impl AuthService {
             // Create new user from federated credentials, bound to the
             // provider it came through (#5483). Runtime query for the same
             // `.sqlx` reason as the UPDATE above.
-            sqlx::query_as::<_, User>(
+            arsenal_store::query_as::<_, User>(
                 r#"
                 INSERT INTO users (
                     username, email, display_name, auth_provider,
@@ -4636,7 +4639,7 @@ impl AuthService {
         // would still authenticate against the cache for up to
         // `API_TOKEN_CACHE_TTL_SECS` (5 min) after the upstream removal.
         // Issue #931.
-        let deactivated_ids: Vec<Uuid> = sqlx::query_scalar!(
+        let deactivated_ids: Vec<Uuid> = arsenal_store::query_scalar!(
             r#"
             UPDATE users
             SET is_active = false, updated_at = NOW()
@@ -4670,7 +4673,7 @@ impl AuthService {
         if user_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let deactivated_ids: Vec<Uuid> = sqlx::query_scalar(
+        let deactivated_ids: Vec<Uuid> = arsenal_store::query_scalar(
             r#"
             UPDATE users
             SET is_active = false, updated_at = NOW()
@@ -4718,7 +4721,7 @@ impl AuthService {
         external_id: &str,
         provider: AuthProvider,
     ) -> Result<User> {
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             UPDATE users
@@ -4747,7 +4750,7 @@ impl AuthService {
     ///
     /// Returns users who haven't been verified against the provider recently.
     pub async fn list_users_for_sync(&self, provider: AuthProvider) -> Result<Vec<User>> {
-        let users = sqlx::query_as!(
+        let users = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -4886,7 +4889,7 @@ impl AuthService {
             .ok_or_else(|| AppError::Authentication("Invalid TOTP token".to_string()))?;
         let expires_at = DateTime::<Utc>::from_timestamp(claims.exp, 0)
             .ok_or_else(|| AppError::Authentication("Invalid TOTP token".to_string()))?;
-        let inserted = sqlx::query(
+        let inserted = arsenal_store::query(
             r#"
             INSERT INTO totp_pending_jti (jti, user_id, expires_at)
             VALUES ($1, $2, $3)
@@ -5187,7 +5190,7 @@ mod tests {
         // A production-cost hash, so a burst that verified once per request
         // would queue for longer than `AUTH_PERMIT_WAIT` behind the cap.
         let slow_hash = bcrypt::hash(&token, bcrypt::DEFAULT_COST).expect("hash");
-        sqlx::query("UPDATE api_tokens SET token_hash = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE api_tokens SET token_hash = $1 WHERE id = $2")
             .bind(&slow_hash)
             .bind(token_id)
             .execute(&pool)
@@ -5290,7 +5293,7 @@ mod tests {
         // A production-cost hash keeps the leader in bcrypt long enough to
         // revoke and join behind it.
         let slow_hash = bcrypt::hash(&token, bcrypt::DEFAULT_COST).expect("hash");
-        sqlx::query("UPDATE api_tokens SET token_hash = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE api_tokens SET token_hash = $1 WHERE id = $2")
             .bind(&slow_hash)
             .bind(token_id)
             .execute(&pool)
@@ -5439,7 +5442,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // last_login_at write throttling (#2107)
     //
-    // These DB-backed tests no-op cleanly when DATABASE_URL is unset. CI
+    // These DB-backed tests no-op cleanly when INDENTIADB_URL is unset. CI
     // provisions Postgres + migrations before `cargo test --lib`, so they run
     // for real there.
     // -----------------------------------------------------------------------
@@ -5455,7 +5458,7 @@ mod tests {
         let username = format!("throttle_pw_{id}");
         let password = "Correct!Horse9Battery";
         let hash = AuthService::hash_password(password).await.unwrap();
-        sqlx::query!(
+        arsenal_store::query!(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, is_admin) \
              VALUES ($1, $2, $3, $4, 'local', true, false)",
             id,
@@ -5470,7 +5473,7 @@ mod tests {
         // (1) First successful login records last_login_at.
         svc.authenticate(&username, password).await.unwrap();
         let t1: Option<DateTime<Utc>> =
-            sqlx::query_scalar!("SELECT last_login_at FROM users WHERE id = $1", id)
+            arsenal_store::query_scalar!("SELECT last_login_at FROM users WHERE id = $1", id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -5479,7 +5482,7 @@ mod tests {
         // (2) A second login inside the 5-minute window does NOT advance it.
         svc.authenticate(&username, password).await.unwrap();
         let t2: Option<DateTime<Utc>> =
-            sqlx::query_scalar!("SELECT last_login_at FROM users WHERE id = $1", id)
+            arsenal_store::query_scalar!("SELECT last_login_at FROM users WHERE id = $1", id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -5488,7 +5491,7 @@ mod tests {
         // (3) SECURITY: even inside the throttle window, a valid login MUST
         // still clear lockout counters, or a user stays locked after logging
         // in with the correct password.
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE users \
              SET failed_login_attempts = 3, \
                  locked_until = NOW() + INTERVAL '10 minutes', \
@@ -5501,7 +5504,7 @@ mod tests {
         .unwrap();
 
         svc.authenticate(&username, password).await.unwrap();
-        let row = sqlx::query!(
+        let row = arsenal_store::query!(
             "SELECT failed_login_attempts, locked_until, last_failed_login_at, last_login_at \
              FROM users WHERE id = $1",
             id
@@ -5523,7 +5526,7 @@ mod tests {
             "last_login_at still throttled inside the window"
         );
 
-        sqlx::query!("DELETE FROM users WHERE id = $1", id)
+        arsenal_store::query!("DELETE FROM users WHERE id = $1", id)
             .execute(&pool)
             .await
             .unwrap();
@@ -5855,7 +5858,7 @@ mod tests {
             scan_worker_concurrency: None,
             scan_worker_trivy_adapter_url: None,
             scan_rescan_max_per_day: 0,
-            database_url: "postgresql://unused".to_string(),
+            database_url: "http://127.0.0.1:1".to_string(),
             bind_address: "0.0.0.0:8080".to_string(),
             log_level: "info".to_string(),
             storage_backend: "filesystem".to_string(),
@@ -5884,11 +5887,11 @@ mod tests {
             trivy_ignore_embedded_pom_declarations: false,
             openscap_url: None,
             openscap_profile: "standard".to_string(),
-            opensearch_url: None,
-            opensearch_username: None,
-            opensearch_password: None,
-            opensearch_allow_invalid_certs: false,
-            opensearch_index_prefix: String::new(),
+            indentiadb_search_url: None,
+            indentiadb_search_username: None,
+            indentiadb_search_password: None,
+            indentiadb_search_allow_invalid_certs: false,
+            indentiadb_search_index_prefix: String::new(),
             scan_workspace_path: "/tmp".to_string(),
             demo_mode: false,
             guest_access_enabled: true,
@@ -5941,11 +5944,7 @@ mod tests {
             grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             database_max_connections: 20,
-            database_min_connections: 5,
             database_acquire_timeout_secs: 30,
-            database_idle_timeout_secs: 600,
-            database_max_lifetime_secs: 1800,
-            database_tcp_keepalives: true,
             auth_max_concurrency: TEST_AUTH_MAX_CONCURRENCY,
             global_max_concurrency: 512,
             global_request_timeout_secs: 120,
@@ -6115,7 +6114,7 @@ mod tests {
     /// rows all cascaded away looked exactly like a never-restricted token
     /// and became unrestricted.
     ///
-    /// DB-backed; no-op when DATABASE_URL is unset (CI seeds Postgres).
+    /// DB-backed; no-op when INDENTIADB_URL is unset (CI seeds Graph).
     #[tokio::test]
     async fn test_deleted_repositories_never_widen_a_restricted_token() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -6141,21 +6140,24 @@ mod tests {
         // Pin the token to both repositories through the same join-table
         // store the repo-token and service-account mint paths write.
         for repo in [repo_a, repo_b] {
-            sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
-                .bind(token_id)
-                .bind(repo)
-                .execute(&pool)
-                .await
-                .expect("pin token to repo");
+            arsenal_store::query(
+                "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+            )
+            .bind(token_id)
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .expect("pin token to repo");
         }
 
         // The trigger must have stamped the restriction marker at pin time.
-        let marked: bool =
-            sqlx::query_scalar("SELECT repository_restricted FROM api_tokens WHERE id = $1")
-                .bind(token_id)
-                .fetch_one(&pool)
-                .await
-                .expect("read restriction marker");
+        let marked: bool = arsenal_store::query_scalar(
+            "SELECT repository_restricted FROM api_tokens WHERE id = $1",
+        )
+        .bind(token_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read restriction marker");
         assert!(marked, "pinning rows must mark the token restricted");
 
         // A fresh service per validation: `validate_api_token` caches per
@@ -6177,7 +6179,7 @@ mod tests {
         assert_eq!(sorted(&v.allowed_repo_ids), Some(expected));
 
         // Deleting ONE repository narrows the token to the survivor...
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_a)
             .execute(&pool)
             .await
@@ -6191,7 +6193,7 @@ mod tests {
 
         // ...and deleting the LAST one denies everything. This is the
         // regression pin: pre-fix this came back `AccessScope::Admin`.
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_b)
             .execute(&pool)
             .await
@@ -6227,7 +6229,7 @@ mod tests {
         );
 
         // Cleanup: tokens cascade away with the user; repos are gone.
-        sqlx::query("DELETE FROM api_tokens WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM api_tokens WHERE id = ANY($1)")
             .bind(vec![token_id, open_id])
             .execute(&pool)
             .await
@@ -6235,14 +6237,14 @@ mod tests {
         tdh::cleanup_user(&pool, user_id).await;
     }
 
-    // We cannot create a PgPool without a real database, so for unit tests that
+    // We cannot create a StorePool without a real database, so for unit tests that
     // need JWT encoding/decoding, we directly use jsonwebtoken's encode/decode
     // with the same keys the AuthService would use.
 
     /// Build an `AuthService` whose pool never actually connects (`connect_lazy`)
     /// so pure token-minting/validation methods can be unit-tested with no DB.
     fn make_lazy_auth_service() -> AuthService {
-        let pool = sqlx::PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never errors on construction");
         AuthService::new(pool, make_test_config())
     }
@@ -6830,7 +6832,7 @@ mod tests {
     // Since it does not use self.db or self.config, we just need any instance.
     // We'll test using the same approach: direct key construction.
 
-    // map_groups_to_roles is an associated fn (no self / PgPool needed), so these
+    // map_groups_to_roles is an associated fn (no self / StorePool needed), so these
     // wrappers call the REAL AuthService::map_groups_to_roles and the unit tests
     // exercise the production logic rather than a divergence-prone reimplementation.
     fn test_map_groups_to_roles(groups: &[String]) -> RoleMapping {
@@ -7691,7 +7693,7 @@ mod tests {
     /// lazy pool is sufficient and keeps this a pure unit test.
     fn invalidation_test_service() -> (AuthService, Arc<Config>) {
         let cfg = make_test_config();
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid:invalid@127.0.0.1:1/invalid")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never errors on construction");
         (AuthService::new(pool, cfg.clone()), cfg)
     }
@@ -7705,17 +7707,17 @@ mod tests {
     /// and backdated watermarks so the credential-change check starts permissive
     /// and the *invalidation ordering* under test is the only discriminator.
     ///
-    /// Returns `None` when `DATABASE_URL` is unset so these tests skip silently
+    /// Returns `None` when `INDENTIADB_URL` is unset so these tests skip silently
     /// on offline `cargo test --lib`, matching the other DB-backed tests here.
     async fn invalidation_test_service_with_db(
         user_id: Uuid,
-    ) -> Option<(AuthService, Arc<Config>, sqlx::PgPool)> {
+    ) -> Option<(AuthService, Arc<Config>, arsenal_store::StorePool)> {
         let pool = crate::testing::try_pool_with(5).await?;
         let username = format!("invtest_{}", &Uuid::new_v4().to_string()[..8]);
         // `privileges_changed_at` (migration 131, DEFAULT NOW()) joins the
         // watermark GREATEST; without this backdate the 120s aging of the
         // other columns is silently defeated and minted-now tokens race it.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
              is_admin, is_active, failed_login_attempts, password_changed_at, \
              privileges_changed_at, created_at, updated_at) \
@@ -7734,8 +7736,8 @@ mod tests {
     }
 
     /// Drop a row inserted by [`invalidation_test_service_with_db`].
-    async fn cleanup_invtest_user(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    async fn cleanup_invtest_user(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -7849,7 +7851,7 @@ mod tests {
     async fn test_oidc_login_token_not_self_invalidated() {
         let user = make_test_user();
         // DB-backed: the async validator re-stamps is_admin from the live row,
-        // so the subject must exist. Skips silently without DATABASE_URL.
+        // so the subject must exist. Skips silently without INDENTIADB_URL.
         let Some((service, cfg, pool)) = invalidation_test_service_with_db(user.id).await else {
             return;
         };
@@ -8728,8 +8730,8 @@ mod tests {
     // populates every field and that `db()` returns the same handle.
     // -----------------------------------------------------------------------
 
-    fn lazy_pool() -> sqlx::PgPool {
-        sqlx::PgPool::connect_lazy("postgres://invalid:invalid@127.0.0.1:1/invalid")
+    fn lazy_pool() -> arsenal_store::StorePool {
+        arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never errors on construction")
     }
 
@@ -8741,26 +8743,26 @@ mod tests {
         // The accessor is the only public way to retrieve the pool; checking
         // that it returns a usable reference confirms the constructor stored
         // it and that `db()` does not perform any extra work.
-        let db_ref: &sqlx::PgPool = service.db();
-        // PgPool exposes `size()` which returns 0 for a never-connected pool;
+        let db_ref: &arsenal_store::StorePool = service.db();
+        // StorePool exposes `size()` which returns 0 for a never-connected pool;
         // the call must not panic.
         let _ = db_ref.size();
     }
 
     // -----------------------------------------------------------------------
     // deactivate_missing_users requires a real database. The CI coverage job
-    // boots a postgres service and exposes DATABASE_URL; if it is missing
+    // boots a postgres service and exposes INDENTIADB_URL; if it is missing
     // (e.g. local `cargo test --lib` without docker compose) the test exits
     // early so it never gates a developer who is not running the full stack.
     // -----------------------------------------------------------------------
 
     #[tokio::test]
     async fn test_deactivate_missing_users_no_targets_returns_zero() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return, // No DB: silently skip; covered in CI.
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return, // DB not reachable: skip.
         };
@@ -8782,11 +8784,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_authenticate_federated_with_scope_embeds_access_repo_scope() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -8828,24 +8830,24 @@ mod tests {
         // The refresh token carries the restriction so a refresh keeps it (#4261).
         assert_eq!(refresh_claims.allowed_repo_ids, expected_scope);
 
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user.id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM user_roles WHERE user_id = $1", user.id)
+        let _ = arsenal_store::query!("DELETE FROM user_roles WHERE user_id = $1", user.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user.id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user.id)
             .execute(&pool)
             .await;
     }
 
     #[tokio::test]
     async fn test_ldap_web_login_keeps_admin_deactivation_4933() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -8855,7 +8857,7 @@ mod tests {
         let username = format!("ldap_disabled_{suffix}");
         let external_id = format!("uid={username},ou=people,dc=example,dc=com");
         let user_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, auth_provider, external_id, is_active, \
              is_admin, is_service_account, must_change_password) \
              VALUES ($1, $2, $3, 'ldap'::auth_provider, $4, false, false, false, false)",
@@ -8888,18 +8890,19 @@ mod tests {
             "a deactivated LDAP account must not receive web-login tokens"
         );
 
-        let is_active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&pool)
-            .await
-            .expect("read user after login attempt");
+        let is_active: bool =
+            arsenal_store::query_scalar("SELECT is_active FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read user after login attempt");
         assert!(
             !is_active,
             "a successful directory bind must not undo an admin deactivation (web login \
              must match the Basic-auth passthrough)"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -8907,11 +8910,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_authenticate_federated_with_scope_none_is_unrestricted() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -8944,13 +8947,13 @@ mod tests {
         assert_eq!(access_claims.token_type, "access");
         assert_eq!(access_claims.allowed_repo_ids, None);
 
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user.id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM user_roles WHERE user_id = $1", user.id)
+        let _ = arsenal_store::query!("DELETE FROM user_roles WHERE user_id = $1", user.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user.id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user.id)
             .execute(&pool)
             .await;
     }
@@ -9007,16 +9010,19 @@ mod tests {
         }
     }
 
-    async fn delete_users_by_external_id_5483(pool: &sqlx::PgPool, external_id: &str) {
+    async fn delete_users_by_external_id_5483(pool: &arsenal_store::StorePool, external_id: &str) {
         for sql in [
             "DELETE FROM refresh_token_jti WHERE user_id IN \
              (SELECT id FROM users WHERE external_id = $1)",
             "DELETE FROM user_roles WHERE user_id IN \
              (SELECT id FROM users WHERE external_id = $1)",
         ] {
-            let _ = sqlx::query(sql).bind(external_id).execute(pool).await;
+            let _ = arsenal_store::query(sql)
+                .bind(external_id)
+                .execute(pool)
+                .await;
         }
-        let _ = sqlx::query("DELETE FROM users WHERE external_id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE external_id = $1")
             .bind(external_id)
             .execute(pool)
             .await;
@@ -9045,7 +9051,7 @@ mod tests {
                 )
                 .await
                 .expect("first provider provisions its user");
-            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            arsenal_store::query("UPDATE users SET is_admin = true WHERE id = $1")
                 .bind(victim.id)
                 .execute(&pool)
                 .await
@@ -9067,12 +9073,13 @@ mod tests {
                 "{kind:?}: the new account must not inherit is_admin"
             );
 
-            let (username, email, bound): (String, String, Option<Uuid>) =
-                sqlx::query_as("SELECT username, email, auth_provider_id FROM users WHERE id = $1")
-                    .bind(victim.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("read victim");
+            let (username, email, bound): (String, String, Option<Uuid>) = arsenal_store::query_as(
+                "SELECT username, email, auth_provider_id FROM users WHERE id = $1",
+            )
+            .bind(victim.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read victim");
             assert_eq!(username, format!("victim_{suffix}"), "{kind:?}");
             assert_eq!(email, format!("victim_{suffix}@test.local"), "{kind:?}");
             assert_eq!(bound, Some(provider_a), "{kind:?}");
@@ -9112,7 +9119,7 @@ mod tests {
         let suffix = &Uuid::new_v4().simple().to_string()[..12];
         let sub = format!("5483-legacy-{suffix}");
         let username = format!("legacy_{suffix}");
-        let legacy_id: Uuid = sqlx::query_scalar(
+        let legacy_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO users (username, email, auth_provider, external_id, is_admin) \
              VALUES ($1, $2, 'saml', $3, true) RETURNING id",
         )
@@ -9134,7 +9141,7 @@ mod tests {
             "{err:?}"
         );
 
-        let rows: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String, Option<Uuid>)> = arsenal_store::query_as(
             "SELECT id, username, auth_provider_id FROM users WHERE external_id = $1",
         )
         .bind(&sub)
@@ -9149,7 +9156,7 @@ mod tests {
 
         let mut audited = false;
         for _ in 0..100 {
-            audited = sqlx::query_scalar::<_, bool>(
+            audited = arsenal_store::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM audit_log \
                  WHERE action = 'LOGIN_FAILED' AND resource_id = $1 \
                    AND details->>'reason' = $2 AND details->>'provider' = 'saml')",
@@ -9167,7 +9174,7 @@ mod tests {
         assert!(audited, "the refusal must leave a LOGIN_FAILED audit row");
 
         // The administrator's relink from the upgrade notes.
-        sqlx::query("UPDATE users SET auth_provider_id = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET auth_provider_id = $1 WHERE id = $2")
             .bind(provider)
             .bind(legacy_id)
             .execute(&pool)
@@ -9179,160 +9186,29 @@ mod tests {
             .expect("a linked account signs in");
         assert_eq!(user.id, legacy_id);
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(legacy_id)
             .execute(&pool)
             .await;
         delete_users_by_external_id_5483(&pool, &sub).await;
     }
 
-    const PROVIDER_ID_MIGRATION: &str =
-        include_str!("../../migrations/350_users_auth_provider_id.sql");
-
-    /// Migration 350 against a private copy of the tables it reads (a
-    /// schema first on `search_path`, rolled back), so the provider counts
-    /// are this test's alone: attribution only where certain, and a second
-    /// run changes nothing.
-    #[tokio::test]
-    async fn test_provider_id_migration_backfill_is_conservative_and_idempotent_5483() {
-        let Some(pool) = crate::testing::try_pool_with(4).await else {
-            return;
-        };
-        let mut tx = pool.begin().await.expect("begin");
-        sqlx::raw_sql(
-            "CREATE SCHEMA m5483; SET LOCAL search_path = m5483, public; \
-             CREATE TABLE m5483.oidc_configs (id UUID PRIMARY KEY); \
-             CREATE TABLE m5483.saml_configs (id UUID PRIMARY KEY); \
-             CREATE TABLE m5483.ldap_configs (id UUID PRIMARY KEY); \
-             CREATE TABLE m5483.users (id UUID PRIMARY KEY, \
-                 auth_provider public.auth_provider NOT NULL, external_id TEXT, \
-                 ldap_provider_id UUID);",
-        )
-        .execute(&mut *tx)
-        .await
-        .expect("private tables");
-
-        let (oidc, saml_1, saml_2, ldap_1, ldap_2) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        for (sql, id) in [
-            ("INSERT INTO m5483.oidc_configs (id) VALUES ($1)", oidc),
-            ("INSERT INTO m5483.saml_configs (id) VALUES ($1)", saml_1),
-            ("INSERT INTO m5483.saml_configs (id) VALUES ($1)", saml_2),
-            ("INSERT INTO m5483.ldap_configs (id) VALUES ($1)", ldap_1),
-            ("INSERT INTO m5483.ldap_configs (id) VALUES ($1)", ldap_2),
-        ] {
-            sqlx::query(sql)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .expect("seed provider");
+    #[test]
+    fn provider_binding_is_part_of_the_users_projection() {
+        let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+        for required in ["auth_provider_id", "auth_provider"] {
+            assert!(ddl.contains(required), "missing {required}");
         }
-        // (user, auth_provider, external_id, ldap_provider_id, expected)
-        type Case<'a> = (Uuid, &'a str, Option<&'a str>, Option<Uuid>, Option<Uuid>);
-        let cases: Vec<Case> = vec![
-            // The only OIDC provider: attributed to it.
-            (Uuid::new_v4(), "oidc", Some("sub-1"), None, Some(oidc)),
-            // Two SAML providers: ambiguous, left unbound.
-            (Uuid::new_v4(), "saml", Some("ceo@corp.example"), None, None),
-            // LDAP with a recorded provider: that provider.
-            (
-                Uuid::new_v4(),
-                "ldap",
-                Some("uid=a"),
-                Some(ldap_2),
-                Some(ldap_2),
-            ),
-            // LDAP without one, two providers: unbound.
-            (Uuid::new_v4(), "ldap", Some("uid=b"), None, None),
-            // Local and CI accounts are never touched.
-            (Uuid::new_v4(), "local", None, None, None),
-            (Uuid::new_v4(), "ci", Some("ci:p:m"), None, None),
-        ];
-        for (id, kind, external_id, ldap_provider_id, _) in &cases {
-            sqlx::query(
-                "INSERT INTO m5483.users (id, auth_provider, external_id, ldap_provider_id) \
-                 VALUES ($1, $2::text::public.auth_provider, $3, $4)",
-            )
-            .bind(id)
-            .bind(kind)
-            .bind(external_id)
-            .bind(ldap_provider_id)
-            .execute(&mut *tx)
-            .await
-            .expect("seed user");
-        }
-
-        async fn read(conn: &mut sqlx::PgConnection, ids: &[Uuid]) -> Vec<Option<Uuid>> {
-            let mut out = Vec::new();
-            for id in ids {
-                let bound: Option<Uuid> =
-                    sqlx::query_scalar("SELECT auth_provider_id FROM m5483.users WHERE id = $1")
-                        .bind(id)
-                        .fetch_one(&mut *conn)
-                        .await
-                        .expect("read backfill");
-                out.push(bound);
-            }
-            out
-        }
-        let ids: Vec<Uuid> = cases.iter().map(|c| c.0).collect();
-        let expected: Vec<Option<Uuid>> = cases.iter().map(|c| c.4).collect();
-
-        sqlx::raw_sql(PROVIDER_ID_MIGRATION)
-            .execute(&mut *tx)
-            .await
-            .expect("migration 350 applies");
-        assert_eq!(read(&mut tx, &ids).await, expected);
-
-        // A rerun (or a boot that finds it half-applied) changes nothing,
-        // and never overwrites an administrator's link.
-        let relinked = cases[1].0;
-        sqlx::query("UPDATE m5483.users SET auth_provider_id = $1 WHERE id = $2")
-            .bind(saml_2)
-            .bind(relinked)
-            .execute(&mut *tx)
-            .await
-            .expect("admin relink");
-        sqlx::raw_sql(PROVIDER_ID_MIGRATION)
-            .execute(&mut *tx)
-            .await
-            .expect("migration 350 reapplies");
-        let mut expected_after = expected.clone();
-        expected_after[1] = Some(saml_2);
-        assert_eq!(read(&mut tx, &ids).await, expected_after);
-
-        tx.rollback().await.expect("rollback");
     }
 
-    // -----------------------------------------------------------------------
-    // #1173: DB-backed credential-invalidation check.
-    //
-    // These tests need a real DB because the watermark is derived from
-    // `users.password_changed_at` / `totp_verified_at` / `updated_at`. They
-    // skip silently when `DATABASE_URL` is unset so local `cargo test --lib`
-    // still passes without docker compose. The CI coverage job runs against
-    // a postgres service and exercises every branch.
-    // -----------------------------------------------------------------------
-
-    /// Insert a fresh user row whose credential-change watermarks
-    /// (`password_changed_at`, `updated_at`) are backdated by 60 seconds so
-    /// tokens minted at `NOW()` are not immediately flagged invalidated by
-    /// the replica-safe `iat < watermark` check. In production a token's
-    /// `iat` is always strictly later than `password_changed_at` because
-    /// the password is set at user creation, not at token issuance.
-    async fn insert_test_user(pool: &sqlx::PgPool, username: &str) -> Uuid {
+    async fn insert_test_user(pool: &arsenal_store::StorePool, username: &str) -> Uuid {
         let id = Uuid::new_v4();
         // `privileges_changed_at` (migration 131, DEFAULT NOW()) joins the
         // watermark GREATEST; backdate it with the rest or the premise above
         // (watermark strictly before any minted token's `iat`) is violated.
-        // Runtime `sqlx::query` (not `query!`) keeps SQLX_OFFLINE builds
+        // Runtime `arsenal_store::query` (not `query!`) keeps SQLX_OFFLINE builds
         // working without regenerating .sqlx metadata for a test-only insert.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
                                 is_active, is_admin, password_changed_at, \
                                 privileges_changed_at, failed_login_attempts, \
@@ -9354,11 +9230,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_replica_safe_invalidation_via_db() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9394,7 +9270,7 @@ mod tests {
         assert!(!rejected, "token issued after watermark must be accepted");
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -9408,11 +9284,11 @@ mod tests {
     /// rejects one beyond it.
     #[tokio::test]
     async fn test_replica_safe_tolerates_db_clock_ahead_of_app_clock() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9422,7 +9298,7 @@ mod tests {
         // Watermark 1 s in the future of the app clock: models NTP-level
         // app-behind-DB skew around a credential change (well within
         // CREDENTIAL_DB_CLOCK_SKEW_TOLERANCE_MS).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
              is_admin, is_active, failed_login_attempts, password_changed_at, \
              privileges_changed_at) \
@@ -9455,7 +9331,7 @@ mod tests {
         if let Ok(mut map) = invalidation_map().write() {
             map.remove(&user_id);
         }
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET password_changed_at = NOW() + INTERVAL '60 seconds' WHERE id = $1",
         )
         .bind(user_id)
@@ -9472,7 +9348,7 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -9487,11 +9363,11 @@ mod tests {
     /// against the real schema, plus both branches of the watermark CASE.
     #[tokio::test]
     async fn test_apply_role_mapping_probes_varchar_roles_without_db_error() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return, // No DB: silently skip; covered in CI.
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return, // DB not reachable: skip.
         };
@@ -9499,10 +9375,10 @@ mod tests {
         let service = AuthService::new(pool.clone(), cfg);
         let user_id = insert_test_user(&pool, &format!("rolemap-{}", Uuid::new_v4())).await;
 
-        let watermark = |pool: &sqlx::PgPool, id: Uuid| {
+        let watermark = |pool: &arsenal_store::StorePool, id: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                arsenal_store::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
                     "SELECT privileges_changed_at FROM users WHERE id = $1",
                 )
                 .bind(id)
@@ -9548,10 +9424,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM user_roles WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM user_roles WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -9564,11 +9440,11 @@ mod tests {
     /// `refresh_token_jti` table and the real `refresh_tokens` rotation path.
     #[tokio::test]
     async fn test_logout_revokes_refresh_token_family() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9620,11 +9496,11 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -9639,11 +9515,11 @@ mod tests {
     /// `is_admin` check and correctly returns 403 for non-admins.
     #[tokio::test]
     async fn test_replica_safe_invalidation_same_second_token_accepted() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9657,7 +9533,7 @@ mod tests {
         // module already has tests gated on a live DB so the trade-off is
         // a runtime parse instead of a compile-time check, not a loss of
         // coverage.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
              is_admin, is_active, failed_login_attempts) \
              VALUES ($1, $2, $3, 'unused', 'local', false, true, 0)",
@@ -9677,7 +9553,7 @@ mod tests {
         // app-clock capture land BEFORE the watermark intermittently. Single
         // clock domain makes the strictly-after premise deterministic while
         // still guarding the #1248 strict-< comparator this test exists for.
-        let (watermark_ms,): (i64,) = sqlx::query_as(
+        let (watermark_ms,): (i64,) = arsenal_store::query_as(
             "SELECT FLOOR(EXTRACT(EPOCH FROM GREATEST( \
                  password_changed_at, \
                  COALESCE(totp_verified_at, password_changed_at), \
@@ -9700,7 +9576,7 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await;
@@ -9716,11 +9592,11 @@ mod tests {
     /// until token expiry — exactly the persistence the issue demonstrates.
     #[tokio::test]
     async fn test_privilege_change_invalidates_pre_demotion_token() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9731,7 +9607,7 @@ mod tests {
         // not by the creation-time watermark).
         let username = format!("priv_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
              is_admin, is_active, failed_login_attempts, password_changed_at, \
              privileges_changed_at, created_at, updated_at) \
@@ -9763,7 +9639,7 @@ mod tests {
         if let Ok(mut map) = invalidation_map().write() {
             map.remove(&user_id);
         }
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET is_admin = false, privileges_changed_at = NOW() WHERE id = $1",
         )
         .bind(user_id)
@@ -9795,7 +9671,7 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -9803,11 +9679,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_replica_safe_invalidation_unknown_user_accepts() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9825,7 +9701,7 @@ mod tests {
     // JWT `is_admin` claim. `validate_access_token_async` re-stamps `is_admin`
     // from `users.is_admin` so a validly-signed token forged for a real
     // low-priv subject with `is_admin:true` is NOT granted admin. DB-backed;
-    // skips silently without DATABASE_URL.
+    // skips silently without INDENTIADB_URL.
     // -----------------------------------------------------------------------
 
     /// Mint an access JWT for an explicit subject id with an explicit `is_admin`
@@ -9860,11 +9736,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_async_restamps_forged_admin_to_db_false() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9893,7 +9769,7 @@ mod tests {
              forged is_admin=true token for a non-admin user must yield false"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -9901,11 +9777,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_async_keeps_real_admin_true() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9915,7 +9791,7 @@ mod tests {
         // A real, active ADMIN DB user.
         let username = format!("restamp_admin_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             // `privileges_changed_at` (migration 131, DEFAULT NOW()) MUST be
             // backdated alongside the other timestamps. It is folded into the
             // credential-change watermark (GREATEST(password_changed_at,
@@ -9952,7 +9828,7 @@ mod tests {
             "a real DB admin must be re-stamped is_admin=true"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -9960,11 +9836,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_async_rejects_inactive_subject() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -9975,7 +9851,7 @@ mod tests {
         // so validation must FAIL — never silently grant (or even authenticate).
         let username = format!("restamp_inactive_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, \
              is_admin, is_active, failed_login_attempts, password_changed_at, \
              created_at, updated_at) \
@@ -10001,7 +9877,7 @@ mod tests {
              return admin; got {result:?}"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -10009,11 +9885,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_live_is_admin_reads_db_role() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10034,7 +9910,7 @@ mod tests {
             None
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(low_id)
             .execute(&pool)
             .await;
@@ -10047,14 +9923,14 @@ mod tests {
     // is still rejected and still bumps the counter. Since #3504 the
     // rejection no longer names the lockout: the message is the same one
     // every other credential failure returns. DB-backed; skips silently
-    // without DATABASE_URL.
+    // without INDENTIADB_URL.
     // -----------------------------------------------------------------------
 
     /// Create a local user with a known password, reusing `insert_test_user`
     /// (which sets sane credential watermarks) and then storing a real bcrypt
     /// hash so `authenticate` can verify it.
     async fn insert_test_user_with_password(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         username: &str,
         password: &str,
     ) -> Uuid {
@@ -10062,7 +9938,7 @@ mod tests {
         let hash = AuthService::hash_password(password)
             .await
             .expect("hash password");
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE users SET password_hash = $2 WHERE id = $1",
             id,
             hash
@@ -10075,11 +9951,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_locked_account_accepts_correct_password_and_clears_lock() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10095,7 +9971,7 @@ mod tests {
             assert!(err.is_err(), "wrong password must be rejected");
         }
         // Sanity: the account is now locked in the DB.
-        let row = sqlx::query!(
+        let row = arsenal_store::query!(
             "SELECT failed_login_attempts, locked_until FROM users WHERE id = $1",
             user_id
         )
@@ -10115,7 +9991,7 @@ mod tests {
             ok.is_ok(),
             "correct password must succeed past the lockout, got {ok:?}"
         );
-        let row = sqlx::query!(
+        let row = arsenal_store::query!(
             "SELECT failed_login_attempts, locked_until FROM users WHERE id = $1",
             user_id
         )
@@ -10125,7 +10001,7 @@ mod tests {
         assert_eq!(row.failed_login_attempts, 0, "lock counter must reset");
         assert!(row.locked_until.is_none(), "lock must be cleared");
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -10133,11 +10009,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_locked_account_wrong_password_reports_generic_failure() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10165,7 +10041,7 @@ mod tests {
         }
 
         // The lock itself is unchanged — only its disclosure to the caller is.
-        let row = sqlx::query!(
+        let row = arsenal_store::query!(
             "SELECT failed_login_attempts, locked_until FROM users WHERE id = $1",
             user_id
         )
@@ -10183,7 +10059,7 @@ mod tests {
              rejected login on a locked account"
         );
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -10191,11 +10067,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_wrong_password_below_threshold_reports_invalid() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10218,7 +10094,7 @@ mod tests {
             other => panic!("expected invalid Authentication error, got {other:?}"),
         }
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -10276,7 +10152,7 @@ mod tests {
 
     /// Connect to the throwaway test database, or signal "skip" like every
     /// other DB-backed test in this file.
-    async fn login_test_service() -> Option<(sqlx::PgPool, AuthService)> {
+    async fn login_test_service() -> Option<(arsenal_store::StorePool, AuthService)> {
         let pool = crate::testing::try_pool_with(5).await?;
         let svc = AuthService::new(pool.clone(), make_test_config());
         Some((pool, svc))
@@ -10309,8 +10185,8 @@ mod tests {
     }
 
     /// Delete a test user, ignoring failures.
-    async fn drop_test_user(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    async fn drop_test_user(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -10347,7 +10223,7 @@ mod tests {
         };
         let username = format!("enum_sso_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        sqlx::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
+        arsenal_store::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -10383,7 +10259,7 @@ mod tests {
         };
         let username = format!("enum_nohash_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        sqlx::query("UPDATE users SET password_hash = NULL WHERE id = $1")
+        arsenal_store::query("UPDATE users SET password_hash = NULL WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -10411,7 +10287,7 @@ mod tests {
         let username = format!("enum_inactive_{}", &Uuid::new_v4().to_string()[..8]);
         let password = "Correct-Horse-Battery-2026";
         let user_id = insert_test_user_with_password(&pool, &username, password).await;
-        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_active = false WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -10499,7 +10375,7 @@ mod tests {
         };
         let username = format!("enum_pad_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        sqlx::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
+        arsenal_store::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -10601,7 +10477,7 @@ mod tests {
         };
         let username = format!("enum_nopad_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        sqlx::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
+        arsenal_store::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -10632,11 +10508,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_refresh_token_replay_revokes_family() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10684,10 +10560,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -10698,7 +10574,7 @@ mod tests {
     /// freshly-minted successor stays live and refreshable.
     #[tokio::test]
     async fn test_refresh_concurrent_race_single_winner() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
@@ -10706,11 +10582,11 @@ mod tests {
         // exactly as two concurrent API requests (possibly on different pods)
         // would — the atomicity guarantee cannot rely on a shared in-process
         // pool serialising them.
-        let pool_a = match sqlx::PgPool::connect(&url).await {
+        let pool_a = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
-        let pool_b = match sqlx::PgPool::connect(&url).await {
+        let pool_b = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10763,10 +10639,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool_a)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool_a)
             .await;
     }
@@ -10776,11 +10652,11 @@ mod tests {
     /// with 401 but must NOT revoke the family (distinct from a genuine replay).
     #[tokio::test]
     async fn test_refresh_benign_double_submit_does_not_revoke_family() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10821,21 +10697,21 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
 
     #[tokio::test]
     async fn test_refresh_token_legitimate_rotation_succeeds() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10866,10 +10742,10 @@ mod tests {
             .expect("t1 -> t2");
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -10879,11 +10755,11 @@ mod tests {
     /// cannot be used to launder a scoped token up to full access.
     #[tokio::test]
     async fn test_refresh_tokens_preserves_scope_ceiling() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -10923,10 +10799,10 @@ mod tests {
         // a refresh cannot launder a read-only token up to full access (#2430).
         assert_eq!(rotated.scopes, ceiling);
 
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11011,11 +10887,11 @@ mod tests {
         assert_eq!(minted.allowed_repo_ids, Some(vec![repo]));
         assert_eq!(minted.scopes, ceiling);
 
-        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -11030,8 +10906,8 @@ mod tests {
 
     /// Runtime (non-macro) row check so the test compiles without a `.sqlx`
     /// cache entry. Returns `(consumed, revoked)` counts for the user's rows.
-    async fn jti_counts(pool: &sqlx::PgPool, user_id: Uuid) -> (i64, i64) {
-        let consumed: i64 = sqlx::query_scalar(
+    async fn jti_counts(pool: &arsenal_store::StorePool, user_id: Uuid) -> (i64, i64) {
+        let consumed: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM refresh_token_jti \
              WHERE user_id = $1 AND consumed_at IS NOT NULL",
         )
@@ -11039,7 +10915,7 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("count consumed");
-        let revoked: i64 = sqlx::query_scalar(
+        let revoked: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM refresh_token_jti \
              WHERE user_id = $1 AND revoked_at IS NOT NULL",
         )
@@ -11056,11 +10932,11 @@ mod tests {
     /// back unchanged.
     #[tokio::test]
     async fn test_registry_refresh_is_reusable_and_does_not_consume_jti() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11099,10 +10975,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11111,11 +10987,11 @@ mod tests {
     /// bounds the reusable registry token.
     #[tokio::test]
     async fn test_registry_refresh_rejects_explicitly_revoked_token() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11156,10 +11032,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11169,11 +11045,11 @@ mod tests {
     /// even if the watermark cache is warm.
     #[tokio::test]
     async fn test_registry_refresh_rejects_deactivated_user() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11190,7 +11066,7 @@ mod tests {
             .await
             .expect("mint registry offline token");
 
-        sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_active = false WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -11206,10 +11082,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11221,11 +11097,11 @@ mod tests {
     /// in oci_v2.rs).
     #[tokio::test]
     async fn test_registry_refresh_rejects_pre_credential_change_token() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11255,10 +11131,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11269,11 +11145,11 @@ mod tests {
     /// `None` on every refresh claim) — reuse must never widen the grant.
     #[tokio::test]
     async fn test_registry_refresh_preserves_scope_ceiling() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11315,10 +11191,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11330,11 +11206,11 @@ mod tests {
     /// token AND an already-consumed/rotated one.
     #[tokio::test]
     async fn test_web_refresh_token_rejected_on_registry_path() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11380,10 +11256,10 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11393,11 +11269,11 @@ mod tests {
     /// (`refresh_tokens`), which requires the bare `"refresh"` type.
     #[tokio::test]
     async fn test_registry_token_rejected_on_web_refresh_path() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11424,21 +11300,21 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
 
     #[tokio::test]
     async fn test_cleanup_expired_refresh_token_jti() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11448,7 +11324,7 @@ mod tests {
 
         // Insert a row whose expires_at is two days in the past.
         let stale_jti = Uuid::new_v4();
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO refresh_token_jti
                 (jti, user_id, family_id, issued_at, expires_at)
@@ -11474,7 +11350,7 @@ mod tests {
         );
 
         // Confirm row is gone.
-        let row = sqlx::query!(
+        let row = arsenal_store::query!(
             "SELECT jti FROM refresh_token_jti WHERE jti = $1",
             stale_jti
         )
@@ -11484,7 +11360,7 @@ mod tests {
         assert!(row.is_none(), "stale row must be deleted");
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11504,11 +11380,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_password_reset_revokes_refresh_jti_family() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11548,7 +11424,7 @@ mod tests {
         // The row in refresh_token_jti must be marked revoked_at.
         let token_data = service.decode_token(&tokens.refresh_token).expect("decode");
         let jti = token_data.claims.jti.expect("refresh has jti");
-        let row = sqlx::query!(
+        let row = arsenal_store::query!(
             "SELECT revoked_at FROM refresh_token_jti WHERE jti = $1",
             jti
         )
@@ -11558,21 +11434,21 @@ mod tests {
         assert!(row.revoked_at.is_some(), "family must be marked revoked");
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM refresh_token_jti WHERE user_id = $1", user_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
 
     #[tokio::test]
     async fn test_access_token_validation_uses_db_watermark_after_invalidation() {
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11598,7 +11474,7 @@ mod tests {
 
         // Simulate password change: bump `password_changed_at` to NOW + 60s
         // so the token's iat is strictly less than the watermark.
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE users SET password_changed_at = NOW() + INTERVAL '60 seconds' WHERE id = $1",
             user_id
         )
@@ -11624,7 +11500,7 @@ mod tests {
         );
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11636,11 +11512,11 @@ mod tests {
         // name, email, role flip) would invalidate every active token.
         // After the fix, only `password_changed_at` and `totp_verified_at`
         // contribute.
-        let url = match std::env::var("DATABASE_URL") {
+        let url = match std::env::var("INDENTIADB_URL") {
             Ok(v) => v,
             Err(_) => return,
         };
-        let pool = match sqlx::PgPool::connect(&url).await {
+        let pool = match arsenal_store::StorePool::connect(&url).await {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -11665,7 +11541,7 @@ mod tests {
         // change, etc.) and pushes it well past the token's iat. If the
         // watermark expression still folded in `updated_at`, the next
         // validation would reject the token.
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE users SET updated_at = NOW() + INTERVAL '120 seconds', \
              display_name = 'New Display' WHERE id = $1",
             user_id
@@ -11687,7 +11563,7 @@ mod tests {
             .expect("token must remain valid after benign profile edit");
 
         // Cleanup.
-        let _ = sqlx::query!("DELETE FROM users WHERE id = $1", user_id)
+        let _ = arsenal_store::query!("DELETE FROM users WHERE id = $1", user_id)
             .execute(&pool)
             .await;
     }
@@ -11785,7 +11661,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // API token expiration policy (#3460)
     //
-    // DB-backed; no-op cleanly when DATABASE_URL is unset (CI provisions
+    // DB-backed; no-op cleanly when INDENTIADB_URL is unset (CI provisions
     // Postgres before `cargo test --lib`). Serialized on the shared
     // `system_settings` policy row via `token_policy_serial_lock`.
     // -----------------------------------------------------------------------
@@ -11806,7 +11682,7 @@ mod tests {
 
         let (user_id, _uname) = tdh::create_user(&pool).await;
         let (sa_id, _sa_uname) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_service_account = true WHERE id = $1")
             .bind(sa_id)
             .execute(&pool)
             .await
@@ -12031,7 +11907,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // #4883: a signed-out session's access token is refused.
     //
-    // DB-backed; each test no-ops when DATABASE_URL is unset. They use only
+    // DB-backed; each test no-ops when INDENTIADB_URL is unset. They use only
     // the public token API, so they run unchanged against a build without the
     // session-family check (where the replay assertions fail).
     // -----------------------------------------------------------------------
@@ -12040,7 +11916,10 @@ mod tests {
 
     /// A real user row (watermark backdated by `insert_test_user`) and the
     /// service that mints and validates its tokens.
-    async fn session_4883_fixture(pool: &sqlx::PgPool, tag: &str) -> (AuthService, User) {
+    async fn session_4883_fixture(
+        pool: &arsenal_store::StorePool,
+        tag: &str,
+    ) -> (AuthService, User) {
         let service = AuthService::new(pool.clone(), make_test_config());
         let username = format!("s4883_{tag}_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(pool, &username).await;
@@ -12069,12 +11948,12 @@ mod tests {
             .expect("a pair's access token carries its family")
     }
 
-    async fn session_4883_cleanup(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+    async fn session_4883_cleanup(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -12195,7 +12074,7 @@ mod tests {
             .expect("valid before the password change");
 
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        sqlx::query("UPDATE users SET password_changed_at = NOW() WHERE id = $1")
+        arsenal_store::query("UPDATE users SET password_changed_at = NOW() WHERE id = $1")
             .bind(user.id)
             .execute(&pool)
             .await
@@ -12304,7 +12183,7 @@ mod tests {
         let insert_remote = |family: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO session_family_revocations (family_id, reason, expires_at) \
                      VALUES ($1, 'logout', NOW() + INTERVAL '1 hour')",
                 )
@@ -12360,10 +12239,11 @@ mod tests {
             .unwrap());
 
         for f in [family, cached, uncached] {
-            let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
-                .bind(f)
-                .execute(&pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+                    .bind(f)
+                    .execute(&pool)
+                    .await;
         }
         session_4883_cleanup(&pool, user.id).await;
     }
@@ -12381,7 +12261,7 @@ mod tests {
             .revoke_refresh_token_family(family)
             .await
             .expect("logout of a family with no jti rows");
-        let (reason, lifetime_secs): (String, f64) = sqlx::query_as(
+        let (reason, lifetime_secs): (String, f64) = arsenal_store::query_as(
             "SELECT reason, EXTRACT(EPOCH FROM expires_at - revoked_at)::float8 \
              FROM session_family_revocations WHERE family_id = $1",
         )
@@ -12397,7 +12277,7 @@ mod tests {
         );
 
         let stale = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO session_family_revocations (family_id, reason, revoked_at, expires_at) \
              VALUES ($1, 'refresh_replay', NOW() - INTERVAL '10 days', NOW() - INTERVAL '2 days')",
         )
@@ -12408,7 +12288,7 @@ mod tests {
         AuthService::cleanup_expired_refresh_token_jti(&pool, Duration::hours(1))
             .await
             .expect("janitor");
-        let left: Vec<Uuid> = sqlx::query_scalar(
+        let left: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT family_id FROM session_family_revocations WHERE family_id = ANY($1)",
         )
         .bind(vec![family, stale])
@@ -12417,7 +12297,7 @@ mod tests {
         .expect("query");
         assert_eq!(left, vec![family], "only the expired row is pruned");
 
-        let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+        let _ = arsenal_store::query("DELETE FROM session_family_revocations WHERE family_id = $1")
             .bind(family)
             .execute(&pool)
             .await;

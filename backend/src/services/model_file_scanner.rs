@@ -2180,7 +2180,7 @@ X\x03\x00\x00\x00cpuq\x07K\x04tq\x08QK\x00K\x04\x85K\x01\x85\x89h\x00)Rq\x09tq\x
     /// The normal scan path end to end: a malicious `pytorch_model.bin` in a
     /// hosted huggingface repository, scanned by the orchestrator, lands a
     /// critical `malicious` row in `scan_findings` under scan_type `model`.
-    /// Skips without `DATABASE_URL`.
+    /// Skips without `INDENTIADB_URL`.
     #[tokio::test]
     async fn test_malicious_pytorch_bin_in_huggingface_repo_is_flagged() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -2201,7 +2201,7 @@ X\x03\x00\x00\x00cpuq\x07K\x04tq\x08QK\x00K\x04\x85K\x01\x85\x89h\x00)Rq\x09tq\x
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, version, path, size_bytes, \
              checksum_sha256, content_type, storage_key, is_deleted) \
              VALUES ($1, $2, 'evil', 'main', 'evil/main/pytorch_model.bin', $3, $4, \
@@ -2233,7 +2233,7 @@ X\x03\x00\x00\x00cpuq\x07K\x04tq\x08QK\x00K\x04\x85K\x01\x85\x89h\x00)Rq\x09tq\x
             .await
             .expect("scan orchestration returns Ok");
 
-        let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>, String)> = arsenal_store::query_as(
             "SELECT sf.finding_class, sf.severity, sf.affected_component, sr.status \
              FROM scan_findings sf JOIN scan_results sr ON sr.id = sf.scan_result_id \
              WHERE sf.artifact_id = $1 AND sr.scan_type = 'model'",
@@ -2242,7 +2242,7 @@ X\x03\x00\x00\x00cpuq\x07K\x04tq\x08QK\x00K\x04\x85K\x01\x85\x89h\x00)Rq\x09tq\x
         .fetch_all(&fx.pool)
         .await
         .expect("read findings");
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;

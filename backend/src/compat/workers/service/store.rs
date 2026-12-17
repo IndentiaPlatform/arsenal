@@ -2,8 +2,8 @@
 //! AES-GCM ciphertext (the SSO credential key) and only their keys are ever
 //! read back by the API.
 
+use arsenal_store::{Row, StorePool};
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::model::Definition;
@@ -75,7 +75,7 @@ macro_rules! columns {
     };
 }
 
-fn row_to_worker(row: &sqlx::postgres::PgRow) -> Worker {
+fn row_to_worker(row: &arsenal_store::driver::Record) -> Worker {
     let keys: Value = row.get("secret_keys");
     Worker {
         key: row.get("key"),
@@ -98,8 +98,8 @@ fn row_to_worker(row: &sqlx::postgres::PgRow) -> Worker {
 }
 
 /// The worker `key`.
-pub async fn get(db: &PgPool, key: &str) -> sqlx::Result<Option<Worker>> {
-    let row = sqlx::query(concat!(
+pub async fn get(db: &StorePool, key: &str) -> arsenal_store::Result<Option<Worker>> {
+    let row = arsenal_store::query(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_wk_workers WHERE key = $1"
@@ -111,8 +111,8 @@ pub async fn get(db: &PgPool, key: &str) -> sqlx::Result<Option<Worker>> {
 }
 
 /// Every worker, by key.
-pub async fn list(db: &PgPool) -> sqlx::Result<Vec<Worker>> {
-    let rows = sqlx::query(concat!(
+pub async fn list(db: &StorePool) -> arsenal_store::Result<Vec<Worker>> {
+    let rows = arsenal_store::query(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_wk_workers ORDER BY key"
@@ -123,8 +123,8 @@ pub async fn list(db: &PgPool) -> sqlx::Result<Vec<Worker>> {
 }
 
 /// Enabled workers of `action`.
-pub async fn enabled_of(db: &PgPool, action: &str) -> sqlx::Result<Vec<Worker>> {
-    let rows = sqlx::query(concat!(
+pub async fn enabled_of(db: &StorePool, action: &str) -> arsenal_store::Result<Vec<Worker>> {
+    let rows = arsenal_store::query(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_wk_workers WHERE action = $1 AND enabled ORDER BY key"
@@ -136,10 +136,10 @@ pub async fn enabled_of(db: &PgPool, action: &str) -> sqlx::Result<Vec<Worker>> 
 }
 
 /// Insert a new worker; `false` when the key exists.
-pub async fn insert(db: &PgPool, def: &Definition) -> sqlx::Result<bool> {
+pub async fn insert(db: &StorePool, def: &Definition) -> arsenal_store::Result<bool> {
     let secrets = def.secrets.clone().unwrap_or_default();
     let secrets: Map<String, Value> = secrets.into_iter().filter(|(_, v)| v.is_string()).collect();
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         "INSERT INTO compat_wk_workers (key, action, enabled, project_key, definition, secrets, secret_keys) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (key) DO NOTHING",
     )
@@ -157,11 +157,11 @@ pub async fn insert(db: &PgPool, def: &Definition) -> sqlx::Result<bool> {
 
 /// Replace a worker's definition (and secrets when given); bumps the version.
 pub async fn update(
-    db: &PgPool,
+    db: &StorePool,
     def: &Definition,
     secrets: &Map<String, Value>,
-) -> sqlx::Result<bool> {
-    let res = sqlx::query(
+) -> arsenal_store::Result<bool> {
+    let res = arsenal_store::query(
         "UPDATE compat_wk_workers SET action = $2, enabled = $3, project_key = COALESCE($4, project_key), \
          definition = $5, secrets = $6, secret_keys = $7, version = version + 1, updated_at = now() \
          WHERE key = $1",
@@ -179,16 +179,16 @@ pub async fn update(
 }
 
 /// Delete a worker with its history and alerts.
-pub async fn delete(db: &PgPool, key: &str) -> sqlx::Result<bool> {
-    let res = sqlx::query("DELETE FROM compat_wk_workers WHERE key = $1")
+pub async fn delete(db: &StorePool, key: &str) -> arsenal_store::Result<bool> {
+    let res = arsenal_store::query("DELETE FROM compat_wk_workers WHERE key = $1")
         .bind(key)
         .execute(db)
         .await?;
-    sqlx::query("DELETE FROM compat_wk_executions WHERE worker_key = $1")
+    arsenal_store::query("DELETE FROM compat_wk_executions WHERE worker_key = $1")
         .bind(key)
         .execute(db)
         .await?;
-    sqlx::query("DELETE FROM compat_wk_alerts WHERE worker_key = $1")
+    arsenal_store::query("DELETE FROM compat_wk_alerts WHERE worker_key = $1")
         .bind(key)
         .execute(db)
         .await?;
@@ -196,8 +196,8 @@ pub async fn delete(db: &PgPool, key: &str) -> sqlx::Result<bool> {
 }
 
 /// Persist `context.state` after a successful run.
-pub async fn save_state(db: &PgPool, key: &str, state: &Value) -> sqlx::Result<()> {
-    sqlx::query("UPDATE compat_wk_workers SET state = $2 WHERE key = $1")
+pub async fn save_state(db: &StorePool, key: &str, state: &Value) -> arsenal_store::Result<()> {
+    arsenal_store::query("UPDATE compat_wk_workers SET state = $2 WHERE key = $1")
         .bind(key)
         .bind(state)
         .execute(db)
@@ -206,12 +206,17 @@ pub async fn save_state(db: &PgPool, key: &str, state: &Value) -> sqlx::Result<(
 }
 
 /// Record one execution.
-pub async fn record(db: &PgPool, key: &str, start_ms: i64, record: &Value) -> sqlx::Result<Uuid> {
+pub async fn record(
+    db: &StorePool,
+    key: &str,
+    start_ms: i64,
+    record: &Value,
+) -> arsenal_store::Result<Uuid> {
     let id = record["historyEntryId"]
         .as_str()
         .and_then(|s| Uuid::parse_str(s).ok())
         .unwrap_or_else(Uuid::new_v4);
-    sqlx::query("INSERT INTO compat_wk_executions (id, worker_key, start_ms, record) VALUES ($1, $2, $3, $4)")
+    arsenal_store::query("INSERT INTO compat_wk_executions (id, worker_key, start_ms, record) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(key)
         .bind(start_ms)
@@ -231,8 +236,8 @@ pub struct HistoryQuery {
 }
 
 /// Execution records, newest first.
-pub async fn history(db: &PgPool, q: &HistoryQuery) -> sqlx::Result<Vec<Value>> {
-    sqlx::query_scalar(
+pub async fn history(db: &StorePool, q: &HistoryQuery) -> arsenal_store::Result<Vec<Value>> {
+    arsenal_store::query_scalar(
         "SELECT record FROM compat_wk_executions \
          WHERE ($1::text IS NULL OR worker_key = $1) AND ($2::bigint IS NULL OR start_ms >= $2) \
            AND ($3::bigint IS NULL OR start_ms <= $3) \
@@ -247,20 +252,26 @@ pub async fn history(db: &PgPool, q: &HistoryQuery) -> sqlx::Result<Vec<Value>> 
 }
 
 /// One execution record of `key`.
-pub async fn history_entry(db: &PgPool, key: &str, id: &str) -> sqlx::Result<Option<Value>> {
+pub async fn history_entry(
+    db: &StorePool,
+    key: &str,
+    id: &str,
+) -> arsenal_store::Result<Option<Value>> {
     let Ok(id) = Uuid::parse_str(id) else {
         return Ok(None);
     };
-    sqlx::query_scalar("SELECT record FROM compat_wk_executions WHERE worker_key = $1 AND id = $2")
-        .bind(key)
-        .bind(id)
-        .fetch_optional(db)
-        .await
+    arsenal_store::query_scalar(
+        "SELECT record FROM compat_wk_executions WHERE worker_key = $1 AND id = $2",
+    )
+    .bind(key)
+    .bind(id)
+    .fetch_optional(db)
+    .await
 }
 
 /// Alerts grouped by worker key, newest first.
-pub async fn alerts(db: &PgPool) -> sqlx::Result<Map<String, Value>> {
-    let rows = sqlx::query(
+pub async fn alerts(db: &StorePool) -> arsenal_store::Result<Map<String, Value>> {
+    let rows = arsenal_store::query(
         "SELECT worker_key, record FROM compat_wk_alerts ORDER BY created_at DESC, id DESC",
     )
     .fetch_all(db)
@@ -277,8 +288,13 @@ pub async fn alerts(db: &PgPool) -> sqlx::Result<Map<String, Value>> {
 }
 
 /// Insert or replace an alert.
-pub async fn put_alert(db: &PgPool, key: &str, id: &str, record: &Value) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn put_alert(
+    db: &StorePool,
+    key: &str,
+    id: &str,
+    record: &Value,
+) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO compat_wk_alerts (worker_key, id, record) VALUES ($1, $2, $3) \
          ON CONFLICT (worker_key, id) DO UPDATE SET record = EXCLUDED.record, created_at = now()",
     )
@@ -291,8 +307,8 @@ pub async fn put_alert(db: &PgPool, key: &str, id: &str, record: &Value) -> sqlx
 }
 
 /// Whether worker `key` has alert `id`.
-pub async fn has_alert(db: &PgPool, key: &str, id: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
+pub async fn has_alert(db: &StorePool, key: &str, id: &str) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM compat_wk_alerts WHERE worker_key = $1 AND id = $2)",
     )
     .bind(key)
@@ -302,8 +318,8 @@ pub async fn has_alert(db: &PgPool, key: &str, id: &str) -> sqlx::Result<bool> {
 }
 
 /// Remove an alert; whether it existed.
-pub async fn delete_alert(db: &PgPool, key: &str, id: &str) -> sqlx::Result<bool> {
-    sqlx::query("DELETE FROM compat_wk_alerts WHERE worker_key = $1 AND id = $2")
+pub async fn delete_alert(db: &StorePool, key: &str, id: &str) -> arsenal_store::Result<bool> {
+    arsenal_store::query("DELETE FROM compat_wk_alerts WHERE worker_key = $1 AND id = $2")
         .bind(key)
         .bind(id)
         .execute(db)
@@ -312,11 +328,15 @@ pub async fn delete_alert(db: &PgPool, key: &str, id: &str) -> sqlx::Result<bool
 }
 
 /// `repo_type` of each existing repository among `keys`.
-pub async fn repo_types(db: &PgPool, keys: &[String]) -> sqlx::Result<Vec<(String, String)>> {
-    let rows =
-        sqlx::query("SELECT key, repo_type::text AS t FROM repositories WHERE key = ANY($1)")
-            .bind(keys)
-            .fetch_all(db)
-            .await?;
+pub async fn repo_types(
+    db: &StorePool,
+    keys: &[String],
+) -> arsenal_store::Result<Vec<(String, String)>> {
+    let rows = arsenal_store::query(
+        "SELECT key, repo_type::text AS t FROM repositories WHERE key = ANY($1)",
+    )
+    .bind(keys)
+    .fetch_all(db)
+    .await?;
     Ok(rows.iter().map(|r| (r.get("key"), r.get("t"))).collect())
 }

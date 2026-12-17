@@ -3,14 +3,14 @@
 #
 # Tests the package curation workflow end-to-end:
 #   1. Create remote + staging repos for RPM and DEB
-#   2. Enable curation via SQL (scheduler syncs upstream metadata)
+#   2. Enable curation via the API (scheduler syncs upstream metadata)
 #   3. Verify packages appear in the curation catalog
 #   4. Test rules (block, allow, version constraints, arch filters)
 #   5. Test manual approve/block, bulk operations, stats
 #   6. Test rule CRUD (update, delete, re-evaluate)
 #   7. Repeat core flow for DEB format
 #
-# Requires: curl, jq, psql (postgresql-client), bash
+# Requires: curl, jq, bash
 # Environment: REGISTRY_URL, ADMIN_USER, ADMIN_PASS, MOCK_UPSTREAM_URL, PG* vars
 set -uo pipefail
 
@@ -116,19 +116,16 @@ STAGING_RPM_ID=$(curl -sf "$API_URL/repositories/curation-rpm-staging" -H "$AUTH
 echo "  Staging RPM repo ID: $STAGING_RPM_ID"
 
 # ============================================================================
-# Phase 2: Enable curation via SQL and wait for sync
+# Phase 2: Enable curation via the API and wait for sync
 # ============================================================================
 
 echo ""
 echo "==> Phase 2: Enable curation and wait for package sync..."
 
-# Enable curation on the staging repo via direct SQL
-psql -c "UPDATE repositories SET
-    curation_enabled = true,
-    curation_source_repo_id = '$REMOTE_RPM_ID',
-    curation_default_action = 'review',
-    curation_sync_interval_secs = 30
-  WHERE id = '$STAGING_RPM_ID';"
+# Exercise the same authenticated configuration and sync paths as the client.
+curl -fsS -X PATCH "$API_URL/repositories/curation-rpm-staging" -H "$AUTH" \
+  -H "Content-Type: application/json" -d '{"curation_enabled":true,"curation_source_repository_key":"curation-rpm-remote","curation_default_action":"review"}' >/dev/null
+curl -fsS -X POST "$CURATION_URL/repos/curation-rpm-staging/sync" -H "$AUTH" >/dev/null
 
 pass "Enable curation on RPM staging repo"
 
@@ -514,13 +511,10 @@ fi
 
 STAGING_DEB_ID=$(curl -sf "$API_URL/repositories/curation-deb-staging" -H "$AUTH" | jq -r '.id')
 
-# Enable curation via SQL
-psql -c "UPDATE repositories SET
-    curation_enabled = true,
-    curation_source_repo_id = '$REMOTE_DEB_ID',
-    curation_default_action = 'allow',
-    curation_sync_interval_secs = 30
-  WHERE id = '$STAGING_DEB_ID';"
+# Exercise the same authenticated configuration and sync paths as the client.
+curl -fsS -X PATCH "$API_URL/repositories/curation-deb-staging" -H "$AUTH" \
+  -H "Content-Type: application/json" -d '{"curation_enabled":true,"curation_source_repository_key":"curation-deb-remote","curation_default_action":"allow"}' >/dev/null
+curl -fsS -X POST "$CURATION_URL/repos/curation-deb-staging/sync" -H "$AUTH" >/dev/null
 
 pass "Enable curation on DEB staging repo"
 

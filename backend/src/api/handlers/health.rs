@@ -7,9 +7,9 @@
 //!   (admin password change required) is reported as an informational field
 //!   but does NOT cause a 503. A 503 here would make Kubernetes restart the
 //!   pod and prevent operators from completing setup via `kubectl exec`. The
-//!   other dependencies (OpenSearch, storage, scanner, LDAP) are reported in a
+//!   other dependencies (IndentiaDB, storage, scanner, LDAP) are reported in a
 //!   `dependencies` object without gating, except that
-//!   `READYZ_REQUIRE_SEARCH=true` makes an unhealthy OpenSearch a 503 (#4610).
+//!   `READYZ_REQUIRE_SEARCH=true` makes an unhealthy IndentiaDB a 503 (#4610).
 //! - `/health`  - rich status page for dashboards (all services + pool stats)
 //! - `/healthz` - alias for `/health`
 //!
@@ -95,7 +95,7 @@ pub struct HealthChecks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_scanner: Option<CheckStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub opensearch: Option<CheckStatus>,
+    pub indentiadb_search: Option<CheckStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ldap: Option<CheckStatus>,
 }
@@ -128,7 +128,7 @@ pub struct ReadyzResponse {
     pub failing: Vec<String>,
     /// Dependencies that are unhealthy but do not gate readiness (#5649,
     /// #5650): storage while the object store is unreachable or full, and
-    /// equally OpenSearch, the scanner or LDAP when unhealthy and not
+    /// equally IndentiaDB, the scanner or LDAP when unhealthy and not
     /// required. The replica stays ready, since every replica shares the same
     /// store and pulling them all would only turn a storage outage into a
     /// total one, but a probe reader sees the degradation without reading
@@ -154,7 +154,7 @@ pub struct DependencyStatus {
 /// The dependencies `/readyz` reports (#4610).
 #[derive(Serialize, ToSchema, Clone, Debug)]
 pub struct ReadyzDependencies {
-    pub opensearch: DependencyStatus,
+    pub indentiadb_search: DependencyStatus,
     pub storage: DependencyStatus,
     pub scanner: DependencyStatus,
     pub ldap: DependencyStatus,
@@ -262,27 +262,27 @@ async fn probe_readyz_dependencies(state: &crate::api::AppState) -> ReadyzDepend
     let detailed = state.config.expose_detailed_health;
     let require_search = state.config.readyz_require_search;
 
-    let opensearch = async {
+    let indentiadb_search = async {
         match &state.search_service {
             Some(svc) => DependencyStatus::from_check(
                 readyz_cached(
-                    "OpenSearch",
-                    &OPENSEARCH_HEALTH_CACHE,
+                    "IndentiaDB",
+                    &INDENTIADB_SEARCH_HEALTH_CACHE,
                     DEPENDENCY_HEALTH_TTL,
-                    || probe_opensearch_health(svc),
+                    || probe_indentiadb_search_health(svc),
                 )
                 .await,
                 require_search,
                 detailed,
             ),
-            // OPENSEARCH_URL is set but startup could not reach the cluster,
+            // INDENTIADB_SEARCH_URL is set but startup could not reach the cluster,
             // so the server runs without search until it restarts. That is
             // an unhealthy dependency, not an unconfigured one.
-            None if state.config.opensearch_url.is_some() => DependencyStatus::from_check(
+            None if state.config.indentiadb_search_url.is_some() => DependencyStatus::from_check(
                 CheckStatus {
                     status: STATUS_UNHEALTHY.to_string(),
                     message: Some(
-                        "OpenSearch is configured but was unreachable at startup; \
+                        "IndentiaDB is configured but was unreachable at startup; \
                          search stays disabled until the server restarts"
                             .to_string(),
                     ),
@@ -333,9 +333,10 @@ async fn probe_readyz_dependencies(state: &crate::api::AppState) -> ReadyzDepend
             DependencyStatus::not_configured(false)
         }
     };
-    let (opensearch, storage, scanner, ldap) = tokio::join!(opensearch, storage, scanner, ldap);
+    let (indentiadb_search, storage, scanner, ldap) =
+        tokio::join!(indentiadb_search, storage, scanner, ldap);
     ReadyzDependencies {
-        opensearch,
+        indentiadb_search,
         storage,
         scanner,
         ldap,
@@ -456,7 +457,7 @@ async fn check_service_health(
 /// Health check endpoint -- rich status page for dashboards.
 ///
 /// Checks database, storage (real write/read probe), optional services (Trivy,
-/// OpenSearch, LDAP), and exposes DB connection pool statistics.
+/// IndentiaDB, LDAP), and exposes DB connection pool statistics.
 ///
 /// Every dependency sub-check is served through [`cached_check`], so repeated
 /// polling of this unauthenticated endpoint cannot drive one probe per request
@@ -474,7 +475,7 @@ async fn check_service_health(
     )
 )]
 pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match sqlx::query("SELECT 1").fetch_one(&state.db).await {
+    let db_check = match arsenal_store::query("SELECT 1").fetch_one(&state.db).await {
         Ok(_) => CheckStatus {
             status: STATUS_HEALTHY.to_string(),
             message: None,
@@ -497,8 +498,8 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
         None => None,
     };
 
-    let opensearch_check = match &state.search_service {
-        Some(svc) => Some(check_opensearch_health(svc).await),
+    let indentiadb_search_check = match &state.search_service {
+        Some(svc) => Some(check_indentiadb_search_health(svc).await),
         None => None,
     };
 
@@ -509,7 +510,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
     };
 
     let storage_healthy = storage_check.status == STATUS_HEALTHY;
-    let opensearch_healthy = opensearch_check
+    let indentiadb_search_healthy = indentiadb_search_check
         .as_ref()
         .is_none_or(|c| c.status == STATUS_HEALTHY);
 
@@ -524,7 +525,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
     let overall_status = if db_check.status == STATUS_HEALTHY
         && storage_healthy
         && storage_backends_healthy
-        && opensearch_healthy
+        && indentiadb_search_healthy
     {
         STATUS_HEALTHY
     } else {
@@ -563,7 +564,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
             database: db_check,
             storage: storage_check,
             security_scanner: scanner_check,
-            opensearch: opensearch_check,
+            indentiadb_search: indentiadb_search_check,
             ldap: ldap_check,
         },
         db_pool,
@@ -584,11 +585,11 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
 /// Readiness probe - is the service ready to accept traffic?
 ///
 /// Ready means "can serve artifacts": 200 once the database is reachable and
-/// migrations have applied successfully. OpenSearch, storage, the scanner and
+/// migrations have applied successfully. IndentiaDB, storage, the scanner and
 /// LDAP are probed too (concurrently, cached, at most
 /// [`READYZ_DEPENDENCY_TIMEOUT`] each) and reported under `dependencies`, but
 /// do not gate readiness: artifact serving works without them. With
-/// `READYZ_REQUIRE_SEARCH=true` an unhealthy or unconfigured OpenSearch makes
+/// `READYZ_REQUIRE_SEARCH=true` an unhealthy or unconfigured IndentiaDB makes
 /// this a 503 that names it under `failing` (#4610). Initial-setup state (whether the default admin password has
 /// been changed) is reported as an informational field on the response but
 /// does NOT influence the status code: a 503 here would make Kubernetes
@@ -609,7 +610,7 @@ pub async fn health_check(State(state): State<SharedState>) -> impl IntoResponse
     )
 )]
 pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoResponse {
-    let db_check = match sqlx::query("SELECT 1").fetch_one(&state.db).await {
+    let db_check = match arsenal_store::query("SELECT 1").fetch_one(&state.db).await {
         Ok(_) => CheckStatus {
             status: STATUS_HEALTHY.to_string(),
             message: None,
@@ -620,8 +621,8 @@ pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoRespo
         },
     };
 
-    let migrations_check = match sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE success = true)",
+    let migrations_check = match arsenal_store::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM registry_catalog WHERE type='table' AND name='users')",
     )
     .fetch_one(&state.db)
     .await
@@ -700,7 +701,7 @@ fn build_readyz_response(
         failing.push("migrations".to_string());
     }
     for (name, dep) in [
-        ("opensearch", &dependencies.opensearch),
+        ("indentiadb_search", &dependencies.indentiadb_search),
         ("storage", &dependencies.storage),
         ("scanner", &dependencies.scanner),
         ("ldap", &dependencies.ldap),
@@ -795,7 +796,7 @@ static STORAGE_HEALTH_CACHE: Lazy<HealthCache> = Lazy::new(|| Mutex::new(None));
 /// the guard is held across the probe `.await` (see [`cached_check`]).
 type HealthCache = Mutex<Option<(Instant, CheckStatus)>>;
 
-/// TTL for the Trivy / OpenSearch / LDAP sub-checks. Same value and same
+/// TTL for the Trivy / IndentiaDB / LDAP sub-checks. Same value and same
 /// reasoning as [`STORAGE_HEALTH_TTL`]: short enough that a genuinely-broken
 /// dependency is surfaced within seconds, long enough that any realistic
 /// polling rate collapses to one probe per dependency per window.
@@ -804,8 +805,8 @@ const DEPENDENCY_HEALTH_TTL: Duration = Duration::from_secs(5);
 /// Cached result of the security-scanner (Trivy) probe.
 static SCANNER_HEALTH_CACHE: Lazy<HealthCache> = Lazy::new(|| Mutex::new(None));
 
-/// Cached result of the OpenSearch cluster-health probe.
-static OPENSEARCH_HEALTH_CACHE: Lazy<HealthCache> = Lazy::new(|| Mutex::new(None));
+/// Cached result of the IndentiaDB cluster-health probe.
+static INDENTIADB_SEARCH_HEALTH_CACHE: Lazy<HealthCache> = Lazy::new(|| Mutex::new(None));
 
 /// Cached result of the LDAP directory-bind probe.
 static LDAP_HEALTH_CACHE: Lazy<HealthCache> = Lazy::new(|| Mutex::new(None));
@@ -853,7 +854,7 @@ fn all_health_caches() -> [&'static HealthCache; 4] {
     [
         &STORAGE_HEALTH_CACHE,
         &SCANNER_HEALTH_CACHE,
-        &OPENSEARCH_HEALTH_CACHE,
+        &INDENTIADB_SEARCH_HEALTH_CACHE,
         &LDAP_HEALTH_CACHE,
     ]
 }
@@ -940,23 +941,25 @@ async fn check_scanner_health(url: &str) -> CheckStatus {
     .await
 }
 
-/// Probe the OpenSearch cluster, behind a short-TTL cache.
-async fn check_opensearch_health(
-    svc: &crate::services::opensearch_service::OpenSearchService,
+/// Probe the IndentiaDB cluster, behind a short-TTL cache.
+async fn check_indentiadb_search_health(
+    svc: &crate::services::indentia_search_service::IndentiaSearchService,
 ) -> CheckStatus {
-    cached_check(&OPENSEARCH_HEALTH_CACHE, DEPENDENCY_HEALTH_TTL, || {
-        probe_opensearch_health(svc)
-    })
+    cached_check(
+        &INDENTIADB_SEARCH_HEALTH_CACHE,
+        DEPENDENCY_HEALTH_TTL,
+        || probe_indentiadb_search_health(svc),
+    )
     .await
 }
 
-/// Perform the actual OpenSearch cluster-health query (uncached).
+/// Perform the actual IndentiaDB cluster-health query (uncached).
 ///
 /// `yellow` counts as healthy: a single-node cluster reports yellow whenever
 /// a replica cannot be allocated, which is the normal steady state for most
 /// deployments and is not a service failure.
-async fn probe_opensearch_health(
-    svc: &crate::services::opensearch_service::OpenSearchService,
+async fn probe_indentiadb_search_health(
+    svc: &crate::services::indentia_search_service::IndentiaSearchService,
 ) -> CheckStatus {
     match svc.cluster_health().await {
         Ok(status) => match status.as_str() {
@@ -966,12 +969,12 @@ async fn probe_opensearch_health(
             },
             other => CheckStatus {
                 status: STATUS_UNHEALTHY.to_string(),
-                message: Some(format!("OpenSearch cluster status: {}", other)),
+                message: Some(format!("IndentiaDB cluster status: {}", other)),
             },
         },
         Err(e) => CheckStatus {
             status: "unavailable".to_string(),
-            message: Some(format!("OpenSearch unreachable: {}", e)),
+            message: Some(format!("IndentiaDB unreachable: {}", e)),
         },
     }
 }
@@ -986,7 +989,10 @@ async fn probe_opensearch_health(
 /// connection limits or interacting badly with the directory's own lockout and
 /// throttling counters. Caching turns it into one bind per TTL window no
 /// matter the request rate.
-async fn check_ldap_health(db: &sqlx::PgPool, config: &crate::config::Config) -> CheckStatus {
+async fn check_ldap_health(
+    db: &arsenal_store::StorePool,
+    config: &crate::config::Config,
+) -> CheckStatus {
     cached_check(&LDAP_HEALTH_CACHE, DEPENDENCY_HEALTH_TTL, || {
         probe_ldap_health(db, config)
     })
@@ -994,7 +1000,10 @@ async fn check_ldap_health(db: &sqlx::PgPool, config: &crate::config::Config) ->
 }
 
 /// Perform the actual LDAP service-account bind (uncached).
-async fn probe_ldap_health(db: &sqlx::PgPool, config: &crate::config::Config) -> CheckStatus {
+async fn probe_ldap_health(
+    db: &arsenal_store::StorePool,
+    config: &crate::config::Config,
+) -> CheckStatus {
     match crate::services::ldap_service::LdapService::new(
         db.clone(),
         std::sync::Arc::new(config.clone()),
@@ -1389,7 +1398,7 @@ mod tests {
 
     fn no_dependencies() -> ReadyzDependencies {
         ReadyzDependencies {
-            opensearch: DependencyStatus::not_configured(false),
+            indentiadb_search: DependencyStatus::not_configured(false),
             storage: DependencyStatus::not_configured(false),
             scanner: DependencyStatus::not_configured(false),
             ldap: DependencyStatus::not_configured(false),
@@ -1589,7 +1598,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool,
@@ -1619,7 +1628,7 @@ mod tests {
                     message: Some("Connected".to_string()),
                 },
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: Some(sample_pool_stats()),
@@ -1652,7 +1661,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -1675,7 +1684,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: Some(healthy_check()),
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -1718,7 +1727,7 @@ mod tests {
                 },
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -2254,7 +2263,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -2296,7 +2305,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -2330,7 +2339,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -2354,7 +2363,7 @@ mod tests {
                 database: healthy_check(),
                 storage: healthy_check(),
                 security_scanner: None,
-                opensearch: None,
+                indentiadb_search: None,
                 ldap: None,
             },
             db_pool: None,
@@ -2580,7 +2589,7 @@ mod tests {
     //
     // The oracle here is deliberately "how many times did the dependency get
     // touched", not "did we call a cache wrapper": each sub-check is pointed
-    // at a counting stub server (an HTTP listener for Trivy and OpenSearch, a
+    // at a counting stub server (an HTTP listener for Trivy and IndentiaDB, a
     // raw TCP listener for the LDAP directory) and the real `health_check`
     // handler is driven N times. A test that only asserted on the cache
     // internals would still pass if the handler stopped consulting them.
@@ -2752,13 +2761,13 @@ mod tests {
         }
     }
 
-    /// Build a real `SharedState` whose Trivy, OpenSearch and LDAP legs all
+    /// Build a real `SharedState` whose Trivy, IndentiaDB and LDAP legs all
     /// point at the given loopback stub ports.
     fn fanout_state(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         dir: &std::path::Path,
         trivy_port: u16,
-        opensearch_port: u16,
+        indentiadb_search_port: u16,
         ldap_port: u16,
     ) -> crate::api::SharedState {
         let config = crate::config::Config {
@@ -2778,13 +2787,13 @@ mod tests {
         ));
         let mut state = crate::api::AppState::new(config, pool, storage, registry);
         state.search_service = Some(Arc::new(
-            crate::services::opensearch_service::OpenSearchService::new(
-                &format!("http://127.0.0.1:{opensearch_port}"),
+            crate::services::indentia_search_service::IndentiaSearchService::new(
+                &format!("http://127.0.0.1:{indentiadb_search_port}"),
                 None,
                 None,
                 false,
             )
-            .expect("build opensearch stub client"),
+            .expect("build indentiadb_search stub client"),
         ));
         Arc::new(state)
     }
@@ -2820,7 +2829,7 @@ mod tests {
     /// dependency ONCE per TTL window, not once per request.
     ///
     /// Ten sequential calls against the stubs. Pre-fix (an uncached probe per
-    /// sub-check) this records 10 Trivy requests, 10 OpenSearch requests and
+    /// sub-check) this records 10 Trivy requests, 10 IndentiaDB requests and
     /// 10 LDAP binds; with the TTL cache in place each counter is 1.
     #[tokio::test]
     async fn test_health_check_collapses_dependency_fanout_across_requests() {
@@ -2832,11 +2841,17 @@ mod tests {
         let _env = LdapBindEnvGuard::set();
 
         let trivy = spawn_counting_http_stub("{}").await;
-        let opensearch = spawn_counting_http_stub("{\"status\":\"green\"}").await;
+        let indentiadb_search = spawn_counting_http_stub("{\"status\":\"green\"}").await;
         let ldap = spawn_counting_tcp_stub().await;
 
         let dir = tempfile::tempdir().unwrap();
-        let state = fanout_state(pool, dir.path(), trivy.port, opensearch.port, ldap.port);
+        let state = fanout_state(
+            pool,
+            dir.path(),
+            trivy.port,
+            indentiadb_search.port,
+            ldap.port,
+        );
 
         const POLLS: usize = 10;
         for _ in 0..POLLS {
@@ -2845,9 +2860,9 @@ mod tests {
 
         println!(
             "[#3127] {POLLS} sequential /health requests -> \
-             trivy_probes={} opensearch_probes={} ldap_binds={}",
+             trivy_probes={} indentiadb_search_probes={} ldap_binds={}",
             trivy.reqs(),
-            opensearch.reqs(),
+            indentiadb_search.reqs(),
             ldap.conns()
         );
 
@@ -2858,11 +2873,11 @@ mod tests {
             trivy.reqs()
         );
         assert_eq!(
-            opensearch.reqs(),
+            indentiadb_search.reqs(),
             1,
-            "{POLLS} /health requests must produce exactly 1 OpenSearch \
+            "{POLLS} /health requests must produce exactly 1 IndentiaDB \
              cluster-health query, got {}",
-            opensearch.reqs()
+            indentiadb_search.reqs()
         );
         assert_eq!(
             ldap.conns(),
@@ -2888,11 +2903,17 @@ mod tests {
         let _env = LdapBindEnvGuard::set();
 
         let trivy = spawn_counting_http_stub("{}").await;
-        let opensearch = spawn_counting_http_stub("{\"status\":\"green\"}").await;
+        let indentiadb_search = spawn_counting_http_stub("{\"status\":\"green\"}").await;
         let ldap = spawn_counting_tcp_stub().await;
 
         let dir = tempfile::tempdir().unwrap();
-        let state = fanout_state(pool, dir.path(), trivy.port, opensearch.port, ldap.port);
+        let state = fanout_state(
+            pool,
+            dir.path(),
+            trivy.port,
+            indentiadb_search.port,
+            ldap.port,
+        );
 
         const BURST: usize = 25;
         let mut tasks = Vec::with_capacity(BURST);
@@ -2906,9 +2927,9 @@ mod tests {
 
         println!(
             "[#3127] {BURST} CONCURRENT /health requests -> \
-             trivy_probes={} opensearch_probes={} ldap_binds={}",
+             trivy_probes={} indentiadb_search_probes={} ldap_binds={}",
             trivy.reqs(),
-            opensearch.reqs(),
+            indentiadb_search.reqs(),
             ldap.conns()
         );
 
@@ -2919,10 +2940,10 @@ mod tests {
             trivy.reqs()
         );
         assert_eq!(
-            opensearch.reqs(),
+            indentiadb_search.reqs(),
             1,
-            "a concurrent burst must still produce 1 OpenSearch query, got {}",
-            opensearch.reqs()
+            "a concurrent burst must still produce 1 IndentiaDB query, got {}",
+            indentiadb_search.reqs()
         );
         assert_eq!(
             ldap.conns(),
@@ -2975,7 +2996,7 @@ mod tests {
     }
 
     /// Positive control (i): caching must not make `/health` claim health it
-    /// does not have. With the OpenSearch dependency answering 500, `/health`
+    /// does not have. With the IndentiaDB dependency answering 500, `/health`
     /// reports 503 and names the broken legs in the body.
     #[tokio::test]
     async fn test_health_check_reports_unhealthy_when_dependency_is_down() {
@@ -2987,13 +3008,19 @@ mod tests {
         let _env = LdapBindEnvGuard::set();
 
         let trivy = spawn_counting_http_stub("{}").await;
-        let opensearch = spawn_counting_http_stub("{\"status\":\"green\"}").await;
+        let indentiadb_search = spawn_counting_http_stub("{\"status\":\"green\"}").await;
         let ldap = spawn_counting_tcp_stub().await;
         trivy.break_it();
-        opensearch.break_it();
+        indentiadb_search.break_it();
 
         let dir = tempfile::tempdir().unwrap();
-        let state = fanout_state(pool, dir.path(), trivy.port, opensearch.port, ldap.port);
+        let state = fanout_state(
+            pool,
+            dir.path(),
+            trivy.port,
+            indentiadb_search.port,
+            ldap.port,
+        );
 
         let (status, body) = call_health_json(&state).await;
         println!("[#3127] dependency down -> status={status} body={body}");
@@ -3005,8 +3032,8 @@ mod tests {
         );
         assert_eq!(body["status"], STATUS_UNHEALTHY);
         assert_ne!(
-            body["checks"]["opensearch"]["status"], STATUS_HEALTHY,
-            "a 500 from OpenSearch must not be reported as healthy"
+            body["checks"]["indentiadb_search"]["status"], STATUS_HEALTHY,
+            "a 500 from IndentiaDB must not be reported as healthy"
         );
         assert_ne!(
             body["checks"]["security_scanner"]["status"], STATUS_HEALTHY,
@@ -3033,31 +3060,44 @@ mod tests {
         let _env = LdapBindEnvGuard::set();
 
         let trivy = spawn_counting_http_stub("{}").await;
-        let opensearch = spawn_counting_http_stub("{\"status\":\"green\"}").await;
+        let indentiadb_search = spawn_counting_http_stub("{\"status\":\"green\"}").await;
         let ldap = spawn_counting_tcp_stub().await;
 
         let dir = tempfile::tempdir().unwrap();
-        let state = fanout_state(pool, dir.path(), trivy.port, opensearch.port, ldap.port);
+        let state = fanout_state(
+            pool,
+            dir.path(),
+            trivy.port,
+            indentiadb_search.port,
+            ldap.port,
+        );
 
         let (status, body) = call_health_json(&state).await;
         assert_eq!(status, StatusCode::OK, "healthy deps must produce a 200");
-        assert_eq!(body["checks"]["opensearch"]["status"], STATUS_HEALTHY);
+        assert_eq!(
+            body["checks"]["indentiadb_search"]["status"],
+            STATUS_HEALTHY
+        );
 
         // Dependency breaks. Inside the TTL window the cached result stands.
-        opensearch.break_it();
+        indentiadb_search.break_it();
         let (cached_status, cached_body) = call_health_json(&state).await;
         println!(
             "[#3127] dependency broke, within TTL -> status={cached_status} \
-             opensearch={} (opensearch_probes={})",
-            cached_body["checks"]["opensearch"]["status"],
-            opensearch.reqs()
+             indentiadb_search={} (indentiadb_search_probes={})",
+            cached_body["checks"]["indentiadb_search"]["status"],
+            indentiadb_search.reqs()
         );
         assert_eq!(
             cached_status,
             StatusCode::OK,
             "inside the TTL window the cached result is served"
         );
-        assert_eq!(opensearch.reqs(), 1, "no re-probe inside the TTL window");
+        assert_eq!(
+            indentiadb_search.reqs(),
+            1,
+            "no re-probe inside the TTL window"
+        );
 
         // Expire every cached entry; the next poll must re-probe and report
         // the real, now-broken state.
@@ -3065,9 +3105,9 @@ mod tests {
         let (expired_status, expired_body) = call_health_json(&state).await;
         println!(
             "[#3127] after TTL expiry -> status={expired_status} \
-             opensearch={} (opensearch_probes={})",
-            expired_body["checks"]["opensearch"]["status"],
-            opensearch.reqs()
+             indentiadb_search={} (indentiadb_search_probes={})",
+            expired_body["checks"]["indentiadb_search"]["status"],
+            indentiadb_search.reqs()
         );
 
         assert_eq!(
@@ -3076,14 +3116,14 @@ mod tests {
             "an expired cache entry must re-probe and surface the failure"
         );
         assert_ne!(
-            expired_body["checks"]["opensearch"]["status"], STATUS_HEALTHY,
+            expired_body["checks"]["indentiadb_search"]["status"], STATUS_HEALTHY,
             "the broken dependency must be reported once the TTL lapses"
         );
         assert_eq!(
-            opensearch.reqs(),
+            indentiadb_search.reqs(),
             2,
             "exactly one re-probe after expiry, got {} total",
-            opensearch.reqs()
+            indentiadb_search.reqs()
         );
 
         reset_health_caches().await;
@@ -3228,12 +3268,12 @@ mod tests {
         });
 
         let start = tokio::time::Instant::now();
-        let first = readyz_cached("OpenSearch", &cache, ttl, hung_probe(&probes)).await;
+        let first = readyz_cached("IndentiaDB", &cache, ttl, hung_probe(&probes)).await;
         let elapsed = start.elapsed();
         assert_eq!(first.status, STATUS_UNHEALTHY);
         assert_eq!(
             first.message.as_deref(),
-            Some("OpenSearch probe timed out (2s)")
+            Some("IndentiaDB probe timed out (2s)")
         );
         assert_eq!(probes.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(
@@ -3246,7 +3286,7 @@ mod tests {
         );
 
         let start = tokio::time::Instant::now();
-        let second = readyz_cached("OpenSearch", &cache, ttl, hung_probe(&probes)).await;
+        let second = readyz_cached("IndentiaDB", &cache, ttl, hung_probe(&probes)).await;
         assert_eq!(second.message, first.message);
         assert_eq!(
             probes.load(AtomicOrdering::SeqCst),
@@ -3309,7 +3349,7 @@ mod tests {
 
     /// `/livez` must stay genuinely dependency-free: it is the probe
     /// Kubernetes uses to decide whether to restart the pod, so it must never
-    /// touch Trivy, OpenSearch, the directory, storage or the database. The
+    /// touch Trivy, IndentiaDB, the directory, storage or the database. The
     /// handler takes no `State` at all, and this pins the observable
     /// consequence.
     #[tokio::test]
@@ -3317,7 +3357,7 @@ mod tests {
         use axum::response::IntoResponse as _;
 
         let trivy = spawn_counting_http_stub("{}").await;
-        let opensearch = spawn_counting_http_stub("{\"status\":\"green\"}").await;
+        let indentiadb_search = spawn_counting_http_stub("{\"status\":\"green\"}").await;
         let ldap = spawn_counting_tcp_stub().await;
 
         for _ in 0..5 {
@@ -3326,15 +3366,19 @@ mod tests {
         }
 
         println!(
-            "[#3127] 5 /livez requests -> trivy_probes={} opensearch_probes={} \
+            "[#3127] 5 /livez requests -> trivy_probes={} indentiadb_search_probes={} \
              ldap_binds={}",
             trivy.reqs(),
-            opensearch.reqs(),
+            indentiadb_search.reqs(),
             ldap.conns()
         );
 
         assert_eq!(trivy.reqs(), 0, "/livez must not probe the scanner");
-        assert_eq!(opensearch.reqs(), 0, "/livez must not probe OpenSearch");
+        assert_eq!(
+            indentiadb_search.reqs(),
+            0,
+            "/livez must not probe IndentiaDB"
+        );
         assert_eq!(ldap.conns(), 0, "/livez must not bind to the directory");
     }
 
@@ -3351,9 +3395,9 @@ mod tests {
     }
 
     fn readyz_state(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         dir: &std::path::Path,
-        opensearch_port: u16,
+        indentiadb_search_port: u16,
         require_search: bool,
     ) -> crate::api::SharedState {
         let config = crate::config::Config {
@@ -3371,13 +3415,13 @@ mod tests {
         ));
         let mut state = crate::api::AppState::new(config, pool, storage, registry);
         state.search_service = Some(Arc::new(
-            crate::services::opensearch_service::OpenSearchService::new(
-                &format!("http://127.0.0.1:{opensearch_port}"),
+            crate::services::indentia_search_service::IndentiaSearchService::new(
+                &format!("http://127.0.0.1:{indentiadb_search_port}"),
                 None,
                 None,
                 false,
             )
-            .expect("opensearch client"),
+            .expect("indentiadb_search client"),
         ));
         Arc::new(state)
     }
@@ -3410,15 +3454,15 @@ mod tests {
     }
 
     /// A pool whose every query fails fast: nothing listens on port 1.
-    fn unreachable_pool() -> sqlx::PgPool {
-        sqlx::postgres::PgPoolOptions::new()
+    fn unreachable_pool() -> arsenal_store::StorePool {
+        arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(Duration::from_millis(500))
-            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .unwrap()
     }
 
     #[tokio::test]
-    async fn readyz_stays_ready_with_opensearch_down_and_reports_it() {
+    async fn readyz_stays_ready_with_indentiadb_search_down_and_reports_it() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
@@ -3430,14 +3474,19 @@ mod tests {
         let (status, body, elapsed) = get_readyz(state).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "ready");
-        assert_eq!(body["dependencies"]["opensearch"]["status"], "unhealthy");
-        assert_eq!(body["dependencies"]["opensearch"]["required"], false);
+        assert_eq!(
+            body["dependencies"]["indentiadb_search"]["status"],
+            "unhealthy"
+        );
+        assert_eq!(body["dependencies"]["indentiadb_search"]["required"], false);
         assert_eq!(body["dependencies"]["storage"]["status"], "healthy");
         assert_eq!(body["dependencies"]["scanner"]["status"], "not_configured");
         assert_eq!(body["dependencies"]["ldap"]["status"], "not_configured");
         assert!(body.get("failing").is_none(), "{body}");
         assert!(
-            body["dependencies"]["opensearch"].get("message").is_none(),
+            body["dependencies"]["indentiadb_search"]
+                .get("message")
+                .is_none(),
             "probe errors name internal hosts; hidden without EXPOSE_DETAILED_HEALTH: {body}"
         );
         assert!(
@@ -3447,7 +3496,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readyz_require_search_makes_dead_opensearch_a_503_naming_it() {
+    async fn readyz_require_search_makes_dead_indentiadb_search_a_503_naming_it() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
@@ -3459,29 +3508,35 @@ mod tests {
         let (status, body, _) = get_readyz(state).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(body["status"], "not_ready");
-        assert_eq!(body["failing"], serde_json::json!(["opensearch"]));
-        assert_eq!(body["dependencies"]["opensearch"]["status"], "unhealthy");
-        assert_eq!(body["dependencies"]["opensearch"]["required"], true);
+        assert_eq!(body["failing"], serde_json::json!(["indentiadb_search"]));
+        assert_eq!(
+            body["dependencies"]["indentiadb_search"]["status"],
+            "unhealthy"
+        );
+        assert_eq!(body["dependencies"]["indentiadb_search"]["required"], true);
         assert_eq!(body["checks"]["database"]["status"], "healthy");
     }
 
     #[tokio::test]
-    async fn readyz_require_search_is_ready_when_opensearch_is_healthy() {
+    async fn readyz_require_search_is_ready_when_indentiadb_search_is_healthy() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
         let _lock = HEALTH_CACHE_TEST_LOCK.lock().await;
         reset_health_caches().await;
-        let opensearch = spawn_counting_http_stub("{\"status\":\"yellow\"}").await;
+        let indentiadb_search = spawn_counting_http_stub("{\"status\":\"yellow\"}").await;
         let dir = tempfile::tempdir().unwrap();
-        let state = readyz_state(pool, dir.path(), opensearch.port, true);
+        let state = readyz_state(pool, dir.path(), indentiadb_search.port, true);
 
         let (status, body, _) = get_readyz(state).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["dependencies"]["opensearch"]["status"], "healthy");
+        assert_eq!(
+            body["dependencies"]["indentiadb_search"]["status"],
+            "healthy"
+        );
     }
 
-    /// OPENSEARCH_URL set, but startup could not reach the cluster and the
+    /// INDENTIADB_SEARCH_URL set, but startup could not reach the cluster and the
     /// server carries on without search: that is unhealthy, not
     /// "not configured", and gates readiness under the flag.
     #[tokio::test]
@@ -3496,7 +3551,7 @@ mod tests {
             let config = crate::config::Config {
                 storage_backend: "filesystem".to_string(),
                 storage_path: dir.path().to_string_lossy().into_owned(),
-                opensearch_url: Some("http://127.0.0.1:1".to_string()),
+                indentiadb_search_url: Some("http://127.0.0.1:1".to_string()),
                 readyz_require_search: require_search,
                 ..crate::config::Config::test_config()
             };
@@ -3516,7 +3571,10 @@ mod tests {
             assert!(state.search_service.is_none());
 
             let (status, body, _) = get_readyz(state).await;
-            assert_eq!(body["dependencies"]["opensearch"]["status"], "unhealthy");
+            assert_eq!(
+                body["dependencies"]["indentiadb_search"]["status"],
+                "unhealthy"
+            );
             let expected = if require_search {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
@@ -3530,7 +3588,7 @@ mod tests {
     /// `/readyz` the deadline; the timed-out result is cached, so the next
     /// probe within the TTL answers at once.
     #[tokio::test]
-    async fn readyz_hung_opensearch_costs_the_deadline_once_per_ttl() {
+    async fn readyz_hung_indentiadb_search_costs_the_deadline_once_per_ttl() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
@@ -3550,13 +3608,19 @@ mod tests {
 
         let (status, body, first) = get_readyz(state.clone()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["dependencies"]["opensearch"]["status"], "unhealthy");
+        assert_eq!(
+            body["dependencies"]["indentiadb_search"]["status"],
+            "unhealthy"
+        );
         assert!(
             first < READYZ_DEPENDENCY_TIMEOUT + Duration::from_secs(1),
             "bounded by the deadline: {first:?}"
         );
         let (_, body, second) = get_readyz(state).await;
-        assert_eq!(body["dependencies"]["opensearch"]["status"], "unhealthy");
+        assert_eq!(
+            body["dependencies"]["indentiadb_search"]["status"],
+            "unhealthy"
+        );
         assert!(
             second < Duration::from_millis(500),
             "the timeout is cached, not paid again: {second:?}"
@@ -3568,12 +3632,12 @@ mod tests {
         let _lock = HEALTH_CACHE_TEST_LOCK.lock().await;
         for require_search in [false, true] {
             reset_health_caches().await;
-            let opensearch = spawn_counting_http_stub("{\"status\":\"green\"}").await;
+            let indentiadb_search = spawn_counting_http_stub("{\"status\":\"green\"}").await;
             let dir = tempfile::tempdir().unwrap();
             let state = readyz_state(
                 unreachable_pool(),
                 dir.path(),
-                opensearch.port,
+                indentiadb_search.port,
                 require_search,
             );
 

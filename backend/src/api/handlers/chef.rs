@@ -9,6 +9,7 @@
 //!   GET  /chef/{repo_key}/api/v1/cookbooks/{name}/versions/{version}/download - Download tarball
 //!   POST /chef/{repo_key}/api/v1/cookbooks                                  - Upload cookbook
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -19,7 +20,6 @@ use axum::Extension;
 use axum::Router;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -53,7 +53,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_chef_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_chef_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["chef"], "a Chef").await
 }
 
@@ -67,7 +67,7 @@ async fn list_cookbooks(
 ) -> Result<Response, Response> {
     let repo = resolve_chef_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT DISTINCT ON (LOWER(name)) name, version
         FROM artifacts
@@ -119,7 +119,7 @@ async fn cookbook_info(
 ) -> Result<Response, Response> {
     let repo = resolve_chef_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -189,7 +189,7 @@ async fn version_info(
 ) -> Result<Response, Response> {
     let repo = resolve_chef_repo(&state.db, &repo_key).await?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -210,7 +210,7 @@ async fn version_info(
     .map_err(crate::api::handlers::db_err)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Cookbook version not found").into_response())?;
 
-    let download_count: i64 = sqlx::query_scalar!(
+    let download_count: i64 = arsenal_store::query_scalar!(
         "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
         artifact.id
     )
@@ -251,7 +251,7 @@ async fn download_cookbook(
 ) -> Result<Response, Response> {
     let repo = resolve_chef_repo(&state.db, &repo_key).await?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, name, version, size_bytes
         FROM artifacts
@@ -487,7 +487,7 @@ async fn upload_cookbook(
     let artifact_path = format!("{}/{}/{}", cookbook_name, cookbook_version, filename);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -548,7 +548,7 @@ async fn upload_cookbook(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -582,7 +582,7 @@ async fn upload_cookbook(
     )
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'chef', $2)
@@ -621,7 +621,7 @@ async fn upload_cookbook(
     )
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -1154,8 +1154,8 @@ mod upload_stream_tests {
         // The artifact row carries the checksum computed incrementally by
         // put_stream and the true streamed size. Use the runtime query API so
         // this test needs no offline sqlx cache entry.
-        use sqlx::Row;
-        let row = sqlx::query(
+        use arsenal_store::Row;
+        let row = arsenal_store::query(
             "SELECT checksum_sha256, size_bytes, storage_key FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false",
         )

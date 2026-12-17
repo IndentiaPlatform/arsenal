@@ -206,7 +206,7 @@ pub fn offline_token(
         .then(|| serde_json::json!({"auth_type": "bearer", "password": token}))
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     crate::error::AppError::Database(e.to_string()).into()
 }
 
@@ -234,7 +234,7 @@ pub async fn check(
         known.keypairs = crate::compat::formats::keypairs::names(state).await?;
     }
     if let Some(remote) = non_empty(body, EXT_REMOTE).filter(|_| is_npm_virtual(rclass, pkg)) {
-        known.ext_remote_exists = sqlx::query_scalar(
+        known.ext_remote_exists = arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM repositories WHERE key = $1 AND repo_type = 'remote')",
         )
         .bind(remote)
@@ -321,7 +321,7 @@ pub fn apply(
 /// installed certificates (`compat_pf_certificates`, the platform wave's
 /// store), see [`certificate_ref`].
 pub async fn certificate(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     config: &mut Map<String, Value>,
     body: &Map<String, Value>,
     rclass: RClass,
@@ -330,7 +330,7 @@ pub async fn certificate(
         return Ok(());
     }
     let installed: HashSet<String> =
-        sqlx::query_scalar::<_, String>("SELECT alias FROM compat_pf_certificates")
+        arsenal_store::query_scalar::<_, String>("SELECT alias FROM compat_pf_certificates")
             .fetch_all(db)
             .await
             .map_err(|e| crate::error::AppError::Database(e.to_string()))?
@@ -366,8 +366,11 @@ pub fn certificate_ref(
 /// every repository's reference to it (it reads back `null`). Called from
 /// the certificate delete handler that survives the merge (R.1). Returns
 /// the number of repositories that referenced it.
-pub async fn clear_certificate_refs(db: &sqlx::PgPool, alias: &str) -> Result<u64, sqlx::Error> {
-    let done = sqlx::query(
+pub async fn clear_certificate_refs(
+    db: &arsenal_store::StorePool,
+    alias: &str,
+) -> Result<u64, arsenal_store::Error> {
+    let done = arsenal_store::query(
         "UPDATE compat_repo_config SET config = config - 'clientTlsCertificate', \
              updated_at = now() \
          WHERE config->>'clientTlsCertificate' = $1",
@@ -727,7 +730,7 @@ mod tests {
         let mut ids = Vec::new();
         for (i, alias) in [format!("a{tag}"), format!("b{tag}")].iter().enumerate() {
             let key = format!("lt-cert-{i}-{}", &tag[..8]);
-            let id: uuid::Uuid = sqlx::query_scalar(
+            let id: uuid::Uuid = arsenal_store::query_scalar(
                 "INSERT INTO repositories (key, name, format, repo_type, storage_path, upstream_url) \
                  VALUES ($1, $1, 'generic', 'remote', '/tmp/ak-lt-cert', 'https://example.invalid') RETURNING id",
             )
@@ -735,7 +738,7 @@ mod tests {
             .fetch_one(&db)
             .await
             .unwrap();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_repo_config (repository_id, rclass, package_type, config) \
                  VALUES ($1, 'remote', 'generic', jsonb_build_object('clientTlsCertificate', $2::text))",
             )
@@ -758,7 +761,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        let left: Vec<Option<String>> = sqlx::query_scalar(
+        let left: Vec<Option<String>> = arsenal_store::query_scalar(
             "SELECT config->>'clientTlsCertificate' FROM compat_repo_config \
              WHERE repository_id = ANY($1) ORDER BY config->>'clientTlsCertificate' NULLS FIRST",
         )
@@ -767,7 +770,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(left, vec![None, Some(format!("b{tag}"))]);
-        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
             .bind(&ids)
             .execute(&db)
             .await

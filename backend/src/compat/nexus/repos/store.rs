@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::models::repository::DELETING_PREFIX;
 
 /// One side row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct SideRow {
     pub repository_id: Uuid,
     pub nexus_format: String,
@@ -25,8 +25,11 @@ impl SideRow {
     }
 }
 
-pub async fn load(db: &PgPool, repository_id: Uuid) -> Result<Option<SideRow>, sqlx::Error> {
-    sqlx::query_as::<_, SideRow>(
+pub async fn load(
+    db: &StorePool,
+    repository_id: Uuid,
+) -> Result<Option<SideRow>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, SideRow>(
         "SELECT repository_id, nexus_format, nexus_type, document, blob_store \
          FROM nexus_repo_config WHERE repository_id = $1",
     )
@@ -35,8 +38,8 @@ pub async fn load(db: &PgPool, repository_id: Uuid) -> Result<Option<SideRow>, s
     .await
 }
 
-pub async fn load_all(db: &PgPool) -> Result<HashMap<Uuid, SideRow>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, SideRow>(
+pub async fn load_all(db: &StorePool) -> Result<HashMap<Uuid, SideRow>, arsenal_store::Error> {
+    let rows = arsenal_store::query_as::<_, SideRow>(
         "SELECT repository_id, nexus_format, nexus_type, document, blob_store \
          FROM nexus_repo_config",
     )
@@ -47,15 +50,15 @@ pub async fn load_all(db: &PgPool) -> Result<HashMap<Uuid, SideRow>, sqlx::Error
 
 /// Insert or replace the side row of `repository_id`.
 pub async fn save(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     name: &str,
     format: &str,
     kind: &str,
     document: &Map<String, Value>,
     blob_store: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO nexus_repo_config \
              (repository_id, nexus_format, nexus_type, name_lower, document, blob_store) \
          VALUES ($1, $2, $3, $4, $5, $6) \
@@ -78,8 +81,8 @@ pub async fn save(
 
 /// Drop the side row now: the native delete job removes the repository
 /// later, and the name must be free for a re-create at once.
-pub async fn delete(db: &PgPool, repository_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM nexus_repo_config WHERE repository_id = $1")
+pub async fn delete(db: &StorePool, repository_id: Uuid) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query("DELETE FROM nexus_repo_config WHERE repository_id = $1")
         .bind(repository_id)
         .execute(db)
         .await?;
@@ -89,8 +92,11 @@ pub async fn delete(db: &PgPool, repository_id: Uuid) -> Result<(), sqlx::Error>
 
 /// The live repository whose key equals `name` ignoring case (Nexus names
 /// are unique ignoring case across formats).
-pub async fn existing_name_ci(db: &PgPool, name: &str) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar::<_, String>(
+pub async fn existing_name_ci(
+    db: &StorePool,
+    name: &str,
+) -> Result<Option<String>, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, String>(
         "SELECT key FROM repositories \
          WHERE lower(key) = lower($1) AND NOT starts_with(key, $2) LIMIT 1",
     )
@@ -103,8 +109,11 @@ pub async fn existing_name_ci(db: &PgPool, name: &str) -> Result<Option<String>,
 /// Remove a repository from every group it is a member of (the native
 /// delete job does it later; a group read right after the delete must no
 /// longer list it).
-pub async fn remove_from_groups(db: &PgPool, repository_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+pub async fn remove_from_groups(
+    db: &StorePool,
+    repository_id: Uuid,
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
         .bind(repository_id)
         .execute(db)
         .await?;
@@ -114,10 +123,10 @@ pub async fn remove_from_groups(db: &PgPool, repository_id: Uuid) -> Result<(), 
 /// `(name, nexus format, document)` of every docker/oci repository but
 /// `except` (connector port clashes).
 pub async fn connector_documents(
-    db: &PgPool,
+    db: &StorePool,
     except: Option<Uuid>,
-) -> Result<Vec<(String, String, Value)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String, Value)>(
+) -> Result<Vec<(String, String, Value)>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, (String, String, Value)>(
         "SELECT r.key, c.nexus_format, c.document FROM nexus_repo_config c \
          JOIN repositories r ON r.id = c.repository_id \
          WHERE c.nexus_format IN ('docker', 'oci') \

@@ -20,7 +20,7 @@
 //! Limits: the row outlives its tokens, and while it exists a real user of
 //! that name cannot be created.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::compat::error::ArtifactoryError;
@@ -29,7 +29,7 @@ use crate::error::AppError;
 /// Longest transient username accepted.
 const MAX_NAME: usize = 64;
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -57,11 +57,11 @@ fn does_not_exist(name: &str) -> ArtifactoryError {
 /// scope creates a transient one; any other scope is `400`. The groups must
 /// exist (`400` otherwise) before anything is written.
 pub async fn subject(
-    db: &PgPool,
+    db: &StorePool,
     name: &str,
     groups: Option<&[String]>,
 ) -> Result<Uuid, ArtifactoryError> {
-    let existing: Option<(Uuid, bool)> = sqlx::query_as(
+    let existing: Option<(Uuid, bool)> = arsenal_store::query_as(
         "SELECT u.id, t.user_id IS NOT NULL FROM users u \
          LEFT JOIN compat_ax_transient_users t ON t.user_id = u.id \
          WHERE u.username = $1 AND u.is_active",
@@ -86,7 +86,7 @@ pub async fn subject(
             .await?
             .ok_or_else(|| does_not_exist(name))?,
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO user_group_members (user_id, group_id) \
          SELECT $1, g FROM unnest($2::uuid[]) g ON CONFLICT DO NOTHING",
     )
@@ -100,9 +100,9 @@ pub async fn subject(
 }
 
 /// The ids of `groups`; `400` for an unknown one.
-async fn group_ids(db: &PgPool, groups: &[String]) -> Result<Vec<Uuid>, ArtifactoryError> {
+async fn group_ids(db: &StorePool, groups: &[String]) -> Result<Vec<Uuid>, ArtifactoryError> {
     let known: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, name FROM groups WHERE name = ANY($1)")
+        arsenal_store::query_as("SELECT id, name FROM groups WHERE name = ANY($1)")
             .bind(groups)
             .fetch_all(db)
             .await
@@ -118,10 +118,10 @@ async fn group_ids(db: &PgPool, groups: &[String]) -> Result<Vec<Uuid>, Artifact
 /// Create the transient row; `None` when the name was taken meanwhile (or
 /// by an inactive user, which is never revived).
 async fn create(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     name: &str,
 ) -> Result<Option<Uuid>, ArtifactoryError> {
-    let id: Option<Uuid> = sqlx::query_scalar(
+    let id: Option<Uuid> = arsenal_store::query_scalar(
         "INSERT INTO users (username, email, auth_provider, is_active, is_admin, \
          is_service_account, must_change_password, password_hash, display_name) \
          VALUES ($1, $2, 'local', true, false, true, false, NULL, $1) \
@@ -133,7 +133,7 @@ async fn create(
     .await
     .map_err(db_err)?;
     if let Some(id) = id {
-        sqlx::query("INSERT INTO compat_ax_transient_users (user_id) VALUES ($1)")
+        arsenal_store::query("INSERT INTO compat_ax_transient_users (user_id) VALUES ($1)")
             .bind(id)
             .execute(&mut **tx)
             .await
@@ -171,21 +171,22 @@ mod tests {
         format!("{p}-{}", &Uuid::new_v4().simple().to_string()[..12])
     }
 
-    async fn group(db: &PgPool, name: &str) -> Uuid {
-        sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
+    async fn group(db: &StorePool, name: &str) -> Uuid {
+        arsenal_store::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
             .bind(name)
             .fetch_one(db)
             .await
             .unwrap()
     }
 
-    async fn members(db: &PgPool, user: Uuid) -> Vec<Uuid> {
-        let mut v: Vec<Uuid> =
-            sqlx::query_scalar("SELECT group_id FROM user_group_members WHERE user_id = $1")
-                .bind(user)
-                .fetch_all(db)
-                .await
-                .unwrap();
+    async fn members(db: &StorePool, user: Uuid) -> Vec<Uuid> {
+        let mut v: Vec<Uuid> = arsenal_store::query_scalar(
+            "SELECT group_id FROM user_group_members WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_all(db)
+        .await
+        .unwrap();
         v.sort();
         v
     }
@@ -207,7 +208,7 @@ mod tests {
         assert_eq!(none.status, axum::http::StatusCode::BAD_REQUEST);
         let unknown = vec![uniq("nogroup")];
         assert!(subject(&db, &ghost, Some(&unknown)).await.is_err());
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE username = $1")
+        let n: i64 = arsenal_store::query_scalar("SELECT count(*) FROM users WHERE username = $1")
             .bind(&ghost)
             .fetch_one(&db)
             .await
@@ -217,7 +218,7 @@ mod tests {
         let id = subject(&db, &ghost, Some(std::slice::from_ref(&ga)))
             .await
             .unwrap();
-        let row: (bool, bool, bool, Option<String>) = sqlx::query_as(
+        let row: (bool, bool, bool, Option<String>) = arsenal_store::query_as(
             "SELECT is_admin, is_service_account, is_active, password_hash FROM users WHERE id = $1",
         )
         .bind(id)
@@ -238,7 +239,7 @@ mod tests {
 
         // A real user is returned as is and never joins a group.
         let real = uniq("real");
-        let rid: Uuid = sqlx::query_scalar(
+        let rid: Uuid = arsenal_store::query_scalar(
             "INSERT INTO users (username, email) VALUES ($1, $1 || '@x.test') RETURNING id",
         )
         .bind(&real)
@@ -254,13 +255,13 @@ mod tests {
         assert!(members(&db, rid).await.is_empty());
 
         for u in [id, rid] {
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(u)
                 .execute(&db)
                 .await
                 .unwrap();
         }
-        sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM groups WHERE id = ANY($1)")
             .bind(vec![ia, ib])
             .execute(&db)
             .await

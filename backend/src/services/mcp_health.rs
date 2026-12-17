@@ -14,8 +14,8 @@
 //! - a version with packages but no pins (published under `open`) is at
 //!   best `unknown`: AK cannot vouch for packages it does not hold.
 
+use arsenal_store::StorePool;
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -143,11 +143,11 @@ pub fn roll_up(packages: &[PackageHealth], lint: &LintSummary, unpinned: bool) -
 }
 
 /// `(scanned, counts)` over the current scans of `artifact_ids`.
-async fn package_counts(db: &PgPool, artifact_ids: &[Uuid]) -> Result<(bool, SeverityCounts)> {
+async fn package_counts(db: &StorePool, artifact_ids: &[Uuid]) -> Result<(bool, SeverityCounts)> {
     if artifact_ids.is_empty() {
         return Ok((false, SeverityCounts::default()));
     }
-    let row: (bool, i64, i64, i64, i64, i64) = sqlx::query_as(
+    let row: (bool, i64, i64, i64, i64, i64) = arsenal_store::query_as(
         "SELECT \
            EXISTS (SELECT 1 FROM scan_results s WHERE s.artifact_id = ANY($1) \
                      AND s.status = 'completed'), \
@@ -189,7 +189,7 @@ fn gate_of<'a>(gates: &'a [crate::formats::mcp::BackingGate], pin: &PackagePin) 
 }
 
 async fn package_health(
-    db: &PgPool,
+    db: &StorePool,
     pin: &PackagePin,
     gate: &GateOutcome,
 ) -> Result<PackageHealth> {

@@ -347,7 +347,7 @@ async fn remote_chart(
         return ArtifactoryError::not_found("Not Found").into_response();
     };
     let upstream: Option<Option<String>> =
-        sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
             .bind(repo.id)
             .fetch_optional(&state.db)
             .await
@@ -421,7 +421,7 @@ async fn stored_charts(state: &SharedState, repo: &FmtRepo) -> Vec<(String, Stri
         "remote" => return Vec::new(),
         _ => vec![repo.id],
     };
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT path, checksum_sha256 FROM artifacts \
          WHERE repository_id = ANY($1) AND is_deleted = false AND path LIKE '%.tgz' \
          ORDER BY created_at DESC",
@@ -457,7 +457,7 @@ async fn enforce_layout(
         }
     }
     if unique {
-        let other: Option<String> = sqlx::query_scalar(
+        let other: Option<String> = arsenal_store::query_scalar(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              AND name = $2 AND version = $3 AND path <> $4 AND path LIKE '%.tgz' LIMIT 1",
         )
@@ -533,7 +533,7 @@ async fn record(state: &SharedState, repo: &FmtRepo, path: &str) -> Result<(), S
         // Not a chart: stays a plain file, as on the original.
         Err(_) => return Ok(()),
     };
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -547,7 +547,7 @@ async fn record(state: &SharedState, repo: &FmtRepo, path: &str) -> Result<(), S
     let Some((artifact_id,)) = row else {
         return Err(format!("{path} is not stored"));
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'helm', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET format = 'helm', metadata = $2",

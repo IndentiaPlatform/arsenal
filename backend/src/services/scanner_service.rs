@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
+use arsenal_store::StorePool;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -22,7 +23,6 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
-use sqlx::PgPool;
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -5155,7 +5155,7 @@ pub struct ScanTarget<'a> {
     pub artifact: &'a Artifact,
     pub repository_key: &'a str,
     pub repository_type: &'a str,
-    pub db: Option<&'a PgPool>,
+    pub db: Option<&'a StorePool>,
     pub storage: Option<&'a dyn StorageBackend>,
     /// The manifest body the orchestrator already loaded for this artifact
     /// (`content` at the construction site), when the artifact is served on
@@ -8290,7 +8290,7 @@ pub struct DependencyScanner {
     /// artifact was found to CONTAIN are queried alongside the ones it
     /// declares (#4043). `None` in tests that exercise manifest parsing only;
     /// the production registry always wires it.
-    db: Option<PgPool>,
+    db: Option<StorePool>,
 }
 
 /// Where a dependency in a scan batch came from.
@@ -8390,7 +8390,7 @@ impl DependencyScanner {
 
     /// Wire the vendored-component tables, enabling the half of this scanner
     /// that queries what a package contains rather than what it declares.
-    pub fn with_db(mut self, db: PgPool) -> Self {
+    pub fn with_db(mut self, db: StorePool) -> Self {
         self.db = Some(db);
         self
     }
@@ -9444,7 +9444,7 @@ struct RescanScope<'a> {
 }
 
 pub struct ScannerService {
-    db: PgPool,
+    db: StorePool,
     scanners: Vec<Arc<dyn Scanner>>,
     scan_result_service: Arc<ScanResultService>,
     scan_config_service: Arc<ScanConfigService>,
@@ -9490,7 +9490,7 @@ mod construction {
     impl ScannerService {
         #[allow(clippy::too_many_arguments)]
         pub fn new(
-            db: PgPool,
+            db: StorePool,
             advisory_client: Arc<AdvisoryClient>,
             scan_result_service: Arc<ScanResultService>,
             scan_config_service: Arc<ScanConfigService>,
@@ -9696,7 +9696,7 @@ impl ScannerService {
         force: bool,
         bypass_dedup: bool,
     ) -> Result<Vec<(String, Uuid)>> {
-        let artifact = sqlx::query!(
+        let artifact = arsenal_store::query!(
             r#"
             SELECT repository_id, checksum_sha256
             FROM artifacts
@@ -10005,7 +10005,7 @@ impl ScannerService {
     /// sibling modules cannot reach.
     #[cfg(test)]
     pub(crate) fn new_for_test_with_scanners(
-        db: PgPool,
+        db: StorePool,
         scanners: Vec<Arc<dyn Scanner>>,
         storage: Arc<dyn StorageBackend>,
         storage_registry: Arc<crate::storage::StorageRegistry>,
@@ -10099,7 +10099,7 @@ impl ScannerService {
     ) -> Result<()> {
         let fresh_since = rescan.as_ref().map(|r| r.fresh_since);
         // Fetch artifact and content
-        let artifact = sqlx::query_as!(
+        let artifact = arsenal_store::query_as!(
             Artifact,
             r#"
             SELECT id, repository_id, path, name, version, size_bytes,
@@ -10123,7 +10123,7 @@ impl ScannerService {
         // artifact load stays compile-time column-checked via `query_as!`.
         // `format` comes along for the ride because it selects the component
         // pin this upload is graded against (#3442).
-        let repo_routing = sqlx::query!(
+        let repo_routing = arsenal_store::query!(
             r#"
             SELECT key AS repository_key, repo_type::text AS repository_type,
                    format::text AS repository_format
@@ -10186,7 +10186,7 @@ impl ScannerService {
             .await?;
 
         // Load metadata if available
-        let metadata = sqlx::query_as!(
+        let metadata = arsenal_store::query_as!(
             ArtifactMetadata,
             r#"
             SELECT id, artifact_id, format, metadata, properties
@@ -11168,13 +11168,14 @@ impl ScannerService {
             None => return (Vec::new(), false),
         };
 
-        let metadata: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_optional(&self.db)
-                .await
-                .ok()
-                .flatten();
+        let metadata: Option<serde_json::Value> = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
         let metadata = match metadata {
             Some(m) => m,
             None => return (Vec::new(), false),
@@ -11201,7 +11202,7 @@ impl ScannerService {
 
         // Fetch repository name and format for the DT project
         let repo_row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT name, format::text FROM repositories WHERE id = $1")
+            arsenal_store::query_as("SELECT name, format::text FROM repositories WHERE id = $1")
                 .bind(artifact.repository_id)
                 .fetch_optional(&self.db)
                 .await
@@ -11239,7 +11240,7 @@ impl ScannerService {
         );
         #[allow(clippy::type_complexity)]
         let package_rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(&*package_sql))
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*package_sql))
                 .bind(artifact.id)
                 .fetch_all(&self.db)
                 .await
@@ -11263,7 +11264,7 @@ impl ScannerService {
                 LATEST_SCANS_FOR_ARTIFACT_CTE,
             );
             let findings_rows: Vec<(String, Option<String>, Option<String>)> =
-                sqlx::query_as(sqlx::AssertSqlSafe(&*findings_sql))
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*findings_sql))
                     .bind(artifact.id)
                     .fetch_all(&self.db)
                     .await
@@ -11299,7 +11300,7 @@ impl ScannerService {
         // CPE-less rather than being resolved by a coin flip.
         #[allow(clippy::type_complexity)]
         let vendored_rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT name, version, source_url, git_url \
                  FROM package_vendored_components WHERE artifact_id = $1",
             )
@@ -11439,7 +11440,7 @@ impl ScannerService {
     /// recursively (see [`REPO_SCAN_ARTIFACT_IDS_SQL`]). Non-virtual repos
     /// enumerate exactly their own artifacts, as before (#2228).
     pub async fn repository_scan_artifact_ids(&self, repository_id: Uuid) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar(REPO_SCAN_ARTIFACT_IDS_SQL)
+        arsenal_store::query_scalar(REPO_SCAN_ARTIFACT_IDS_SQL)
             .bind(repository_id)
             .fetch_all(&self.db)
             .await
@@ -11710,18 +11711,19 @@ impl ScannerService {
     /// Resolve the storage backend for a given repository by looking up
     /// its storage_backend and storage_path, then delegating to the registry.
     async fn resolve_repo_storage(&self, repository_id: Uuid) -> Result<Arc<dyn StorageBackend>> {
-        use sqlx::Row;
-        let row =
-            sqlx::query("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-                .bind(repository_id)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| {
-                    AppError::Database(format!(
-                        "Failed to fetch storage location for repository {}: {}",
-                        repository_id, e
-                    ))
-                })?;
+        use arsenal_store::Row;
+        let row = arsenal_store::query(
+            "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+        )
+        .bind(repository_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| {
+            AppError::Database(format!(
+                "Failed to fetch storage location for repository {}: {}",
+                repository_id, e
+            ))
+        })?;
         let location = crate::storage::StorageLocation {
             backend: row.try_get("storage_backend").unwrap_or_default(),
             path: row.try_get("storage_path").unwrap_or_default(),
@@ -11828,7 +11830,7 @@ impl ScannerService {
         // manifest row the write is a no-op once the row names other bytes;
         // any other row is written as before.
         let bind = scanned.map(|s| s.trim().to_ascii_lowercase());
-        if let Err(e) = sqlx::query(concat!(
+        if let Err(e) = arsenal_store::query(concat!(
             "UPDATE artifacts a SET quarantine_status = 'flagged' \
              WHERE a.id = $1 \
                AND (a.quarantine_status IS NULL \
@@ -11873,7 +11875,7 @@ impl ScannerService {
     /// held, not the new one.
     async fn enforce_policy_after_failed_scan(&self, artifact_id: Uuid, scanned: Option<&str>) {
         let repository_id: Option<Uuid> =
-            match sqlx::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
+            match arsenal_store::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_optional(&self.db)
                 .await
@@ -11927,7 +11929,7 @@ impl ScannerService {
                 return;
             }
         };
-        if let Err(e) = sqlx::query(
+        if let Err(e) = arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = $2, \
              quarantine_source = CASE WHEN quarantine_status = 'quarantined' \
@@ -11982,7 +11984,7 @@ impl ScannerService {
         scanned: Option<&str>,
     ) -> Result<Option<(Uuid, Option<String>)>> {
         use crate::services::oci_manifests::{hold_target, manifest_checksum, HoldTarget};
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let Some(scanned) = scanned else {
             return Ok(Some((artifact_id, None)));
         };
@@ -12050,7 +12052,7 @@ impl ScannerService {
         // whether the artifact is in quarantine-period mode, whether that
         // quarantine is a timed hold (upload/age-gate, non-NULL quarantine_until)
         // versus an admin- or policy-set block (NULL), and whose policies apply.
-        let current_row: Option<(Option<String>, Option<DateTime<Utc>>, Uuid)> = sqlx::query_as(
+        let current_row: Option<(Option<String>, Option<DateTime<Utc>>, Uuid)> = arsenal_store::query_as(
             "SELECT quarantine_status, quarantine_until, repository_id FROM artifacts WHERE id = $1",
         )
         .bind(artifact_id)
@@ -12139,7 +12141,7 @@ impl ScannerService {
             // here, silently releasing it (#2912). Releasing clears the reason to
             // match `quarantine_service::transition`; escalating to a permanent
             // policy quarantine records it.
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
                        quarantine_reason = CASE WHEN $2 = 'released' THEN NULL \
                                                 ELSE COALESCE($3, quarantine_reason) END, \
@@ -12170,7 +12172,7 @@ impl ScannerService {
             // Deliberate change from the unguarded pre-enforcement UPDATE: a
             // completing scan must never downgrade a concurrently set admin
             // quarantine, nor a terminal admin rejection.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = $2, \
                        quarantine_until = CASE WHEN $2 = 'quarantined' THEN NULL ELSE quarantine_until END, \
                        quarantine_reason = $3, \
@@ -12370,7 +12372,7 @@ pub(crate) mod test_helpers {
     /// unit-testing pure token-minting/validation with no DB. MUST be called
     /// from within a tokio runtime (`#[tokio::test]`).
     pub fn make_scanner_auth() -> std::sync::Arc<crate::services::auth_service::AuthService> {
-        let pool = sqlx::PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never errors on construction");
         std::sync::Arc::new(crate::services::auth_service::AuthService::new(
             pool,
@@ -12622,7 +12624,7 @@ fn scan_on_upload_runs_inline() -> bool {
 /// typically:
 ///
 /// ```ignore
-/// let should_scan = sqlx::query_scalar!(
+/// let should_scan = arsenal_store::query_scalar!(
 ///     "SELECT scan_on_upload FROM scan_configs WHERE repository_id = $1 AND scan_enabled = true",
 ///     repository_id
 /// )
@@ -12659,8 +12661,8 @@ where
 /// Whether `repository_id` has scanning enabled with `scan_on_upload` on.
 /// A missing config row or a read error is "no" -- the same default
 /// `ArtifactService::finalize_upload` applies.
-pub async fn scan_on_upload_enabled(db: &PgPool, repository_id: Uuid) -> bool {
-    sqlx::query_scalar!(
+pub async fn scan_on_upload_enabled(db: &StorePool, repository_id: Uuid) -> bool {
+    arsenal_store::query_scalar!(
         "SELECT scan_on_upload FROM scan_configs WHERE repository_id = $1 AND scan_enabled = true",
         repository_id
     )
@@ -12689,7 +12691,7 @@ pub async fn scan_on_upload_enabled(db: &PgPool, repository_id: Uuid) -> bool {
 /// `ak_artifact_upload_size_bytes` (#4642), whether or not a scanner is
 /// configured.
 pub async fn trigger_scan_on_upload(
-    db: &PgPool,
+    db: &StorePool,
     scanner: Option<Arc<ScannerService>>,
     repository_id: Uuid,
     artifact_id: Uuid,
@@ -12725,14 +12727,14 @@ pub async fn trigger_scan_on_upload(
 /// manifest becomes one `hosted_image` job per (repository, digest); every
 /// other artifact one `hosted_upload` job.
 pub(crate) async fn enqueue_scan_on_upload(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     artifact_id: Uuid,
 ) -> Result<()> {
     use crate::services::scan_queue::{ScanQueue, PRIORITY_HOSTED};
     // The worker selects manifest rows with the same predicate (#5946).
     let row: Option<(String, bool)> =
-        sqlx::query_as(crate::services::scan_queue::UPLOAD_SCAN_TARGET_SQL)
+        arsenal_store::query_as(crate::services::scan_queue::UPLOAD_SCAN_TARGET_SQL)
             .bind(artifact_id)
             .bind(repository_id)
             .fetch_optional(db)
@@ -12757,8 +12759,8 @@ pub(crate) async fn enqueue_scan_on_upload(
 /// Count one committed upload (#4642), labelled by the artifact's repository
 /// key and format and sized by its recorded `size_bytes`. A read error is
 /// logged and the upload goes uncounted: metrics never fail an upload.
-async fn record_upload_metrics(db: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
-    let row: sqlx::Result<Option<(String, String, i64)>> = sqlx::query_as(
+async fn record_upload_metrics(db: &StorePool, repository_id: Uuid, artifact_id: Uuid) {
+    let row: arsenal_store::Result<Option<(String, String, i64)>> = arsenal_store::query_as(
         "SELECT r.key, r.format::text, a.size_bytes \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE a.id = $1 AND a.repository_id = $2",
@@ -12798,7 +12800,7 @@ mod tests {
         trivy_adapter_url: Option<String>,
         incus_scanner_enabled: bool,
     ) -> ScannerService {
-        let pool = PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        let pool = StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never errors on construction");
         let storage: Arc<dyn StorageBackend> = Arc::new(
             crate::storage::filesystem::FilesystemStorage::new("/tmp/ak-incus-construction-test"),
@@ -14022,12 +14024,12 @@ mod tests {
     /// Seed a completed scan with one `high` finding, so a `max_severity = 'high'`
     /// policy is violated. Returns the scan_result id.
     async fn seed_completed_scan_with_high_finding(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         repository_id: Uuid,
     ) -> Uuid {
         let scan_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                                        findings_count, high_count, completed_at) \
              VALUES ($1, $2, $3, 'dependency', 'completed', 1, 1, NOW())",
@@ -14039,7 +14041,7 @@ mod tests {
         .await
         .expect("insert completed scan");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
              VALUES ($1, $2, 'high', 'CVE-2026-0001 in libfoo')",
         )
@@ -14052,8 +14054,8 @@ mod tests {
         scan_id
     }
 
-    async fn seed_enabled_policy(pool: &sqlx::PgPool, repository_id: Uuid, name: &str) {
-        sqlx::query(
+    async fn seed_enabled_policy(pool: &arsenal_store::StorePool, repository_id: Uuid, name: &str) {
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'high', false, true, true)",
@@ -14066,10 +14068,10 @@ mod tests {
     }
 
     async fn quarantine_row(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
     ) -> (Option<String>, Option<String>, bool) {
-        let row: (Option<String>, Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
+        let row: (Option<String>, Option<String>, Option<DateTime<Utc>>) = arsenal_store::query_as(
             "SELECT quarantine_status, quarantine_reason, quarantine_until \
              FROM artifacts WHERE id = $1",
         )
@@ -14095,7 +14097,7 @@ mod tests {
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -14131,7 +14133,7 @@ mod tests {
         };
         let (d1, d2) = (fresh_checksum(), fresh_checksum());
         let tag_row = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key) \
              VALUES ($1, $2, 'app:1.0', 'v2/app/manifests/1.0', 10, $3, \
@@ -14144,7 +14146,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .expect("insert tag row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes) \
              VALUES ($1, $2, 'application/vnd.oci.image.manifest.v1+json', 10)",
         )
@@ -14165,7 +14167,7 @@ mod tests {
             let pool = fx.pool.clone();
             let repo = fx.repo_id;
             async move {
-                sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                arsenal_store::query_as::<_, (Option<String>, Option<String>)>(
                     "SELECT quarantine_status, quarantine_source FROM artifacts \
                      WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
                 )
@@ -14220,7 +14222,7 @@ mod tests {
             (tag_row, "v2/app/manifests/1.0", &d2),
             (other_row, "app/readme.txt", &d2),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, \
                                         checksum_sha256, content_type, storage_key, \
                                         quarantine_status) \
@@ -14238,7 +14240,7 @@ mod tests {
         let status = |id: Uuid| {
             let pool = fx.pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<String>>(
+                arsenal_store::query_scalar::<_, Option<String>>(
                     "SELECT quarantine_status FROM artifacts WHERE id = $1",
                 )
                 .bind(id)
@@ -14287,7 +14289,7 @@ mod tests {
     async fn test_update_quarantine_status_enforces_enabled_scan_policy() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let artifact_id = Uuid::new_v4();
@@ -14303,7 +14305,7 @@ mod tests {
 
         let (status, reason, has_until) = quarantine_row(&fx.pool, artifact_id).await;
         let source: Option<String> =
-            sqlx::query_scalar("SELECT quarantine_source FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT quarantine_source FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -14352,7 +14354,7 @@ mod tests {
         ] {
             let artifact_id = Uuid::new_v4();
             insert_test_artifact(&fx, artifact_id, "hold-5153", Some("quarantined"), None).await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_source = $2, is_deleted = false WHERE id = $1",
             )
             .bind(artifact_id)
@@ -14361,7 +14363,7 @@ mod tests {
             .await
             .expect("stamp source");
             // A completed scan with nothing to refuse.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
                  VALUES ($1, $2, 'dependency', 'completed', NOW())",
             )
@@ -14377,7 +14379,7 @@ mod tests {
                 .expect("update_quarantine_status");
             let (status, _, _) = quarantine_row(&fx.pool, artifact_id).await;
             assert_eq!(status.as_deref(), Some(expected), "source {source:?}");
-            sqlx::query("DELETE FROM artifacts WHERE id = $1")
+            arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .execute(&fx.pool)
                 .await
@@ -14398,7 +14400,7 @@ mod tests {
         let artifact_id = Uuid::new_v4();
         insert_test_artifact(&fx, artifact_id, "policy-disabled", Some("clean"), None).await;
         seed_completed_scan_with_high_finding(&fx.pool, artifact_id, fx.repo_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         is_enabled) \
              VALUES ('disabled-gate', $1, 'high', false, false)",
@@ -14488,7 +14490,7 @@ mod tests {
     async fn test_update_quarantine_status_never_downgrades_rejected() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let artifact_id = Uuid::new_v4();
@@ -14500,7 +14502,7 @@ mod tests {
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -14544,7 +14546,7 @@ mod tests {
             .expect("update_quarantine_status must not error");
 
         let status: Option<String> =
-            sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_optional(&fx.pool)
                 .await
@@ -14570,7 +14572,7 @@ mod tests {
     async fn test_update_quarantine_status_never_auto_releases_admin_quarantine() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let artifact_id = Uuid::new_v4();
@@ -14582,7 +14584,7 @@ mod tests {
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -14626,7 +14628,7 @@ mod tests {
             .expect("update_quarantine_status must not error");
 
         let status: Option<String> =
-            sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_optional(&fx.pool)
                 .await
@@ -29403,7 +29405,7 @@ tonic-build = "0.12"
     /// endpoint reaches through `ProxyScanMode::FileRequiringCatalog`. It
     /// must set the catalog requirement, so the same empty-catalog scan that
     /// `scan_content` grades `clean` is inconclusive here. Skips cleanly when
-    /// DATABASE_URL is unset.
+    /// INDENTIADB_URL is unset.
     #[tokio::test]
     async fn test_scan_content_requiring_catalog_through_service() {
         use std::sync::Arc;
@@ -29667,7 +29669,7 @@ tonic-build = "0.12"
     /// over `run_inline_proxy_scanners`. DB-backed only for the fixture state;
     /// the scanners are in-memory mocks. Covers the verdict path and the
     /// no-scanner inconclusive path through the public seam the PyPI handler
-    /// calls. Skips cleanly when DATABASE_URL is unset.
+    /// calls. Skips cleanly when INDENTIADB_URL is unset.
     #[tokio::test]
     async fn test_scan_content_verdict_and_inconclusive_through_service() {
         use inline_proxy_scan_fixtures::*;
@@ -30296,7 +30298,7 @@ tonic-build = "0.12"
             .put(&storage_key, Bytes::from_static(b"chart"))
             .await
             .expect("store chart bytes");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key, is_deleted) \
              VALUES ($1, $2, 'nginx', 'nginx-1.0.0.tgz', 5, $3, 'application/gzip', $4, false)",
@@ -30329,12 +30331,13 @@ tonic-build = "0.12"
             .scan_artifact_with_options(artifact_id, true, true)
             .await
             .expect("scan orchestration succeeds");
-        let rows: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT status, error_message FROM scan_results WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_all(&fx.pool)
-                .await
-                .expect("read scan rows");
+        let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
+            "SELECT status, error_message FROM scan_results WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("read scan rows");
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
 
@@ -30360,7 +30363,7 @@ tonic-build = "0.12"
     async fn test_scan_artifact_inner_records_not_applicable_on_insert_fresh() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let artifact_id = Uuid::new_v4();
@@ -30372,7 +30375,7 @@ tonic-build = "0.12"
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -30413,12 +30416,13 @@ tonic-build = "0.12"
             .await
             .expect("scan orchestration must succeed even when nothing applies");
 
-        let rows: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT status, error_message FROM scan_results WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_all(&fx.pool)
-                .await
-                .expect("read scan rows");
+        let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
+            "SELECT status, error_message FROM scan_results WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("read scan rows");
 
         assert_eq!(rows.len(), 1, "InsertFresh must record exactly one row");
         assert_eq!(
@@ -30476,7 +30480,7 @@ tonic-build = "0.12"
             .put(&storage_key, Bytes::from_static(b"data"))
             .await
             .expect("store artifact bytes");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key, is_deleted) \
              VALUES ($1, $2, 'pkg.bin', 'pkg.bin', 4, $3, 'application/octet-stream', $4, false)",
@@ -30507,7 +30511,7 @@ tonic-build = "0.12"
         )
         .await;
         let elapsed = started.elapsed();
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>)> = arsenal_store::query_as(
             "SELECT scan_type, status, error_message FROM scan_results \
              WHERE artifact_id = $1 ORDER BY scan_type",
         )
@@ -30622,8 +30626,8 @@ tonic-build = "0.12"
                 .expect("prepare"),
         );
         let row_id = prepared["grype"];
-        let row = |pool: PgPool| async move {
-            sqlx::query_as::<_, (String, Option<String>, String, bool)>(
+        let row = |pool: StorePool| async move {
+            arsenal_store::query_as::<_, (String, Option<String>, String, bool)>(
                 "SELECT status, error_message, inventory_status, completed_at IS NOT NULL \
                  FROM scan_results WHERE id = $1",
             )
@@ -30641,8 +30645,8 @@ tonic-build = "0.12"
             )
         };
 
-        let source = |pool: PgPool| async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        let source = |pool: StorePool| async move {
+            arsenal_store::query_as::<_, (Option<String>, Option<String>)>(
                 "SELECT quarantine_status, quarantine_source FROM artifacts WHERE id = $1",
             )
             .bind(artifact_id)
@@ -30655,7 +30659,7 @@ tonic-build = "0.12"
         let after_first = row(fx.pool.clone()).await;
         let hold_first = source(fx.pool.clone()).await;
         // What an attempt that stored its findings and then failed leaves.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
              VALUES ($1, $2, 'low', 'CVE-2026-5942 in libretry')",
         )
@@ -30664,7 +30668,7 @@ tonic-build = "0.12"
         .execute(&fx.pool)
         .await
         .expect("seed finding");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_packages (scan_result_id, artifact_id, name, version) \
              VALUES ($1, $2, 'libretry', '1.0.0')",
         )
@@ -30674,13 +30678,13 @@ tonic-build = "0.12"
         .await
         .expect("seed package");
         let started_first: DateTime<Utc> =
-            sqlx::query_scalar("SELECT started_at FROM scan_results WHERE id = $1")
+            arsenal_store::query_scalar("SELECT started_at FROM scan_results WHERE id = $1")
                 .bind(row_id)
                 .fetch_one(&fx.pool)
                 .await
                 .expect("read started_at");
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        let (db_before_retry,): (DateTime<Utc>,) = sqlx::query_as("SELECT now()")
+        let (db_before_retry,): (DateTime<Utc>,) = arsenal_store::query_as("SELECT now()")
             .fetch_one(&fx.pool)
             .await
             .expect("db clock");
@@ -30712,7 +30716,7 @@ tonic-build = "0.12"
         // released_by=scan, from a detached task: wait for it.
         let mut releases = 0i64;
         for _ in 0..50 {
-            releases = sqlx::query_scalar(
+            releases = arsenal_store::query_scalar(
                 "SELECT count(*) FROM audit_log WHERE action = 'QUARANTINE_RELEASED' \
                  AND resource_id = $1 AND details->>'released_by' = 'scan'",
             )
@@ -30726,7 +30730,7 @@ tonic-build = "0.12"
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let (findings, packages, findings_count, started_second): (i64, i64, i32, DateTime<Utc>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT (SELECT count(*) FROM scan_findings WHERE scan_result_id = $1), \
                         (SELECT count(*) FROM scan_packages WHERE scan_result_id = $1), \
                         findings_count, started_at FROM scan_results WHERE id = $1",
@@ -30736,7 +30740,7 @@ tonic-build = "0.12"
             .await
             .expect("read retried row");
         let rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM scan_results WHERE artifact_id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM scan_results WHERE artifact_id = $1")
                 .bind(artifact_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -30842,7 +30846,7 @@ tonic-build = "0.12"
         first.expect("first attempt orchestration succeeds");
         assert!(timed_out);
         // Attempt 1 had stored a finding before failing (#5564).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
              VALUES ($1, $2, 'low', 'attempt-1 partial finding')",
         )
@@ -30851,7 +30855,7 @@ tonic-build = "0.12"
         .execute(&fx.pool)
         .await
         .expect("seed partial finding");
-        let (status, source): (String, Option<String>) = sqlx::query_as(
+        let (status, source): (String, Option<String>) = arsenal_store::query_as(
             "SELECT s.status, a.quarantine_source FROM scan_results s \
              JOIN artifacts a ON a.id = s.artifact_id WHERE s.id = $1",
         )
@@ -30863,7 +30867,7 @@ tonic-build = "0.12"
         // During the backoff, a byte-identical artifact's grype scan completes.
         let twin = Uuid::new_v4();
         let source_scan = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key, is_deleted) \
              SELECT $1, repository_id, 'twin.bin', 'twin.bin', size_bytes, checksum_sha256, \
@@ -30874,7 +30878,7 @@ tonic-build = "0.12"
         .execute(&fx.pool)
         .await
         .expect("insert twin");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                                        findings_count, low_count, checksum_sha256, \
                                        scan_completeness, started_at, completed_at) \
@@ -30886,7 +30890,7 @@ tonic-build = "0.12"
         .execute(&fx.pool)
         .await
         .expect("insert source scan");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
              VALUES ($1, $2, 'low', 'source finding')",
         )
@@ -30905,7 +30909,7 @@ tonic-build = "0.12"
         )
         .await;
         let (after, reused, from, error): (String, bool, Option<Uuid>, Option<String>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT status, is_reused, source_scan_id, error_message \
                  FROM scan_results WHERE id = $1",
             )
@@ -30913,7 +30917,7 @@ tonic-build = "0.12"
             .fetch_one(&fx.pool)
             .await
             .expect("read retried row");
-        let titles: Vec<String> = sqlx::query_scalar(
+        let titles: Vec<String> = arsenal_store::query_scalar(
             "SELECT title FROM scan_findings WHERE scan_result_id = $1 ORDER BY title",
         )
         .bind(row_id)
@@ -30922,7 +30926,7 @@ tonic-build = "0.12"
         .expect("read findings");
         let mut releases = 0i64;
         for _ in 0..50 {
-            releases = sqlx::query_scalar(
+            releases = arsenal_store::query_scalar(
                 "SELECT count(*) FROM audit_log WHERE action = 'QUARANTINE_RELEASED' \
                  AND resource_id = $1 AND details->>'released_by' = 'scan'",
             )
@@ -30935,7 +30939,7 @@ tonic-build = "0.12"
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let hold: (Option<String>, Option<String>) = sqlx::query_as(
+        let hold: (Option<String>, Option<String>) = arsenal_store::query_as(
             "SELECT quarantine_status, quarantine_source FROM artifacts WHERE id = $1",
         )
         .bind(artifact_id)
@@ -31004,7 +31008,7 @@ tonic-build = "0.12"
         let artifact_id = Uuid::new_v4();
         insert_test_artifact(&fx, artifact_id, "scanner-rescan-retry", None, None).await;
         // Yesterday's clean grype scan of these bytes.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                                        findings_count, checksum_sha256, scan_completeness, \
                                        started_at, completed_at, created_at) \
@@ -31035,8 +31039,8 @@ tonic-build = "0.12"
                 scanner.scan_artifact_with_prepared(artifact_id, prepared.clone(), true, true),
             )
         };
-        let hold = |pool: PgPool| async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        let hold = |pool: StorePool| async move {
+            arsenal_store::query_as::<_, (Option<String>, Option<String>)>(
                 "SELECT quarantine_status, quarantine_source FROM artifacts WHERE id = $1",
             )
             .bind(artifact_id)
@@ -31044,7 +31048,7 @@ tonic-build = "0.12"
             .await
             .expect("read hold")
         };
-        let policy = |pool: PgPool, repo: Uuid| async move {
+        let policy = |pool: StorePool, repo: Uuid| async move {
             crate::services::policy_service::PolicyService::new(pool)
                 .evaluate_artifact(artifact_id, repo)
                 .await
@@ -31074,11 +31078,12 @@ tonic-build = "0.12"
         let gate_after =
             crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
         let hold_after = hold(fx.pool.clone()).await;
-        let status: String = sqlx::query_scalar("SELECT status FROM scan_results WHERE id = $1")
-            .bind(row_id)
-            .fetch_one(&fx.pool)
-            .await
-            .expect("read row");
+        let status: String =
+            arsenal_store::query_scalar("SELECT status FROM scan_results WHERE id = $1")
+                .bind(row_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("read row");
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
 
@@ -31155,7 +31160,7 @@ tonic-build = "0.12"
         insert_test_artifact(&fx, artifact_id, "scanner-reopen", None, None).await;
         let (failed_id, completed_id) = (Uuid::new_v4(), Uuid::new_v4());
         for (id, status) in [(failed_id, "failed"), (completed_id, "completed")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                                            findings_count, low_count, error_message, \
                                            inventory_status, started_at, completed_at) \
@@ -31169,7 +31174,7 @@ tonic-build = "0.12"
             .execute(&fx.pool)
             .await
             .expect("insert row");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
                  VALUES ($1, $2, 'low', 'CVE-2026-5942 in libretry')",
             )
@@ -31178,7 +31183,7 @@ tonic-build = "0.12"
             .execute(&fx.pool)
             .await
             .expect("insert finding");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_packages (scan_result_id, artifact_id, name) \
                  VALUES ($1, $2, 'libretry')",
             )
@@ -31198,7 +31203,7 @@ tonic-build = "0.12"
         let read = |id: Uuid| {
             let pool = fx.pool.clone();
             async move {
-                sqlx::query_as::<_, Row>(
+                arsenal_store::query_as::<_, Row>(
                     "SELECT status, error_message, completed_at IS NOT NULL, inventory_status, \
                             findings_count, \
                             (SELECT count(*) FROM scan_findings WHERE scan_result_id = $1), \
@@ -31420,7 +31425,7 @@ tonic-build = "0.12"
             .put(&storage_key, content)
             .await
             .expect("store artifact bytes");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, version, path, size_bytes,
@@ -31464,8 +31469,11 @@ tonic-build = "0.12"
     }
 
     /// Read `scan_completeness` for an artifact's scan row.
-    async fn read_scan_completeness(pool: &sqlx::PgPool, artifact_id: Uuid) -> Option<String> {
-        sqlx::query_scalar::<_, Option<String>>(
+    async fn read_scan_completeness(
+        pool: &arsenal_store::StorePool,
+        artifact_id: Uuid,
+    ) -> Option<String> {
+        arsenal_store::query_scalar::<_, Option<String>>(
             "SELECT scan_completeness FROM scan_results WHERE artifact_id = $1",
         )
         .bind(artifact_id)
@@ -31477,10 +31485,10 @@ tonic-build = "0.12"
     /// Read `(findings_count, critical_count, is_reused, pin_identity,
     /// scan_completeness)` for an artifact's scan row.
     async fn read_reuse_row(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
     ) -> (i32, i32, bool, Option<String>, Option<String>) {
-        sqlx::query_as::<_, (i32, i32, bool, Option<String>, Option<String>)>(
+        arsenal_store::query_as::<_, (i32, i32, bool, Option<String>, Option<String>)>(
             "SELECT findings_count, critical_count, is_reused, pin_identity, scan_completeness \
              FROM scan_results WHERE artifact_id = $1",
         )
@@ -31547,7 +31555,7 @@ tonic-build = "0.12"
             let Some(fx) =
                 crate::api::handlers::test_db_helpers::Fixture::setup("local", format).await
             else {
-                return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+                return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
             };
 
             // Real published bytes for the format, so #3604's cross-check —
@@ -31619,7 +31627,7 @@ tonic-build = "0.12"
         let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
         let Some(fx) = crate::api::handlers::test_db_helpers::Fixture::setup("local", "npm").await
         else {
-            return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+            return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
         };
 
         let scanner = Arc::new(PinRecordingScanner::new(Vec::new()));
@@ -31694,7 +31702,7 @@ tonic-build = "0.12"
         let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
         let Some(fx) = crate::api::handlers::test_db_helpers::Fixture::setup("local", "npm").await
         else {
-            return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+            return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
         };
 
         let dup = |version: &str| RawFinding {
@@ -31737,19 +31745,20 @@ tonic-build = "0.12"
             "this case is only meaningful for a PINNED scan"
         );
 
-        let (findings_count, critical_count): (i32, i32) = sqlx::query_as(
+        let (findings_count, critical_count): (i32, i32) = arsenal_store::query_as(
             "SELECT findings_count, critical_count FROM scan_results WHERE artifact_id = $1",
         )
         .bind(artifact_id)
         .fetch_one(&fx.pool)
         .await
         .expect("read scan row");
-        let persisted: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("count findings");
+        let persisted: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count findings");
 
         assert_eq!(
             findings_count, 2,
@@ -31778,7 +31787,7 @@ tonic-build = "0.12"
         let Some(fx) =
             crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
         else {
-            return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+            return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
         };
 
         let dup = || RawFinding {
@@ -31809,12 +31818,13 @@ tonic-build = "0.12"
             "a generic repository has no package ecosystem and must stay unpinned"
         );
 
-        let findings_count: i32 =
-            sqlx::query_scalar("SELECT findings_count FROM scan_results WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("read scan row");
+        let findings_count: i32 = arsenal_store::query_scalar(
+            "SELECT findings_count FROM scan_results WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("read scan row");
         assert_eq!(
             findings_count, 3,
             "unpinned formats must be unaffected by this change"
@@ -31899,7 +31909,7 @@ tonic-build = "0.12"
         let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
         let Some(fx) = crate::api::handlers::test_db_helpers::Fixture::setup("local", "npm").await
         else {
-            return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+            return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
         };
 
         // 7 distinct CVEs so the pin-dedup collapse cannot mask a miscount.
@@ -32073,7 +32083,7 @@ tonic-build = "0.12"
         let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
         let Some(fx) = crate::api::handlers::test_db_helpers::Fixture::setup("local", "npm").await
         else {
-            return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+            return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
         };
 
         let scanner = Arc::new(PinGradingScanner {
@@ -32117,7 +32127,7 @@ tonic-build = "0.12"
             "bytes that are not the tarball the coordinate names must be scanned \
              UNPINNED, never graded as that component"
         );
-        let (findings, complete): (i32, Option<String>) = sqlx::query_as(
+        let (findings, complete): (i32, Option<String>) = arsenal_store::query_as(
             "SELECT findings_count, scan_completeness FROM scan_results WHERE artifact_id = $1",
         )
         .bind(aid)
@@ -32190,7 +32200,7 @@ tonic-build = "0.12"
     async fn test_scan_artifact_inner_engine_unavailable_records_not_applicable() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let artifact_id = Uuid::new_v4();
@@ -32202,7 +32212,7 @@ tonic-build = "0.12"
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -32244,12 +32254,13 @@ tonic-build = "0.12"
             .await
             .expect("scan orchestration must succeed when the engine is unavailable");
 
-        let rows: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT status, error_message FROM scan_results WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_all(&fx.pool)
-                .await
-                .expect("read scan rows");
+        let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
+            "SELECT status, error_message FROM scan_results WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("read scan rows");
 
         assert_eq!(rows.len(), 1, "exactly one scan row expected");
         assert_eq!(
@@ -32277,7 +32288,7 @@ tonic-build = "0.12"
     async fn test_scan_artifact_inner_marks_prepared_row_not_applicable() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let artifact_id = Uuid::new_v4();
@@ -32289,7 +32300,7 @@ tonic-build = "0.12"
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -32351,7 +32362,7 @@ tonic-build = "0.12"
 
         // Exactly one row: the pre-allocated one was UPDATEd, not duplicated.
         let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
                 .bind(artifact_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -32384,10 +32395,10 @@ tonic-build = "0.12"
     }
 
     async fn scan_row_state(
-        pool: &PgPool,
+        pool: &StorePool,
         scan_id: Uuid,
     ) -> (String, Option<String>, bool, String) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT status, error_message, completed_at IS NOT NULL, inventory_status \
              FROM scan_results WHERE id = $1",
         )
@@ -32421,7 +32432,7 @@ tonic-build = "0.12"
             .create_scan_result(artifact_id, fx.repo_id, "openscap")
             .await
             .expect("pre-allocate second scan");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_results SET status = 'completed', completed_at = NOW() WHERE id = $1",
         )
         .bind(finished.id)
@@ -32452,7 +32463,7 @@ tonic-build = "0.12"
         assert_eq!(message, None);
 
         let quarantine: Option<String> =
-            sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -32509,10 +32520,10 @@ tonic-build = "0.12"
     async fn test_scan_artifact_inner_supplies_repository_context_to_scanners() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET key = 'docker-local', name = 'docker-local' WHERE id = $1",
         )
         .bind(fx.repo_id)
@@ -32529,7 +32540,7 @@ tonic-build = "0.12"
             .await
             .expect("store artifact bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -32609,7 +32620,7 @@ tonic-build = "0.12"
     // #1469 bypass_dedup wiring: lib-coverage tests for the new branches added
     // to `prepare_artifact_scan`, `scan_artifact_with_options`, and
     // `scan_repository_with_options`. These run against a real Postgres pool
-    // (gated on DATABASE_URL, skip cleanly otherwise) so the `cargo llvm-cov
+    // (gated on INDENTIADB_URL, skip cleanly otherwise) so the `cargo llvm-cov
     // --lib` CI gate measures the new lines, not just the integration suites
     // in `backend/tests/scan_dedup_*` which are scoped out of `--lib`.
     //
@@ -32624,7 +32635,7 @@ tonic-build = "0.12"
     /// OpenSCAP are intentionally `None` so the constructed scanner set is
     /// just dependency + grype, keeping the test fast and DB-only.
     fn build_minimal_scanner_service(
-        pool: PgPool,
+        pool: StorePool,
         storage: Arc<dyn StorageBackend>,
         storage_registry: Arc<crate::storage::StorageRegistry>,
         storage_base_path: String,
@@ -32662,9 +32673,13 @@ tonic-build = "0.12"
     /// the higher-level seeding helper so the checksum is a real 64-char
     /// hex string (required for `find_existing_scan_for_artifact` queries
     /// to be well-typed and for cleanup to be deterministic).
-    async fn insert_minimal_artifact(pool: &PgPool, repo_id: Uuid, checksum_hex64: &str) -> Uuid {
+    async fn insert_minimal_artifact(
+        pool: &StorePool,
+        repo_id: Uuid,
+        checksum_hex64: &str,
+    ) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -32690,8 +32705,8 @@ tonic-build = "0.12"
     /// fixture's own teardown (which doesn't touch scan_results) can drop
     /// the repository row. `ON DELETE CASCADE` on scan_findings handles
     /// the rest.
-    async fn cleanup_scan_state(pool: &PgPool, repo_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    async fn cleanup_scan_state(pool: &StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -32711,7 +32726,7 @@ tonic-build = "0.12"
         let Some(fx) =
             crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
         else {
-            return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+            return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
         };
         let scanner = Arc::new(PinRecordingScanner::new(Vec::new()));
         let service = scanner_service_with(&fx, scanner.clone());
@@ -32724,7 +32739,7 @@ tonic-build = "0.12"
             .scan_artifact_with_options(orig, true, false)
             .await
             .expect("scan original");
-        let original: Uuid = sqlx::query_scalar(
+        let original: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM scan_results WHERE artifact_id = $1 AND status = 'completed'",
         )
         .bind(orig)
@@ -32749,7 +32764,7 @@ tonic-build = "0.12"
             .scan_artifact_with_options(copy, true, false)
             .await
             .expect("rescan copy");
-        let copy_rows: Vec<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+        let copy_rows: Vec<(Uuid, bool, Option<Uuid>)> = arsenal_store::query_as(
             "SELECT id, is_reused, source_scan_id FROM scan_results \
              WHERE artifact_id = $1 AND status = 'completed'",
         )
@@ -32769,7 +32784,7 @@ tonic-build = "0.12"
             .scan_artifact_with_options(third, true, false)
             .await
             .expect("scan third");
-        let third_source: Option<Uuid> = sqlx::query_scalar(
+        let third_source: Option<Uuid> = arsenal_store::query_scalar(
             "SELECT source_scan_id FROM scan_results \
              WHERE artifact_id = $1 AND status = 'completed'",
         )
@@ -32815,7 +32830,7 @@ tonic-build = "0.12"
         // per-test processes so they never mutate `scan_results` concurrently.
         let _serial = tdh::scan_dedup_serial_lock().await;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let checksum = fresh_checksum();
@@ -32824,7 +32839,7 @@ tonic-build = "0.12"
         // Seed a completed scan row that, under bypass_dedup = false,
         // would short-circuit the dependency scanner's prepare step.
         let existing_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
@@ -32895,7 +32910,7 @@ tonic-build = "0.12"
         let artifact_id = insert_minimal_artifact(&fx.pool, fx.repo_id, &checksum).await;
 
         let existing_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
@@ -33048,7 +33063,7 @@ tonic-build = "0.12"
 
     /// Structural guard on the shared query so the recursive member walk
     /// can't be silently flattened back to a single-repo lookup without a
-    /// DB in the loop (the DB-gated tests below skip without DATABASE_URL).
+    /// DB in the loop (the DB-gated tests below skip without INDENTIADB_URL).
     #[test]
     fn test_repo_scan_artifact_ids_sql_walks_virtual_members() {
         assert!(
@@ -33093,7 +33108,7 @@ tonic-build = "0.12"
     ) -> (Uuid, std::path::PathBuf) {
         let (virtual_id, _key, dir) =
             crate::api::handlers::test_db_helpers::create_repo(&fx.pool, "virtual", "npm").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -33106,8 +33121,8 @@ tonic-build = "0.12"
     }
 
     /// Drop a repo created outside the fixture (member rows cascade).
-    async fn drop_extra_repo(pool: &PgPool, repo_id: Uuid, storage_dir: &std::path::Path) {
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    async fn drop_extra_repo(pool: &StorePool, repo_id: Uuid, storage_dir: &std::path::Path) {
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -33115,8 +33130,8 @@ tonic-build = "0.12"
     }
 
     /// Soft-delete one artifact row.
-    async fn soft_delete_artifact(pool: &PgPool, artifact_id: Uuid) {
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    async fn soft_delete_artifact(pool: &StorePool, artifact_id: Uuid) {
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(artifact_id)
             .execute(pool)
             .await
@@ -33130,7 +33145,7 @@ tonic-build = "0.12"
         // pre-#2228 behavior — and soft-deleted rows stay excluded.
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let a1 = insert_minimal_artifact(&fx.pool, fx.repo_id, &fresh_checksum()).await;
@@ -33525,7 +33540,7 @@ tonic-build = "0.12"
                 .put(&storage_key, Bytes::from_static(b"scan-me"))
                 .await
                 .expect("store artifact bytes");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -33547,7 +33562,7 @@ tonic-build = "0.12"
 
         /// One-shot matrix-cell setup: fixture + seeded artifact + a scan run
         /// with the given fakes/DT. Returns `None` (skip the test) when
-        /// `DATABASE_URL` is unset. The orchestration always returns `Ok(())` —
+        /// `INDENTIADB_URL` is unset. The orchestration always returns `Ok(())` —
         /// scanner failures are recorded on the row, not propagated — so the
         /// `expect` here is valid for the fail-closed cells too. Factored out
         /// so the ~6-line preamble is not copy-pasted across 15 cells (jscpd).
@@ -33587,7 +33602,7 @@ tonic-build = "0.12"
         }
 
         /// Read the latest `scan_results` row for an (artifact, scan_type).
-        async fn latest_scan_row(pool: &PgPool, artifact_id: Uuid, scan_type: &str) -> ScanRow {
+        async fn latest_scan_row(pool: &StorePool, artifact_id: Uuid, scan_type: &str) -> ScanRow {
             #[allow(clippy::type_complexity)]
             let row: (
                 String,
@@ -33598,7 +33613,7 @@ tonic-build = "0.12"
                 Option<String>,
                 String,
                 Option<String>,
-            ) = sqlx::query_as(
+            ) = arsenal_store::query_as(
                 r#"
                     SELECT status, findings_count, critical_count, high_count,
                            inventory_status, error_message,
@@ -33626,8 +33641,8 @@ tonic-build = "0.12"
             }
         }
 
-        async fn latest_scan_id(pool: &PgPool, artifact_id: Uuid, scan_type: &str) -> Uuid {
-            sqlx::query_scalar(
+        async fn latest_scan_id(pool: &StorePool, artifact_id: Uuid, scan_type: &str) -> Uuid {
+            arsenal_store::query_scalar(
                 "SELECT id FROM scan_results WHERE artifact_id = $1 AND scan_type = $2 \
                  ORDER BY created_at DESC LIMIT 1",
             )
@@ -33638,12 +33653,14 @@ tonic-build = "0.12"
             .expect("scan id")
         }
 
-        async fn scan_package_count(pool: &PgPool, scan_id: Uuid) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_packages WHERE scan_result_id = $1")
-                .bind(scan_id)
-                .fetch_one(pool)
-                .await
-                .expect("count packages")
+        async fn scan_package_count(pool: &StorePool, scan_id: Uuid) -> i64 {
+            arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_packages WHERE scan_result_id = $1",
+            )
+            .bind(scan_id)
+            .fetch_one(pool)
+            .await
+            .expect("count packages")
         }
 
         /// Assert the row carries a fail-closed error whose message preserves
@@ -33675,7 +33692,7 @@ tonic-build = "0.12"
         ) -> crate::models::sbom::SbomDocument {
             #[allow(clippy::type_complexity)]
             let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                     SELECT sp.name, sp.version, sp.purl, sp.license
                     FROM scan_packages sp
@@ -33799,20 +33816,22 @@ tonic-build = "0.12"
 
             let row = latest_scan_row(&fx.pool, artifact_id, "image").await;
             let scan_id = latest_scan_id(&fx.pool, artifact_id, "image").await;
-            let stored: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT affected_version, fixed_version, source FROM scan_findings \
+            let stored: Vec<(Option<String>, Option<String>, Option<String>)> =
+                arsenal_store::query_as(
+                    "SELECT affected_version, fixed_version, source FROM scan_findings \
                  WHERE scan_result_id = $1 AND cve_id = 'CVE-2024-5534'",
+                )
+                .bind(scan_id)
+                .fetch_all(&fx.pool)
+                .await
+                .expect("read the long finding back");
+            let stored_count: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1",
             )
             .bind(scan_id)
-            .fetch_all(&fx.pool)
+            .fetch_one(&fx.pool)
             .await
-            .expect("read the long finding back");
-            let stored_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
-                    .bind(scan_id)
-                    .fetch_one(&fx.pool)
-                    .await
-                    .expect("count findings");
+            .expect("count findings");
             finish(fx).await;
 
             assert_eq!(
@@ -33897,7 +33916,7 @@ tonic-build = "0.12"
 
             let row = latest_scan_row(&fx.pool, artifact_id, "image").await;
             let scan_id = latest_scan_id(&fx.pool, artifact_id, "image").await;
-            let stored: (Option<String>, Option<String>) = sqlx::query_as(
+            let stored: (Option<String>, Option<String>) = arsenal_store::query_as(
                 "SELECT scanner_version, vuln_db_version FROM scan_results WHERE id = $1",
             )
             .bind(scan_id)
@@ -34057,7 +34076,7 @@ tonic-build = "0.12"
                 .put(&storage_key, Bytes::from_static(b"scan-me"))
                 .await
                 .expect("store artifact bytes");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -34097,7 +34116,7 @@ tonic-build = "0.12"
                 .put(&storage_key, content.clone())
                 .await
                 .expect("store artifact bytes");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, name, version, path, size_bytes, checksum_sha256,
@@ -35145,7 +35164,7 @@ tonic-build = "0.12"
                 .put(&storage_key, Bytes::from_static(b"scan-me"))
                 .await
                 .expect("store artifact bytes");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, name, path, version, size_bytes, checksum_sha256,
@@ -35184,7 +35203,7 @@ tonic-build = "0.12"
                 "package_format": "v2",
                 crate::services::conda_identity::IDENTITY_METADATA_KEY: identity.to_document(),
             });
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'conda', $2)",
             )
@@ -35224,7 +35243,7 @@ tonic-build = "0.12"
                 .expect("scan orchestration must return Ok");
 
             let scan_id = latest_scan_id(&fx.pool, artifact_id, "grype").await;
-            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
                 "SELECT name, purl FROM scan_packages WHERE scan_result_id = $1 ORDER BY name",
             )
             .bind(scan_id)
@@ -35265,7 +35284,7 @@ tonic-build = "0.12"
                 .put(&storage_key, Bytes::from_static(b"scan-me"))
                 .await
                 .expect("store artifact bytes");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, name, path, version, size_bytes, checksum_sha256,
@@ -35303,7 +35322,7 @@ tonic-build = "0.12"
                 "package_format": "v2",
                 crate::services::conda_identity::IDENTITY_METADATA_KEY: identity.to_document(),
             });
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'conda', $2)",
             )
@@ -35411,7 +35430,7 @@ tonic-build = "0.12"
                 "the libzlib finding survives; the dist-info duplicate does not count twice"
             );
             let grype_scan_id = latest_scan_id(&fx.pool, artifact_id, "grype").await;
-            let surviving: Vec<(String, Option<String>)> = sqlx::query_as(
+            let surviving: Vec<(String, Option<String>)> = arsenal_store::query_as(
                 "SELECT cve_id, affected_component FROM scan_findings \
                  WHERE scan_result_id = $1",
             )
@@ -35425,7 +35444,7 @@ tonic-build = "0.12"
 
             // ONE component row for numpy, carrying BOTH discovery paths and
             // the qualified conda identity.
-            let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            let rows: Vec<(String, Option<String>, Option<String>)> = arsenal_store::query_as(
                 "SELECT name, purl, source_target FROM scan_packages \
                  WHERE scan_result_id = $1 ORDER BY name",
             )
@@ -35540,7 +35559,7 @@ tonic-build = "0.12"
             // with the second scan's seen-via recording the extra path.
             let grype_scan_id = latest_scan_id(&fx.pool, artifact_id, "grype").await;
             assert_eq!(scan_package_count(&fx.pool, grype_scan_id).await, 1);
-            let seen_via: Option<String> = sqlx::query_scalar(
+            let seen_via: Option<String> = arsenal_store::query_scalar(
                 "SELECT source_target FROM scan_packages WHERE scan_result_id = $1",
             )
             .bind(grype_scan_id)
@@ -35921,9 +35940,9 @@ tonic-build = "0.12"
                 .mount(&server)
                 .await;
 
-            let unreachable = sqlx::postgres::PgPoolOptions::new()
+            let unreachable = arsenal_store::driver::PoolOptions::new()
                 .acquire_timeout(Duration::from_millis(250))
-                .connect_lazy("postgres://nobody:nobody@127.0.0.1:1/nothing")
+                .connect_lazy("http://127.0.0.1:1")
                 .expect("a lazy pool never connects at construction time");
 
             let scanner = DependencyScanner::new(advisory_client_at(&format!(
@@ -35974,7 +35993,7 @@ tonic-build = "0.12"
             .await;
 
             for (name, version, purl) in components {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO package_vendored_components \
                      (artifact_id, name, version, purl, confidence, detection_method) \
                      VALUES ($1, $2, $3, $4, 'inferred', 'soname')",
@@ -36004,7 +36023,7 @@ tonic-build = "0.12"
             let Some(fx) =
                 crate::api::handlers::test_db_helpers::Fixture::setup("local", "pypi").await
             else {
-                return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+                return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
             };
 
             let server = MockServer::start().await;
@@ -36091,7 +36110,7 @@ tonic-build = "0.12"
             let Some(fx) =
                 crate::api::handlers::test_db_helpers::Fixture::setup("local", "pypi").await
             else {
-                return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+                return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
             };
 
             let id = "OSV-2023-libwebp";
@@ -36151,7 +36170,7 @@ tonic-build = "0.12"
             let Some(fx) =
                 crate::api::handlers::test_db_helpers::Fixture::setup("local", "pypi").await
             else {
-                return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+                return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
             };
 
             let server = MockServer::start().await;
@@ -36224,7 +36243,7 @@ tonic-build = "0.12"
             let Some(fx) =
                 crate::api::handlers::test_db_helpers::Fixture::setup("local", "pypi").await
             else {
-                return; // no DATABASE_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
+                return; // no INDENTIADB_URL: skip (AK_TESTS_REQUIRE_DB makes this fail loudly)
             };
 
             let server = MockServer::start().await;
@@ -37038,9 +37057,9 @@ tonic-build = "0.12"
         async fn test_content_analysis_failure_degrades_a_scan_that_has_dependencies() {
             let (server, _unused) = osv_backed_scanner(answered_clean(), 1).await;
 
-            let unreachable = sqlx::postgres::PgPoolOptions::new()
+            let unreachable = arsenal_store::driver::PoolOptions::new()
                 .acquire_timeout(Duration::from_millis(250))
-                .connect_lazy("postgres://nobody:nobody@127.0.0.1:1/nothing")
+                .connect_lazy("http://127.0.0.1:1")
                 .expect("a lazy pool never connects at construction time");
 
             let scanner = DependencyScanner::new(advisory_client_at(&format!(

@@ -13,10 +13,10 @@
 //! delete, and force-delete. Each is guarded by [`try_pool`] so it skips
 //! cleanly when no database is reachable.
 //!
-//! Requires a PostgreSQL database with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test gitlfs_locks_tests -- --ignored
 //! ```
 
@@ -28,10 +28,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Extension;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -43,9 +43,9 @@ use arsenal_backend::models::access_scope::AccessScope;
 
 const LFS_CT: &str = "application/vnd.git-lfs+json";
 
-/// Connect to the test database. Returns `None` when `DATABASE_URL` is unset or
+/// Connect to the test database. Returns `None` when `INDENTIADB_URL` is unset or
 /// unreachable so the suite no-ops gracefully instead of flaking.
-async fn try_pool() -> Option<PgPool> {
+async fn try_pool() -> Option<StorePool> {
     // Skip only when no DB is configured/reachable AND not required; a connect
     // failure under AK_TESTS_REQUIRE_DB panics (no fiction-green, #2924).
     arsenal_backend::testing::try_pool_with(3).await
@@ -53,7 +53,7 @@ async fn try_pool() -> Option<PgPool> {
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -61,7 +61,7 @@ fn test_config(storage_path: &str) -> Config {
     }
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -76,10 +76,10 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
     ))
 }
 
-async fn create_test_user(pool: &PgPool, username: &str) -> Uuid {
+async fn create_test_user(pool: &StorePool, username: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash("pw", 4).expect("bcrypt hash failed");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
         VALUES ($1, $2, $3, $4, 'local', false, true)
@@ -96,12 +96,12 @@ async fn create_test_user(pool: &PgPool, username: &str) -> Uuid {
 }
 
 /// Create a gitlfs-format local repo. Returns (repo_id, key).
-async fn create_lfs_repo(pool: &PgPool, label: &str) -> (Uuid, String) {
+async fn create_lfs_repo(pool: &StorePool, label: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("lfslock-{}-{}", label, &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(&key);
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, 'local', 'gitlfs'::repository_format, true)",
     )
@@ -128,21 +128,21 @@ fn auth_for(user_id: Uuid, username: &str) -> AuthExtension {
     }
 }
 
-async fn cleanup(pool: &PgPool, repo_ids: &[Uuid], user_ids: &[Uuid]) {
+async fn cleanup(pool: &StorePool, repo_ids: &[Uuid], user_ids: &[Uuid]) {
     for id in repo_ids {
-        sqlx::query("DELETE FROM lfs_locks WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM lfs_locks WHERE repository_id = $1")
             .bind(id)
             .execute(pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
             .ok();
     }
     for id in user_ids {
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -181,7 +181,7 @@ async fn send(
 // create (201) + list + delete round-trip
 // ---------------------------------------------------------------------------
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn create_list_delete_lock_round_trip() {
     let Some(pool) = try_pool().await else {
         return;
@@ -250,7 +250,7 @@ async fn create_list_delete_lock_round_trip() {
 // duplicate path -> 409 conflict (single lock per path)
 // ---------------------------------------------------------------------------
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn duplicate_path_conflicts() {
     let Some(pool) = try_pool().await else {
         return;
@@ -291,7 +291,7 @@ async fn duplicate_path_conflicts() {
 // verify partitions locks into ours / theirs by owner
 // ---------------------------------------------------------------------------
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn verify_partitions_ours_and_theirs() {
     let Some(pool) = try_pool().await else {
         return;
@@ -357,7 +357,7 @@ async fn verify_partitions_ours_and_theirs() {
 // force-unlock: a non-owner is denied without force, allowed with force
 // ---------------------------------------------------------------------------
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn force_unlock_of_another_users_lock() {
     let Some(pool) = try_pool().await else {
         return;

@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{OriginalUri, Path, State},
@@ -34,7 +35,6 @@ use axum::{
     Json,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -395,10 +395,10 @@ fn rebound(
 
 /// The bindings of every target (or of `only` one), by target name.
 async fn load_bindings<'e>(
-    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    db: impl arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
     only: Option<&str>,
 ) -> ApiResult<HashMap<String, Bindings>> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, String)> = arsenal_store::query_as(
         "SELECT b.target, b.kind, b.name, COALESCE(u.username, g.name) \
          FROM compat_permission_principals b \
          LEFT JOIN users u ON b.kind = 'user' AND u.id = b.principal_id \
@@ -449,12 +449,12 @@ fn first_unbound(
 /// target exists. Serialised with [`sync_grants`] by the same advisory lock.
 /// A user or group that is gone by now (deleted after `validated`) is a 400
 /// and nothing is written: a target never silently grants nothing to a name.
-pub(crate) async fn store_target(db: &PgPool, t: &Target, replace: bool) -> ApiResult<bool> {
+pub(crate) async fn store_target(db: &StorePool, t: &Target, replace: bool) -> ApiResult<bool> {
     store_target_as(db, t, replace, None).await
 }
 
 async fn store_target_as(
-    db: &PgPool,
+    db: &StorePool,
     t: &Target,
     replace: bool,
     delegate: Option<Uuid>,
@@ -468,15 +468,16 @@ async fn store_target_as(
     };
     let (users, groups) = t.principals();
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compat_permission_targets'))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext('compat_permission_targets'))")
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    // Authorize the exact version we replace. A concurrent change or deletion
-    // must not let a delegate recreate a target or inherit broader permissions.
+    // Authorize the exact version we replace, under the lease above. A
+    // concurrent change or deletion must not let a delegate recreate a target
+    // or inherit broader permissions.
     if let Some(id) = delegate {
-        let doc: Option<Value> = sqlx::query_scalar(
-            "SELECT document FROM compat_permission_targets WHERE name = $1 FOR UPDATE",
+        let doc: Option<Value> = arsenal_store::query_scalar(
+            "SELECT document FROM compat_permission_targets WHERE name = $1",
         )
         .bind(&t.name)
         .fetch_optional(&mut *tx)
@@ -490,19 +491,19 @@ async fn store_target_as(
                 ArtifactoryError::forbidden("Only administrators can create permission targets")
             })?;
         let username: String =
-            sqlx::query_scalar("SELECT username FROM users WHERE id = $1 AND is_active")
+            arsenal_store::query_scalar("SELECT username FROM users WHERE id = $1 AND is_active")
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?
                 .ok_or_else(|| ArtifactoryError::forbidden("Active user required"))?;
-        let groups: Vec<String> = sqlx::query_scalar(
+        let groups: Vec<String> = arsenal_store::query_scalar(
             "SELECT g.name FROM user_group_members m JOIN groups g ON g.id = m.group_id WHERE m.user_id = $1",
         ).bind(id).fetch_all(&mut *tx).await.map_err(db_err)?;
         validate_non_admin_delegation(&existing, t, &username, &groups)
             .map_err(ArtifactoryError::forbidden)?;
     }
-    let written = sqlx::query(sql)
+    let written = arsenal_store::query(sql)
         .bind(&t.name)
         .bind(t.document())
         .execute(&mut *tx)
@@ -512,12 +513,12 @@ async fn store_target_as(
     if written == 0 {
         return Ok(false);
     }
-    sqlx::query("DELETE FROM compat_permission_principals WHERE target = $1")
+    arsenal_store::query("DELETE FROM compat_permission_principals WHERE target = $1")
         .bind(&t.name)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    let bound: Vec<(String, String)> = sqlx::query_as(
+    let bound: Vec<(String, String)> = arsenal_store::query_as(
         "INSERT INTO compat_permission_principals (target, kind, name, principal_id) \
          SELECT $1, 'user', username, id FROM users WHERE username = ANY($2) \
          UNION ALL \
@@ -628,12 +629,13 @@ pub fn desired_grants(
     out
 }
 
-pub(crate) async fn load_targets(db: &PgPool) -> ApiResult<Vec<Target>> {
-    let rows: Vec<(String, Value)> =
-        sqlx::query_as("SELECT name, document FROM compat_permission_targets ORDER BY name")
-            .fetch_all(db)
-            .await
-            .map_err(db_err)?;
+pub(crate) async fn load_targets(db: &StorePool) -> ApiResult<Vec<Target>> {
+    let rows: Vec<(String, Value)> = arsenal_store::query_as(
+        "SELECT name, document FROM compat_permission_targets ORDER BY name",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
     let bindings = load_bindings(db, None).await?;
     Ok(rows
         .iter()
@@ -649,11 +651,11 @@ fn bound_target(name: &str, doc: &Value, bindings: &HashMap<String, Bindings>) -
 }
 
 async fn name_ids(
-    db: &PgPool,
+    db: &StorePool,
     query: &'static str,
     names: &[String],
 ) -> ApiResult<HashMap<String, Uuid>> {
-    let rows: Vec<(String, Uuid)> = sqlx::query_as(query)
+    let rows: Vec<(String, Uuid)> = arsenal_store::query_as(query)
         .bind(names)
         .fetch_all(db)
         .await
@@ -662,8 +664,8 @@ async fn name_ids(
 }
 
 /// Every repository, as the grant expansion sees it.
-pub(crate) async fn repo_refs(db: &PgPool) -> ApiResult<Vec<RepoRef>> {
-    Ok(sqlx::query_as::<_, (Uuid, String, String)>(
+pub(crate) async fn repo_refs(db: &StorePool) -> ApiResult<Vec<RepoRef>> {
+    Ok(arsenal_store::query_as::<_, (Uuid, String, String)>(
         "SELECT id, key, repo_type::text FROM repositories",
     )
     .fetch_all(db)
@@ -723,7 +725,7 @@ pub(crate) fn invalidate_path_scoped() {
 /// 2026-11-23 review: they were loaded on every content request). A load
 /// error is not cached and yields no targets (the native gate decides
 /// alone, which never widens access).
-pub(crate) async fn path_scoped(db: &PgPool) -> Arc<PathScoped> {
+pub(crate) async fn path_scoped(db: &StorePool) -> Arc<PathScoped> {
     let generation = PATH_SCOPED_GENERATION.load(Ordering::SeqCst);
     if let Some(s) = PATH_SCOPED
         .read()
@@ -801,11 +803,11 @@ pub async fn sync_grants(state: &SharedState) -> ApiResult<()> {
     let desired = desired_grants(&targets, &repos, &user_map, &group_map);
 
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('compat_permission_targets'))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext('compat_permission_targets'))")
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM permissions WHERE id IN (SELECT permission_id FROM compat_permission_grants)",
     )
     .execute(&mut *tx)
@@ -816,7 +818,7 @@ pub async fn sync_grants(state: &SharedState) -> ApiResult<()> {
         let actions: Vec<&str> = actions.iter().copied().collect();
         // A row the native API already owns for this pair wins: it is left
         // untouched and the compat layer does not claim it.
-        let id: Option<Uuid> = sqlx::query_scalar(
+        let id: Option<Uuid> = arsenal_store::query_scalar(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ($1, $2, 'repository', $3, $4) \
              ON CONFLICT (principal_type, principal_id, target_type, target_id) DO NOTHING \
@@ -830,11 +832,13 @@ pub async fn sync_grants(state: &SharedState) -> ApiResult<()> {
         .await
         .map_err(db_err)?;
         if let Some(id) = id {
-            sqlx::query("INSERT INTO compat_permission_grants (permission_id) VALUES ($1)")
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            arsenal_store::query(
+                "INSERT INTO compat_permission_grants (permission_id) VALUES ($1)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         }
     }
     tx.commit().await.map_err(db_err)?;
@@ -866,7 +870,7 @@ pub(crate) async fn check_references(state: &SharedState, target: &Target) -> Ap
             .cloned()
             .collect();
         let found: Vec<String> =
-            sqlx::query_scalar("SELECT key FROM repositories WHERE key = ANY($1)")
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE key = ANY($1)")
                 .bind(&keys)
                 .fetch_all(&state.db)
                 .await
@@ -884,12 +888,13 @@ pub(crate) async fn check_references(state: &SharedState, target: &Target) -> Ap
 }
 
 pub(crate) async fn find_target(state: &SharedState, name: &str) -> ApiResult<Option<Target>> {
-    let doc: Option<Value> =
-        sqlx::query_scalar("SELECT document FROM compat_permission_targets WHERE name = $1")
-            .bind(name)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_err)?;
+    let doc: Option<Value> = arsenal_store::query_scalar(
+        "SELECT document FROM compat_permission_targets WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
     let Some(doc) = doc else {
         return Ok(None);
     };
@@ -913,7 +918,7 @@ pub async fn list(
     OriginalUri(uri): OriginalUri,
 ) -> ApiResult<Json<Value>> {
     let names: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM compat_permission_targets ORDER BY name")
+        arsenal_store::query_scalar("SELECT name FROM compat_permission_targets ORDER BY name")
             .fetch_all(&state.db)
             .await
             .map_err(db_err)?;
@@ -1077,7 +1082,7 @@ pub async fn delete(
 /// Remove target `name` and recompute the grants; `false` when it did not
 /// exist.
 pub(crate) async fn remove_target(state: &SharedState, name: &str) -> ApiResult<bool> {
-    let removed = sqlx::query("DELETE FROM compat_permission_targets WHERE name = $1")
+    let removed = arsenal_store::query("DELETE FROM compat_permission_targets WHERE name = $1")
         .bind(name)
         .execute(&state.db)
         .await
@@ -1113,7 +1118,7 @@ pub async fn user_view(
     let id = user_ids(&state.db, std::slice::from_ref(&user))
         .await
         .map_err(|_| ArtifactoryError::not_found(format!("User '{user}' does not exist")))?[0];
-    let groups: Vec<String> = sqlx::query_scalar(
+    let groups: Vec<String> = arsenal_store::query_scalar(
         "SELECT g.name FROM user_group_members m JOIN groups g ON g.id = m.group_id \
          WHERE m.user_id = $1",
     )
@@ -1447,7 +1452,7 @@ mod tests {
             let err = store_target(&db, &t, replace).await.unwrap_err();
             assert_eq!(err.status, StatusCode::BAD_REQUEST);
             assert_eq!(err.messages, [format!("User '{ghost}' does not exist")]);
-            let left: i64 = sqlx::query_scalar(
+            let left: i64 = arsenal_store::query_scalar(
                 "SELECT count(*) FROM compat_permission_targets WHERE name = $1",
             )
             .bind(&name)
@@ -1466,7 +1471,7 @@ mod tests {
         )
         .unwrap();
         assert!(store_target(&db, &anon, false).await.unwrap());
-        sqlx::query("DELETE FROM compat_permission_targets WHERE name = $1")
+        arsenal_store::query("DELETE FROM compat_permission_targets WHERE name = $1")
             .bind(&name)
             .execute(&db)
             .await
@@ -1477,9 +1482,9 @@ mod tests {
     /// forces the next request to reload.
     #[tokio::test]
     async fn path_scoped_fails_closed_and_is_invalidated() {
-        let db = sqlx::postgres::PgPoolOptions::new()
+        let db = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(200))
-            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .unwrap();
         let before = PATH_SCOPED_GENERATION.load(Ordering::SeqCst);
         let got = path_scoped(&db).await;

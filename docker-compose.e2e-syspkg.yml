@@ -1,7 +1,7 @@
 # System Package E2E Tests — runs against existing local Docker Compose stack.
 #
 # Prerequisites:
-#   docker compose up -d   (starts backend + postgres on artifact-keeper-network)
+
 #
 # Usage:
 #   docker compose -f docker-compose.e2e-syspkg.yml --profile debian up --abort-on-container-exit

@@ -164,7 +164,7 @@ fn root_not_allowed(method: &Method) -> Response {
 // ------------------------------------------------------------------ rows ----
 
 /// A `.deb` artifact row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct Row {
     id: Uuid,
     size_bytes: i64,
@@ -179,8 +179,11 @@ struct Entry {
     row: Row,
 }
 
-async fn rows_of(db: &sqlx::PgPool, repository_id: Uuid) -> sqlx::Result<Vec<Row>> {
-    sqlx::query_as(
+async fn rows_of(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+) -> arsenal_store::Result<Vec<Row>> {
+    arsenal_store::query_as(
         "SELECT id, size_bytes, checksum_sha256, storage_key, updated_at \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND lower(path) LIKE '%.deb' ORDER BY created_at",
@@ -201,7 +204,7 @@ async fn entries(ctx: &Ctx<'_>) -> Result<Vec<Entry>, Response> {
     }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let kept: HashMap<Uuid, (String, serde_json::Value)> =
-        sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
+        arsenal_store::query_as::<_, (Uuid, String, serde_json::Value)>(
             "SELECT artifact_id, sha256, deb FROM nexus_apt_debs WHERE artifact_id = ANY($1)",
         )
         .bind(&ids)
@@ -251,8 +254,8 @@ async fn read_stored(ctx: &Ctx<'_>, row: &Row) -> Option<Deb> {
     Some(deb)
 }
 
-async fn keep(db: &sqlx::PgPool, artifact_id: Uuid, sha256: &str, deb: &Deb) {
-    let r = sqlx::query(
+async fn keep(db: &arsenal_store::StorePool, artifact_id: Uuid, sha256: &str, deb: &Deb) {
+    let r = arsenal_store::query(
         "INSERT INTO nexus_apt_debs (artifact_id, sha256, deb) VALUES ($1, $2, $3) \
          ON CONFLICT (artifact_id) DO UPDATE SET sha256 = EXCLUDED.sha256, deb = EXCLUDED.deb",
     )
@@ -401,7 +404,7 @@ async fn snapshot(ctx: &Ctx<'_>, id: &str) -> Response {
         Ok(t) => t,
         Err(e) => return db_error(e),
     };
-    let cleared = sqlx::query(
+    let cleared = arsenal_store::query(
         "DELETE FROM nexus_apt_snapshots WHERE repository_id = $1 AND snapshot_id = $2",
     )
     .bind(ctx.repo.repo.id)
@@ -412,7 +415,7 @@ async fn snapshot(ctx: &Ctx<'_>, id: &str) -> Response {
         return db_error(e);
     }
     for (rest, content) in &files {
-        let r = sqlx::query(
+        let r = arsenal_store::query(
             "INSERT INTO nexus_apt_snapshots (repository_id, snapshot_id, path, content) \
              VALUES ($1, $2, $3, $4)",
         )
@@ -433,7 +436,7 @@ async fn snapshot(ctx: &Ctx<'_>, id: &str) -> Response {
 }
 
 async fn drop_snapshot(ctx: &Ctx<'_>, id: &str) -> Response {
-    let r = sqlx::query(
+    let r = arsenal_store::query(
         "DELETE FROM nexus_apt_snapshots WHERE repository_id = $1 AND snapshot_id = $2",
     )
     .bind(ctx.repo.repo.id)
@@ -456,7 +459,7 @@ async fn frozen(
     headers: &HeaderMap,
 ) -> Response {
     let path = format!("snapshots/{id}/dists/{dist}/{rest}");
-    let found: sqlx::Result<Option<Vec<u8>>> = sqlx::query_scalar(
+    let found: arsenal_store::Result<Option<Vec<u8>>> = arsenal_store::query_scalar(
         "SELECT content FROM nexus_apt_snapshots \
          WHERE repository_id = $1 AND snapshot_id = $2 AND path = $3",
     )
@@ -478,8 +481,12 @@ async fn frozen(
 // ---------------------------------------------------------------- upload ----
 
 /// The live rows of the package file `file` in `repository_id`.
-async fn rows_named(db: &sqlx::PgPool, repository_id: Uuid, file: &str) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+async fn rows_named(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    file: &str,
+) -> arsenal_store::Result<Vec<Uuid>> {
+    arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND right(path, length($2) + 1) = '/' || $2 ORDER BY created_at DESC",
     )

@@ -1,11 +1,11 @@
 //! Shared helpers for remote repository proxying and virtual repository resolution.
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::download_response::{content_disposition_attachment, try_presigned_redirect};
@@ -436,7 +436,7 @@ impl RepoInfo {
 /// Returns a [`RepoInfo`] on success or a plain-text error [`Response`].
 #[allow(clippy::result_large_err)]
 pub async fn resolve_repo_by_key(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     expected_formats: &[&str],
     format_label: &str,
@@ -447,8 +447,8 @@ pub async fn resolve_repo_by_key(
     if is_deleting_key(repo_key) {
         return Err((StatusCode::NOT_FOUND, "Repository not found").into_response());
     }
-    use sqlx::Row;
-    let repo = sqlx::query(
+    use arsenal_store::Row;
+    let repo = arsenal_store::query(
         "SELECT id, key, storage_backend, storage_path, format::text as format, \
          repo_type::text as repo_type, upstream_url, promotion_only, \
          age_gate_enabled, age_gate_min_age_days, age_gate_mode, \
@@ -970,7 +970,7 @@ pub(crate) fn upstream_refusal_status(response: &Response) -> Option<StatusCode>
 /// ([`is_upstream_auth_refusal`]) rather than the response itself, so no
 /// borrow of a (non-`Sync`) `Response` is held across the await.
 pub(crate) async fn is_credentialed_upstream_refusal(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     upstream_url: &str,
     refused: bool,
@@ -2713,7 +2713,7 @@ pub(crate) fn normalize_expected_sha256(raw: &str) -> Option<String> {
 /// the hash the client actually receives. Callers taking this path accept the
 /// buffering cost and are expected to bound it (see the NuGet repair arm).
 pub(crate) async fn get_cached_or_refetch<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     storage: &dyn crate::storage::StorageBackend,
     storage_key: &str,
@@ -2820,7 +2820,7 @@ where
 /// they queue behind the in-process coordinator rather than all failing
 /// simultaneously.
 pub(crate) async fn coordinated_retry_get(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     storage_key: &str,
     storage: &dyn crate::storage::StorageBackend,
@@ -4282,7 +4282,7 @@ pub(crate) fn classify_streaming_upstream(
 /// and the generic route do, off [`StreamingFetchResult::artifact_id`],
 /// #2260). `None` records nothing.
 pub async fn resolve_virtual_download<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -4312,7 +4312,7 @@ where
 /// second's credentialed-refusal classification (#6214).
 #[allow(clippy::too_many_arguments)]
 async fn resolve_virtual_download_walk<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -4360,7 +4360,7 @@ where
 /// upstream refusal as unavailable, not a miss (#6214); see
 /// [`resolve_virtual_download_from_members_reporting_refusals`].
 pub(crate) async fn resolve_virtual_download_reporting_refusals<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -4480,7 +4480,7 @@ where
 /// the retryable 503 instead of a 404 that `go` falls through on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_virtual_download_from_members_reporting_refusals<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     members: Vec<Repository>,
     fallback: VirtualMemberFallback,
     proxy_service: Option<&ProxyService>,
@@ -4548,7 +4548,7 @@ async fn resolve_virtual_download_winner<F, Fut>(
     member_fetch_urls: &std::collections::HashMap<Uuid, String>,
     ctx: Option<&crate::api::middleware::download_telemetry::DownloadContext>,
     local_fetch: F,
-    refusals_db: Option<&PgPool>,
+    refusals_db: Option<&StorePool>,
 ) -> Result<(StreamingFetchResult, VirtualServeOrigin), Response>
 where
     F: Fn(Uuid, StorageLocation) -> Fut,
@@ -4780,7 +4780,7 @@ impl VirtualServeOrigin {
 /// direct Remote arm, so a virtual serve pays no extra time to first byte.
 /// Both recorders are HEAD-guarded and best-effort.
 async fn record_virtual_serve(
-    db: &PgPool,
+    db: &StorePool,
     proxy: Option<&ProxyService>,
     origin: &VirtualServeOrigin,
     path: &str,
@@ -5019,7 +5019,7 @@ where
 /// ACL. Adding the parameter is what forces each of the callers to make the
 /// decision explicitly instead of silently inheriting an unfiltered walk.
 pub async fn resolve_virtual_metadata<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -5055,7 +5055,7 @@ where
 /// not have the module" and falls through to the next `GOPROXY` entry. The
 /// other callers keep the plain form until their own routes are moved (#5620).
 pub async fn resolve_virtual_metadata_reporting_unavailable<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -5082,7 +5082,7 @@ where
 /// [`resolve_virtual_metadata_reporting_unavailable`]; `report_unavailable`
 /// selects the second's 503.
 async fn resolve_virtual_metadata_walk<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -5459,8 +5459,8 @@ pub fn virtual_metadata_partial_opted_in(value: Option<&str>) -> bool {
 
 /// Read whether `virtual_repo_id` opted into partial merges. A failed read is
 /// strict: the lookup failing must not loosen the guarantee.
-pub async fn virtual_metadata_partial_allowed(db: &PgPool, virtual_repo_id: Uuid) -> bool {
-    let value: Option<String> = sqlx::query_scalar(
+pub async fn virtual_metadata_partial_allowed(db: &StorePool, virtual_repo_id: Uuid) -> bool {
+    let value: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(virtual_repo_id)
@@ -5534,8 +5534,11 @@ impl VirtualMemberFallback {
 /// `repository_config` lookup, made once per download. A failed read is
 /// [`VirtualMemberFallback::Available`] with a `WARN`, the behaviour every
 /// virtual had before the setting existed.
-pub async fn virtual_member_fallback(db: &PgPool, virtual_repo_id: Uuid) -> VirtualMemberFallback {
-    let value: Option<String> = sqlx::query_scalar(
+pub async fn virtual_member_fallback(
+    db: &StorePool,
+    virtual_repo_id: Uuid,
+) -> VirtualMemberFallback {
+    let value: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(virtual_repo_id)
@@ -5644,7 +5647,7 @@ pub struct VirtualMetadata<T> {
 /// member's document did not parse and the virtual did not opt in; or the
 /// retryable 503 when nothing `contributed` and a member was unavailable.
 async fn apply_virtual_member_failures(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     format: &str,
     path: &str,
@@ -5654,13 +5657,14 @@ async fn apply_virtual_member_failures(
     if failed.is_empty() {
         return Ok(PartialMerge::default());
     }
-    let virtual_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-        .bind(virtual_repo_id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| virtual_repo_id.to_string());
+    let virtual_key: String =
+        arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(virtual_repo_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| virtual_repo_id.to_string());
     let allow_partial = virtual_metadata_partial_allowed(db, virtual_repo_id).await;
     for f in failed {
         metrics::counter!(
@@ -5745,7 +5749,7 @@ async fn apply_virtual_member_failures(
 /// [`resolve_virtual_metadata`]: the merged document this returns is content,
 /// so a member the caller may not read directly must not contribute to it.
 pub async fn collect_virtual_metadata<T, F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     proxy_service: Option<&ProxyService>,
     virtual_repo_id: Uuid,
@@ -5968,7 +5972,7 @@ pub(crate) fn combined_severity_gate(
 /// retryable 503 (#4365 item 5), as in [`virtual_member_scan_policies`]:
 /// reading it as "off" used to serve the member unscanned.
 pub(crate) async fn effective_virtual_scan_policy(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     member_id: Uuid,
 ) -> Result<Option<MemberScanPolicy>, Response> {
@@ -5989,7 +5993,7 @@ pub(crate) async fn effective_virtual_scan_policy(
 /// is failing, which is the opposite of what the Virtual walk and the generic
 /// download route do.
 pub(crate) async fn remote_scan_policy(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<Option<MemberScanPolicy>, Response> {
     let rows = read_scan_config_rows(db, repo_id, &[repo_id]).await?;
@@ -6169,12 +6173,12 @@ pub(crate) struct VirtualMemberExpansion {
 ///   — the same bound the write-time cycle guard enforces — are dropped and
 ///   [`VirtualMemberExpansion::depth_limit_reached`] is set.
 pub(crate) async fn expand_virtual_members(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
 ) -> Result<VirtualMemberExpansion, Response> {
-    use sqlx::Row as _;
+    use arsenal_store::Row as _;
 
-    let rows = sqlx::query(VIRTUAL_MEMBER_EDGES_SQL)
+    let rows = arsenal_store::query(VIRTUAL_MEMBER_EDGES_SQL)
         .bind(virtual_repo_id)
         .fetch_all(db)
         .await
@@ -6189,7 +6193,7 @@ pub(crate) async fn expand_virtual_members(
     for row in &rows {
         let parent_id: Uuid = row.try_get("parent_id").map_err(map_db_err)?;
         let priority: i32 = row.try_get("member_priority").map_err(map_db_err)?;
-        let member: Repository = sqlx::FromRow::from_row(row).map_err(map_db_err)?;
+        let member: Repository = arsenal_store::FromRow::from_row(row).map_err(map_db_err)?;
         children
             .entry(parent_id)
             .or_default()
@@ -6320,7 +6324,7 @@ pub(crate) async fn expand_virtual_members(
 /// grouping, the same convention `get_virtual_storage_usage` documents for
 /// the storage aggregate.
 pub async fn fetch_virtual_members(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
 ) -> Result<Vec<Repository>, Response> {
     Ok(fetch_virtual_expansion(db, virtual_repo_id)
@@ -6336,7 +6340,7 @@ pub async fn fetch_virtual_members(
 /// leaf's priority path ([`fetch_virtual_member_priorities`],
 /// [`pypi_virtual_isolates_name`]).
 pub(crate) async fn fetch_virtual_expansion(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
 ) -> Result<VirtualMemberExpansion, Response> {
     #[cfg(test)]
@@ -6412,7 +6416,7 @@ pub(crate) fn virtual_member_ranks(
 /// (package-catalog listing filters, ownership probes).
 #[allow(clippy::result_large_err)]
 pub async fn fetch_virtual_member_leaf_ids(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
 ) -> Result<Vec<Uuid>, Response> {
     Ok(fetch_virtual_members(db, virtual_repo_id)
@@ -6467,7 +6471,7 @@ pub fn member_walk_app_error(resp: &Response) -> AppError {
 /// [`PermissionService::check_repository_action`]: crate::services::permission_service::PermissionService::check_repository_action
 #[allow(clippy::result_large_err)]
 pub async fn resolve_virtual_deploy_target(
-    db: &PgPool,
+    db: &StorePool,
     permission_service: &crate::services::permission_service::PermissionService,
     auth: &crate::api::middleware::auth::AuthExtension,
     virtual_repo_id: Uuid,
@@ -6616,7 +6620,7 @@ pub async fn resolve_virtual_deploy_target(
 /// [`build_grant_predicate`]: crate::services::repository_service::build_grant_predicate
 /// [`RepositoryService::filter_visible_repo_ids`]: crate::services::repository_service::RepositoryService::filter_visible_repo_ids
 pub async fn authorize_virtual_members(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     virtual_repo_id: Uuid,
     members: Vec<Repository>,
@@ -6641,7 +6645,7 @@ pub async fn authorize_virtual_members(
 /// answer with a retryable server error rather than a definitive "not found"
 /// when the answer is unknowable (#3320).
 pub async fn try_authorize_virtual_members(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     virtual_repo_id: Uuid,
     members: Vec<Repository>,
@@ -6891,7 +6895,7 @@ fn log_narrowed(
 /// empty member set, which an aggregating caller would serve as a definitive
 /// empty index and a walking caller as a definitive not-found (#3321).
 pub async fn authorized_virtual_members(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     virtual_repo_id: Uuid,
 ) -> Result<Vec<Repository>, Response> {
@@ -6998,8 +7002,8 @@ pub fn member_miss_response() -> Response {
 /// shape is "may this caller-independent cache be used?", where `true` means
 /// "recompute per request" — merely slower — and `false` would mean serving one
 /// caller's view to another.
-pub async fn virtual_has_private_member(db: &PgPool, virtual_repo_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
+pub async fn virtual_has_private_member(db: &StorePool, virtual_repo_id: Uuid) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "WITH RECURSIVE reach(repo_id) AS ( \
             SELECT vrm.member_repo_id FROM virtual_repo_members vrm \
              WHERE vrm.virtual_repo_id = $1 \
@@ -7058,7 +7062,7 @@ pub fn virtual_aggregate_is_cacheable(is_virtual: bool, has_private_member: bool
 /// [`virtual_aggregate_is_cacheable`] with the member lookup performed, skipping
 /// the query entirely for a non-virtual repository (which resolves no members,
 /// so member visibility cannot vary its document).
-pub async fn virtual_aggregate_cacheable(db: &PgPool, repo_id: Uuid, is_virtual: bool) -> bool {
+pub async fn virtual_aggregate_cacheable(db: &StorePool, repo_id: Uuid, is_virtual: bool) -> bool {
     if !is_virtual {
         return true;
     }
@@ -7081,8 +7085,8 @@ pub async fn virtual_aggregate_cacheable(db: &PgPool, repo_id: Uuid, is_virtual:
 /// Errs on the side of `true` (bypass the cache) if the lookup fails:
 /// recomputing is merely slower, while serving a possibly-unfiltered cached
 /// document is wrong.
-pub async fn virtual_has_age_gated_member(db: &PgPool, virtual_repo_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
+pub async fn virtual_has_age_gated_member(db: &StorePool, virtual_repo_id: Uuid) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "WITH RECURSIVE reach(repo_id) AS ( \
             SELECT vrm.member_repo_id FROM virtual_repo_members vrm \
              WHERE vrm.virtual_repo_id = $1 \
@@ -7111,8 +7115,8 @@ pub async fn virtual_has_age_gated_member(db: &PgPool, virtual_repo_id: Uuid) ->
 /// [`virtual_has_age_gated_member`], and `true` if the lookup fails.
 ///
 /// [`quarantine_service::resolve_config`]: crate::services::quarantine_service::resolve_config
-pub async fn virtual_has_quarantine_member(db: &PgPool, virtual_repo_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
+pub async fn virtual_has_quarantine_member(db: &StorePool, virtual_repo_id: Uuid) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "WITH RECURSIVE reach(repo_id) AS ( \
             SELECT vrm.member_repo_id FROM virtual_repo_members vrm \
              WHERE vrm.virtual_repo_id = $1 \
@@ -7140,7 +7144,7 @@ pub async fn virtual_has_quarantine_member(db: &PgPool, virtual_repo_id: Uuid) -
 /// model, the #1804 / #3178 background and the #4559 parent term
 /// (`virtual_repo_id` is the virtual the request was routed through).
 pub async fn caller_can_read_member(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     virtual_repo_id: Uuid,
     member: &Repository,
@@ -7151,7 +7155,7 @@ pub async fn caller_can_read_member(
 }
 
 /// Row type for local artifact fetch queries, including quarantine fields.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 pub(crate) struct LocalArtifactRow {
     pub id: Uuid,
     pub storage_key: String,
@@ -7161,9 +7165,9 @@ pub(crate) struct LocalArtifactRow {
     pub quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Recorded SHA-256 and path, for serve-time verification (#4323). A query
     /// that does not select them reads as empty, and the serve is unverified.
-    #[sqlx(default)]
+    #[store(default)]
     pub checksum_sha256: String,
-    #[sqlx(default)]
+    #[store(default)]
     pub path: String,
 }
 
@@ -7173,7 +7177,7 @@ pub(crate) struct LocalArtifactRow {
 ///
 /// [`refine_hold_refusal`]: crate::services::quarantine_service::refine_hold_refusal
 pub(crate) async fn check_quarantine_row(
-    db: &PgPool,
+    db: &StorePool,
     row: &LocalArtifactRow,
     repo_id: Uuid,
 ) -> Result<(), Response> {
@@ -7246,9 +7250,11 @@ impl LocalLookup<'_> {
     /// Run the shared row lookup for this selector, mapping a miss to 404 and a
     /// DB error to 500. Behavior is identical across selectors apart from the
     /// `WHERE` clause and its bound parameters.
-    async fn fetch_row(&self, db: &PgPool, repo_id: Uuid) -> Result<LocalArtifactRow, Response> {
-        let query = sqlx::query_as::<_, LocalArtifactRow>(sqlx::AssertSqlSafe(self.select_sql()))
-            .bind(repo_id);
+    async fn fetch_row(&self, db: &StorePool, repo_id: Uuid) -> Result<LocalArtifactRow, Response> {
+        let query = arsenal_store::query_as::<_, LocalArtifactRow>(arsenal_store::AssertSqlSafe(
+            self.select_sql(),
+        ))
+        .bind(repo_id);
         let query = match self {
             LocalLookup::Path(path) => query.bind(*path),
             LocalLookup::NameVersion(name, version)
@@ -7312,7 +7318,7 @@ impl LocalLookup<'_> {
 /// [`resolve_virtual_download_streaming`] and the two hand-rolled member loops
 /// (`helm::download_chart_via_index`, `pypi::serve_file`) all do this.
 async fn local_lookup_artifact(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7352,7 +7358,7 @@ async fn local_lookup_artifact(
 /// with the row's `content_type` and `size_bytes` (for an accurate
 /// `Content-Length`).
 async fn read_local_stream(
-    db: &PgPool,
+    db: &StorePool,
     artifact: &LocalArtifactRow,
     storage: &dyn crate::storage::StorageBackend,
 ) -> Result<StreamingFetchResult, Response> {
@@ -7363,7 +7369,7 @@ async fn read_local_stream(
 /// answered from the row passes `verify = false`: it never polls the body, and
 /// verifying would read up to `VERIFY_BEFORE_HEADERS_MAX_BYTES` of it (#4323).
 async fn open_local_stream(
-    db: &PgPool,
+    db: &StorePool,
     artifact: &LocalArtifactRow,
     storage: &dyn crate::storage::StorageBackend,
     verify: bool,
@@ -7410,7 +7416,7 @@ async fn open_local_stream(
 /// Generic local artifact fetch by exact path match.
 /// Used as a `local_fetch` callback for [`resolve_virtual_download`].
 pub async fn local_fetch_by_path(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7425,7 +7431,7 @@ pub async fn local_fetch_by_path(
 /// object for nothing, the way a HEAD answered from the artifact row already
 /// skips it (#4323).
 pub async fn local_fetch_by_path_verifying(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7446,7 +7452,7 @@ pub async fn local_fetch_by_path_verifying(
 /// Generic local artifact fetch by name and version.
 /// Used as a `local_fetch` callback for [`resolve_virtual_download`].
 pub async fn local_fetch_by_name_version(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7465,7 +7471,7 @@ pub async fn local_fetch_by_name_version(
 
 /// Stream a local artifact selected by `lookup` through the shared download gate.
 pub(crate) async fn local_fetch_by_lookup(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7480,7 +7486,7 @@ pub(crate) async fn local_fetch_by_lookup(
 /// `.zip` request resolves the module archive and a `.mod` request resolves
 /// the go.mod, even though both share the same `(name, version)` coordinates.
 pub async fn local_fetch_by_name_version_and_suffix(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7516,7 +7522,7 @@ pub async fn local_fetch_by_name_version_and_suffix(
 /// for Postgres's `ESCAPE '\\'` semantics. Reversing AFTER escaping
 /// would put the backslash on the wrong side of the metachar.
 pub async fn local_fetch_by_path_suffix(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7540,7 +7546,7 @@ pub async fn local_fetch_by_path_suffix(
 /// own member-iteration loop and could not share the generic
 /// `resolve_virtual_download_streaming` fix.
 pub async fn local_fetch_or_redirect_by_suffix(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -7608,13 +7614,13 @@ pub struct ResolvedLocalArtifact {
 /// advertised sidecar as a hard install failure rather than falling back to
 /// the wheel. Route new callers here instead of re-deriving the rule.
 pub async fn resolve_local_artifact_by_suffix(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path_suffix: &str,
 ) -> Result<Option<ResolvedLocalArtifact>, Response> {
-    use sqlx::Row;
+    use arsenal_store::Row;
     let reversed_pattern = reverse_suffix_for_like(path_suffix);
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT id, path, storage_key FROM artifacts \
          WHERE repository_id = $1 \
            AND is_deleted = false \
@@ -7629,7 +7635,7 @@ pub async fn resolve_local_artifact_by_suffix(
 
     let row = match row {
         Some(r) => Some(r),
-        None => sqlx::query(
+        None => arsenal_store::query(
             "SELECT id, path, storage_key FROM artifacts \
              WHERE repository_id = $1 \
                AND is_deleted = false \
@@ -7657,7 +7663,7 @@ pub async fn resolve_local_artifact_by_suffix(
 /// This is meant for format handlers that serve stored artifacts and want to
 /// opt in to presigned download redirects without restructuring their logic.
 pub async fn local_fetch_or_redirect(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -8023,7 +8029,7 @@ pub(crate) fn classify_remote_or_virtual(repo_type: &str) -> RemoteOrVirtualActi
 /// before this guard existed.
 #[allow(clippy::result_large_err)]
 pub async fn virtual_non_remote_owns_name(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     package_name: &str,
     format: &str,
@@ -8038,7 +8044,7 @@ pub async fn virtual_non_remote_owns_name(
 /// canonicalized, falls back to name-only suppression (any local version of the
 /// name suppresses the proxy) rather than allowing fan-out.
 pub async fn virtual_non_remote_owns_name_version(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     package_name: &str,
     version: Option<&str>,
@@ -8061,7 +8067,7 @@ pub async fn virtual_non_remote_owns_name_version(
 /// decision expands the Virtual once (#5537).
 #[allow(clippy::result_large_err)]
 pub(crate) async fn non_remote_ids_own_name_version(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     non_remote_ids: &[Uuid],
     package_name: &str,
@@ -8075,7 +8081,7 @@ pub(crate) async fn non_remote_ids_own_name_version(
     // Name-only fallback (original behaviour): any local version of the name
     // suppresses the proxy. Single round trip with a LIMIT 1 short-circuit.
     let Some(version) = version else {
-        let exists = sqlx::query(
+        let exists = arsenal_store::query(
             "SELECT 1 FROM artifacts \
              WHERE repository_id = ANY($1) \
                AND is_deleted = false \
@@ -8095,7 +8101,7 @@ pub(crate) async fn non_remote_ids_own_name_version(
     // PEP 440-canonical for legacy rows, so exact SQL equality both leaks
     // (false negative) and 404s (false positive). Compare canonically in Rust:
     // fetch the local versions for this name and match `1.0`==`1.0.0` etc.
-    let stored_versions: Vec<String> = sqlx::query_scalar(
+    let stored_versions: Vec<String> = arsenal_store::query_scalar(
         "SELECT version FROM artifacts \
          WHERE repository_id = ANY($1) \
            AND is_deleted = false \
@@ -8141,7 +8147,7 @@ pub(crate) async fn non_remote_ids_own_name_version(
 /// Fails closed on DB error (matches [`virtual_non_remote_owns_name`]).
 #[allow(clippy::result_large_err)]
 pub(crate) async fn npm_virtual_owner_min_priority(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     non_remote_ids: &[Uuid],
     package_name: &str,
@@ -8155,7 +8161,7 @@ pub(crate) async fn npm_virtual_owner_min_priority(
     // member priority? Joined against `virtual_repo_members` — the same
     // table `fetch_virtual_member_priorities` reads — so the ownership and
     // the priority the caller compares it against cannot drift apart.
-    let owning: Vec<(Uuid, i32)> = sqlx::query_as(
+    let owning: Vec<(Uuid, i32)> = arsenal_store::query_as(
         "SELECT DISTINCT a.repository_id, vrm.priority \
          FROM artifacts a \
          INNER JOIN virtual_repo_members vrm \
@@ -8194,7 +8200,7 @@ pub(crate) async fn npm_virtual_owner_min_priority(
 /// Fails closed on DB error (matches [`virtual_non_remote_owns_name`]).
 #[allow(clippy::result_large_err)]
 pub async fn virtual_non_remote_owns_name_exact_version(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     package_name: &str,
     version: &str,
@@ -8216,7 +8222,7 @@ pub async fn virtual_non_remote_owns_name_exact_version(
 /// of an expansion the caller already holds ([`non_remote_leaf_ids`], #5537).
 #[allow(clippy::result_large_err)]
 pub(crate) async fn non_remote_ids_own_name_exact_version(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     non_remote_ids: &[Uuid],
     package_name: &str,
@@ -8227,7 +8233,7 @@ pub(crate) async fn non_remote_ids_own_name_exact_version(
         return Ok(false);
     }
 
-    let exists = sqlx::query(
+    let exists = arsenal_store::query(
         "SELECT 1 FROM artifacts \
          WHERE repository_id = ANY($1) \
            AND is_deleted = false \
@@ -8268,7 +8274,11 @@ fn pypi_version_owned(requested: &str, stored_versions: &[String]) -> bool {
         })
 }
 
-fn shadowing_guard_db_err(virtual_repo_id: Uuid, format: &str, e: sqlx::Error) -> Response {
+fn shadowing_guard_db_err(
+    virtual_repo_id: Uuid,
+    format: &str,
+    e: arsenal_store::Error,
+) -> Response {
     let text = e.to_string();
     // Pool saturation is transient capacity, not a guard failure: shed to 503 +
     // Retry-After so clients back off, instead of failing closed to 500 (#1437).
@@ -8315,7 +8325,7 @@ fn shadowing_guard_db_err(virtual_repo_id: Uuid, format: &str, e: sqlx::Error) -
 /// Fails closed (Err 500) on DB error.
 #[allow(clippy::result_large_err)]
 pub async fn pypi_virtual_isolates_name(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     normalized_name: &str,
 ) -> Result<Option<i32>, Response> {
@@ -8339,7 +8349,7 @@ pub async fn pypi_virtual_isolates_name(
     // Which local/staging members actually own (hold artifacts for) this
     // name? Uses the same PEP 503 normalization as simple_project so
     // isolation agrees with what the index lists.
-    let owning_ids: Vec<Uuid> = sqlx::query_scalar(
+    let owning_ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT DISTINCT a.repository_id \
          FROM artifacts a \
          WHERE a.repository_id = ANY($1) \
@@ -8360,7 +8370,7 @@ pub async fn pypi_virtual_isolates_name(
     // A `tracks` declaration on any owning member means the operator has
     // asserted the local project is the same project as upstream, so merging is
     // safe and we do NOT isolate.
-    let tracked: i64 = sqlx::query_scalar(
+    let tracked: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM pypi_project_tracks \
          WHERE repository_id = ANY($1) AND normalized_name = $2",
     )
@@ -8391,7 +8401,7 @@ pub async fn pypi_virtual_isolates_name(
 /// resolver walks. Fails closed (Err) on DB error, matching that function.
 #[allow(clippy::result_large_err)]
 pub async fn fetch_virtual_member_priorities(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
 ) -> Result<std::collections::HashMap<Uuid, i32>, Response> {
     let expansion = fetch_virtual_expansion(db, virtual_repo_id).await?;
@@ -8422,7 +8432,7 @@ pub async fn fetch_virtual_member_priorities(
 /// that contain only upstream proxies behave exactly as before.
 #[allow(clippy::result_large_err)]
 pub async fn virtual_non_remote_owns_path(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     path: &str,
 ) -> Result<bool, Response> {
@@ -8437,7 +8447,7 @@ pub async fn virtual_non_remote_owns_path(
         return Ok(false);
     }
 
-    let exists = sqlx::query(
+    let exists = arsenal_store::query(
         "SELECT 1 FROM artifacts \
                               WHERE repository_id = ANY($1) \
                                 AND is_deleted = false \
@@ -8469,7 +8479,7 @@ pub async fn virtual_non_remote_owns_path(
 /// Best-effort: a database error logs at `warn` and yields `None` —
 /// telemetry must never block or fail the download itself.
 pub async fn virtual_local_winner_artifact_id(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     path: &str,
 ) -> Option<Uuid> {
@@ -8492,7 +8502,7 @@ pub async fn virtual_local_winner_artifact_id(
     if candidates.is_empty() {
         return None;
     }
-    match sqlx::query_scalar::<_, Uuid>(
+    match arsenal_store::query_scalar::<_, Uuid>(
         "SELECT a.id FROM artifacts a \
          WHERE a.repository_id = ANY($1::uuid[]) \
            AND a.path = $2 \
@@ -8575,7 +8585,7 @@ pub(crate) fn maven_gav_like_pattern(group_id: &str, artifact_id: &str, version:
 /// Fails closed on DB error (matches `virtual_non_remote_owns_name`).
 #[allow(clippy::result_large_err)]
 pub async fn virtual_non_remote_owns_maven_gav(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     group_id: &str,
     artifact_id: &str,
@@ -8596,7 +8606,7 @@ pub async fn virtual_non_remote_owns_maven_gav(
 /// [`virtual_non_remote_owns_maven_gav`] over members the caller already fetched.
 #[allow(clippy::result_large_err)]
 pub async fn virtual_non_remote_owns_maven_gav_in(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: Uuid,
     members: &[Repository],
     group_id: &str,
@@ -8615,7 +8625,7 @@ pub async fn virtual_non_remote_owns_maven_gav_in(
 
     let prefix = maven_gav_like_pattern(group_id, artifact_id, version);
 
-    let exists = sqlx::query(
+    let exists = arsenal_store::query(
         "SELECT 1 FROM artifacts \
                               WHERE repository_id = ANY($1) \
                                 AND is_deleted = false \
@@ -8731,7 +8741,7 @@ fn proxy_record_permit() -> Option<OwnedSemaphorePermit> {
 /// (#3844): the virtual resolvers record a Remote member's winning serve under
 /// the proxy they resolved it through. Same HEAD guard and best-effort posture.
 pub(crate) async fn record_proxy_download_via(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &ProxyService,
     repo_id: Uuid,
     repo_key: &str,
@@ -8835,7 +8845,7 @@ pub(crate) async fn record_proxy_download_deferred(
 /// the proxy they resolved it through, off the response path like Maven's
 /// direct Remote arm (#3778).
 pub(crate) async fn record_proxy_download_via_deferred(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &ProxyService,
     repo_id: Uuid,
     repo_key: &str,
@@ -9085,13 +9095,13 @@ pub fn advertised_download_filename(path: &str, reconstructed: &str) -> String {
 /// Returns `Ok(None)` on miss.
 #[allow(clippy::result_large_err)]
 pub async fn find_artifact_by_name_version(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     name: &str,
     version: &str,
 ) -> Result<Option<ArtifactWithMetadata>, Response> {
-    use sqlx::Row;
-    let row = sqlx::query(
+    use arsenal_store::Row;
+    let row = arsenal_store::query(
         "SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, \
                 am.metadata \
          FROM artifacts a \
@@ -9128,12 +9138,12 @@ pub async fn find_artifact_by_name_version(
 /// every metadata endpoint otherwise repeats verbatim.
 #[allow(clippy::result_large_err)]
 pub async fn find_artifact_by_name_lowercase(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     name: &str,
 ) -> Result<Option<ArtifactWithMetadata>, Response> {
-    use sqlx::Row;
-    let row = sqlx::query(
+    use arsenal_store::Row;
+    let row = arsenal_store::query(
         "SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, \
                 am.metadata \
          FROM artifacts a \
@@ -9173,12 +9183,12 @@ pub async fn find_artifact_by_name_lowercase(
 /// list, Hex package versions).
 #[allow(clippy::result_large_err)]
 pub async fn list_artifacts_by_name_lowercase(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     name: &str,
 ) -> Result<Vec<ArtifactWithMetadata>, Response> {
-    use sqlx::Row;
-    let rows = sqlx::query(
+    use arsenal_store::Row;
+    let rows = arsenal_store::query(
         "SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256, \
                 am.metadata \
          FROM artifacts a \
@@ -9232,7 +9242,7 @@ pub struct LocalArtifactHit {
 /// `Err(response)` on database failure.
 #[allow(clippy::result_large_err)]
 pub async fn find_local_by_filename_suffix(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path_suffix: &str,
 ) -> Result<Option<LocalArtifactHit>, Response> {
@@ -9798,7 +9808,7 @@ const GENERIC_UPLOAD_STAGING_SWEEP_BATCH: i64 = 500;
 /// then [`BackendStagedUpload::discard`] it. Dropping it without discarding
 /// (an early error return) cleans up in the background.
 pub struct BackendStagedUpload {
-    db: PgPool,
+    db: StorePool,
     storage: Arc<dyn crate::storage::StorageBackend>,
     key: String,
     size_bytes: i64,
@@ -9852,7 +9862,7 @@ impl Drop for BackendStagedUpload {
 /// Delete one generic staging object, then its tracking row. The row is kept
 /// when the object delete fails so the sweep retries it.
 pub(crate) async fn delete_generic_staging(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn crate::storage::StorageBackend,
     key: &str,
 ) -> bool {
@@ -9863,7 +9873,7 @@ pub(crate) async fn delete_generic_staging(
             return false;
         }
     }
-    let _ = sqlx::query("DELETE FROM generic_upload_staging WHERE storage_key = $1")
+    let _ = arsenal_store::query("DELETE FROM generic_upload_staging WHERE storage_key = $1")
         .bind(key)
         .execute(db)
         .await;
@@ -9876,11 +9886,11 @@ pub(crate) async fn delete_generic_staging(
 /// longer registered is dropped (nothing can reach its object). Returns how
 /// many objects were reclaimed.
 pub async fn sweep_stale_generic_upload_staging(
-    db: &PgPool,
+    db: &StorePool,
     registry: &crate::storage::StorageRegistry,
     max_age_hours: i64,
 ) -> usize {
-    let rows: Vec<(String, String, String)> = match sqlx::query_as(
+    let rows: Vec<(String, String, String)> = match arsenal_store::query_as(
         "SELECT storage_key, storage_backend, storage_path FROM generic_upload_staging \
          WHERE created_at < NOW() - make_interval(hours => $1::int) \
          ORDER BY created_at LIMIT $2",
@@ -9906,10 +9916,12 @@ pub async fn sweep_stale_generic_upload_staging(
             }
             Err(e) => {
                 tracing::warn!(key = %key, error = %e, "Dropping generic staging row for an unregistered backend");
-                let _ = sqlx::query("DELETE FROM generic_upload_staging WHERE storage_key = $1")
-                    .bind(&key)
-                    .execute(db)
-                    .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM generic_upload_staging WHERE storage_key = $1",
+                )
+                .bind(&key)
+                .execute(db)
+                .await;
             }
         }
     }
@@ -9948,7 +9960,7 @@ where
         .storage_for_repo(location)
         .map_err(|e| e.into_response())?;
     let key = format!("{}{}", GENERIC_UPLOAD_STAGING_PREFIX, Uuid::new_v4());
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO generic_upload_staging (storage_key, storage_backend, storage_path) \
          VALUES ($1, $2, $3)",
     )
@@ -10050,7 +10062,7 @@ pub struct NewArtifact<'a> {
 /// generic route's `507` and leaves no row. Other database errors map to a
 /// 500 "Database error" response.
 #[allow(clippy::result_large_err)]
-pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, Response> {
+pub async fn insert_artifact(db: &StorePool, art: NewArtifact<'_>) -> Result<Uuid, Response> {
     let repository_id = art.repository_id;
 
     let mut tx =
@@ -10089,10 +10101,10 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
 ///   * `record_artifact_metadata` — already best-effort/post-commit by contract.
 #[allow(clippy::result_large_err)]
 pub async fn insert_artifact_row(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     art: NewArtifact<'_>,
 ) -> Result<Uuid, Response> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "INSERT INTO artifacts ( \
              repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, uploaded_by \
@@ -10120,12 +10132,12 @@ pub async fn insert_artifact_row(
 /// (e.g. "Module version already exists").
 #[allow(clippy::result_large_err)]
 pub async fn ensure_unique_artifact_path(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     artifact_path: &str,
     conflict_message: &str,
 ) -> Result<(), Response> {
-    let existing: Option<Uuid> = sqlx::query_scalar(
+    let existing: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
     .bind(repo_id)
@@ -10150,13 +10162,13 @@ pub async fn ensure_unique_artifact_path(
 /// "INSERT INTO artifact_metadata ... ON CONFLICT" + "UPDATE repositories
 /// SET updated_at = NOW()".
 pub async fn record_artifact_metadata(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     format: &str,
     metadata: &serde_json::Value,
 ) {
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $3",
@@ -10167,7 +10179,7 @@ pub async fn record_artifact_metadata(
     .execute(db)
     .await;
 
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo_id)
         .execute(db)
         .await;
@@ -10219,7 +10231,7 @@ pub async fn serve_local_artifact(
 /// [`crate::storage::verify::integrity_failure_response`]. The bytes are
 /// already in memory, so a HEAD costs no extra read here.
 async fn verify_served_row(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     artifact_id: Uuid,
     content: &Bytes,
@@ -10227,12 +10239,13 @@ async fn verify_served_row(
     if !crate::storage::verify::serve_verification_enabled() {
         return Ok(());
     }
-    let row: Option<(String, String, i64)> =
-        sqlx::query_as("SELECT checksum_sha256, path, size_bytes FROM artifacts WHERE id = $1")
-            .bind(artifact_id)
-            .fetch_optional(db)
-            .await
-            .map_err(map_db_err)?;
+    let row: Option<(String, String, i64)> = arsenal_store::query_as(
+        "SELECT checksum_sha256, path, size_bytes FROM artifacts WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+    .map_err(map_db_err)?;
     let Some((checksum, path, size_bytes)) = row else {
         return Ok(());
     };
@@ -10617,7 +10630,7 @@ async fn gate_stored_bytes<K: crate::api::handlers::proxy_scan_archive::ArchiveK
 /// so holding a reference to it across this `.await` would make the calling
 /// handler's future non-`Send` and fail axum's `Handler` bound.
 pub async fn gate_and_record_streamed_local(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Option<Uuid>,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<(), Response> {
@@ -10890,7 +10903,7 @@ impl<'a> From<&'a RepoInfo> for CurationTarget<'a> {
 /// review queue.
 #[allow(clippy::result_large_err)]
 pub async fn enforce_curation<'a>(
-    db: &PgPool,
+    db: &StorePool,
     target: impl Into<CurationTarget<'a>>,
     package: &str,
     version: Option<&str>,
@@ -10906,7 +10919,7 @@ pub async fn enforce_curation<'a>(
 /// `reason` into that shape instead of losing them inside an opaque
 /// `Response`.
 pub async fn evaluate_curation<'a>(
-    db: &PgPool,
+    db: &StorePool,
     target: impl Into<CurationTarget<'a>>,
     package: &str,
     version: Option<&str>,
@@ -10987,7 +11000,7 @@ fn curation_verdict(
 /// the seam
 #[allow(clippy::result_large_err)]
 pub async fn enforce_curation_lookup(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     repo_key: &str,
     repo_type: &str,
@@ -11003,7 +11016,7 @@ pub async fn enforce_curation_lookup(
 /// [`evaluate_curation`]. The OCI `/v2` manifest GET/HEAD seams call this so
 /// the rule `reason` survives into the spec envelope's `detail` (#3110).
 pub async fn evaluate_curation_lookup(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     repo_key: &str,
     repo_type: &str,
@@ -11013,7 +11026,7 @@ pub async fn evaluate_curation_lookup(
     if !matches!(repo_type, "remote" | "virtual") {
         return Ok(());
     }
-    let row = sqlx::query_as::<_, (bool, String)>(
+    let row = arsenal_store::query_as::<_, (bool, String)>(
         "SELECT curation_enabled, curation_default_action FROM repositories WHERE id = $1",
     )
     .bind(repo_id)
@@ -11113,12 +11126,12 @@ pub fn on_demand_row_admitted(row_exists: bool, pending_rows: i64, cap: i64) -> 
 /// cost does not grow with the backlog) and report whether the row being
 /// ingested already exists — the two inputs [`on_demand_row_admitted`] needs.
 async fn ondemand_admission_inputs(
-    db: &PgPool,
+    db: &StorePool,
     staging_repo_id: Uuid,
     entry: &crate::services::curation_sync::CurationPackageEntry,
     cap: i64,
-) -> Result<(bool, i64), sqlx::Error> {
-    sqlx::query_as(
+) -> Result<(bool, i64), arsenal_store::Error> {
+    arsenal_store::query_as(
         r#"SELECT
              EXISTS(
                SELECT 1 FROM curation_packages
@@ -11144,7 +11157,7 @@ async fn ondemand_admission_inputs(
 }
 
 pub async fn enqueue_curation_on_demand(
-    db: &PgPool,
+    db: &StorePool,
     proxy_repo_id: Uuid,
     proxy_repo_type: &str,
     entry: crate::services::curation_sync::CurationPackageEntry,
@@ -11153,7 +11166,7 @@ pub async fn enqueue_curation_on_demand(
         return;
     }
     // Reverse lookup: the staging repos that curate this proxy repo.
-    let staging: Vec<Uuid> = match sqlx::query_scalar(
+    let staging: Vec<Uuid> = match arsenal_store::query_scalar(
         r#"SELECT id FROM repositories
            WHERE repo_type = 'staging'
              AND curation_enabled = true
@@ -12599,7 +12612,7 @@ pub(crate) fn stored_verdict_blocks_under_gate(
 ///
 /// [`record_proxy_scan_blocked`]: crate::services::audit_service::record_proxy_scan_blocked
 pub(crate) fn note_stored_verdict_block(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     digest: &str,
@@ -12618,7 +12631,7 @@ pub(crate) fn note_stored_verdict_block(
 /// [`scan_blocked_response`] for `filename`, after
 /// [`note_stored_verdict_block`] (#4987).
 pub(crate) fn audited_scan_blocked_response(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     filename: &str,
     digest: &str,
@@ -12634,7 +12647,7 @@ pub(crate) fn audited_scan_blocked_response(
 /// opted-in severity threshold serves, and a missing or unreadable verdict
 /// does not refuse (the path is not otherwise gated).
 pub(crate) async fn stored_vulnerable_verdict_blocks(
-    db: &PgPool,
+    db: &StorePool,
     digest: &str,
     severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> bool {
@@ -12715,7 +12728,7 @@ const VERDICT_POLL_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 /// request counts, and `decide_serve` is re-run on it: "a row exists" would
 /// serve the stale, foreign or graded-nothing row the gate just refused.
 ///
-/// A plain poll, not `pg_notify` plus a `PgListener`: N waiters cost N queries
+/// A plain poll, not `registry_event` plus a `Listener`: N waiters cost N queries
 /// a second, which is cheap next to N held scan permits.
 async fn await_conclusive_verdict(
     state: &crate::api::SharedState,
@@ -12994,7 +13007,7 @@ async fn record_unscannable_serve(
 ) {
     const REASON: &str = "identity_not_established";
     let (repo_key, format): (String, String) =
-        sqlx::query_as("SELECT key, format::text FROM repositories WHERE id = $1")
+        arsenal_store::query_as("SELECT key, format::text FROM repositories WHERE id = $1")
             .bind(repo_id)
             .fetch_optional(&state.db)
             .await
@@ -13714,7 +13727,7 @@ async fn record_scanned_proxy_download(
 /// fail-closed is exactly what cannot be read, so serving the walk unscanned
 /// could hand out a fail-closed member's unscanned bytes.
 pub(crate) async fn virtual_member_scan_policies(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     members: &[Repository],
 ) -> Result<Vec<Option<MemberScanPolicy>>, Response> {
@@ -13747,11 +13760,11 @@ pub(crate) async fn virtual_member_scan_policies(
 /// what cannot be read, so the caller must not serve unscanned.
 /// `context_id` (the pulled repository) only labels the log line.
 async fn read_scan_config_rows(
-    db: &PgPool,
+    db: &StorePool,
     context_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<(Uuid, ScanConfigRow)>, Response> {
-    let rows: Vec<(Uuid, bool, String, bool, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, bool, String, bool, String)> = arsenal_store::query_as(
         r#"SELECT repository_id, scan_on_proxy, proxy_scan_action,
                   block_on_policy_violation, severity_threshold
            FROM scan_configs WHERE repository_id = ANY($1)"#,
@@ -13826,7 +13839,7 @@ fn combined_member_policy(
 /// own resolver on `None` reads the setting then, so each download reads it
 /// once.
 pub(crate) async fn walk_virtual_members_with_scan<U, UFut, S, SFut>(
-    db: &PgPool,
+    db: &StorePool,
     virtual_id: Uuid,
     members: Vec<Repository>,
     mut unscanned_run: U,
@@ -14026,7 +14039,7 @@ pub(crate) async fn resolve_unscanned_member_run<F, Fut>(
     local_fetch: F,
     default_content_type: &str,
     record: Option<(
-        &PgPool,
+        &StorePool,
         &crate::api::middleware::download_telemetry::DownloadContext,
     )>,
     ctx: Option<&crate::api::middleware::download_telemetry::DownloadContext>,
@@ -14688,8 +14701,8 @@ mod scanned_proxy_file_tests {
                 out
             })
             .await;
-        let rows_for = |pool: PgPool, digest: String, repo: Uuid| async move {
-            sqlx::query_as::<_, (Option<Uuid>, serde_json::Value)>(
+        let rows_for = |pool: StorePool, digest: String, repo: Uuid| async move {
+            arsenal_store::query_as::<_, (Option<Uuid>, serde_json::Value)>(
                 "SELECT user_id, details FROM audit_log \
                   WHERE action = 'PROXY_SCAN_BLOCKED' AND resource_id = $1 \
                     AND details->>'checksum_sha256' = $2",
@@ -14711,7 +14724,7 @@ mod scanned_proxy_file_tests {
         // Give a (wrong) second write the same chance to land.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let settled = rows_for(fx.pool.clone(), digest.clone(), fx.repo_id).await;
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM audit_log WHERE action = 'PROXY_SCAN_BLOCKED' AND resource_id = $1",
         )
         .bind(fx.repo_id)
@@ -14846,7 +14859,7 @@ mod scanned_proxy_file_tests {
         let open_pending = open(&state, storage.as_ref(), &row).await;
 
         // Fail-closed with no verdict and no scanner: withheld.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = $1",
         )
         .bind(fx.repo_id)
@@ -14871,13 +14884,13 @@ mod scanned_proxy_file_tests {
         let over_cap = open(&state, storage.as_ref(), &huge).await;
 
         tdh::drop_proxy_verdicts(&fx.pool, &[digest]).await;
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM audit_log WHERE action = 'PROXY_SCAN_BLOCKED' AND resource_id = $1",
         )
         .bind(fx.repo_id)
         .execute(&fx.pool)
         .await;
-        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -14908,7 +14921,7 @@ mod scanned_proxy_file_tests {
             .exists(&content_key)
             .await
             .unwrap();
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
@@ -15096,7 +15109,7 @@ mod scanned_proxy_file_tests {
     }
 
     async fn queued_jobs(fx: &tdh::Fixture) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM scan_queue WHERE repository_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_queue WHERE repository_id = $1")
             .bind(fx.repo_id)
             .fetch_one(&fx.pool)
             .await
@@ -15268,7 +15281,10 @@ mod scanned_proxy_file_tests {
             "DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1",
             "DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1",
         ] {
-            let _ = sqlx::query(sql).bind(digest).execute(&fx.pool).await;
+            let _ = arsenal_store::query(sql)
+                .bind(digest)
+                .execute(&fx.pool)
+                .await;
         }
     }
 
@@ -15409,7 +15425,7 @@ mod scanned_proxy_file_tests {
         let (mut row, mut findings) = (None, 0i64);
         for _ in 0..150 {
             row = pss.lookup_verdict(&digest, PROXY_SCAN_TYPE).await.unwrap();
-            findings = sqlx::query_scalar(
+            findings = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM proxy_scan_findings WHERE checksum_sha256 = $1",
             )
             .bind(&digest)
@@ -16420,14 +16436,16 @@ mod tests {
             );
         }
         for digest in [&da, &db] {
-            let _ = sqlx::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
-                .bind(digest)
-                .execute(&fx.pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
-                .bind(digest)
-                .execute(&fx.pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
+                    .bind(digest)
+                    .execute(&fx.pool)
+                    .await;
+            let _ =
+                arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+                    .bind(digest)
+                    .execute(&fx.pool)
+                    .await;
         }
         fx.teardown().await;
     }
@@ -16645,10 +16663,11 @@ mod tests {
         assert_eq!(gate_reuse_4952(state, &d, established(&npm)).await, "403");
 
         for digest in &digests {
-            let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
-                .bind(digest)
-                .execute(&fx.pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+                    .bind(digest)
+                    .execute(&fx.pool)
+                    .await;
         }
         fx.teardown().await;
     }
@@ -17177,10 +17196,10 @@ mod tests {
     // retryable 503, never serve it unenforced. No database needed: the point
     // is the failure, so the pool can never connect
 
-    fn unreachable_curation_pool() -> PgPool {
-        sqlx::postgres::PgPoolOptions::new()
+    fn unreachable_curation_pool() -> StorePool {
+        arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(Duration::from_millis(200))
-            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool")
     }
 
@@ -19559,7 +19578,7 @@ mod tests {
         let set_action = |action: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE scan_configs SET proxy_scan_action = $2 WHERE repository_id = $1",
                 )
                 .bind(repo_id)
@@ -19623,7 +19642,7 @@ mod tests {
         set_action("record_only").await;
         assert!(matches!(redirect().await, Ok(Some(_))));
 
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await;
@@ -19632,7 +19651,7 @@ mod tests {
             "DELETE FROM scan_configs WHERE repository_id = $1",
             "DELETE FROM repositories WHERE id = $1",
         ] {
-            let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            let _ = arsenal_store::query(sql).bind(repo_id).execute(&pool).await;
         }
     }
 
@@ -19660,7 +19679,7 @@ mod tests {
 
         record_proxy_download(&state, repo_id, &repo_key, path, &ctx).await;
 
-        let storage_key: Option<String> = sqlx::query_scalar(
+        let storage_key: Option<String> = arsenal_store::query_scalar(
             "SELECT storage_key FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -19674,7 +19693,7 @@ mod tests {
             "placeholder catalog row keyed under a non-scoped key (a revert to unscoped): {storage_key}"
         );
         // cleanup
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -19707,7 +19726,7 @@ mod tests {
 
         let mut storage_key: Option<String> = None;
         for _ in 0..100 {
-            storage_key = sqlx::query_scalar(
+            storage_key = arsenal_store::query_scalar(
                 "SELECT storage_key FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
             )
             .bind(repo_id)
@@ -19726,7 +19745,7 @@ mod tests {
             storage_key.starts_with("proxy-cache/prod-eu/"),
             "deferred placeholder must key under the live scope, same as the sync variant: {storage_key}"
         );
-        let stats: i64 = sqlx::query_scalar(
+        let stats: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM proxy_download_statistics d \
              JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -19738,7 +19757,7 @@ mod tests {
         .expect("count statistics rows");
         assert_eq!(stats, 1, "exactly one statistics row per deferred serve");
 
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -19778,7 +19797,7 @@ mod tests {
 
         // Inline fallback: the row exists IMMEDIATELY when the call returns —
         // there is no spawned task to race.
-        let storage_key: Option<String> = sqlx::query_scalar(
+        let storage_key: Option<String> = arsenal_store::query_scalar(
             "SELECT storage_key FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -19791,7 +19810,7 @@ mod tests {
             "a saturated limiter must record inline, never drop the download event"
         );
 
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -20767,7 +20786,7 @@ mod tests {
         // internal_error. A saturated pool must surface as 503 (capacity shed)
         // so clients back off, not a bare 500 (#1437). Reproduce the exact sqlx
         // Display string, which does not contain the "PoolTimedOut" variant name.
-        let response = internal_error("Database", sqlx::Error::PoolTimedOut.to_string());
+        let response = internal_error("Database", arsenal_store::Error::PoolTimedOut.to_string());
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -20776,8 +20795,11 @@ mod tests {
         // The shadowing guard fails closed to 500 on real DB errors, but a
         // saturated pool is transient capacity: it must shed to 503 so clients
         // back off instead of paging ops (#1437).
-        let response =
-            shadowing_guard_db_err(uuid::Uuid::new_v4(), "maven", sqlx::Error::PoolTimedOut);
+        let response = shadowing_guard_db_err(
+            uuid::Uuid::new_v4(),
+            "maven",
+            arsenal_store::Error::PoolTimedOut,
+        );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -20785,8 +20807,11 @@ mod tests {
     fn test_shadowing_guard_db_err_other_error_fails_closed_500() {
         // Non-timeout DB failures must still fail closed to 500 (no 503 shed)
         // and must not leak the raw error text in the body.
-        let response =
-            shadowing_guard_db_err(uuid::Uuid::new_v4(), "generic", sqlx::Error::RowNotFound);
+        let response = shadowing_guard_db_err(
+            uuid::Uuid::new_v4(),
+            "generic",
+            arsenal_store::Error::RowNotFound,
+        );
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -21317,7 +21342,7 @@ mod tests {
         let refetch_calls = StdArc::new(AtomicUsize::new(0));
         let start = StdArc::new(tokio::sync::Barrier::new(3));
 
-        let spawn_call = |pool: PgPool,
+        let spawn_call = |pool: StorePool,
                           storage: StdArc<MissingThenPresentStorage>,
                           refetch_calls: StdArc<AtomicUsize>,
                           start: StdArc<tokio::sync::Barrier>| {
@@ -22310,7 +22335,7 @@ mod tests {
     //
     //     let Some(pool) = db_helpers::try_pool().await else { return; };
     //
-    // so the suite is a no-op without `DATABASE_URL` (matches the pattern in
+    // so the suite is a no-op without `INDENTIADB_URL` (matches the pattern in
     // conan.rs::test_helpers). The CI coverage job seeds Postgres + applies
     // migrations before running `cargo llvm-cov --lib`, so these tests do
     // execute and instrument the async helper bodies. Locally without a DB
@@ -22322,13 +22347,13 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::Arc;
 
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use uuid::Uuid;
 
         use crate::api::{AppState, SharedState};
         use crate::config::Config;
 
-        pub(crate) async fn try_pool() -> Option<PgPool> {
+        pub(crate) async fn try_pool() -> Option<StorePool> {
             // Skip only when no DB is configured/reachable AND not required; a
             // connect failure under AK_TESTS_REQUIRE_DB panics (no fiction-green,
             // #2924).
@@ -22342,7 +22367,7 @@ mod tests {
                 scan_worker_concurrency: None,
                 scan_worker_trivy_adapter_url: None,
                 scan_rescan_max_per_day: 0,
-                database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+                database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
                 bind_address: "127.0.0.1:0".into(),
                 log_level: "error".into(),
                 storage_backend: "filesystem".into(),
@@ -22371,11 +22396,11 @@ mod tests {
                 trivy_ignore_embedded_pom_declarations: false,
                 openscap_url: None,
                 openscap_profile: "standard".into(),
-                opensearch_url: None,
-                opensearch_username: None,
-                opensearch_password: None,
-                opensearch_allow_invalid_certs: false,
-                opensearch_index_prefix: String::new(),
+                indentiadb_search_url: None,
+                indentiadb_search_username: None,
+                indentiadb_search_password: None,
+                indentiadb_search_allow_invalid_certs: false,
+                indentiadb_search_index_prefix: String::new(),
                 scan_workspace_path: "/tmp/scan".into(),
                 demo_mode: false,
                 guest_access_enabled: true,
@@ -22428,11 +22453,7 @@ mod tests {
                 grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 database_max_connections: 20,
-                database_min_connections: 5,
                 database_acquire_timeout_secs: 30,
-                database_idle_timeout_secs: 600,
-                database_max_lifetime_secs: 1800,
-                database_tcp_keepalives: true,
                 auth_max_concurrency: crate::services::auth_service::TEST_AUTH_MAX_CONCURRENCY,
                 global_max_concurrency: 512,
                 global_request_timeout_secs: 120,
@@ -22519,7 +22540,7 @@ mod tests {
             }
         }
 
-        pub fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+        pub fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
             let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(
                 crate::storage::filesystem::FilesystemStorage::new(storage_path),
             );
@@ -22542,7 +22563,7 @@ mod tests {
         /// fast path: `config.storage_backend` must resolve through the
         /// registry to a redirect-capable backend.
         pub fn build_state_presigned(
-            pool: PgPool,
+            pool: StorePool,
             backend_name: &str,
             redirect_backend: Arc<dyn crate::storage::StorageBackend>,
         ) -> SharedState {
@@ -22562,10 +22583,10 @@ mod tests {
             Arc::new(AppState::new(config, pool, redirect_backend, registry))
         }
 
-        pub(crate) async fn create_user(pool: &PgPool) -> Uuid {
+        pub(crate) async fn create_user(pool: &StorePool) -> Uuid {
             let id = Uuid::new_v4();
             let username = format!("ph-test-u-{}", id);
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 r#"
                 INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
                 VALUES ($1, $2, $3, 'unused-hash', 'local', false, true)
@@ -22581,7 +22602,7 @@ mod tests {
         }
 
         pub(crate) async fn create_repo(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_type: &str,
             format: &str,
         ) -> (Uuid, String, PathBuf) {
@@ -22601,7 +22622,7 @@ mod tests {
                  VALUES ($1, $2, $3, $4, '{}'::repository_type, '{}'::repository_format, $5)",
                 repo_type, format
             );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(id)
                 .bind(&key)
                 .bind(format!("ph-test-{}", id))
@@ -22616,12 +22637,12 @@ mod tests {
         /// Insert a `virtual_repo_members` row so `fetch_virtual_members`
         /// returns `member_repo_id` when resolving `virtual_repo_id`.
         pub(crate) async fn link_member(
-            pool: &PgPool,
+            pool: &StorePool,
             virtual_repo_id: Uuid,
             member_repo_id: Uuid,
             priority: i32,
         ) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, $3)",
             )
@@ -22633,23 +22654,23 @@ mod tests {
             .expect("link virtual member");
         }
 
-        pub(crate) async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-            let _ = sqlx::query(
+        pub(crate) async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+            let _ = arsenal_store::query(
                 "DELETE FROM artifact_metadata WHERE artifact_id IN \
                  (SELECT id FROM artifacts WHERE repository_id = $1)",
             )
             .bind(repo_id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await;
@@ -23150,14 +23171,15 @@ mod tests {
         );
         // #2365: the download must be attributed to the real client, not the
         // historical '0.0.0.0' sentinel with no user.
-        let (ip, ua, uid): (Option<String>, Option<String>, Option<Uuid>) = sqlx::query_as(
-            "SELECT ip_address, user_agent, user_id FROM download_statistics \
+        let (ip, ua, uid): (Option<String>, Option<String>, Option<Uuid>) =
+            arsenal_store::query_as(
+                "SELECT ip_address, user_agent, user_id FROM download_statistics \
              WHERE artifact_id = $1",
-        )
-        .bind(artifact_id)
-        .fetch_one(&pool)
-        .await
-        .expect("download_statistics row");
+            )
+            .bind(artifact_id)
+            .fetch_one(&pool)
+            .await
+            .expect("download_statistics row");
         assert_eq!(ip.as_deref(), Some("203.0.113.77"));
         assert_eq!(ua.as_deref(), Some("serve-local-test/1.0"));
         assert_eq!(uid, Some(user_id));
@@ -23304,13 +23326,14 @@ mod tests {
         record_artifact_metadata(&pool, id, repo_id, "rpm", &meta).await;
 
         // Verify it was persisted.
-        let stored: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(id)
-                .fetch_optional(&pool)
-                .await
-                .expect("read meta")
-                .flatten();
+        let stored: Option<serde_json::Value> = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        .expect("read meta")
+        .flatten();
         assert!(stored.is_some());
         assert_eq!(stored.unwrap()["arch"], "x86_64");
 
@@ -23347,13 +23370,14 @@ mod tests {
         let m2 = serde_json::json!({"v": 2});
         record_artifact_metadata(&pool, id, repo_id, "hex", &m2).await;
 
-        let stored: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(id)
-                .fetch_optional(&pool)
-                .await
-                .expect("read meta")
-                .flatten();
+        let stored: Option<serde_json::Value> = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        .expect("read meta")
+        .flatten();
         assert_eq!(stored.unwrap()["v"], 2, "upsert should overwrite");
 
         db_helpers::cleanup(&pool, repo_id, user_id).await;
@@ -24025,7 +24049,7 @@ mod tests {
     /// cache-path validation rather than just silently caching under the
     /// wrong key.
     ///
-    /// Skipped when `DATABASE_URL` is unset (CI always sets it).
+    /// Skipped when `INDENTIADB_URL` is unset (CI always sets it).
     #[tokio::test]
     async fn test_proxy_fetch_streaming_response_with_cache_key_streams_split_paths_1998() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -24831,8 +24855,8 @@ mod tests {
     /// `local_fetch` closure panics if invoked, proving the redirect fired
     /// before any streaming / local fallback.
     ///
-    /// DB-gated like the other `try_pool` tests: skips when `DATABASE_URL` is
-    /// unset (no live Postgres), runs in CI where one is provisioned.
+    /// DB-gated like the other `try_pool` tests: skips when `INDENTIADB_URL` is
+    /// unset (no live Graph), runs in CI where one is provisioned.
     #[tokio::test]
     async fn test_resolve_virtual_download_streaming_returns_presigned_redirect_1555() {
         let Some(pool) = db_helpers::try_pool().await else {
@@ -25125,7 +25149,7 @@ mod tests {
     /// does not touch the database). Shared by the #2075 `proxy_fetch_or_redirect`
     /// tests.
     fn build_proxy_with_cache_backend(backend: StdArc<QuarantineRedirectStorage>) -> ProxyService {
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         // The never-connecting pool cannot answer the origin-policy gate
         // (#4506); these tests pin the quarantine half of the redirect gate.
@@ -25152,7 +25176,7 @@ mod tests {
         // The registry-side backend is irrelevant to the fast path; presigned
         // downloads must be enabled on the state config.
         let registry_storage = StdArc::new(RecordingStorage::new(/* supports = */ true));
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         let state = db_helpers::build_state_presigned(pool, "s3-test", registry_storage.clone());
 
@@ -25195,7 +25219,7 @@ mod tests {
         let fresh = StdArc::new(QuarantineRedirectStorage::new(/* quarantine = */ None));
         let proxy = build_proxy_with_cache_backend(fresh.clone());
         let registry_storage = StdArc::new(RecordingStorage::new(/* supports = */ true));
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         let state = db_helpers::build_state_presigned(pool, "s3-test", registry_storage.clone());
 
@@ -25290,12 +25314,12 @@ mod tests {
         let presigned_before = fresh.presign_calls.load(Ordering::SeqCst);
         let denied = fetch().await.map_or_else(|e| e.status(), |r| r.status());
 
-        sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -25486,7 +25510,7 @@ mod tests {
     /// contact) — never a 302 to the cached object, and must not sign.
     ///
     /// DB-gated like the sibling #1555 redirect test: skips without a live
-    /// Postgres, runs in CI where one is provisioned.
+    /// Graph, runs in CI where one is provisioned.
     #[tokio::test]
     async fn test_resolve_virtual_download_streaming_blocks_held_entry_2075() {
         let Some(pool) = db_helpers::try_pool().await else {
@@ -25590,7 +25614,7 @@ mod tests {
         super::put_artifact_bytes(&state, &repo_info, &storage_key, Bytes::from_static(body))
             .await
             .expect("seed proxy-cache payload on disk");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -25892,8 +25916,8 @@ mod tests {
     /// Count `download_statistics` rows attributed to any artifact in `repo_id`.
     /// Shared by the #2260 count-once tests so the assertion query is defined
     /// once (jscpd).
-    async fn download_stats_count_for_repo(pool: &PgPool, repo_id: Uuid) -> i64 {
-        sqlx::query_scalar::<_, i64>(
+    async fn download_stats_count_for_repo(pool: &StorePool, repo_id: Uuid) -> i64 {
+        arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM download_statistics ds \
              JOIN artifacts a ON a.id = ds.artifact_id \
              WHERE a.repository_id = $1",
@@ -25908,7 +25932,7 @@ mod tests {
     /// bounded ~2s budget is exhausted). Since #2522 `record_download` SPAWNS the
     /// `download_statistics` INSERT off the hot path, so these repo-scoped count
     /// assertions must tolerate the detached write's async timing.
-    async fn poll_repo_download_count(pool: &PgPool, repo_id: Uuid, expected: i64) -> i64 {
+    async fn poll_repo_download_count(pool: &StorePool, repo_id: Uuid, expected: i64) -> i64 {
         let mut last = -1;
         for _ in 0..100 {
             last = download_stats_count_for_repo(pool, repo_id).await;
@@ -25944,7 +25968,7 @@ mod tests {
         super::put_artifact_bytes(&state, &repo_info, &storage_key, Bytes::from_static(body))
             .await
             .expect("seed hosted payload on disk");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -26031,7 +26055,7 @@ mod tests {
         super::put_artifact_bytes(&state, &repo_info, &storage_key, Bytes::from_static(body))
             .await
             .expect("seed hosted payload on disk");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -26134,7 +26158,7 @@ mod tests {
         put_artifact_bytes(&state, &member_info, &storage_key, Bytes::from_static(body))
             .await
             .expect("seed member payload on disk");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -26205,7 +26229,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     async fn seed_member_artifact_3220(
         state: &crate::api::SharedState,
-        pool: &PgPool,
+        pool: &StorePool,
         member_id: Uuid,
         member_key: &str,
         member_dir: &std::path::Path,
@@ -26241,8 +26265,8 @@ mod tests {
     /// Enable `block_unscanned` on `repo_id`. Seeded artifacts have no
     /// `scan_results` rows at all, so they are unscanned and the policy blocks
     /// them — the same policy shape #3143 used for the direct routes.
-    async fn enable_block_unscanned_3220(pool: &PgPool, repo_id: Uuid) {
-        sqlx::query(
+    async fn enable_block_unscanned_3220(pool: &StorePool, repo_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -26254,8 +26278,8 @@ mod tests {
         .expect("insert block_unscanned policy");
     }
 
-    async fn drop_scan_policies_3220(pool: &PgPool, repo_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+    async fn drop_scan_policies_3220(pool: &StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -26267,7 +26291,7 @@ mod tests {
     /// win. Returns the served status and body.
     async fn virtual_download_3220(
         state: &crate::api::SharedState,
-        pool: &PgPool,
+        pool: &StorePool,
         virtual_id: Uuid,
         path: &str,
     ) -> (StatusCode, Bytes) {
@@ -26822,7 +26846,7 @@ mod tests {
         // rows; private carrying a rule for an UNRELATED principal (the shape
         // whose absence used to make the gate fall open).
         let (public_id, _pk, public_dir) = db_helpers::create_repo(&pool, "local", "maven").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(public_id)
             .execute(&pool)
             .await
@@ -26956,12 +26980,12 @@ mod tests {
 
         // Clean the rows while the pool is still usable; the loaded `members`
         // vec is all the two calls under test need.
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         db_helpers::cleanup(&pool, member_id, user_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
@@ -27032,7 +27056,7 @@ mod tests {
         let (public_write_id, _k5, d5) = db_helpers::create_repo(&pool, "local", "maven").await;
         // `create_repo` leaves `is_public` at its DEFAULT false, so the four
         // above are private without an UPDATE. This one is the public control.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(public_write_id)
             .execute(&pool)
             .await
@@ -27160,7 +27184,7 @@ mod tests {
 
         // A bespoke role carrying `write` but NOT `read`.
         let role_name = format!("ph-test-writer-{}", Uuid::new_v4());
-        let role_id: Uuid = sqlx::query_scalar(
+        let role_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO roles (name, description, permissions) \
              VALUES ($1, 'write-only test role', ARRAY['write']::TEXT[]) RETURNING id",
         )
@@ -27168,7 +27192,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("create write-only role");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) VALUES ($1, $2, $3)",
         )
         .bind(user_id)
@@ -27208,7 +27232,7 @@ mod tests {
         for id in [writer_role_id, dev_role_id] {
             tdh::cleanup(&pool, id, user_id).await;
         }
-        let _ = sqlx::query("DELETE FROM roles WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM roles WHERE id = $1")
             .bind(role_id)
             .execute(&pool)
             .await;
@@ -27285,7 +27309,7 @@ mod tests {
     /// Remove every repo in `ids` (and its membership rows) plus the fixture
     /// user, then drop the temp storage dirs. Mirrors the per-test cleanup
     /// the surrounding db-backed tests open-code.
-    async fn cleanup_member_graph(pool: &PgPool, ids: &[Uuid], user_id: Uuid, dirs: &[PathBuf]) {
+    async fn cleanup_member_graph(pool: &StorePool, ids: &[Uuid], user_id: Uuid, dirs: &[PathBuf]) {
         // Membership rows reference both repos with ON DELETE CASCADE, but
         // deleting parent-first is not guaranteed to clear rows whose
         // member side is deleted later in the loop; remove them up front.
@@ -27293,13 +27317,13 @@ mod tests {
         // to `repositories`, so they must be removed explicitly or every run
         // leaks one per grant.
         for id in ids {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
             )
             .bind(id)
             .execute(pool)
             .await;
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM permissions WHERE target_type = 'repository' AND target_id = $1",
             )
             .bind(id)
@@ -27307,7 +27331,7 @@ mod tests {
             .await;
         }
         for id in ids {
-            let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
@@ -27317,7 +27341,7 @@ mod tests {
             if i == 0 {
                 db_helpers::cleanup(pool, *id, user_id).await;
             } else {
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(pool)
                     .await;
@@ -27615,7 +27639,7 @@ mod tests {
         db_helpers::link_member(&pool, mid_id, leaf_id, 1).await;
         // Public intermediate, private leaf: a single-level check saw only
         // the public intermediate and reported "all public".
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(mid_id)
             .execute(&pool)
             .await
@@ -27625,7 +27649,7 @@ mod tests {
         let cacheable_nested = virtual_aggregate_cacheable(&pool, root_id, true).await;
         let gated_before = virtual_has_age_gated_member(&pool, root_id).await;
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET is_public = true, age_gate_enabled = true WHERE id = $1",
         )
         .bind(leaf_id)
@@ -27676,7 +27700,7 @@ mod tests {
         let path = "shadow/1.0.0/shadow-1.0.0.bin";
         let mut inserted = Vec::new();
         for repo_id in [direct_id, nested_id] {
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO artifacts \
                  (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, 'shadow', 1, $3, 'application/octet-stream', $4) RETURNING id",
@@ -27725,7 +27749,7 @@ mod tests {
         db_helpers::link_member(&pool, virtual_id, hosted_id, 1).await;
         db_helpers::link_member(&pool, virtual_id, remote_id, 2).await;
         for (repo_id, artifact) in [(hosted_id, "owned"), (remote_id, "cached")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts \
                  (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
                  VALUES ($1, $2, $3, 1, $4, 'application/java-archive', $5)",
@@ -27870,7 +27894,7 @@ mod tests {
         db_helpers::link_member(&pool, root_id, promo_id, 2).await;
         db_helpers::link_member(&pool, root_id, open_id, 3).await;
         // locked_id: no grant at all. promo_id: writable but promotion_only.
-        sqlx::query("UPDATE repositories SET promotion_only = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET promotion_only = true WHERE id = $1")
             .bind(promo_id)
             .execute(&pool)
             .await
@@ -27978,13 +28002,14 @@ mod tests {
 
         let mut projects = Vec::new();
         for (tag, repo) in [("virtual", root_id), ("a", a_id), ("b", b_id)] {
-            let project: Uuid =
-                sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
-                    .bind(format!("p4-{tag}-{}", Uuid::new_v4().simple()))
-                    .fetch_one(&pool)
-                    .await
-                    .expect("create project");
-            sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+            let project: Uuid = arsenal_store::query_scalar(
+                "INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id",
+            )
+            .bind(format!("p4-{tag}-{}", Uuid::new_v4().simple()))
+            .fetch_one(&pool)
+            .await
+            .expect("create project");
+            arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
                 .bind(repo)
                 .bind(project)
                 .execute(&pool)
@@ -28035,18 +28060,18 @@ mod tests {
                 .map(|r| r.id);
 
         // Clean up BEFORE asserting so a failure does not leak the fixtures.
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM permissions WHERE target_type = 'project' AND target_id = ANY($1)",
         )
         .bind(&projects)
         .execute(&pool)
         .await;
         cleanup_member_graph(&pool, &[root_id, b_id, a_id], member_user, &[rd, db_, da]).await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(virtual_only_user)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM projects WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM projects WHERE id = ANY($1)")
             .bind(&projects)
             .execute(&pool)
             .await;
@@ -28103,7 +28128,7 @@ mod tests {
             db_helpers::create_repo(&pool, "local", "generic").await;
         let (private_id, private_key, private_dir) =
             db_helpers::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
             .bind(internal_id)
             .execute(&pool)
             .await
@@ -28207,7 +28232,7 @@ mod tests {
             (internal_id, "internal"),
             (public_id, "public"),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1",
             )
             .bind(id)
@@ -28228,7 +28253,7 @@ mod tests {
             (internal_id, internal_dir),
             (public_id, public_dir),
         ] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -28393,13 +28418,13 @@ mod tests {
     const SEEDED_BLOB_SIZE: i64 = 9;
 
     async fn seed_blob_artifact(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         user_id: Uuid,
         path: &str,
         storage_key: &str,
     ) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts ( \
                  repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by \
@@ -28419,19 +28444,25 @@ mod tests {
         .expect("seed blob artifact row")
     }
 
-    async fn download_stat_count(pool: &PgPool, artifact_id: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1")
-            .bind(artifact_id)
-            .fetch_one(pool)
-            .await
-            .expect("count download_statistics")
+    async fn download_stat_count(pool: &StorePool, artifact_id: Uuid) -> i64 {
+        arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(pool)
+        .await
+        .expect("count download_statistics")
     }
 
     /// Poll [`download_stat_count`] until it reaches `expected` (or a bounded
     /// ~2s budget is exhausted). Since #2522 `record_download` SPAWNS the
     /// `download_statistics` INSERT off the hot path, so these artifact-scoped
     /// count assertions must tolerate the detached write's async timing.
-    async fn poll_artifact_download_count(pool: &PgPool, artifact_id: Uuid, expected: i64) -> i64 {
+    async fn poll_artifact_download_count(
+        pool: &StorePool,
+        artifact_id: Uuid,
+        expected: i64,
+    ) -> i64 {
         let mut last = -1;
         for _ in 0..100 {
             last = download_stat_count(pool, artifact_id).await;
@@ -28885,20 +28916,20 @@ mod tests {
     // matches a `block` rule on a curation-enabled remote/virtual repo, and be
     // an inert no-op otherwise — hosted repos, curation disabled, or a
     // non-matching package. These pin the behaviour every format handler now
-    // depends on. DB-backed; skip silently when `DATABASE_URL` is unset so
+    // depends on. DB-backed; skip silently when `INDENTIADB_URL` is unset so
     // offline `cargo test --lib` stays usable.
 
     /// Create a repo of `repo_type`, set `curation_enabled`, and (optionally)
     /// insert a `block` rule for `blocked_pkg`. Returns (user_id, repo_id, key).
     async fn seed_curated_repo(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_type: &str,
         curation_enabled: bool,
         blocked_pkg: Option<&str>,
     ) -> (uuid::Uuid, uuid::Uuid, String) {
         let user_id = db_helpers::create_user(pool).await;
         let (repo_id, key, _) = db_helpers::create_repo(pool, repo_type, "npm").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET curation_enabled = $2, curation_default_action = 'allow' \
              WHERE id = $1",
         )
@@ -28908,7 +28939,7 @@ mod tests {
         .await
         .expect("enable curation");
         if let Some(pkg) = blocked_pkg {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
                  architecture, action, priority, reason, created_by) \
                  VALUES ($1, $2, '*', '*', 'block', 100, '#2930 test block', $3)",
@@ -28923,8 +28954,12 @@ mod tests {
         (user_id, repo_id, key)
     }
 
-    async fn curation_cleanup(pool: &sqlx::PgPool, repo_id: uuid::Uuid, user_id: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+    async fn curation_cleanup(
+        pool: &arsenal_store::StorePool,
+        repo_id: uuid::Uuid,
+        user_id: uuid::Uuid,
+    ) {
+        let _ = arsenal_store::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -29047,12 +29082,12 @@ mod tests {
     /// Attach a repo-scoped `popularity` rule (never global: a global rule
     /// would reach every peer test's npm/PyPI evaluation).
     async fn insert_popularity_rule(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         user_id: uuid::Uuid,
         config: serde_json::Value,
     ) -> uuid::Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
              architecture, action, priority, reason, rule_type, config, created_by) \
              VALUES ($1, '*', '*', '*', 'block', 100, '#5159 popularity', 'popularity', $2, $3) \
@@ -29083,7 +29118,7 @@ mod tests {
         .await;
         let repo = repo_info_for(repo_id, &key, "remote", true);
         let before_opt_in = evaluate_curation(&pool, &repo, LODASH_HOMOGLYPH, None).await;
-        sqlx::query("UPDATE curation_rules SET config = config || $2 WHERE id = $1")
+        arsenal_store::query("UPDATE curation_rules SET config = config || $2 WHERE id = $1")
             .bind(rule_id)
             .bind(serde_json::json!({"download_name_checks": true}))
             .execute(&pool)
@@ -29138,7 +29173,7 @@ mod tests {
 
         // The same blocking rule on a format without a popularity ecosystem
         // has no effect.
-        sqlx::query("UPDATE curation_rules SET config = $2 WHERE staging_repo_id = $1")
+        arsenal_store::query("UPDATE curation_rules SET config = $2 WHERE staging_repo_id = $1")
             .bind(repo_id)
             .bind(serde_json::json!({"block_typosquat": true, "download_name_checks": true}))
             .execute(&pool)
@@ -29214,7 +29249,9 @@ mod tests {
         )
     }
 
-    fn age_gate_svc(pool: sqlx::PgPool) -> crate::services::age_gate_service::AgeGateService {
+    fn age_gate_svc(
+        pool: arsenal_store::StorePool,
+    ) -> crate::services::age_gate_service::AgeGateService {
         use crate::services::event_bus::EventBus;
         crate::services::age_gate_service::AgeGateService::new(
             pool,
@@ -29274,7 +29311,7 @@ mod tests {
         };
         let user_id = db_helpers::create_user(&pool).await;
         let (repo_id, key, _) = db_helpers::create_repo(&pool, "remote", "npm").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET age_gate_enabled = true, age_gate_min_age_days = 30 \
              WHERE id = $1",
         )
@@ -29295,7 +29332,7 @@ mod tests {
         assert_eq!(body["error"], "age_gate_blocked");
         assert_eq!(body["package"], "seam-pkg");
         assert_eq!(body["min_age_days"], 30);
-        let (count,): (i64,) = sqlx::query_as(
+        let (count,): (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM age_gate_reviews \
              WHERE repository_id = $1 AND package_name = 'seam-pkg' AND status = 'pending'",
         )
@@ -29315,7 +29352,7 @@ mod tests {
         let out = enforce_age_gate(Some(&svc), &params, "seam-pkg", "3.0.0", None).await;
         assert!(out.is_err(), "missing publish evidence must block");
 
-        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -29702,7 +29739,7 @@ mod virtual_read_authz_tests {
         let (virtual_id, _vkey, virtual_dir) = tdh::create_repo(&pool, "virtual", "maven").await;
         let (public_id, _pk, public_dir) = tdh::create_repo(&pool, "local", "maven").await;
         let (private_id, _prk, private_dir) = tdh::create_repo(&pool, "local", "maven").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(public_id)
             .execute(&pool)
             .await
@@ -29740,7 +29777,7 @@ mod virtual_read_authz_tests {
 
         // Publish the private member and the aggregate becomes shareable again —
         // the positive control that this is not a blanket cache disable.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(private_id)
             .execute(&pool)
             .await
@@ -31670,7 +31707,7 @@ mod virtual_winner_recording_tests_3844 {
     /// front of their own wiremock upstream: `true` serves the tarball, `false`
     /// answers 404.
     struct Rig {
-        pool: PgPool,
+        pool: StorePool,
         virtual_id: Uuid,
         members: Vec<(Uuid, MockServer)>,
         proxy: Arc<ProxyService>,
@@ -31679,7 +31716,7 @@ mod virtual_winner_recording_tests_3844 {
     }
 
     impl Rig {
-        async fn new(pool: PgPool, serves: &[bool]) -> Self {
+        async fn new(pool: StorePool, serves: &[bool]) -> Self {
             let (virtual_id, _, _) = tdh::create_repo(&pool, "virtual", "npm").await;
             let mut members = Vec::new();
             for (priority, serves) in serves.iter().enumerate() {
@@ -31694,13 +31731,13 @@ mod virtual_winner_recording_tests_3844 {
                     .mount(&upstream)
                     .await;
                 let (member_id, _, _) = tdh::create_repo(&pool, "remote", "npm").await;
-                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                     .bind(upstream.uri())
                     .bind(member_id)
                     .execute(&pool)
                     .await
                     .expect("point member at its upstream");
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                      VALUES ($1, $2, $3)",
                 )
@@ -31761,7 +31798,7 @@ mod virtual_winner_recording_tests_3844 {
         /// `proxy_download_statistics` rows recorded under member `index` for
         /// exactly `path`, the canonical coordinate the member's cache uses.
         async fn recorded_at(&self, index: usize, path: &str) -> i64 {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
                  JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
                  WHERE a.repository_id = $1 AND a.path = $2",
@@ -31776,7 +31813,7 @@ mod virtual_winner_recording_tests_3844 {
         /// Every `proxy_download_statistics` row under member `index`, at any
         /// path.
         async fn recorded_any(&self, index: usize) -> i64 {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
                  JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
                  WHERE a.repository_id = $1",
@@ -31809,10 +31846,12 @@ mod virtual_winner_recording_tests_3844 {
 
         async fn teardown(self) {
             for (member_id, _) in &self.members {
-                let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
-                    .bind(member_id)
-                    .execute(&self.pool)
-                    .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
+                )
+                .bind(member_id)
+                .execute(&self.pool)
+                .await;
                 tdh::cleanup(&self.pool, *member_id, Uuid::nil()).await;
             }
             tdh::cleanup(&self.pool, self.virtual_id, Uuid::nil()).await;
@@ -32017,12 +32056,14 @@ mod virtual_winner_recording_tests_3844 {
         let rig = Rig::new(pool.clone(), &[true]).await;
         let path = tarball_path();
         let (local_id, local_key, local_dir) = tdh::create_repo(&pool, "local", "npm").await;
-        sqlx::query("UPDATE virtual_repo_members SET priority = 1 WHERE virtual_repo_id = $1")
-            .bind(rig.virtual_id)
-            .execute(&pool)
-            .await
-            .expect("move the remote member behind");
-        sqlx::query(
+        arsenal_store::query(
+            "UPDATE virtual_repo_members SET priority = 1 WHERE virtual_repo_id = $1",
+        )
+        .bind(rig.virtual_id)
+        .execute(&pool)
+        .await
+        .expect("move the remote member behind");
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -32042,7 +32083,7 @@ mod virtual_winner_recording_tests_3844 {
         )
         .await
         .expect("seed hosted bytes");
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'pkg', '1.0.0', 6, $3, 'application/gzip', $4) RETURNING id",
@@ -32079,12 +32120,13 @@ mod virtual_winner_recording_tests_3844 {
         drop(result);
         // A recorder the resolver spawned would land within this window.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let hosted_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_one(&pool)
-                .await
-                .expect("count hosted rows");
+        let hosted_rows: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count hosted rows");
         let remote_rows = rig.recorded_any(0).await;
         tdh::cleanup(&pool, local_id, Uuid::nil()).await;
         rig.teardown().await;

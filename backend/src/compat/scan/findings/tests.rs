@@ -519,8 +519,8 @@ fn nvd_pacing_follows_the_key() {
 // DB-backed
 // ---------------------------------------------------------------------------
 
-async fn repo(db: &PgPool, format: &str, root: &str) -> Uuid {
-    sqlx::query_scalar(
+async fn repo(db: &StorePool, format: &str, root: &str) -> Uuid {
+    arsenal_store::query_scalar(
         "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path) \
          VALUES ($1, $1, $2::repository_format, 'local', 'filesystem', $3) RETURNING id",
     )
@@ -532,8 +532,14 @@ async fn repo(db: &PgPool, format: &str, root: &str) -> Uuid {
     .unwrap()
 }
 
-async fn artifact(db: &PgPool, repo: Uuid, path: &str, name: &str, version: Option<&str>) -> Uuid {
-    sqlx::query_scalar(
+async fn artifact(
+    db: &StorePool,
+    repo: Uuid,
+    path: &str,
+    name: &str,
+    version: Option<&str>,
+) -> Uuid {
+    arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
          content_type, storage_key) VALUES ($1, $2, $3, $4, 6, $5, 'application/octet-stream', $2) \
          RETURNING id",
@@ -548,8 +554,8 @@ async fn artifact(db: &PgPool, repo: Uuid, path: &str, name: &str, version: Opti
     .unwrap()
 }
 
-async fn metadata(db: &PgPool, artifact: Uuid, format: &str, md: Value) {
-    sqlx::query(
+async fn metadata(db: &StorePool, artifact: Uuid, format: &str, md: Value) {
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, $2, $3)",
     )
     .bind(artifact)
@@ -561,13 +567,13 @@ async fn metadata(db: &PgPool, artifact: Uuid, format: &str, md: Value) {
 }
 
 async fn scan(
-    db: &PgPool,
+    db: &StorePool,
     artifact: Uuid,
     repo: Uuid,
     ty: &str,
     completeness: Option<&str>,
 ) -> Uuid {
-    let id: Uuid = sqlx::query_scalar(
+    let id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, started_at, \
          completed_at) VALUES ($1, $2, $3, 'completed', now(), now()) RETURNING id",
     )
@@ -578,7 +584,7 @@ async fn scan(
     .await
     .unwrap();
     if let Some(c) = completeness {
-        sqlx::query("UPDATE scan_results SET scan_completeness = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE scan_results SET scan_completeness = $2 WHERE id = $1")
             .bind(id)
             .bind(c)
             .execute(db)
@@ -590,7 +596,7 @@ async fn scan(
 
 #[allow(clippy::too_many_arguments)]
 async fn finding(
-    db: &PgPool,
+    db: &StorePool,
     scan: Uuid,
     artifact: Uuid,
     sev: &str,
@@ -598,7 +604,7 @@ async fn finding(
     fixed: &str,
     url: Option<&str>,
 ) {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
          affected_component, affected_version, fixed_version, source_url) \
          VALUES ($1, $2, $3, $4, $4, 'lodash', '4.17.15', $5, $6)",
@@ -661,7 +667,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     finding(&db, fs, a, "high", &cve, ">=4.17.19", None).await;
     finding(&db, fs, a, "high", &cve, ">=4.17.19", None).await;
     finding(&db, fs, a, "medium", &other, ">=4.17.19", None).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO scan_packages (scan_result_id, artifact_id, name, version, purl) \
          VALUES ($1, $2, 'lodash', '4.17.15', 'pkg:npm/lodash@4.17.15')",
     )
@@ -672,7 +678,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     .unwrap();
 
     ingest(&db, None, a, false).await.unwrap();
-    let rows: Vec<(String, String, String, Vec<String>)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, Vec<String>)> = arsenal_store::query_as(
         "SELECT f.issue_id, i.issue_key, f.component_id, f.fixed_versions FROM compat_xr_findings f \
          JOIN compat_xr_issues i USING (issue_id) WHERE f.artifact_id = $1 ORDER BY i.issue_key",
     )
@@ -686,7 +692,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     assert_eq!(rows[0].2, "npm://lodash:4.17.15");
     assert_eq!(rows[0].3, vec!["[4.17.19]"]);
     assert_eq!(rows[1].1, other);
-    let comps: Vec<(String, Vec<String>, bool)> = sqlx::query_as(
+    let comps: Vec<(String, Vec<String>, bool)> = arsenal_store::query_as(
         "SELECT component_id, licenses, is_root FROM compat_xr_components WHERE artifact_id = $1",
     )
     .bind(a)
@@ -701,7 +707,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     // Re-ingest keeps the ids; ensure() sees fresh findings and does nothing.
     ingest(&db, None, a, false).await.unwrap();
     ensure(&db, None, a).await.unwrap();
-    let again: Vec<String> = sqlx::query_scalar(
+    let again: Vec<String> = arsenal_store::query_scalar(
         "SELECT f.issue_id FROM compat_xr_findings f JOIN compat_xr_issues i USING (issue_id) \
          WHERE f.artifact_id = $1 ORDER BY i.issue_key",
     )
@@ -728,7 +734,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     // Other tests' issues may be pending too: run until ours are done.
     for _ in 0..20 {
         enrich_pending(&db, &feeds, 200, false).await.unwrap();
-        let done: bool = sqlx::query_scalar(
+        let done: bool = arsenal_store::query_scalar(
             "SELECT bool_and(osv_at IS NOT NULL) FROM compat_xr_issues WHERE issue_key = ANY($1)",
         )
         .bind(vec![cve.clone(), other.clone()])
@@ -740,7 +746,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
         }
     }
     // NVD one at a time; force ours to be next.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_xr_issues SET nvd_at = now() WHERE nvd_at IS NULL AND issue_key <> $1",
     )
     .bind(&cve)
@@ -749,7 +755,7 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     .unwrap();
     assert_eq!(enrich_pending(&db, &feeds, 0, true).await.unwrap(), 1);
 
-    let (summary, v2, v2s, v3s, cwe, published, osv_tries, refs): Enriched = sqlx::query_as(
+    let (summary, v2, v2s, v3s, cwe, published, osv_tries, refs): Enriched = arsenal_store::query_as(
         "SELECT summary, cvss_v2_vector, cvss_v2_score, cvss_v3_score, cwe, published, osv_tries, \
          refs FROM compat_xr_issues WHERE issue_key = $1",
     )
@@ -770,21 +776,22 @@ async fn ingest_folds_scanners_and_enrichment_fills_the_issue() {
     assert_eq!(osv_tries, 0);
     assert_eq!(refs.as_array().map(Vec::len), Some(1));
     // The other advisory id is unknown to the (mock) feed: given up at once.
-    let (osv_at, tries): (Option<chrono::DateTime<chrono::Utc>>, i32) =
-        sqlx::query_as("SELECT osv_at, osv_tries FROM compat_xr_issues WHERE issue_key = $1")
-            .bind(&other)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let (osv_at, tries): (Option<chrono::DateTime<chrono::Utc>>, i32) = arsenal_store::query_as(
+        "SELECT osv_at, osv_tries FROM compat_xr_issues WHERE issue_key = $1",
+    )
+    .bind(&other)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert!(osv_at.is_some());
     assert_eq!(tries, 1);
 
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(r)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM compat_xr_issues WHERE issue_key = ANY($1)")
+    arsenal_store::query("DELETE FROM compat_xr_issues WHERE issue_key = ANY($1)")
         .bind(vec![cve, other])
         .execute(&db)
         .await
@@ -830,7 +837,7 @@ async fn maven_licences_come_from_the_pom() {
     artifact(&db, r, &pom, "commons-collections", Some("3.2.1")).await;
     metadata(&db, jar, "maven", json!({"groupId":"commons-collections","artifactId":"commons-collections","version":"3.2.1"})).await;
     let fs = scan(&db, jar, r, "filesystem", None).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
          affected_component, affected_version, fixed_version) VALUES \
          ($1, $2, 'critical', 't', 'CVE-2015-7501', 'commons-collections:commons-collections', '3.2.1', '3.2.2'), \
@@ -842,7 +849,7 @@ async fn maven_licences_come_from_the_pom() {
     .await
     .unwrap();
     ingest(&db, Some(&registry), jar, false).await.unwrap();
-    let comps: Vec<(String, Vec<String>)> = sqlx::query_as(
+    let comps: Vec<(String, Vec<String>)> = arsenal_store::query_as(
         "SELECT component_id, licenses FROM compat_xr_components WHERE artifact_id = $1",
     )
     .bind(jar)
@@ -856,12 +863,13 @@ async fn maven_licences_come_from_the_pom() {
             vec!["Apache-2.0".into()]
         )]
     );
-    let n: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM compat_xr_findings WHERE artifact_id = $1")
-            .bind(jar)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let n: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM compat_xr_findings WHERE artifact_id = $1",
+    )
+    .bind(jar)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(n, 1);
 
     // An uncatalogued wheel without the fallback: just its root, Unknown.
@@ -876,7 +884,7 @@ async fn maven_licences_come_from_the_pom() {
     .await;
     scan(&db, whl, p, "dependency", Some("not_cataloged")).await;
     ingest(&db, Some(&registry), whl, false).await.unwrap();
-    let comps: Vec<(String, Vec<String>)> = sqlx::query_as(
+    let comps: Vec<(String, Vec<String>)> = arsenal_store::query_as(
         "SELECT component_id, licenses FROM compat_xr_components WHERE artifact_id = $1",
     )
     .bind(whl)
@@ -891,13 +899,13 @@ async fn maven_licences_come_from_the_pom() {
     ingest(&db, None, Uuid::new_v4(), false).await.unwrap();
 
     for id in [r, p] {
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(&db)
             .await
             .unwrap();
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_xr_issues WHERE issue_key = 'CVE-2015-7501' AND NOT EXISTS \
                  (SELECT 1 FROM compat_xr_findings f WHERE f.issue_id = compat_xr_issues.issue_id)",
     )

@@ -331,7 +331,7 @@ pub fn first_missing_blob<V>(
 /// has a `compat_repo_config` row). Repositories made through the native API
 /// keep the native behaviour, which accepts a manifest ahead of its blobs.
 pub async fn missing_blob_for_push<V>(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     body: &[u8],
     held: &std::collections::HashMap<String, V>,

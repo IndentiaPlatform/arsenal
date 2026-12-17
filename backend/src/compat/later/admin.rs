@@ -108,7 +108,7 @@ pub fn parse_names(body: &[u8]) -> Result<Vec<String>, ArtifactoryError> {
 // ------------------------------------------------------------ lockout ----
 
 async fn locked_users(State(state): State<SharedState>, _: Admin) -> Response {
-    let rows: Result<Vec<String>, _> = sqlx::query_scalar(
+    let rows: Result<Vec<String>, _> = arsenal_store::query_scalar(
         "SELECT username FROM users WHERE locked_until IS NOT NULL AND locked_until > now() \
          ORDER BY username",
     )
@@ -124,7 +124,7 @@ async fn locked_users(State(state): State<SharedState>, _: Admin) -> Response {
 async fn unlock(state: &SharedState, names: Option<&[String]>) -> Response {
     let done = match names {
         Some(names) => {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, \
                  last_failed_login_at = NULL WHERE username = ANY($1)",
             )
@@ -133,7 +133,7 @@ async fn unlock(state: &SharedState, names: Option<&[String]>) -> Response {
             .await
         }
         None => {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, \
                  last_failed_login_at = NULL \
                  WHERE failed_login_attempts <> 0 OR locked_until IS NOT NULL",
@@ -173,7 +173,7 @@ async fn set_expired(state: &SharedState, names: Option<&[String]>, expired: boo
     }
     let done = match names {
         Some(names) => {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE users SET must_change_password = $1, updated_at = now() \
                  WHERE password_hash IS NOT NULL AND username = ANY($2)",
             )
@@ -183,7 +183,7 @@ async fn set_expired(state: &SharedState, names: Option<&[String]>, expired: boo
             .await
         }
         None => {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE users SET must_change_password = $1, updated_at = now() \
                  WHERE password_hash IS NOT NULL",
             )
@@ -284,7 +284,7 @@ async fn change_password(
         return ArtifactoryError::forbidden(FORBIDDEN).into_response();
     }
     let row: Option<(uuid::Uuid, Option<String>)> =
-        match sqlx::query_as("SELECT id, password_hash FROM users WHERE username = $1")
+        match arsenal_store::query_as("SELECT id, password_hash FROM users WHERE username = $1")
             .bind(user)
             .fetch_optional(&state.db)
             .await

@@ -1,0 +1,434 @@
+//! Rebuildable in-process query evaluator. No file, network endpoint, or
+//! fallback persistence. Only IndentiaDB can acknowledge a write.
+use crate::engine::Engine;
+use crate::{Cell, Error, Response, Result, graph::Remote, plan};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+#[derive(Serialize, Deserialize)]
+struct Change {
+    table: String,
+    id: i64,
+    fields: Option<Vec<Value>>,
+}
+#[derive(Serialize, Deserialize)]
+struct Revision {
+    parent: String,
+    nonce: Uuid,
+    changes: Vec<Change>,
+    #[serde(default)]
+    events: Vec<(String, String)>,
+}
+fn encode(v: Cell) -> Value {
+    match v {
+        Cell::Null => Value::Null,
+        Cell::Integer(v) => json!(v),
+        Cell::Real(v) => json!(v),
+        Cell::Text(s) => Value::String(s),
+        Cell::Blob(data) => json!({"bytes":hex::encode(data)}),
+    }
+}
+fn decode(v: Value) -> Result<Cell> {
+    Ok(match v {
+        Value::String(s) => Cell::Text(s),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Cell::Integer(i)
+            } else {
+                Cell::Real(n.as_f64().ok_or_else(|| Error::invalid("number"))?)
+            }
+        }
+        Value::Null => Cell::Null,
+        v => Cell::Blob(
+            hex::decode(v["bytes"].as_str().ok_or_else(|| Error::invalid("blob"))?)
+                .map_err(|_| Error::invalid("bytes"))?,
+        ),
+    })
+}
+pub(crate) struct View {
+    pub db: Engine,
+    head: String,
+    pub invalidations: Arc<Mutex<Vec<(String, String)>>>,
+}
+impl View {
+    pub fn new() -> Result<Self> {
+        let invalidations = Arc::default();
+        let db = Engine::new(Arc::clone(&invalidations))?;
+        Ok(Self {
+            db,
+            head: String::new(),
+            invalidations,
+        })
+    }
+    pub fn abort(&mut self) {
+        self.db.abort()
+    }
+    fn apply(&mut self, items: Vec<Revision>) -> Result<()> {
+        self.db.begin();
+        let applied = (|| {
+            for revision in items.into_iter().rev() {
+                for c in revision.changes {
+                    let fields = c
+                        .fields
+                        .map(|v| {
+                            v.into_iter()
+                                .map(decode)
+                                .collect::<Result<Vec<_>>>()
+                                .map(Arc::new)
+                        })
+                        .transpose()?;
+                    self.db.state.put(&c.table, c.id, fields)?;
+                }
+            }
+            self.db.verify(true)
+        })();
+        if applied.is_ok() {
+            self.db.release()?;
+            self.db.state.dirty.clear();
+        } else {
+            self.db.rollback();
+        }
+        applied
+    }
+    pub async fn refresh(&mut self, remote: &Remote) -> Result<Vec<(String, String)>> {
+        self.abort();
+        self.load_head(remote, remote.head().await?).await
+    }
+    async fn load_head(&mut self, remote: &Remote, head: String) -> Result<Vec<(String, String)>> {
+        if self.head == head {
+            return Ok(vec![]);
+        }
+        let mut changes = vec![];
+        let mut next = head.clone();
+        while next != self.head {
+            if next.is_empty() {
+                return Err(Error::invalid("missing parent in IndentiaDB history"));
+            }
+            let data = remote.load(&next).await?;
+            let revision: Revision =
+                serde_json::from_str(&data).map_err(|_| Error::invalid("revision payload"))?;
+            next = revision.parent.clone();
+            changes.push(revision);
+        }
+        let events = changes
+            .iter_mut()
+            .rev()
+            .flat_map(|revision| std::mem::take(&mut revision.events))
+            .collect();
+        self.apply(changes)?;
+        self.head = head;
+        Ok(events)
+    }
+    fn delta(&mut self) -> Result<Option<String>> {
+        #[cfg(feature = "test-support")]
+        if self.db.state.veto {
+            return Err(Error::fault("23514", "injected deferred commit failure"));
+        }
+        let events = self.invalidations.lock().unwrap().clone();
+        if self.db.state.dirty.is_empty() && events.is_empty() {
+            return Ok(None);
+        }
+        self.db.verify(false)?;
+        let mut changes = Vec::new();
+        for (table, id) in &self.db.state.dirty {
+            let fields = self
+                .db
+                .state
+                .rows(table)?
+                .get(id)
+                .map(|row| row.iter().cloned().map(encode).collect());
+            changes.push(Change {
+                table: table.clone(),
+                id: *id,
+                fields,
+            });
+        }
+        Ok(Some(
+            serde_json::to_string(&Revision {
+                parent: self.head.clone(),
+                nonce: Uuid::new_v4(),
+                changes,
+                events,
+            })
+            .map_err(|_| Error::invalid("row payload"))?,
+        ))
+    }
+    pub async fn commit(&mut self, remote: &Remote) -> Result<Vec<(String, String)>> {
+        let next = if let Some(delta) = self.delta()? {
+            Some(remote.commit(&self.head, &delta).await?)
+        } else {
+            None
+        };
+        self.db.release()?;
+        self.db.readonly = false;
+        self.db.state.deferred = false;
+        if let Some(next) = next {
+            self.head = next;
+        }
+        self.db.state.dirty.clear();
+        let events = std::mem::take(&mut *self.invalidations.lock().unwrap());
+        Ok(events)
+    }
+    pub async fn statement(&mut self, sql: &str, params: Vec<Cell>) -> Result<Response> {
+        let result = self.run(sql, params);
+        #[cfg(feature = "test-support")]
+        {
+            // Hold the transaction open without blocking the Tokio runtime.
+            let ms = std::mem::take(&mut self.db.pause);
+            if ms != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
+        result
+    }
+
+    pub fn run(&mut self, sql: &str, params: Vec<Cell>) -> Result<Response> {
+        let query = plan::lower(sql);
+        let result = self.db.run(&query, params);
+        if let Err(e) = &result
+            && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("HY000")
+        {
+            tracing::warn!(statement=%&crate::graph::hash(sql)[..12],error=%e,"unsupported registry query");
+            #[cfg(debug_assertions)]
+            if std::env::var_os("ARSENAL_TEST_QUERY_TRACE").is_some() {
+                eprintln!("PLAN {query} => {e}");
+            }
+        }
+        result
+    }
+    #[cfg(test)]
+    pub fn validate(&self, sql: &str) -> Result<()> {
+        Engine::validate(sql)
+    }
+}
+
+// An offline export has one typed object per row, a count for *every*
+// source table (including empty ones), and an explicit end marker. Reject a
+// truncated stream before publishing any part of it.
+pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> Result<usize> {
+    use crate::archive;
+    use std::collections::BTreeMap;
+    if !remote.head().await?.is_empty() {
+        return Err(Error::invalid("destination tenant is not empty"));
+    }
+    let mut view = View::new()?;
+    view.db.replay = true;
+    view.db.state.high_water.clear();
+    view.db.begin();
+    for table in view.db.state.tables.values_mut() {
+        *table = Arc::default();
+    }
+    let mut counts: BTreeMap<&str, usize> = archive::tables()
+        .filter(|t| *t != "migration_sync_history")
+        .map(|t| (t, 0))
+        .collect();
+    let mut total = 0usize;
+    let mut complete = false;
+
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line?;
+        let problem = || Error::invalid(&format!("snapshot data on line {}", line_no + 1));
+        let record: Value = serde_json::from_str(&line).map_err(|_| problem())?;
+        if line_no == 0 {
+            if record != json!({"arsenal":1}) {
+                return Err(problem());
+            }
+            continue;
+        }
+        if complete {
+            return Err(problem());
+        }
+        if record == json!({"end":true}) {
+            if !counts.is_empty() {
+                return Err(Error::invalid("missing table counts"));
+            }
+            complete = true;
+            continue;
+        }
+        let table = record["table"].as_str().ok_or_else(problem)?;
+        let count = counts.get_mut(table).ok_or_else(problem)?;
+        if let Some(expected) = record["count"].as_u64() {
+            if expected != *count as u64 || record.get("row").is_some() {
+                return Err(problem());
+            }
+            counts.remove(table);
+            continue;
+        }
+        let mut row = record["row"].clone();
+        let fields = &archive::SCHEMA[table];
+        let data = row.as_object_mut().ok_or_else(problem)?;
+        if data.keys().any(|k| !fields.contains_key(k)) {
+            return Err(problem());
+        }
+        for (name, ty) in fields {
+            if name == "migration_metadata"
+                && matches!(table, "users" | "groups")
+                && !data.contains_key(name)
+            {
+                continue;
+            }
+            let value = data.get_mut(name).ok_or_else(problem)?;
+            if value.is_null() {
+                continue;
+            }
+            if ty == "timestamptz" {
+                let time = value
+                    .as_str()
+                    .ok_or_else(problem)?
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .map_err(|_| problem())?;
+                *value = Value::String(time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+            }
+            if !archive::accepts(ty, value) {
+                return Err(problem());
+            }
+        }
+        let projected = view
+            .db
+            .import_row(table, &row)
+            .map_err(|e| Error::Protocol(format!("{}: {e}", problem())))?;
+        if row
+            .as_object()
+            .unwrap()
+            .iter()
+            .any(|(key, value)| projected.get(key) != Some(value))
+        {
+            return Err(problem());
+        }
+        *count += 1;
+        total += 1;
+    }
+    if !complete || total == 0 {
+        return Err(Error::invalid("truncated or empty snapshot"));
+    }
+    view.db.verify(true)?;
+    // Persist the seed deletions as a separate first revision. A source may
+    // assign its built-in roles different IDs, or insert them in a different order.
+    let expected = fingerprint(&view.db)?;
+    let mut chunks = vec![];
+    let mut chunk = vec![];
+    let mut bytes = 0;
+    for table in archive::tables() {
+        for (&id, row) in view.db.state.rows(table)? {
+            let fields = row.iter().cloned().map(encode).collect();
+            let change = Change {
+                table: table.to_string(),
+                id,
+                fields: Some(fields),
+            };
+            let size = serde_json::to_vec(&change)
+                .map_err(|_| Error::invalid("snapshot row"))?
+                .len();
+            if size > 16 * 1024 * 1024 {
+                return Err(Error::invalid("snapshot row exceeds 16 MiB"));
+            }
+            if bytes + size > 512 * 1024 && !chunk.is_empty() {
+                chunks.push(std::mem::take(&mut chunk));
+                bytes = 0
+            }
+            bytes += size;
+            chunk.push(change)
+        }
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk)
+    }
+    view.db.rollback();
+    let mut initial = vec![];
+    for table in archive::tables() {
+        for &id in view.db.state.rows(table)?.keys() {
+            initial.push(Change {
+                table: table.into(),
+                id,
+                fields: None,
+            });
+        }
+    }
+    chunks.insert(0, initial);
+    let mut parent = String::new();
+    for changes in chunks {
+        let rev = Revision {
+            changes,
+            parent,
+            nonce: Uuid::new_v4(),
+            events: vec![],
+        };
+        let data = serde_json::to_string(&rev).map_err(|_| Error::invalid("snapshot chunk"))?;
+        parent = remote.stage(&data).await?;
+    }
+    // Verify every value from staged revisions before any reader can see the import.
+    let mut reopened = View::new()?;
+    reopened.load_head(remote, parent.clone()).await?;
+    if fingerprint(&reopened.db)? != expected {
+        return Err(Error::invalid(
+            "restored registry differs from source projection",
+        ));
+    }
+    remote.publish_import(&parent).await?;
+    Ok(total)
+}
+
+fn fingerprint(db: &Engine) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for table in crate::archive::tables() {
+        for (&id, row) in db.state.rows(table)? {
+            let data = std::iter::once(Cell::Integer(id))
+                .chain(row.iter().cloned())
+                .map(encode)
+                .collect::<Vec<_>>();
+            let encoded = serde_json::to_vec(&(table, data))
+                .map_err(|_| Error::invalid("registry fingerprint"))?;
+            digest.update((encoded.len() as u64).to_le_bytes());
+            digest.update(encoded);
+        }
+    }
+    Ok(digest.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Encode, Row};
+
+    #[test]
+    fn v1_revision_replay_preserves_ids_and_rejects_partial_updates() {
+        let mut v = View::new().unwrap();
+        let change = json!({"table":"advisory_deltas","id":43,"fields":[43,"maven","sample","[]",0,"2026-03-01T10:00:00.000000Z",null]});
+        let revision = |changes: Value| {
+            serde_json::from_value::<Revision>(
+                json!({"parent":"","nonce":Uuid::nil(),"changes":changes}),
+            )
+            .unwrap()
+        };
+        v.apply(vec![revision(json!([change]))]).unwrap();
+        let result = v
+            .run("SELECT id,name FROM advisory_deltas", vec![])
+            .unwrap();
+        assert_eq!(result.rows[0].get::<i64, _>("id"), 43);
+        assert_eq!(result.rows[0].get::<String, _>("name"), "sample");
+        let deletion = json!({"table":"advisory_deltas","id":43,"fields":null});
+        let malformed = json!({"table":"advisory_deltas","id":44,"fields":[44]});
+        assert!(
+            v.apply(vec![revision(json!([deletion, malformed]))])
+                .is_err()
+        );
+        assert_eq!(
+            v.run("SELECT * FROM advisory_deltas", vec![])
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        v.apply(vec![revision(json!([deletion]))]).unwrap();
+        let created = v
+            .run(
+                "INSERT INTO advisory_deltas(ecosystem,name) VALUES ('maven',$1) RETURNING id",
+                vec!["next".encode()],
+            )
+            .unwrap();
+        assert_eq!(created.rows[0].get::<i64, _>(0), 44);
+    }
+}

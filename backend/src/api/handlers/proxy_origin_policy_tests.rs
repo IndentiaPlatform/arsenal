@@ -29,7 +29,7 @@ mod tests {
     const BYTES: &[u8] = b"proxied-bytes-4506";
 
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         upstream: MockServer,
         user: Uuid,
@@ -41,7 +41,7 @@ mod tests {
     }
 
     impl Rig {
-        async fn new(pool: sqlx::PgPool) -> Self {
+        async fn new(pool: arsenal_store::StorePool) -> Self {
             let upstream = MockServer::start().await;
             for p in [GENERIC_PATH, "o/2/uncached.bin", MAVEN_PATH] {
                 Mock::given(method("GET"))
@@ -54,7 +54,7 @@ mod tests {
             let (m_id, m_key, _) = tdh::create_repo(&pool, "remote", "maven").await;
             let (v_id, v_key, _) = tdh::create_repo(&pool, "virtual", "generic").await;
             for id in [g_id, m_id] {
-                sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                     .bind(upstream.uri())
                     .bind(id)
                     .execute(&pool)
@@ -121,7 +121,7 @@ mod tests {
 
         async fn clear_policies(&self) {
             for id in [self.generic.0, self.maven.0, self.virt.0] {
-                sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+                arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await
@@ -141,20 +141,20 @@ mod tests {
 
         async fn teardown(self) {
             self.clear_policies().await;
-            sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
                 .bind(self.virt.0)
                 .execute(&self.pool)
                 .await
                 .ok();
             for id in [self.virt.0, self.maven.0] {
-                sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+                arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await
                     .ok();
                 tdh::cleanup(&self.pool, id, self.user).await;
             }
-            sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+            arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
                 .bind(self.generic.0)
                 .execute(&self.pool)
                 .await
@@ -196,7 +196,7 @@ mod tests {
             rig.get(rig.generic_rest(GENERIC_PATH)).await,
         );
         assert_served("maven first fetch", rig.get(maven_uri.clone()).await);
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM artifacts WHERE repository_id = ANY($1) AND NOT is_deleted",
         )
         .bind(vec![rig.generic.0, rig.maven.0])

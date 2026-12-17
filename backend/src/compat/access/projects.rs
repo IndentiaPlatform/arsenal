@@ -18,6 +18,7 @@
 //! (task 3.4). Other waves that keep per-project rows clean up through
 //! [`on_delete_hooks`].
 
+use arsenal_store::{Graph, StorePool, Transaction};
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
@@ -28,7 +29,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -68,7 +68,7 @@ fn conflict(key: &str) -> AccessError {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -272,17 +272,17 @@ fn from_row(row: ProjectRow) -> Project {
 
 /// Every Access project. Native keys an Access key cannot have (the
 /// `_default` placeholder) are left out.
-pub async fn list_projects(db: &PgPool) -> AccessResult<Vec<Project>> {
+pub async fn list_projects(db: &StorePool) -> AccessResult<Vec<Project>> {
     let rows: Vec<ProjectRow> =
-        sqlx::query_as(select_project!("WHERE p.key ~ '^[a-z]' ORDER BY p.key"))
+        arsenal_store::query_as(select_project!("WHERE p.key ~ '^[a-z]' ORDER BY p.key"))
             .fetch_all(db)
             .await
             .map_err(db_err)?;
     Ok(rows.into_iter().map(from_row).collect())
 }
 
-pub async fn find_project(db: &PgPool, key: &str) -> AccessResult<Option<Project>> {
-    let row: Option<ProjectRow> = sqlx::query_as(select_project!("WHERE p.key = $1"))
+pub async fn find_project(db: &StorePool, key: &str) -> AccessResult<Option<Project>> {
+    let row: Option<ProjectRow> = arsenal_store::query_as(select_project!("WHERE p.key = $1"))
         .bind(key)
         .fetch_optional(db)
         .await
@@ -291,14 +291,14 @@ pub async fn find_project(db: &PgPool, key: &str) -> AccessResult<Option<Project
 }
 
 /// The project with key `key`, or `404` "Could not find project".
-pub async fn existing_project(db: &PgPool, key: &str) -> AccessResult<Project> {
+pub async fn existing_project(db: &StorePool, key: &str) -> AccessResult<Project> {
     find_project(db, key)
         .await?
         .ok_or_else(|| project_not_found(key))
 }
 
-async fn write_config(tx: &mut Transaction<'_, Postgres>, p: &Project) -> AccessResult<()> {
-    sqlx::query(
+async fn write_config(tx: &mut Transaction<'_, Graph>, p: &Project) -> AccessResult<()> {
+    arsenal_store::query(
         "INSERT INTO compat_ax_project_config \
            (project_id, soft_limit, storage_quota_email_notification, admin_privileges, updated_at) \
          VALUES ($1, $2, $3, $4, now()) \
@@ -317,9 +317,9 @@ async fn write_config(tx: &mut Transaction<'_, Postgres>, p: &Project) -> Access
 }
 
 /// Insert a project (`409` when the key is taken).
-pub async fn create_project(db: &PgPool, mut project: Project) -> AccessResult<Project> {
+pub async fn create_project(db: &StorePool, mut project: Project) -> AccessResult<Project> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let id: Option<Uuid> = sqlx::query_scalar(
+    let id: Option<Uuid> = arsenal_store::query_scalar(
         "INSERT INTO projects (key, name, description, quota_bytes) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (key) DO NOTHING RETURNING id",
     )
@@ -337,9 +337,9 @@ pub async fn create_project(db: &PgPool, mut project: Project) -> AccessResult<P
 }
 
 /// Store an updated project (native row and config row).
-pub async fn update_project(db: &PgPool, project: &Project) -> AccessResult<()> {
+pub async fn update_project(db: &StorePool, project: &Project) -> AccessResult<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE projects SET name = $2, description = $3, quota_bytes = $4, updated_at = now() \
          WHERE id = $1",
     )
@@ -371,16 +371,18 @@ pub fn still_holds(key: &str, repositories: &[String]) -> Option<AccessError> {
 /// lifecycles) add their cleanup as one call each (coordination table of
 /// `compat/PLAN-access.md`).
 pub async fn on_delete_hooks(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     project_id: Uuid,
 ) -> AccessResult<()> {
     // Native project membership grants (`permissions`, target_type
     // 'project') have no foreign key to the project.
-    sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
-        .bind(project_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+    arsenal_store::query(
+        "DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1",
+    )
+    .bind(project_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
     // The project's stages, lifecycle and event subscriptions go with the
     // project row: the lifecycle wave's trigger `compat_lc_project_deleted`
     // (migration 803) removes them, whichever API deletes the project.
@@ -389,9 +391,9 @@ pub async fn on_delete_hooks(
 
 /// Delete an empty project (`404` unknown, `400` while it holds
 /// repositories).
-pub async fn delete_project(db: &PgPool, key: &str) -> AccessResult<()> {
+pub async fn delete_project(db: &StorePool, key: &str) -> AccessResult<()> {
     let project = existing_project(db, key).await?;
-    let repositories: Vec<String> = sqlx::query_scalar(
+    let repositories: Vec<String> = arsenal_store::query_scalar(
         // A repository whose delete job is still running (`~deleting~...`)
         // is already gone for the API.
         "SELECT key FROM repositories WHERE project_id = $1 AND key NOT LIKE '~%' ORDER BY key",
@@ -405,7 +407,7 @@ pub async fn delete_project(db: &PgPool, key: &str) -> AccessResult<()> {
     }
     let mut tx = db.begin().await.map_err(db_err)?;
     on_delete_hooks(&mut tx, project.id).await?;
-    sqlx::query("DELETE FROM projects WHERE id = $1")
+    arsenal_store::query("DELETE FROM projects WHERE id = $1")
         .bind(project.id)
         .execute(&mut *tx)
         .await
@@ -416,11 +418,11 @@ pub async fn delete_project(db: &PgPool, key: &str) -> AccessResult<()> {
 /// The projects in which `user_id` holds `role`, directly or through one of
 /// its groups.
 pub async fn projects_with_role(
-    db: &PgPool,
+    db: &StorePool,
     user_id: Uuid,
     role: &str,
 ) -> AccessResult<Vec<Project>> {
-    let rows: Vec<ProjectRow> = sqlx::query_as(select_project!(
+    let rows: Vec<ProjectRow> = arsenal_store::query_as(select_project!(
         "WHERE p.key ~ '^[a-z]' AND EXISTS ( \
            SELECT 1 FROM compat_ax_project_members m \
            WHERE m.project_id = p.id AND $2 = ANY(m.roles) AND ( \

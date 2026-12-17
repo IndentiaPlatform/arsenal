@@ -314,7 +314,7 @@ async fn storage_size(
     _a: CompatAdmin,
     State(state): State<SharedState>,
 ) -> Result<Response, ArtifactoryError> {
-    let bytes: i64 = sqlx::query_scalar(
+    let bytes: i64 = arsenal_store::query_scalar(
         "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts WHERE is_deleted = false",
     )
     .fetch_one(&state.db)

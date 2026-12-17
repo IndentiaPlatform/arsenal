@@ -11,11 +11,11 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::NexusError;
@@ -135,8 +135,8 @@ pub(super) fn spawn_drop_cached(state: &SharedState, repo: &Resolved, path: &str
 }
 
 /// Whether the proxy cache of `repository_id` holds a finished `path`.
-async fn cached(db: &PgPool, repository_id: uuid::Uuid, path: &str) -> bool {
-    sqlx::query_scalar::<_, bool>(
+async fn cached(db: &StorePool, repository_id: uuid::Uuid, path: &str) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM proxy_cache_artifacts \
            WHERE repository_id = $1 AND ltrim(path, '/') = $2 \
              AND length(checksum_sha256) = 64)",
@@ -149,13 +149,14 @@ async fn cached(db: &PgPool, repository_id: uuid::Uuid, path: &str) -> bool {
 }
 
 /// Remove the asset row of `path` (mirrored from the proxy cache).
-async fn drop_asset(db: &PgPool, repository_id: uuid::Uuid, path: &str) {
-    let removed =
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1 AND path IN ($2, '/' || $2)")
-            .bind(repository_id)
-            .bind(path)
-            .execute(db)
-            .await;
+async fn drop_asset(db: &StorePool, repository_id: uuid::Uuid, path: &str) {
+    let removed = arsenal_store::query(
+        "DELETE FROM artifacts WHERE repository_id = $1 AND path IN ($2, '/' || $2)",
+    )
+    .bind(repository_id)
+    .bind(path)
+    .execute(db)
+    .await;
     if let Err(e) = removed {
         tracing::warn!(%repository_id, path, error = %e, "nexus: invalid proxied asset kept");
     }

@@ -1047,7 +1047,10 @@ async fn download_package_with_token(
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_conda_repo(db: &sqlx::PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_conda_repo(
+    db: &arsenal_store::StorePool,
+    repo_key: &str,
+) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["conda", "conda_native"], "a Conda").await
 }
 
@@ -1057,13 +1060,13 @@ async fn resolve_conda_repo(db: &sqlx::PgPool, repo_key: &str) -> Result<RepoInf
 /// require valid credentials via the middleware-provided auth extension.
 /// Returns 401 with `WWW-Authenticate: Basic` if access is denied.
 async fn check_read_access(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: Option<AuthExtension>,
     repo: &RepoInfo,
 ) -> Result<(), Response> {
-    // Use a runtime query (not the sqlx::query! macro) to avoid offline cache changes
-    use sqlx::Row;
-    let is_public: bool = sqlx::query("SELECT is_public FROM repositories WHERE id = $1")
+    // Use a runtime query (not the arsenal_store::query! macro) to avoid offline cache changes
+    use arsenal_store::Row;
+    let is_public: bool = arsenal_store::query("SELECT is_public FROM repositories WHERE id = $1")
         .bind(repo.id)
         .fetch_one(db)
         .await
@@ -1082,7 +1085,7 @@ async fn check_read_access(
 /// The token is treated as an API token/access token. It's passed as the
 /// password in a pseudo-Basic auth flow (the username is "token").
 async fn authenticate_with_token(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     config: &crate::config::Config,
     token: &str,
 ) -> Result<uuid::Uuid, Response> {
@@ -1133,7 +1136,7 @@ pub(crate) struct CondaArtifact {
 /// Row shape for [`list_conda_artifacts`]. Runtime-checked (not the `query!`
 /// macro) so the quarantine columns need no `.sqlx` metadata regeneration
 /// (#4092) — the same trade-off [`list_removed_artifacts`] already makes.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct CondaArtifactRow {
     id: uuid::Uuid,
     path: String,
@@ -1177,7 +1180,7 @@ fn is_withdrawn(
 ///
 /// [`quarantine_service::listing_refusals`]: crate::services::quarantine_service::listing_refusals
 async fn policy_refused(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     ids: &[uuid::Uuid],
 ) -> Result<HashSet<uuid::Uuid>, Response> {
@@ -1205,7 +1208,7 @@ async fn policy_refused(
 ///
 /// [`quarantine_service::listing_policy_epoch`]: crate::services::quarantine_service::listing_policy_epoch
 pub(crate) async fn listing_policy_epoch(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<Option<u64>, Response> {
     crate::services::quarantine_service::listing_policy_epoch(db, repo_id)
@@ -1225,7 +1228,7 @@ fn policy_epoch_part(key: &mut merge_gate::MergeKeyBuilder, epoch: Option<u64>) 
 }
 
 async fn list_conda_artifacts(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<Vec<CondaArtifact>, Response> {
     list_conda_artifacts_at(db, repo_id, chrono::Utc::now()).await
@@ -1235,11 +1238,11 @@ async fn list_conda_artifacts(
 /// cache passes the database instant its revision was read at (#4174), so a
 /// render never disagrees with the hold-expiry check about which holds lapsed.
 async fn list_conda_artifacts_at(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<CondaArtifact>, Response> {
-    let rows = sqlx::query_as::<_, CondaArtifactRow>(
+    let rows = arsenal_store::query_as::<_, CondaArtifactRow>(
         r#"
         SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256,
                a.storage_key, am.metadata, a.quarantine_status, a.quarantine_until,
@@ -1595,7 +1598,7 @@ async fn channeldata_json(
 
 /// The hosted `channeldata.json` of `repo_id`, visibility decided at `now`.
 async fn render_hosted_channeldata(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<u8>, Response> {
@@ -1606,7 +1609,7 @@ async fn render_hosted_channeldata(
     // non-package row marks no revision, so it must not move the document
     // kept under one (#6090).
     let latest_versions: BTreeMap<String, String> = {
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT DISTINCT ON (a.name) a.name, a.version \
                FROM artifacts a \
               WHERE a.repository_id = $1 AND a.is_deleted = false \
@@ -1753,8 +1756,11 @@ const CHANNEL_NOTICES_CONFIG_KEY: &str = "conda_channel_notices";
 /// Read the stored CEP-6 notices for a repository. A missing or malformed
 /// value yields an empty list — a corrupt notice blob must never 500 the
 /// client-facing notices endpoint.
-async fn load_channel_notices(db: &sqlx::PgPool, repo_id: uuid::Uuid) -> Vec<serde_json::Value> {
-    let raw: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+async fn load_channel_notices(
+    db: &arsenal_store::StorePool,
+    repo_id: uuid::Uuid,
+) -> Vec<serde_json::Value> {
+    let raw: Option<String> = arsenal_store::query_scalar::<_, Option<String>>(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)
@@ -1801,18 +1807,18 @@ fn parse_channel_notices(raw: Option<String>) -> Vec<serde_json::Value> {
 /// that also keeps the corrupt-blob tolerance of [`parse_channel_notices`],
 /// which a cast in SQL would turn into a 500.
 async fn append_channel_notice(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     notice: serde_json::Value,
 ) -> Result<(), Response> {
-    let persist_err = |e: sqlx::Error| {
+    let persist_err = |e: arsenal_store::Error| {
         tracing::error!("Failed to persist channel notice: {}", e);
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     };
 
     let mut tx = db.begin().await.map_err(persist_err)?;
 
-    let locked: (Option<String>,) = sqlx::query_as(
+    let locked: (Option<String>,) = arsenal_store::query_as(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, '[]') \
          ON CONFLICT (repository_id, key) \
          DO UPDATE SET value = repository_config.value \
@@ -1831,7 +1837,7 @@ async fn append_channel_notice(
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     })?;
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repository_config SET value = $3, updated_at = NOW() \
          WHERE repository_id = $1 AND key = $2",
     )
@@ -2536,7 +2542,7 @@ async fn record_upstream_patch_generation(
         }
     };
     let generation = hex::encode(blake2_256(&content));
-    if let Err(e) = sqlx::query!(
+    if let Err(e) = arsenal_store::query!(
         r#"
         INSERT INTO conda_repodata_patch_generations (repository_id, subdir, generation)
         VALUES ($1, $2, $3)
@@ -3312,7 +3318,7 @@ fn shard_not_found() -> Response {
 /// [`build_virtual_repodata`] applies to hosted members, so a name two hosted
 /// members publish gets one shard holding both members' records.
 async fn hosted_shards(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_ids: &[uuid::Uuid],
     subdir: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, Response> {
@@ -4351,7 +4357,7 @@ async fn build_virtual_shard_index(
 /// hosted names left out entirely; the records dropped are counted per member
 /// in `ak_conda_allowlist_dropped_total`.
 async fn admit_hosted_shards(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     (ids, keys): (&[uuid::Uuid], &[String]),
     subdir: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -4422,7 +4428,7 @@ enum HostedShardSource {
 /// rebuilding what is dirty, with the database instant of the last check;
 /// `None` when a member's stored shards are not complete yet.
 async fn hosted_member_revisions(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     ids: &[uuid::Uuid],
     subdir: &str,
 ) -> Result<Option<(Vec<(uuid::Uuid, i64)>, chrono::DateTime<chrono::Utc>)>, Response> {
@@ -4447,7 +4453,7 @@ async fn hosted_member_revisions(
 /// stored shard; a name several publish is merged from their rows,
 /// first-writer-wins per filename, as [`hosted_shards`] merges.
 async fn stored_hosted_shards(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     ids: &[uuid::Uuid],
     subdir: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -5358,7 +5364,7 @@ fn encode_shard(shard: &serde_json::Value) -> Result<Vec<u8>, Response> {
 /// database connection or sqlx-offline cache update.
 #[cfg(test)]
 async fn list_removed_artifacts(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     subdir: &str,
 ) -> Result<Vec<String>, Response> {
@@ -5367,7 +5373,7 @@ async fn list_removed_artifacts(
 
 /// [`list_removed_artifacts`] with withdrawal decided at `now`.
 async fn list_removed_artifacts_at(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     subdir: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -5380,7 +5386,7 @@ async fn list_removed_artifacts_at(
         Option<String>,
         Option<chrono::DateTime<chrono::Utc>>,
     );
-    let rows: Vec<RemovedRow> = sqlx::query_as(
+    let rows: Vec<RemovedRow> = arsenal_store::query_as(
         "SELECT a.path, a.is_deleted, a.quarantine_status, a.quarantine_until \
              FROM artifacts a \
              WHERE a.repository_id = $1 \
@@ -5424,7 +5430,7 @@ async fn list_removed_artifacts_at(
 /// CEP-15's default (#4580, see [`build_repodata_envelope`]).
 #[cfg(test)]
 async fn build_repodata(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     subdir: &str,
     latest_only: bool,
@@ -5546,7 +5552,7 @@ fn conda_name_from_filename(filename: &str) -> Option<&str> {
 /// does before it answers. A member the catalog triggers do not cover (not a
 /// hosted conda repository) keeps the per-request read.
 async fn virtual_hosted_owned_names(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
 ) -> Result<std::sync::Arc<std::collections::HashSet<String>>, Response> {
     // UNFILTERED-ENFORCEMENT (#3323): this walk decides name ownership (a
@@ -5622,11 +5628,11 @@ fn owned_names_cache() -> &'static moka::future::Cache<uuid::Uuid, std::sync::Ar
 /// row's write moves no revision, and counting it would leave the kept set
 /// stale.
 async fn query_hosted_owned_names(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
     hosted_ids: &[uuid::Uuid],
 ) -> Result<std::collections::HashSet<String>, Response> {
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT LOWER(COALESCE(am.metadata->>'name', a.name)) \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -5687,7 +5693,7 @@ const ALLOWLIST_DROPPED_HEADER: &str = "x-ak-allowlist-dropped";
 /// `None` when it has none or it is disabled. Fails closed: a database error
 /// is a 500, never an unfiltered merge or download.
 async fn virtual_allowlist(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
 ) -> Result<Option<std::sync::Arc<crate::services::conda_allowlist::CompiledAllowlist>>, Response> {
     Ok(virtual_allowlist_with_source(db, virtual_repo_id).await?.0)
@@ -5697,7 +5703,7 @@ async fn virtual_allowlist(
 /// keys the merged-document cache (#4608).
 #[allow(clippy::type_complexity)]
 async fn virtual_allowlist_with_source(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
 ) -> Result<
     (
@@ -6415,7 +6421,7 @@ async fn build_virtual_channeldata(
 /// degraded merge (a member that could not answer, or one whose document
 /// could not be used when the virtual opted in), or the strict 502.
 async fn virtual_merge_failure_policy(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
     virtual_repo_key: &str,
     document: &str,
@@ -6440,7 +6446,7 @@ async fn virtual_merge_failure_policy(
 /// merged document, so every request a merge answers gets the same bytes and
 /// the same validator, and a revalidation is a 304 (#4608).
 async fn serve_virtual_merge(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
     virtual_repo_key: &str,
     document: &str,
@@ -6469,7 +6475,7 @@ async fn serve_virtual_merge(
 /// carries `Warning: 110`.
 #[allow(clippy::too_many_arguments)]
 async fn serve_virtual_merge_encoded(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     virtual_repo_id: uuid::Uuid,
     virtual_repo_key: &str,
     document: &str,
@@ -6608,12 +6614,10 @@ SELECT r.id, r.key, r.storage_backend, r.storage_path, r.format::TEXT AS format,
        pc.checksum_sha256 AS cached_sha256, pc.size_bytes AS cached_size, \
        pc.cached_at \
   FROM repositories r \
-  LEFT JOIN LATERAL ( \
-       SELECT id, size_bytes, checksum_sha256, storage_key, quarantine_status, \
-              quarantine_until, updated_at \
-         FROM artifacts \
+  LEFT JOIN artifacts a ON a.id = ( \
+       SELECT id FROM artifacts \
         WHERE repository_id = r.id AND is_deleted = false AND path = $2 \
-        LIMIT 1) a ON true \
+        LIMIT 1) \
   LEFT JOIN proxy_cache_artifacts pc \
          ON r.repo_type = 'remote' AND pc.repository_id = r.id AND pc.path = $3 \
  WHERE r.key = $1 AND r.key NOT LIKE '~deleting~%'";
@@ -6622,13 +6626,13 @@ SELECT r.id, r.key, r.storage_backend, r.storage_path, r.format::TEXT AS format,
 /// of another format 400, exactly as [`resolve_conda_repo`] answers; a
 /// saturated pool is a retryable 503 (`map_db_err`).
 async fn lookup_package(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_key: &str,
     artifact_path: &str,
     cache_key: &str,
 ) -> Result<PackageLookup, Response> {
-    use sqlx::Row;
-    let row = sqlx::query(PACKAGE_LOOKUP_SQL)
+    use arsenal_store::Row;
+    let row = arsenal_store::query(PACKAGE_LOOKUP_SQL)
         .bind(repo_key)
         .bind(artifact_path)
         .bind(cache_key)
@@ -6845,13 +6849,13 @@ fn finish_package_response(
 /// no validator. The second element is the hosted artifact id, which the
 /// caller checks against the artifact the resolver actually served.
 async fn virtual_package_validator(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     members: &[crate::models::repository::Repository],
     artifact_path: &str,
     cache_key: &str,
     proxy_enabled: bool,
 ) -> Option<(PackageValidator, Option<uuid::Uuid>)> {
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct Row {
         member_id: uuid::Uuid,
         artifact_id: Option<uuid::Uuid>,
@@ -6865,17 +6869,8 @@ async fn virtual_package_validator(
         return None;
     }
     let ids: Vec<uuid::Uuid> = members.iter().map(|m| m.id).collect();
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT m.id AS member_id, a.id AS artifact_id, a.checksum_sha256 AS artifact_sha256, \
-                a.updated_at AS artifact_updated_at, pc.checksum_sha256 AS cached_sha256, \
-                pc.size_bytes AS cached_size, pc.cached_at \
-           FROM unnest($1::UUID[]) AS m(id) \
-           LEFT JOIN LATERAL ( \
-                SELECT id, checksum_sha256, updated_at FROM artifacts \
-                 WHERE repository_id = m.id AND is_deleted = false AND path = $2 \
-                 LIMIT 1) a ON true \
-           LEFT JOIN proxy_cache_artifacts pc \
-                  ON pc.repository_id = m.id AND pc.path = $3",
+    let rows: Vec<Row> = arsenal_store::query_as(
+        r#"SELECT m.id AS member_id, a.id AS artifact_id, a.checksum_sha256 AS artifact_sha256, a.updated_at AS artifact_updated_at, pc.checksum_sha256 AS cached_sha256, pc.size_bytes AS cached_size, pc.cached_at FROM unnest($1::UUID[]) AS m(id) LEFT JOIN artifacts a ON a.id=(SELECT id FROM artifacts WHERE repository_id=m.id AND is_deleted=false AND path=$2 LIMIT 1) LEFT JOIN proxy_cache_artifacts pc ON pc.repository_id = m.id AND pc.path = $3"#,
     )
     .bind(&ids)
     .bind(artifact_path)
@@ -7817,7 +7812,7 @@ async fn withdraw_package(
     };
 
     let artifact_path = build_conda_artifact_path(&subdir, &filename);
-    let artifact: Option<(uuid::Uuid,)> = sqlx::query_as(
+    let artifact: Option<(uuid::Uuid,)> = arsenal_store::query_as(
         "SELECT id FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false AND path = $2 LIMIT 1",
     )
@@ -7861,7 +7856,7 @@ async fn withdraw_package(
 
     // Touch the repo timestamp so any consumer keying freshness off it sees
     // the channel change (mirrors the helm delete route).
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo.id)
         .execute(&state.db)
         .await;
@@ -9117,7 +9112,7 @@ async fn store_attestation(
 
     // Look up the target package
     let artifact_path = build_conda_artifact_path(subdir, filename);
-    let artifact: (uuid::Uuid, String, i64) = sqlx::query_as(
+    let artifact: (uuid::Uuid, String, i64) = arsenal_store::query_as(
         "SELECT id, storage_key, size_bytes FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false LIMIT 1",
     )
     .bind(repo.id)
@@ -9478,7 +9473,7 @@ fn append_to_sidecar(
 #[derive(Debug)]
 enum AttestationAppendError {
     TooLarge,
-    Db(sqlx::Error),
+    Db(arsenal_store::Error),
 }
 
 impl PartialEq for AttestationAppendError {
@@ -9487,8 +9482,8 @@ impl PartialEq for AttestationAppendError {
     }
 }
 
-impl From<sqlx::Error> for AttestationAppendError {
-    fn from(e: sqlx::Error) -> Self {
+impl From<arsenal_store::Error> for AttestationAppendError {
+    fn from(e: arsenal_store::Error) -> Self {
         Self::Db(e)
     }
 }
@@ -9509,24 +9504,25 @@ struct AppendOutcome {
 /// the LATEST upload, as they always have; the sidecar and the per-bundle
 /// history carry every one.
 async fn append_attestation(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: uuid::Uuid,
     bundle: &serde_json::Value,
     record: &serde_json::Value,
 ) -> Result<AppendOutcome, AttestationAppendError> {
     let mut tx = db.begin().await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'conda', '{}'::jsonb) ON CONFLICT (artifact_id) DO NOTHING",
     )
     .bind(artifact_id)
     .execute(&mut *tx)
     .await?;
-    let (current,): (serde_json::Value,) =
-        sqlx::query_as("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1 FOR UPDATE")
-            .bind(artifact_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (current,): (serde_json::Value,) = arsenal_store::query_as(
+        "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1 FOR UPDATE",
+    )
+    .bind(artifact_id)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let update = append_to_sidecar(
         current.get(SIDECAR_METADATA_KEY).and_then(|v| v.as_str()),
@@ -9560,7 +9556,7 @@ async fn append_attestation(
     );
     patch.insert(ATTESTATION_HISTORY_METADATA_KEY.into(), history.into());
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = metadata || $2::jsonb WHERE artifact_id = $1",
     )
     .bind(artifact_id)
@@ -9580,13 +9576,13 @@ async fn append_attestation(
 /// withdrawal/quarantine gate the package download does: a sidecar is served
 /// exactly when its package is.
 async fn load_hosted_sidecar(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     subdir: &str,
     package: &str,
 ) -> Result<Option<(String, String)>, Response> {
     let path = build_conda_artifact_path(subdir, package);
-    let row: Option<(uuid::Uuid, Option<serde_json::Value>)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, Option<serde_json::Value>)> = arsenal_store::query_as(
         "SELECT a.id, am.metadata FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false LIMIT 1",
@@ -9846,7 +9842,7 @@ async fn fetch_attestation(
     filename: &str,
 ) -> Result<Response, Response> {
     let artifact_path = build_conda_artifact_path(subdir, filename);
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
+    let row: Option<(serde_json::Value,)> = arsenal_store::query_as(
         r#"
         SELECT am.metadata
         FROM artifacts a
@@ -10251,7 +10247,7 @@ async fn store_conda_package(
     let artifact_path = build_conda_artifact_path(subdir, filename);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -10316,7 +10312,7 @@ async fn store_conda_package(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -10390,7 +10386,7 @@ async fn store_conda_package(
         identity.to_document(),
     );
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'conda', $2)
@@ -10446,7 +10442,7 @@ async fn store_conda_package(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -15598,22 +15594,24 @@ mod tests {
     /// Insert a Remote conda repo pointing at `upstream_url`, marked public so
     /// anonymous test requests pass `check_read_access`. Returns its id/key.
     pub(super) async fn insert_public_remote_conda_repo(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         upstream_url: &str,
     ) -> (uuid::Uuid, String, std::path::PathBuf) {
         let (repo_id, repo_key, storage_dir) =
             crate::api::handlers::test_db_helpers::create_repo(pool, "remote", "conda").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
-            .bind(upstream_url)
-            .bind(repo_id)
-            .execute(pool)
-            .await
-            .expect("point repo at upstream and make it public");
+        arsenal_store::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2",
+        )
+        .bind(upstream_url)
+        .bind(repo_id)
+        .execute(pool)
+        .await
+        .expect("point repo at upstream and make it public");
         (repo_id, repo_key, storage_dir)
     }
 
-    pub(super) async fn cleanup_conda_repo(pool: &sqlx::PgPool, repo_id: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    pub(super) async fn cleanup_conda_repo(pool: &arsenal_store::StorePool, repo_id: uuid::Uuid) {
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -16642,7 +16640,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _storage_dir) = tdh::create_repo(&pool, "local", "conda").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -16728,7 +16726,7 @@ mod tests {
     /// Fetch the served repodata through a FRESH proxy cache (so the request
     /// always reaches the upstream mock), returning status, body and headers.
     async fn fetch_remote_repodata_fresh_cache(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_key: &str,
     ) -> (StatusCode, bytes::Bytes, axum::http::HeaderMap) {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -16747,8 +16745,11 @@ mod tests {
         out
     }
 
-    async fn recorded_patch_generations(pool: &sqlx::PgPool, repo_id: uuid::Uuid) -> Vec<String> {
-        sqlx::query_scalar::<_, String>(
+    async fn recorded_patch_generations(
+        pool: &arsenal_store::StorePool,
+        repo_id: uuid::Uuid,
+    ) -> Vec<String> {
+        arsenal_store::query_scalar::<_, String>(
             "SELECT generation FROM conda_repodata_patch_generations \
              WHERE repository_id = $1 AND subdir = 'noarch' ORDER BY first_seen_at, generation",
         )
@@ -16877,7 +16878,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, _storage_dir) = tdh::create_repo(&pool, "local", "conda").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -16926,7 +16927,7 @@ mod tests {
     /// returned `TempDir` must outlive the request (dropping it deletes the
     /// cache the proxy is writing through).
     pub(super) fn state_with_proxy_cache(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
     ) -> (crate::api::SharedState, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("proxy cache tempdir");
         let root = dir.path().to_str().expect("utf8 tempdir path");
@@ -17233,7 +17234,7 @@ mod tests {
             return;
         };
         let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "virtual", "conda").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -19295,7 +19296,7 @@ mod info_tree_round_trip_tests {
             String::from_utf8_lossy(&resp)
         );
 
-        let metadata: Option<serde_json::Value> = sqlx::query_scalar(
+        let metadata: Option<serde_json::Value> = arsenal_store::query_scalar(
             "SELECT am.metadata FROM artifact_metadata am
              JOIN artifacts a ON a.id = am.artifact_id
              WHERE a.repository_id = $1 AND a.is_deleted = false
@@ -19819,7 +19820,7 @@ mod withdrawal_tests {
 
         // --- Auditable, not hard-deleted -----------------------------------
 
-        let row: (bool, Option<String>, Option<String>) = sqlx::query_as(
+        let row: (bool, Option<String>, Option<String>) = arsenal_store::query_as(
             "SELECT is_deleted, quarantine_status, quarantine_reason FROM artifacts WHERE id = $1",
         )
         .bind(bad_id)
@@ -19856,7 +19857,7 @@ mod withdrawal_tests {
             return;
         };
         let (good_id, _) = seed_pair(&fx).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NOW() - INTERVAL '5 minutes' WHERE id = $1",
         )
@@ -20329,7 +20330,7 @@ mod attestation_verification_tests {
 
     /// #4709: the module's single seeded package.
     async fn seeded_artifact_id(fx: &tdh::Fixture) -> uuid::Uuid {
-        sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 LIMIT 1")
+        arsenal_store::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 LIMIT 1")
             .bind(fx.repo_id)
             .fetch_one(&fx.pool)
             .await
@@ -20351,7 +20352,7 @@ mod attestation_verification_tests {
     }
 
     async fn stored_metadata(fx: &tdh::Fixture) -> Option<serde_json::Value> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT am.metadata FROM artifact_metadata am \
              JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1",
@@ -20876,15 +20877,16 @@ mod attestation_verification_tests {
             return;
         };
         let peer_id = tdh::subscribe_push_peer(&fx.pool, fx.repo_id, "conda-att").await;
-        let artifact_id: uuid::Uuid =
-            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(fx.repo_id)
-                .bind(format!("noarch/{COSIGN_PKG_NAME}"))
-                .fetch_one(&fx.pool)
-                .await
-                .expect("seeded package");
+        let artifact_id: uuid::Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(format!("noarch/{COSIGN_PKG_NAME}"))
+        .fetch_one(&fx.pool)
+        .await
+        .expect("seeded package");
         let push_status = || async {
-            sqlx::query_scalar::<_, String>(
+            arsenal_store::query_scalar::<_, String>(
                 "SELECT status::TEXT FROM sync_tasks \
                  WHERE peer_instance_id = $1 AND artifact_id = $2 AND task_type = 'push'",
             )
@@ -20895,7 +20897,7 @@ mod attestation_verification_tests {
             .expect("push task")
         };
         // The package already reached the peer.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, completed_at) \
              VALUES ($1, $2, 'completed', NOW())",
         )
@@ -20915,7 +20917,7 @@ mod attestation_verification_tests {
         let after_replicated = push_status().await;
 
         // Reset the stored attestation so the client upload appends again.
-        sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&fx.pool)
             .await
@@ -21390,8 +21392,8 @@ mod repodata_byte_stability_tests {
             .into_bytes()
     }
 
-    async fn indexed_ms(pool: &sqlx::PgPool, repo_id: uuid::Uuid, path: &str) -> i64 {
-        let created: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+    async fn indexed_ms(pool: &arsenal_store::StorePool, repo_id: uuid::Uuid, path: &str) -> i64 {
+        let created: chrono::DateTime<chrono::Utc> = arsenal_store::query_scalar(
             "SELECT created_at FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -21513,8 +21515,12 @@ mod scan_on_upload_tests {
     }
 
     /// Enable scanning for the repository, with `scan_on_upload` set either way.
-    async fn set_scan_on_upload(pool: &sqlx::PgPool, repo_id: uuid::Uuid, on_upload: bool) {
-        sqlx::query(
+    async fn set_scan_on_upload(
+        pool: &arsenal_store::StorePool,
+        repo_id: uuid::Uuid,
+        on_upload: bool,
+    ) {
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold) \
              VALUES ($1, true, $2, false, false, 'high')",
@@ -21526,17 +21532,19 @@ mod scan_on_upload_tests {
         .expect("seed scan_configs");
     }
 
-    async fn scan_rows(pool: &sqlx::PgPool, repo_id: uuid::Uuid) -> i64 {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM scan_results WHERE repository_id = $1")
-            .bind(repo_id)
-            .fetch_one(pool)
-            .await
-            .expect("count scan_results")
+    async fn scan_rows(pool: &arsenal_store::StorePool, repo_id: uuid::Uuid) -> i64 {
+        arsenal_store::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM scan_results WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(pool)
+        .await
+        .expect("count scan_results")
     }
 
     /// Poll for up to `budget` for the scan the upload spawned to land a row.
     async fn wait_for_scan_rows(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         budget: std::time::Duration,
     ) -> i64 {
@@ -21748,7 +21756,7 @@ mod virtual_channel_tests {
     /// Insert a hosted conda package row (no storage bytes: repodata is built
     /// from the catalog alone) with the metadata document an upload writes.
     pub(super) async fn seed_hosted_record(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         subdir: &str,
         filename: &str,
@@ -21757,7 +21765,7 @@ mod virtual_channel_tests {
             crate::formats::conda_native::CondaNativeHandler::parse_package_filename(filename)
                 .expect("fixture filename parses");
         let path = format!("{subdir}/{filename}");
-        let id: uuid::Uuid = sqlx::query_scalar(
+        let id: uuid::Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, $4, 10, repeat('a', 64), 'application/octet-stream', $5) \
@@ -21782,7 +21790,7 @@ mod virtual_channel_tests {
             "license": "MIT",
             "md5": "0".repeat(32),
         });
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'conda', $2)",
         )
@@ -21829,7 +21837,7 @@ mod virtual_channel_tests {
     /// Hosted member (priority 1) + remote member (priority 2) behind a
     /// public virtual, everything anonymous-readable.
     pub(super) struct VirtualRig {
-        pub pool: sqlx::PgPool,
+        pub pool: arsenal_store::StorePool,
         pub hosted_id: uuid::Uuid,
         pub remote_id: uuid::Uuid,
         pub remote_key: String,
@@ -21840,10 +21848,10 @@ mod virtual_channel_tests {
     }
 
     impl VirtualRig {
-        pub(super) async fn new(pool: sqlx::PgPool, upstream_url: &str) -> Self {
+        pub(super) async fn new(pool: arsenal_store::StorePool, upstream_url: &str) -> Self {
             let (hosted_id, _hk, _hd) = tdh::create_repo(&pool, "local", "conda").await;
             let (remote_id, remote_key, _rd) = tdh::create_repo(&pool, "remote", "conda").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(upstream_url)
                 .bind(remote_id)
                 .execute(&pool)
@@ -21886,15 +21894,15 @@ mod virtual_channel_tests {
 
         pub(super) async fn cleanup(self) {
             for id in [self.virtual_id, self.hosted_id, self.remote_id] {
-                let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1")
+                let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+                let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await;
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await;
@@ -22411,7 +22419,7 @@ mod virtual_channel_tests {
     /// priority order (#5621). Returns the virtual's key, the member keys and
     /// the state; `cleanup_remote_only` removes everything.
     async fn remote_only_virtual_5621(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         upstreams: &[String],
     ) -> (
         uuid::Uuid,
@@ -22425,7 +22433,7 @@ mod virtual_channel_tests {
         let mut members = Vec::new();
         for (i, upstream) in upstreams.iter().enumerate() {
             let (id, key, _d) = tdh::create_repo(pool, "remote", "conda").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(upstream)
                 .bind(id)
                 .execute(pool)
@@ -22443,22 +22451,22 @@ mod virtual_channel_tests {
     }
 
     async fn cleanup_remote_only(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         virtual_id: uuid::Uuid,
         members: &[(uuid::Uuid, String)],
     ) {
         for id in std::iter::once(virtual_id).chain(members.iter().map(|(id, _)| *id)) {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
             )
             .bind(id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(pool)
                 .await;
@@ -22620,7 +22628,7 @@ mod virtual_channel_tests {
             let (virtual_id, virtual_key, members, state, _cache) =
                 remote_only_virtual_5621(&pool, &[garbage.uri(), good.uri()]).await;
             if opted_in {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO repository_config (repository_id, key, value) \
                      VALUES ($1, $2, 'true')",
                 )
@@ -22658,7 +22666,7 @@ mod virtual_channel_tests {
         let server = broken_upstream().await;
         let rig = VirtualRig::new(pool, &server.uri()).await;
         seed_hosted_record(&rig.pool, rig.hosted_id, "noarch", "acme-core-1.0-0.conda").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, 'true')",
         )
         .bind(rig.virtual_id)
@@ -22666,11 +22674,12 @@ mod virtual_channel_tests {
         .execute(&rig.pool)
         .await
         .unwrap();
-        let remote_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.remote_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let remote_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.remote_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let (status, body, headers) = rig
             .get(format!("/{}/noarch/repodata.json", rig.virtual_key))
             .await;
@@ -22771,11 +22780,12 @@ mod virtual_channel_tests {
         let server = MockServer::start().await; // every path 404s
         let rig = VirtualRig::new(pool, &server.uri()).await;
         seed_hosted_record(&rig.pool, rig.hosted_id, "noarch", "acme-core-1.0-0.conda").await;
-        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.hosted_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let hosted_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.hosted_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let (v_status, v_doc) = rig.repodata("unknown").await;
         let (h_status, h_body, _) = rig
             .get(format!("/{hosted_key}/unknown/repodata.json"))
@@ -23021,14 +23031,15 @@ mod virtual_channel_tests {
     /// (catalog row, metadata and bytes, the bytes being the filename), so it
     /// downloads as well as indexes.
     pub(super) async fn seed_hosted_bytes(rig: &VirtualRig, subdir: &str, filename: &str) {
-        use sqlx::Row;
+        use arsenal_store::Row;
         seed_hosted_record(&rig.pool, rig.hosted_id, subdir, filename).await;
-        let row =
-            sqlx::query("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-                .bind(rig.hosted_id)
-                .fetch_one(&rig.pool)
-                .await
-                .expect("repository");
+        let row = arsenal_store::query(
+            "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+        )
+        .bind(rig.hosted_id)
+        .fetch_one(&rig.pool)
+        .await
+        .expect("repository");
         let location = crate::storage::StorageLocation {
             backend: row.get("storage_backend"),
             path: row.get("storage_path"),
@@ -23042,7 +23053,7 @@ mod virtual_channel_tests {
             .put(&storage_key, Bytes::from(bytes.clone()))
             .await
             .expect("store package");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET size_bytes = $3, checksum_sha256 = $4 \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -23112,11 +23123,12 @@ mod virtual_channel_tests {
         ] {
             seed_hosted_bytes(&rig, "noarch", file).await;
         }
-        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.hosted_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let hosted_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.hosted_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let v = rig.virtual_key.clone();
         let entries = serde_json::json!([
             {"name": "rich"},
@@ -23544,11 +23556,12 @@ mod virtual_channel_tests {
         };
         let server = MockServer::start().await;
         let rig = VirtualRig::new(pool, &server.uri()).await;
-        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.hosted_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let hosted_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.hosted_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let uri = format!("/{hosted_key}/noarch/repodata.json");
         let (_, _, anon) = rig.get(uri.clone()).await;
         let req = axum::http::Request::builder()
@@ -23968,7 +23981,7 @@ mod virtual_channel_tests {
         let rig = VirtualRig::new(tdh::try_pool().await.expect("pool"), &server.uri()).await;
         let id =
             seed_hosted_record(&rig.pool, rig.hosted_id, "noarch", "acme-core-1.0-0.conda").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata || $2 WHERE artifact_id = $1",
         )
         .bind(id)
@@ -24163,11 +24176,12 @@ mod virtual_channel_tests {
         let (repo_status, repodata, _) = rig.get(format!("/{v}/noarch/repodata.json")).await;
         let (sig_status, sig, _) = rig.get(format!("/{v}/noarch/repodata.json.sig")).await;
         let (_, pem, _) = rig.get(format!("/{v}/keys/repo.pub")).await;
-        let _ = sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
-            .bind(rig.virtual_id)
-            .execute(&rig.pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM signing_keys WHERE id = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+                .bind(rig.virtual_id)
+                .execute(&rig.pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM signing_keys WHERE id = $1")
             .bind(key.id)
             .execute(&rig.pool)
             .await;
@@ -24276,11 +24290,12 @@ mod virtual_channel_tests {
         };
         let server = MockServer::start().await;
         let rig = VirtualRig::new(pool, &server.uri()).await;
-        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.hosted_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let hosted_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.hosted_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let (h_status, _, _) = rig
             .get(format!("/{hosted_key}/noarch/patch_instructions.json"))
             .await;
@@ -24440,7 +24455,7 @@ mod upload_subdir_tests {
             .body(axum::body::Body::from(body))
             .unwrap();
         let (post_status, post_body) = tdh::send(fx.router_with_auth(super::router()), req).await;
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -24482,7 +24497,7 @@ mod upload_subdir_tests {
                 ),
             )
             .await;
-            let artifact_id: Option<uuid::Uuid> = sqlx::query_scalar(
+            let artifact_id: Option<uuid::Uuid> = arsenal_store::query_scalar(
                 "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
             )
             .bind(fx.repo_id)
@@ -24862,12 +24877,12 @@ mod scan_on_proxy_tests {
     /// `block_on_policy_violation` at that severity, `None` blocks on any
     /// finding.
     async fn configure_scan(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         action: &str,
         threshold: Option<&str>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold, \
                  proxy_scan_action) \
@@ -24887,7 +24902,7 @@ mod scan_on_proxy_tests {
     }
 
     /// Seed a stored verdict for `digest` (`None` severity = clean).
-    async fn seed_verdict(pool: &sqlx::PgPool, digest: &str, severity: Option<&str>) {
+    async fn seed_verdict(pool: &arsenal_store::StorePool, digest: &str, severity: Option<&str>) {
         let vulnerable = severity.is_some();
         crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
             .record_verdict(
@@ -24922,7 +24937,7 @@ mod scan_on_proxy_tests {
         ) -> Option<Self> {
             let fx = tdh::Fixture::setup("remote", "conda").await?;
             tdh::publish_repo(&fx.pool, fx.repo_id).await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(upstream)
                 .bind(fx.repo_id)
                 .execute(&fx.pool)
@@ -24951,7 +24966,7 @@ mod scan_on_proxy_tests {
 
         async fn teardown(self, digests: &[String]) {
             tdh::drop_proxy_verdicts(&self.fx.pool, digests).await;
-            let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
                 .bind(self.fx.repo_id)
                 .execute(&self.fx.pool)
                 .await;
@@ -25121,7 +25136,7 @@ mod scan_on_proxy_tests {
 
             let (status, served, headers) = rig.get(&format!("noarch/{file}")).await;
             let (again, _, _) = rig.get(&format!("noarch/{file}")).await;
-            let stored: Option<String> = sqlx::query_scalar(
+            let stored: Option<String> = arsenal_store::query_scalar(
                 "SELECT verdict FROM proxy_scan_results WHERE checksum_sha256 = $1",
             )
             .bind(&digest)
@@ -25170,8 +25185,11 @@ mod scan_on_proxy_tests {
     }
 
     /// The stored `(verdict, components_cataloged)` for `digest`, if any.
-    async fn stored_verdict(pool: &sqlx::PgPool, digest: &str) -> Option<(String, Option<i32>)> {
-        sqlx::query_as(
+    async fn stored_verdict(
+        pool: &arsenal_store::StorePool,
+        digest: &str,
+    ) -> Option<(String, Option<i32>)> {
+        arsenal_store::query_as(
             "SELECT verdict, components_cataloged FROM proxy_scan_results \
              WHERE checksum_sha256 = $1 AND scan_type = 'grype'",
         )
@@ -25183,7 +25201,7 @@ mod scan_on_proxy_tests {
 
     /// Wait for the fail-open background scan to record a verdict.
     async fn await_stored_verdict(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         digest: &str,
     ) -> Option<(String, Option<i32>)> {
         for _ in 0..100 {
@@ -25487,7 +25505,7 @@ mod scan_on_proxy_tests {
         let (sigs, sigs_body, sigs_headers) = rig.get(&format!("noarch/{vuln}.sigs")).await;
         let row =
             tdh::audit_row_eventually(&rig.fx.pool, rig.fx.repo_id, "PROXY_SCAN_BLOCKED").await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(rig.fx.repo_id)
             .execute(&rig.fx.pool)
             .await;
@@ -25591,7 +25609,7 @@ mod scan_on_proxy_tests {
 
         // Member unconfigured, virtual fail-closed: the member is gated, and
         // with no scanner the unscanned package is withheld.
-        sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
             .bind(rig.remote_id)
             .execute(&rig.pool)
             .await
@@ -25601,7 +25619,7 @@ mod scan_on_proxy_tests {
 
         tdh::drop_proxy_verdicts(&rig.pool, &[vuln_digest]).await;
         for id in [rig.remote_id, rig.virtual_id] {
-            let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
                 .bind(id)
                 .execute(&rig.pool)
                 .await;
@@ -25647,7 +25665,7 @@ mod scan_on_proxy_tests {
         let (status, served, headers) = rig.get(format!("/{v}/noarch/{clean}")).await;
 
         tdh::drop_proxy_verdicts(&rig.pool, &[digest]).await;
-        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
             .bind(rig.remote_id)
             .execute(&rig.pool)
             .await;
@@ -25987,7 +26005,7 @@ mod cep16_proxy_tests {
     /// the proxy-cache catalogue recorded for it.
     async fn cached_shard(
         state: &crate::api::SharedState,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         repo_key: &str,
         cache_path: &str,
@@ -26000,7 +26018,7 @@ mod cep16_proxy_tests {
             .await
             .expect("proxy cache read")
             .map(|b| b.content);
-        let checksum: Option<Option<String>> = sqlx::query_scalar(
+        let checksum: Option<Option<String>> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM proxy_cache_artifacts \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -26703,7 +26721,7 @@ mod cep16_proxy_tests {
     // ---------------------------------------------------------------------
 
     async fn remote_key(rig: &VirtualRig) -> String {
-        sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
             .bind(rig.remote_id)
             .fetch_one(&rig.pool)
             .await
@@ -26817,11 +26835,12 @@ mod cep16_proxy_tests {
             .await;
         let rig = VirtualRig::new(pool, &server.uri()).await;
         seed_hosted_record(&rig.pool, rig.hosted_id, "noarch", "acme-core-1.0-0.conda").await;
-        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.hosted_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let hosted_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.hosted_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let remote = remote_key(&rig).await;
         let keys = [hosted_key, remote, rig.virtual_key.clone()];
         let app = conda_app(&rig.state);
@@ -27103,11 +27122,12 @@ mod cep16_proxy_tests {
             .await;
         let rig = VirtualRig::new(pool, &server.uri()).await;
         seed_hosted_record(&rig.pool, rig.hosted_id, "noarch", "acme-core-1.0-0.conda").await;
-        let remote_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.remote_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let remote_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.remote_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
         let v = rig.virtual_key.clone();
         let acme_hash = {
             let hosted = hosted_shards(&rig.pool, &[rig.hosted_id], "noarch")
@@ -27120,7 +27140,7 @@ mod cep16_proxy_tests {
         let (hosted_shard_status, _, _) = rig.get(shard_uri(&v, &acme_hash)).await;
         let (unknown_shard_status, unknown_shard_body, _) =
             rig.get(shard_uri(&v, &well_formed_shard_hash())).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, 'true')",
         )
         .bind(rig.virtual_id)
@@ -27373,7 +27393,7 @@ mod upload_body_tests {
     }
 
     async fn stored_rows(fx: &tdh::Fixture) -> i64 {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -27575,13 +27595,14 @@ mod package_conditional_tests {
 
     /// Store `bytes` as the hosted package `noarch/{FILE}` of `repo_id`.
     async fn seed_hosted_package(state: &SharedState, repo_id: uuid::Uuid, bytes: &[u8]) -> String {
-        use sqlx::Row;
-        let row =
-            sqlx::query("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-                .bind(repo_id)
-                .fetch_one(&state.db)
-                .await
-                .expect("repository");
+        use arsenal_store::Row;
+        let row = arsenal_store::query(
+            "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&state.db)
+        .await
+        .expect("repository");
         let location = crate::storage::StorageLocation {
             backend: row.get("storage_backend"),
             path: row.get("storage_path"),
@@ -27594,7 +27615,7 @@ mod package_conditional_tests {
             .await
             .expect("store package");
         let sha = sha256_hex(bytes);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'acme-etag', '1.0', $3, $4, 'application/x-tar', $5)",
@@ -27701,9 +27722,13 @@ mod package_conditional_tests {
     }
 
     /// Wait for the proxy cache to catalog `path` under `repo_id`.
-    async fn wait_for_catalog(pool: &sqlx::PgPool, repo_id: uuid::Uuid, path: &str) -> String {
+    async fn wait_for_catalog(
+        pool: &arsenal_store::StorePool,
+        repo_id: uuid::Uuid,
+        path: &str,
+    ) -> String {
         for _ in 0..100 {
-            let sha: Option<String> = sqlx::query_scalar(
+            let sha: Option<String> = arsenal_store::query_scalar(
                 "SELECT checksum_sha256 FROM proxy_cache_artifacts \
                  WHERE repository_id = $1 AND path = $2",
             )
@@ -27738,11 +27763,12 @@ mod package_conditional_tests {
             .mount(&server)
             .await;
         let rig = VirtualRig::new(pool, &server.uri()).await;
-        let hosted_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(rig.hosted_id)
-            .fetch_one(&rig.pool)
-            .await
-            .unwrap();
+        let hosted_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(rig.hosted_id)
+                .fetch_one(&rig.pool)
+                .await
+                .unwrap();
 
         // Hosted.
         let hosted_bytes = b"hosted package bytes for the #4579 conditional test".to_vec();
@@ -27768,14 +27794,14 @@ mod package_conditional_tests {
 
         // Virtual, served by its cached Remote member once the hosted member
         // no longer holds the package.
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(rig.hosted_id)
             .execute(&rig.pool)
             .await
             .unwrap();
         assert_conditional(&rig.state, &rig.virtual_key, &remote_sha, &remote_bytes).await;
 
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(rig.remote_id)
             .execute(&rig.pool)
             .await;
@@ -27793,7 +27819,7 @@ mod package_conditional_tests {
         let state = fx.state.clone();
         let bytes = b"held package".to_vec();
         let sha = seed_hosted_package(&state, fx.repo_id, &bytes).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NOW() + INTERVAL '1 hour' WHERE repository_id = $1",
         )
@@ -27830,23 +27856,20 @@ mod package_conditional_tests {
 
         let acquired = Arc::new(AtomicUsize::new(0));
         let counter = acquired.clone();
-        let url = crate::testing::require_db_url().expect("DATABASE_URL");
-        let counted = sqlx::postgres::PgPoolOptions::new()
+        let url = crate::testing::require_db_url().expect("INDENTIADB_URL");
+        let counted = arsenal_store::driver::PoolOptions::new()
             .max_connections(2)
-            .after_release(move |_conn, _meta| {
-                let counter = counter.clone();
-                Box::pin(async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Ok(true)
-                })
-            })
+            .count_acquisitions(counter, usize::MAX)
             .connect(&url)
             .await
             .expect("counting pool");
         let state = tdh::build_state(counted.clone(), fx.storage_dir.to_str().unwrap());
         let uri = format!("/conda/{}/noarch/{FILE}", fx.repo_key);
 
-        sqlx::query("SELECT 1").execute(&counted).await.unwrap();
+        arsenal_store::query("SELECT 1")
+            .execute(&counted)
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let before = acquired.load(Ordering::SeqCst);
         let (status, _, headers) = tdh::send_with_headers(app(&state), tdh::head(uri)).await;
@@ -27870,11 +27893,13 @@ mod package_conditional_tests {
         let state = fx.state.clone();
         let bytes = b"rejected package".to_vec();
         let sha = seed_hosted_package(&state, fx.repo_id, &bytes).await;
-        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1")
-            .bind(fx.repo_id)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         let etag = format!("\"{sha}\"");
         let (status, _, _) = get(
             &state,
@@ -27950,7 +27975,7 @@ mod package_gate_router_tests {
         };
         // One connection, and an acquire timeout far beyond the gate's wait:
         // without the gate the request below would wait the full 10 s.
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = arsenal_store::driver::PoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(&url)
@@ -28082,7 +28107,7 @@ mod path_token_totp_5484 {
         let hash = bcrypt::hash("conda-path-secret-5484", 4).expect("hash");
         // The username is fixed by the handler. If another row already holds
         // it, this test cannot control that account; skip rather than flake.
-        let inserted = sqlx::query(
+        let inserted = arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, \
              is_admin, totp_enabled, totp_secret) \
              VALUES ($1, 'token', $2, $3, 'local', true, false, true, 'JBSWY3DPEHPK3PXP') \
@@ -28102,14 +28127,14 @@ mod path_token_totp_5484 {
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
         let refused =
             authenticate_with_token(&state.db, &state.config, "conda-path-secret-5484").await;
-        sqlx::query("UPDATE users SET totp_enabled = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET totp_enabled = false WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await
             .expect("drop totp");
         let allowed =
             authenticate_with_token(&state.db, &state.config, "conda-path-secret-5484").await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(id)
             .execute(&pool)
             .await;

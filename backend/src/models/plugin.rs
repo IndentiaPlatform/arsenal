@@ -1,13 +1,13 @@
 //! Plugin and plugin configuration models.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// Plugin status enum.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "plugin_status", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "plugin_status", rename_all = "lowercase")]
 pub enum PluginStatus {
     Active,
     Disabled,
@@ -15,8 +15,8 @@ pub enum PluginStatus {
 }
 
 /// Plugin type enum.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "plugin_type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "plugin_type", rename_all = "snake_case")]
 pub enum PluginType {
     FormatHandler,
     StorageBackend,
@@ -29,8 +29,8 @@ pub enum PluginType {
 /// Plugin source type enum.
 ///
 /// Indicates how the plugin was installed/sourced.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "plugin_source_type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "plugin_source_type", rename_all = "snake_case")]
 pub enum PluginSourceType {
     /// Compiled-in Rust handler (core format handlers)
     Core,

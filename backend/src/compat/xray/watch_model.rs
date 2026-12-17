@@ -221,7 +221,7 @@ pub fn ticket_generation() -> Value {
 }
 
 /// A stored watch.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Watch {
     pub id: Uuid,
     pub name: String,

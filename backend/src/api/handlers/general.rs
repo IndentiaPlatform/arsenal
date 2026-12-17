@@ -61,7 +61,7 @@ mod tests {
     ///
     /// DB-free: the method fallback answers before any handler that would
     /// touch the pool, so a lazily-connecting pool is enough and the test runs
-    /// without DATABASE_URL.
+    /// without INDENTIADB_URL.
     #[tokio::test]
     async fn test_general_put_returns_json_405_4157() {
         let dir = std::env::temp_dir().join(format!("ak-general-405-{}", uuid::Uuid::new_v4()));
@@ -153,7 +153,7 @@ mod tests {
 
         // A policy that blocks unscanned artifacts; the seeded artifact has no
         // scan_results rows.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -167,7 +167,7 @@ mod tests {
         let (blocked_status, blocked_body) =
             tdh::send(fx.router_with_auth(super::router()), tdh::get(uri.clone())).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -220,7 +220,7 @@ mod tests {
     /// Pre-fix, `repositories::download_artifact`'s Remote fallback streamed
     /// the proxy body but never called `record_proxy_download`, so generic
     /// remote downloads were invisible to proxy download counting (count
-    /// stayed 0 here). Skips cleanly when DATABASE_URL is unset.
+    /// stayed 0 here). Skips cleanly when INDENTIADB_URL is unset.
     #[tokio::test]
     async fn test_general_remote_proxy_download_is_counted_2705() {
         use crate::services::proxy_catalog::download_count_by_repo;

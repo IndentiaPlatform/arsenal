@@ -42,7 +42,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -532,8 +532,8 @@ pub fn ensure_proxied_destination_allowed(target_url: &str) -> Result<()> {
 ///
 /// Returns [`EgressProxyConfig::inherit`] when nothing is configured, so
 /// callers never have to distinguish "absent" from "explicitly inherit".
-pub async fn load_egress_proxy(db: &PgPool, repo_id: Uuid) -> Result<EgressProxyConfig> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+pub async fn load_egress_proxy(db: &StorePool, repo_id: Uuid) -> Result<EgressProxyConfig> {
+    let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT key, value FROM repository_config \
          WHERE repository_id = $1 AND key = ANY($2)",
     )
@@ -586,7 +586,7 @@ pub async fn load_egress_proxy(db: &PgPool, repo_id: Uuid) -> Result<EgressProxy
 
 /// Persist a repository's egress-proxy configuration, encrypting the URL.
 pub async fn save_egress_proxy(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     config: &EgressProxyConfig,
 ) -> Result<()> {
@@ -621,7 +621,7 @@ pub async fn save_egress_proxy(
 }
 
 /// Remove all egress-proxy configuration for a repository (back to `inherit`).
-pub async fn remove_egress_proxy(db: &PgPool, repo_id: Uuid) -> Result<()> {
+pub async fn remove_egress_proxy(db: &StorePool, repo_id: Uuid) -> Result<()> {
     delete_keys(
         db,
         repo_id,
@@ -634,8 +634,8 @@ pub async fn remove_egress_proxy(db: &PgPool, repo_id: Uuid) -> Result<()> {
     .await
 }
 
-async fn upsert(db: &PgPool, repo_id: Uuid, key: &str, value: &str) -> Result<()> {
-    sqlx::query(
+async fn upsert(db: &StorePool, repo_id: Uuid, key: &str, value: &str) -> Result<()> {
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $3, updated_at = NOW()",
@@ -649,13 +649,15 @@ async fn upsert(db: &PgPool, repo_id: Uuid, key: &str, value: &str) -> Result<()
     Ok(())
 }
 
-async fn delete_keys(db: &PgPool, repo_id: Uuid, keys: &[&str]) -> Result<()> {
-    sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = ANY($2)")
-        .bind(repo_id)
-        .bind(keys.iter().map(|k| k.to_string()).collect::<Vec<_>>())
-        .execute(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+async fn delete_keys(db: &StorePool, repo_id: Uuid, keys: &[&str]) -> Result<()> {
+    arsenal_store::query(
+        "DELETE FROM repository_config WHERE repository_id = $1 AND key = ANY($2)",
+    )
+    .bind(repo_id)
+    .bind(keys.iter().map(|k| k.to_string()).collect::<Vec<_>>())
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -1029,7 +1031,7 @@ mod tests {
             .expect("save");
 
         // The row must be ciphertext, not the plaintext URL.
-        let stored: String = sqlx::query_scalar(
+        let stored: String = arsenal_store::query_scalar(
             "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
         )
         .bind(repo_id)
@@ -1067,7 +1069,7 @@ mod tests {
         )
         .await
         .expect("save direct");
-        let remaining: Option<String> = sqlx::query_scalar(
+        let remaining: Option<String> = arsenal_store::query_scalar(
             "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
         )
         .bind(repo_id)
@@ -1118,7 +1120,7 @@ mod tests {
             return;
         };
         let (repo_id, _key, _dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
         )
         .bind(repo_id)

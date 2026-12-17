@@ -764,7 +764,7 @@ async fn fetch_local_oci_blobs(
         );
         return Ok(Vec::new());
     };
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT mbr.blob_digest, ob.storage_key
         FROM manifest_blob_refs mbr
@@ -791,7 +791,7 @@ async fn fetch_local_oci_blobs(
 
     rows.into_iter()
         .map(|row| {
-            use sqlx::Row;
+            use arsenal_store::Row;
             Ok(LocalOciBlob {
                 digest: row.try_get("blob_digest").map_err(|e| {
                     AppError::Database(format!("Invalid OCI blob digest row: {}", e))
@@ -2722,13 +2722,13 @@ mod tests {
     /// three `#[tokio::test]` layout cases share this setup verbatim; factoring
     /// it keeps the duplicated SQL out of jscpd's reach.
     async fn insert_image_manifest_refs(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: uuid::Uuid,
         manifest_digest: &str,
     ) {
         let config_key = format!("oci-blobs/{TEST_CONFIG_DIGEST}");
         let layer_key = format!("oci-blobs/{TEST_LAYER_DIGEST}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1,$2,$3,$4)",
         )
         .bind(repo_id)
@@ -2738,7 +2738,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert config blob row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1,$2,$3,$4)",
         )
         .bind(repo_id)
@@ -2748,7 +2748,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert layer blob row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) VALUES ($1,$2,$3,'config'), ($1,$4,$3,'layer')",
         )
         .bind(manifest_digest)
@@ -3328,7 +3328,7 @@ mod tests {
         use crate::api::handlers::test_db_helpers as tdh;
 
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         let manifest_hex = "d10bea758e065a0cbf1f2d524b90b30a2ef986bdb4294fe9dbdb5fa59174b068";
@@ -3418,7 +3418,7 @@ mod tests {
         use crate::api::handlers::test_db_helpers as tdh;
 
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
-            return; // skip cleanly when no DATABASE_URL
+            return; // skip cleanly when no INDENTIADB_URL
         };
 
         // The child (per-arch) image manifest the index points at. Its digest

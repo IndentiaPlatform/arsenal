@@ -42,7 +42,7 @@ pub fn routes() -> Router<SharedState> {
 }
 
 /// `RoleXOResponse`: exactly the fields Nexus renders, in its order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, arsenal_store::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiRole {
     pub id: String,
@@ -129,7 +129,7 @@ fn self_contained(id: &str) -> NexusError {
     )
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -165,14 +165,17 @@ const ROLE_SELECT: &str = "SELECT r.name AS id, c.source, c.name, \
      WHERE ($1::text IS NULL OR r.name = $1) ORDER BY r.name";
 
 /// The Nexus roles (all, or the one named `id`).
-pub async fn load(db: &sqlx::PgPool, id: Option<&str>) -> Result<Vec<ApiRole>, sqlx::Error> {
-    sqlx::query_as::<_, ApiRole>(ROLE_SELECT)
+pub async fn load(
+    db: &arsenal_store::StorePool,
+    id: Option<&str>,
+) -> Result<Vec<ApiRole>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, ApiRole>(ROLE_SELECT)
         .bind(id)
         .fetch_all(db)
         .await
 }
 
-async fn load_one(db: &sqlx::PgPool, id: &str) -> NexusResult<ApiRole> {
+async fn load_one(db: &arsenal_store::StorePool, id: &str) -> NexusResult<ApiRole> {
     load(db, Some(id))
         .await
         .map_err(db_err)?
@@ -181,8 +184,8 @@ async fn load_one(db: &sqlx::PgPool, id: &str) -> NexusResult<ApiRole> {
 }
 
 /// Whether a native role named `id` exists (Nexus role or not).
-async fn native_exists(db: &sqlx::PgPool, id: &str) -> NexusResult<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE name = $1)")
+async fn native_exists(db: &arsenal_store::StorePool, id: &str) -> NexusResult<bool> {
+    arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM roles WHERE name = $1)")
         .bind(id)
         .fetch_one(db)
         .await
@@ -191,7 +194,7 @@ async fn native_exists(db: &sqlx::PgPool, id: &str) -> NexusResult<bool> {
 
 /// Whether the privilege named `name` exists: stored, built-in, or
 /// generated for a live repository of that format (N4.3).
-pub async fn privilege_exists(db: &sqlx::PgPool, name: &str) -> NexusResult<bool> {
+pub async fn privilege_exists(db: &arsenal_store::StorePool, name: &str) -> NexusResult<bool> {
     Ok(super::privileges::lookup(db, name)
         .await
         .map_err(db_err)?
@@ -199,8 +202,11 @@ pub async fn privilege_exists(db: &sqlx::PgPool, name: &str) -> NexusResult<bool
 }
 
 /// The first of `children` that is not a Nexus role.
-async fn first_unknown_role(db: &sqlx::PgPool, children: &[String]) -> NexusResult<Option<String>> {
-    let known: Vec<String> = sqlx::query_scalar(
+async fn first_unknown_role(
+    db: &arsenal_store::StorePool,
+    children: &[String],
+) -> NexusResult<Option<String>> {
+    let known: Vec<String> = arsenal_store::query_scalar(
         "SELECT r.name FROM roles r JOIN nexus_role_config c ON c.role_id = r.id \
          WHERE r.name = ANY($1)",
     )
@@ -212,8 +218,8 @@ async fn first_unknown_role(db: &sqlx::PgPool, children: &[String]) -> NexusResu
 }
 
 /// Every Nexus role's child list.
-async fn role_graph(db: &sqlx::PgPool) -> NexusResult<HashMap<String, Vec<String>>> {
-    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+async fn role_graph(db: &arsenal_store::StorePool) -> NexusResult<HashMap<String, Vec<String>>> {
+    let rows: Vec<(String, Vec<String>)> = arsenal_store::query_as(
         "SELECT r.name, c.child_roles FROM roles r JOIN nexus_role_config c ON c.role_id = r.id",
     )
     .fetch_all(db)
@@ -283,7 +289,7 @@ async fn create_role(
     let description = body.description.clone();
 
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    let role_id: Uuid = sqlx::query_scalar(
+    let role_id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO roles (name, description, is_system) VALUES ($1, $2, false) RETURNING id",
     )
     .bind(&id)
@@ -299,7 +305,7 @@ async fn create_role(
             None => db_err(e),
         },
     )?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_role_config (role_id, name, source, privileges, child_roles) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -354,13 +360,13 @@ async fn update_role(
     let name = body.name.clone().unwrap_or_default();
 
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query("UPDATE roles SET description = $2, updated_at = NOW() WHERE name = $1")
+    arsenal_store::query("UPDATE roles SET description = $2, updated_at = NOW() WHERE name = $1")
         .bind(&id)
         .bind(&description)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_role_config c SET name = $2, privileges = $3, child_roles = $4, \
              updated_at = NOW() \
          FROM roles r WHERE r.id = c.role_id AND r.name = $1",
@@ -388,7 +394,7 @@ async fn delete_role(
     let mut tx = state.db.begin().await.map_err(db_err)?;
     // Users lose it through the `user_roles` foreign key; parent roles
     // drop it from their child lists.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_role_config SET child_roles = array_remove(child_roles, $1), \
              updated_at = NOW() WHERE $1 = ANY(child_roles)",
     )
@@ -396,7 +402,7 @@ async fn delete_role(
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query("DELETE FROM roles WHERE name = $1 AND NOT is_system")
+    arsenal_store::query("DELETE FROM roles WHERE name = $1 AND NOT is_system")
         .bind(&id)
         .execute(&mut *tx)
         .await

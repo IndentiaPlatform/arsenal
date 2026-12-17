@@ -83,7 +83,7 @@ pub fn upper_item_type(item_type: &str) -> String {
 }
 
 /// One `compat_cu_runs` row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct RunRow {
     pub trigger_id: i64,
     pub policy_key: String,
@@ -146,7 +146,7 @@ pub fn pagination(page: i64, size: i64, total: i64) -> Value {
     json!({ "pageSize": size, "currentPage": page, "lastPage": last, "total": total })
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::error!("compat cleanup views: {e}");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
@@ -161,7 +161,7 @@ pub async fn runs_view(
     let types = item_types(q)?;
     let key = query_param(q, "policyKey").filter(|s| !s.is_empty());
     let (page, size) = paging(q);
-    let total: i64 = sqlx::query_scalar(concat!(
+    let total: i64 = arsenal_store::query_scalar(concat!(
         "SELECT COUNT(*) FROM compat_cu_runs WHERE ",
         run_filter!()
     ))
@@ -170,7 +170,7 @@ pub async fn runs_view(
     .fetch_one(&state.db)
     .await
     .map_err(db_err)?;
-    let rows: Vec<RunRow> = sqlx::query_as(concat!(
+    let rows: Vec<RunRow> = arsenal_store::query_as(concat!(
         "SELECT ",
         run_columns!(),
         " FROM compat_cu_runs WHERE ",
@@ -206,11 +206,11 @@ pub async fn run_details(
 
 /// Run `id` of policy `key`, if any.
 pub async fn fetch_run(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     key: &str,
     id: i64,
 ) -> Result<Option<RunRow>, ArtifactoryError> {
-    sqlx::query_as(concat!(
+    arsenal_store::query_as(concat!(
         "SELECT ",
         run_columns!(),
         " FROM compat_cu_runs WHERE trigger_id = $1 AND policy_key = $2"
@@ -273,7 +273,7 @@ pub async fn policies_view(
     let q = query.as_deref();
     let types = item_types(q)?;
     let key = query_param(q, "policyKey").filter(|s| !s.is_empty());
-    let policies: Vec<PolicyRow> = sqlx::query_as(
+    let policies: Vec<PolicyRow> = arsenal_store::query_as(
         "SELECT policy_key, item_type, enabled, project_key, document \
          FROM compat_cu_policies WHERE item_type = ANY($1) \
          AND ($2::text IS NULL OR policy_key = $2) ORDER BY policy_key",
@@ -284,7 +284,7 @@ pub async fn policies_view(
     .await
     .map_err(db_err)?;
     let keys: Vec<String> = policies.iter().map(|p| p.0.clone()).collect();
-    let runs: Vec<RunRow> = sqlx::query_as(concat!(
+    let runs: Vec<RunRow> = arsenal_store::query_as(concat!(
         "SELECT DISTINCT ON (policy_key) ",
         run_columns!(),
         " FROM compat_cu_runs WHERE policy_key = ANY($1) ORDER BY policy_key, trigger_id DESC"

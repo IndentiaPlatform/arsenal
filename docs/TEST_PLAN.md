@@ -18,21 +18,13 @@ The artifact-keeper backend uses a multi-tier testing strategy covering unit tes
 
 ## How to Run
 
-### Unit Tests (no database required)
-```bash
-SQLX_OFFLINE=true cargo nextest run --workspace --lib --test-threads 8
-```
+Use a local IndentiaDB server executable in `IG_BIN`. The [full registry guide](registry-store.md#local-validation) explains the isolated harness and the offline import.
 
-### Single Test
 ```bash
-cargo nextest run --workspace --lib test_name_here
-```
-
-### Integration Tests (requires PostgreSQL)
-```bash
-docker compose -f docker-compose.local-dev.yml up -d postgres
-DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
-  cargo nextest run --workspace --run-ignored ignored-only --test <name>
+cargo build --locked -p arsenal-backend --bin arsenal
+node scripts/indentiadb/registry-e2e.mjs
+node scripts/indentiadb/registry-e2e.mjs --with-engine cargo nextest run --workspace --lib --test-threads 8
+node scripts/indentiadb/registry-e2e.mjs --with-engine cargo nextest run -p arsenal-backend --run-ignored ignored-only --test search_reindex_tests
 ```
 
 ### E2E Smoke Tests
@@ -77,7 +69,7 @@ PR opened/pushed
      shard: that shard's unit tests + its lcov.info)
      -> coverage-gates (PR only: merge the shard reports, then floor,
         new-code and duplication gates)
-  -> test-backend-integration (PostgreSQL integration suites on
+  -> test-backend-integration (IndentiaDB integration suites on
      backend-touching changes)
   -> test-backend-unit (required check: all shards + integration passed)
   -> smoke-e2e (PyPI, NPM, Cargo via Docker)

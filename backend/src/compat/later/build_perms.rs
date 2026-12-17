@@ -190,7 +190,7 @@ pub async fn storage(
     Some(serve(state, user, method, path, base, headers).await)
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::warn!(error = %e, "build repository view failed");
     ArtifactoryError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -218,7 +218,7 @@ async fn serve(
         .await
         .map_err(|r| ArtifactoryError::new(r.status(), "Build permissions unavailable"))?;
     let name = path.split('/').find(|s| !s.is_empty());
-    let rows: Vec<RunRow> = sqlx::query_as(
+    let rows: Vec<RunRow> = arsenal_store::query_as(
         "SELECT name, number, started, created_at, created_by FROM compat_build_info \
              WHERE ($1::text IS NULL OR name = $1) ORDER BY name, started DESC LIMIT $2",
     )
@@ -248,7 +248,7 @@ async fn serve(
         }
         View::File(i) => {
             let run = &runs[i];
-            let body: Value = sqlx::query_scalar(
+            let body: Value = arsenal_store::query_scalar(
                 "SELECT body FROM compat_build_info WHERE name = $1 AND number = $2",
             )
             .bind(&run.name)
@@ -257,7 +257,7 @@ async fn serve(
             .await
             .map_err(db_err)?;
             let by: Option<String> = match run.owner {
-                Some(id) => sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+                Some(id) => arsenal_store::query_scalar("SELECT username FROM users WHERE id = $1")
                     .bind(id)
                     .fetch_optional(&state.db)
                     .await

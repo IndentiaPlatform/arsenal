@@ -1,10 +1,10 @@
 //! Integration tests for Incus/LXC streaming and chunked uploads.
 //!
-//! These tests require a PostgreSQL database with migrations applied.
-//! Set DATABASE_URL and run:
+//! These tests require an isolated IndentiaDB tenant.
+//! Set INDENTIADB_URL and run:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test incus_upload_tests -- --ignored
 //! ```
 
@@ -12,9 +12,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ fn test_config(storage_path: &str) -> Config {
         scan_worker_concurrency: None,
         scan_worker_trivy_adapter_url: None,
         scan_rescan_max_per_day: 0,
-        database_url: std::env::var("DATABASE_URL").unwrap(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap(),
         bind_address: "127.0.0.1:0".into(),
         log_level: "error".into(),
         storage_backend: "filesystem".into(),
@@ -66,11 +66,11 @@ fn test_config(storage_path: &str) -> Config {
         scan_token_ttl_seconds: 300,
         openscap_url: None,
         openscap_profile: "standard".into(),
-        opensearch_url: None,
-        opensearch_username: None,
-        opensearch_password: None,
-        opensearch_allow_invalid_certs: false,
-        opensearch_index_prefix: String::new(),
+        indentiadb_search_url: None,
+        indentiadb_search_username: None,
+        indentiadb_search_password: None,
+        indentiadb_search_allow_invalid_certs: false,
+        indentiadb_search_index_prefix: String::new(),
         scan_workspace_path: "/tmp/scan".into(),
         demo_mode: false,
         guest_access_enabled: true,
@@ -122,11 +122,7 @@ fn test_config(storage_path: &str) -> Config {
         grpc_bind_ip: arsenal_backend::config::DEFAULT_LISTENER_BIND_IP,
         metrics_bind_ip: arsenal_backend::config::DEFAULT_LISTENER_BIND_IP,
         database_max_connections: 20,
-        database_min_connections: 5,
         database_acquire_timeout_secs: 30,
-        database_idle_timeout_secs: 600,
-        database_max_lifetime_secs: 1800,
-        database_tcp_keepalives: true,
         auth_max_concurrency: 8,
         global_max_concurrency: 512,
         global_request_timeout_secs: 120,
@@ -219,10 +215,10 @@ fn basic_auth_header(username: &str, password: &str) -> String {
 }
 
 /// Create a test user with bcrypt-hashed password.
-async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+async fn create_test_user(pool: &StorePool, username: &str, password: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash(password, 4).expect("bcrypt hash failed"); // cost=4 for speed in tests
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
         VALUES ($1, $2, $3, $4, 'local', true, true)
@@ -239,13 +235,13 @@ async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid
 }
 
 /// Create a test Incus repository. Returns (repo_id, storage_path).
-async fn create_incus_repo(pool: &PgPool, name: &str) -> (Uuid, PathBuf) {
+async fn create_incus_repo(pool: &StorePool, name: &str) -> (Uuid, PathBuf) {
     let id = Uuid::new_v4();
     let key = format!("incus-test-{}", id);
     let storage_path = std::env::temp_dir().join(format!("incus-test-{}", id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) VALUES ($1, $2, $3, $4, 'local', 'incus')",
     )
     .bind(id)
@@ -260,8 +256,8 @@ async fn create_incus_repo(pool: &PgPool, name: &str) -> (Uuid, PathBuf) {
 }
 
 /// Get the repo key from a repo id.
-async fn repo_key(pool: &PgPool, repo_id: Uuid) -> String {
-    let row = sqlx::query("SELECT key FROM repositories WHERE id = $1")
+async fn repo_key(pool: &StorePool, repo_id: Uuid) -> String {
+    let row = arsenal_store::query("SELECT key FROM repositories WHERE id = $1")
         .bind(repo_id)
         .fetch_one(pool)
         .await
@@ -270,48 +266,51 @@ async fn repo_key(pool: &PgPool, repo_id: Uuid) -> String {
 }
 
 /// Clean up all test data.
-async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-    sqlx::query("DELETE FROM incus_upload_sessions WHERE repository_id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+    arsenal_store::query("DELETE FROM incus_upload_sessions WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)")
+    arsenal_store::query("DELETE FROM artifact_metadata WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
         .ok();
 }
 
-/// Build the `AuthService` used by the optional-auth middleware so the routers
-/// resolve the `Authorization: Basic ...` header into an `AuthExtension`
-/// exactly as they do in production. Without this layer the handlers'
-/// mandatory `Extension<Option<AuthExtension>>` extractor is missing and every
-/// request 500s ("Missing request extension").
-fn auth_service(state: &SharedState, storage_path: &str) -> Arc<AuthService> {
-    Arc::new(AuthService::new(
+/// Use the same Basic authorization middleware as the mounted Incus routes.
+/// Upload handlers require the auth extension even on an anonymous request.
+fn upload_router(state: SharedState) -> axum::Router {
+    let service = Arc::new(AuthService::new(
         state.db.clone(),
-        Arc::new(test_config(storage_path)),
-    ))
+        Arc::new(state.config.clone()),
+    ));
+    incus::router()
+        .layer(axum::middleware::from_fn_with_state(
+            service,
+            optional_auth_middleware,
+        ))
+        .with_state(state)
 }
 
 /// Build a SharedState for the incus router.
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: std::sync::Arc<dyn arsenal_backend::storage::StorageBackend> = std::sync::Arc::new(
         arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
@@ -346,7 +345,7 @@ fn sha256_hex(data: &[u8]) -> String {
 /// task, so artifact-row / download assertions must wait for this first.
 async fn await_finalize(state: &SharedState, key: &str, session_id: &str) -> serde_json::Value {
     for _ in 0..400 {
-        let app = incus::router().with_state(state.clone());
+        let app = upload_router(state.clone());
         let req = Request::builder()
             .method("GET")
             .uri(format!("/{}/uploads/{}", key, session_id))
@@ -372,7 +371,7 @@ async fn await_finalize(state: &SharedState, key: &str, session_id: &str) -> ser
 #[tokio::test]
 #[ignore]
 async fn test_monolithic_streaming_upload() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let user_id = create_test_user(
@@ -388,13 +387,13 @@ async fn test_monolithic_streaming_upload() {
     let data = test_data(1024 * 100); // 100 KB
     let expected_sha = sha256_hex(&data);
 
-    let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+    let username: String = arsenal_store::query_scalar("SELECT username FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(&pool)
         .await
         .unwrap();
 
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/images/ubuntu/24.04/rootfs.tar.xz", key))
@@ -426,7 +425,7 @@ async fn test_monolithic_streaming_upload() {
     assert_eq!(progress["status"].as_str(), Some("completed"));
 
     // Verify artifact in DB
-    let artifact = sqlx::query("SELECT size_bytes, checksum_sha256, content_type FROM artifacts WHERE repository_id = $1 AND path = 'ubuntu/24.04/rootfs.tar.xz'")
+    let artifact = arsenal_store::query("SELECT size_bytes, checksum_sha256, content_type FROM artifacts WHERE repository_id = $1 AND path = 'ubuntu/24.04/rootfs.tar.xz'")
         .bind(repo_id)
         .fetch_one(&pool)
         .await
@@ -450,7 +449,7 @@ async fn test_monolithic_streaming_upload() {
 #[tokio::test]
 #[ignore]
 async fn test_chunked_upload_happy_path() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-chunk-{}", &Uuid::new_v4().to_string()[..8]);
@@ -469,7 +468,7 @@ async fn test_chunked_upload_happy_path() {
     let auth = basic_auth_header(&username, "chunkpass");
 
     // POST — start chunked upload (with first chunk as body)
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/debian/12/rootfs.tar.gz/uploads", key))
@@ -491,7 +490,7 @@ async fn test_chunked_upload_happy_path() {
     assert_eq!(json["bytes_received"].as_i64().unwrap(), 1024 * 100);
 
     // PATCH — upload second chunk
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -506,7 +505,7 @@ async fn test_chunked_upload_happy_path() {
     );
 
     // PATCH — upload third chunk
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -521,7 +520,7 @@ async fn test_chunked_upload_happy_path() {
     );
 
     // PUT — complete upload
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -548,7 +547,7 @@ async fn test_chunked_upload_happy_path() {
     assert_eq!(progress["status"].as_str(), Some("completed"));
 
     // Verify artifact in DB
-    let artifact = sqlx::query("SELECT size_bytes, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = 'debian/12/rootfs.tar.gz'")
+    let artifact = arsenal_store::query("SELECT size_bytes, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = 'debian/12/rootfs.tar.gz'")
         .bind(repo_id)
         .fetch_one(&pool)
         .await
@@ -559,7 +558,7 @@ async fn test_chunked_upload_happy_path() {
     // The session row is now retained (status='completed') for polling, not
     // deleted on completion; the stale-session reaper removes it later.
     let session_status: String =
-        sqlx::query_scalar("SELECT status FROM incus_upload_sessions WHERE id = $1::uuid")
+        arsenal_store::query_scalar("SELECT status FROM incus_upload_sessions WHERE id = $1::uuid")
             .bind(&session_id)
             .fetch_one(&pool)
             .await
@@ -581,7 +580,7 @@ async fn test_chunked_upload_happy_path() {
 #[tokio::test]
 #[ignore]
 async fn test_chunked_upload_cancel() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-cancel-{}", &Uuid::new_v4().to_string()[..8]);
@@ -592,7 +591,7 @@ async fn test_chunked_upload_cancel() {
     let auth = basic_auth_header(&username, "cancelpass");
 
     // POST — start upload with some data
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/alpine/3.19/rootfs.tar.xz/uploads", key))
@@ -609,12 +608,13 @@ async fn test_chunked_upload_cancel() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // Verify temp file exists
-    let session_row =
-        sqlx::query("SELECT storage_temp_path FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_row = arsenal_store::query(
+        "SELECT storage_temp_path FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let temp_path: String = session_row.get("storage_temp_path");
     assert!(
         std::path::Path::new(&temp_path).exists(),
@@ -622,7 +622,7 @@ async fn test_chunked_upload_cancel() {
     );
 
     // DELETE — cancel
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("DELETE")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -643,12 +643,13 @@ async fn test_chunked_upload_cancel() {
     );
 
     // Verify session is deleted
-    let session_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_count: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(session_count, 0, "session should be deleted after cancel");
 
     // Cleanup
@@ -663,7 +664,7 @@ async fn test_chunked_upload_cancel() {
 #[tokio::test]
 #[ignore]
 async fn test_upload_progress_check() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-prog-{}", &Uuid::new_v4().to_string()[..8]);
@@ -674,7 +675,7 @@ async fn test_upload_progress_check() {
     let auth = basic_auth_header(&username, "progpass");
 
     // POST — start with 10 KB
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/centos/9/rootfs.tar.xz/uploads", key))
@@ -689,7 +690,7 @@ async fn test_upload_progress_check() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // PATCH — add 20 KB
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -700,7 +701,7 @@ async fn test_upload_progress_check() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
     // GET — check progress
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("GET")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -724,7 +725,7 @@ async fn test_upload_progress_check() {
     );
 
     // Cleanup (cancel the session first)
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("DELETE")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -743,7 +744,7 @@ async fn test_upload_progress_check() {
 #[tokio::test]
 #[ignore]
 async fn test_checksum_mismatch_rejection() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-cksum-{}", &Uuid::new_v4().to_string()[..8]);
@@ -754,7 +755,7 @@ async fn test_checksum_mismatch_rejection() {
     let auth = basic_auth_header(&username, "cksumpass");
 
     // POST — start upload
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/fedora/40/rootfs.tar.xz/uploads", key))
@@ -769,16 +770,17 @@ async fn test_checksum_mismatch_rejection() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // Get the temp path before completion to verify cleanup
-    let session_row =
-        sqlx::query("SELECT storage_temp_path FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_row = arsenal_store::query(
+        "SELECT storage_temp_path FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let temp_path: String = session_row.get("storage_temp_path");
 
     // PUT — complete with wrong checksum
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -803,12 +805,13 @@ async fn test_checksum_mismatch_rejection() {
     );
 
     // Verify session is cleaned up
-    let session_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_count: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         session_count, 0,
         "session should be deleted on checksum mismatch"
@@ -826,7 +829,7 @@ async fn test_checksum_mismatch_rejection() {
 #[tokio::test]
 #[ignore]
 async fn test_resume_after_partial_upload() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-resume-{}", &Uuid::new_v4().to_string()[..8]);
@@ -840,7 +843,7 @@ async fn test_resume_after_partial_upload() {
     let expected_sha = sha256_hex(&full_data);
 
     // POST — start with first 80 KB
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/arch/2024/rootfs.tar.xz/uploads", key))
@@ -855,7 +858,7 @@ async fn test_resume_after_partial_upload() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // GET — check progress to simulate resume
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("GET")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -870,7 +873,7 @@ async fn test_resume_after_partial_upload() {
     assert_eq!(received, 1024 * 80, "should have received 80 KB");
 
     // PATCH — resume with remaining data
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PATCH")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -881,7 +884,7 @@ async fn test_resume_after_partial_upload() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
     // PUT — complete with checksum verification
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/uploads/{}", key, session_id))
@@ -918,7 +921,7 @@ async fn test_resume_after_partial_upload() {
 #[tokio::test]
 #[ignore]
 async fn test_duplicate_upload_upserts() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-dup-{}", &Uuid::new_v4().to_string()[..8]);
@@ -931,7 +934,7 @@ async fn test_duplicate_upload_upserts() {
     // First upload — 50 KB
     let data1 = test_data(1024 * 50);
     let sha1 = sha256_hex(&data1);
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/images/ubuntu/22.04/rootfs.tar.xz", key))
@@ -953,7 +956,7 @@ async fn test_duplicate_upload_upserts() {
     // Second upload — 75 KB to same path (different content)
     let data2: Vec<u8> = (0..1024 * 75).map(|i| ((i + 7) % 251) as u8).collect();
     let sha2 = sha256_hex(&data2);
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("PUT")
         .uri(format!("/{}/images/ubuntu/22.04/rootfs.tar.xz", key))
@@ -973,7 +976,7 @@ async fn test_duplicate_upload_upserts() {
     assert_eq!(progress["status"].as_str(), Some("completed"));
 
     // Verify only one artifact record exists
-    let count: i64 = sqlx::query_scalar(
+    let count: i64 = arsenal_store::query_scalar(
         "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND path = 'ubuntu/22.04/rootfs.tar.xz'",
     )
     .bind(repo_id)
@@ -986,7 +989,7 @@ async fn test_duplicate_upload_upserts() {
     );
 
     // Verify the artifact has the second upload's data
-    let artifact = sqlx::query("SELECT size_bytes, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = 'ubuntu/22.04/rootfs.tar.xz'")
+    let artifact = arsenal_store::query("SELECT size_bytes, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = 'ubuntu/22.04/rootfs.tar.xz'")
         .bind(repo_id)
         .fetch_one(&pool)
         .await
@@ -1007,7 +1010,7 @@ async fn test_duplicate_upload_upserts() {
 #[tokio::test]
 #[ignore]
 async fn test_stale_session_cleanup() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-stale-{}", &Uuid::new_v4().to_string()[..8]);
@@ -1018,7 +1021,7 @@ async fn test_stale_session_cleanup() {
     let auth = basic_auth_header(&username, "stalepass");
 
     // POST — start an upload session
-    let app = incus::router().with_state(state.clone());
+    let app = upload_router(state.clone());
     let req = Request::builder()
         .method("POST")
         .uri(format!("/{}/images/void/latest/rootfs.tar.xz/uploads", key))
@@ -1035,12 +1038,13 @@ async fn test_stale_session_cleanup() {
     let session_id = json["session_id"].as_str().unwrap().to_string();
 
     // Get temp file path
-    let session_row =
-        sqlx::query("SELECT storage_temp_path FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_row = arsenal_store::query(
+        "SELECT storage_temp_path FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let temp_path: String = session_row.get("storage_temp_path");
     assert!(
         std::path::Path::new(&temp_path).exists(),
@@ -1048,7 +1052,7 @@ async fn test_stale_session_cleanup() {
     );
 
     // Backdate the session to 25 hours ago (stale)
-    sqlx::query("UPDATE incus_upload_sessions SET updated_at = NOW() - INTERVAL '25 hours' WHERE id = $1::uuid")
+    arsenal_store::query("UPDATE incus_upload_sessions SET updated_at = NOW() - INTERVAL '25 hours' WHERE id = $1::uuid")
         .bind(&session_id)
         .execute(&pool)
         .await
@@ -1059,12 +1063,13 @@ async fn test_stale_session_cleanup() {
     assert!(cleaned >= 1, "should have cleaned at least 1 stale session");
 
     // Verify session is gone
-    let session_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_count: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(session_count, 0, "stale session should be deleted");
 
     // Verify temp file is gone
@@ -1091,7 +1096,7 @@ async fn test_stale_session_cleanup() {
 #[tokio::test]
 #[ignore]
 async fn test_chunked_upload_cross_repo_session_rejected() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-1317-{}", &Uuid::new_v4().to_string()[..8]);
@@ -1101,17 +1106,9 @@ async fn test_chunked_upload_cross_repo_session_rejected() {
     let key_a = repo_key(&pool, repo_a_id).await;
     let key_b = repo_key(&pool, repo_b_id).await;
     let state = build_state(pool.clone(), storage_path.to_str().unwrap());
-    let auth_svc = auth_service(&state, storage_path.to_str().unwrap());
     let auth = basic_auth_header(&username, "crosspass");
 
-    let make_app = || {
-        incus::router()
-            .layer(axum::middleware::from_fn_with_state(
-                auth_svc.clone(),
-                optional_auth_middleware,
-            ))
-            .with_state(state.clone())
-    };
+    let make_app = || upload_router(state.clone());
 
     // POST start under repo A.
     let req = Request::builder()
@@ -1216,12 +1213,13 @@ async fn test_chunked_upload_cross_repo_session_rejected() {
 
     // Session must still exist under repo A (the cross-repo attempts must
     // not have side-effected the original session row).
-    let session_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid")
-            .bind(&session_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let session_count: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM incus_upload_sessions WHERE id = $1::uuid",
+    )
+    .bind(&session_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         session_count, 1,
         "cross-repo attempts must not delete the legitimate session"
@@ -1244,7 +1242,7 @@ async fn test_chunked_upload_cross_repo_session_rejected() {
     // Cleanup
     let _ = std::fs::remove_dir_all(&storage_path);
     cleanup(&pool, repo_a_id, user_id).await;
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_b_id)
         .execute(&pool)
         .await
@@ -1265,7 +1263,7 @@ async fn test_chunked_upload_cross_repo_session_rejected() {
 #[tokio::test]
 #[ignore]
 async fn test_incus_download_honours_range() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("incus-range-{}", &Uuid::new_v4().to_string()[..8]);
@@ -1289,7 +1287,7 @@ async fn test_incus_download_honours_range() {
         .put(&storage_key, bytes::Bytes::from(data.clone()))
         .await
         .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key, uploaded_by) \
          VALUES ($1, 'ubuntu/24.04/rootfs.tar.xz', 'rootfs', '24.04', $2, $3, 'application/x-xz', $4, $5)",
     )

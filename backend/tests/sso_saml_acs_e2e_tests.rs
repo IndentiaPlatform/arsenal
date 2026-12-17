@@ -2,7 +2,7 @@
 //! (#2212, part of #1617, epic #1615).
 //!
 //! These tests drive the real axum handlers in `api::handlers::sso`
-//! (`saml_login` → `saml_acs`, `sso::router()`) against a throwaway Postgres.
+//! (`saml_login` → `saml_acs`, `sso::router()`) against a throwaway IndentiaDB tenant.
 //! Unlike OIDC, `saml_acs` performs NO outbound fetch — the assertion
 //! signature is verified against the DB-stored provider `certificate` via
 //! `bergshamra` — so the mock IdP is an in-process signer, not an HTTP server,
@@ -48,12 +48,12 @@
 //!     arrived on; a provider WITHOUT a slug (every row that predates
 //!     migration 218) still authenticates by UUID, unchanged.
 //!
-//! Requires PostgreSQL with all migrations applied. Skips cleanly when
-//! `DATABASE_URL` is unset (matching the repo `--ignored` convention via
+//! Requires an isolated IndentiaDB tenant. Skips cleanly when
+//! `INDENTIADB_URL` is unset (matching the repo `--ignored` convention via
 //! `try_pool`).
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test sso_saml_acs_e2e_tests -- --ignored --test-threads=1
 //! ```
 
@@ -62,11 +62,11 @@
 
 mod common;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use rsa::pkcs8::EncodePrivateKey;
 use rsa::RsaPrivateKey;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -125,7 +125,7 @@ struct SamlProviderOpts {
 
 /// Insert an enabled SAML provider that trusts the ephemeral IdP cert and
 /// requires signed assertions.
-async fn create_saml_provider(pool: &PgPool, opts: SamlProviderOpts) -> Uuid {
+async fn create_saml_provider(pool: &StorePool, opts: SamlProviderOpts) -> Uuid {
     ensure_saml_env();
     let resp = AuthConfigService::create_saml(
         pool,
@@ -152,30 +152,31 @@ async fn create_saml_provider(pool: &PgPool, opts: SamlProviderOpts) -> Uuid {
     resp.id
 }
 
-async fn delete_saml_provider(pool: &PgPool, id: Uuid) {
+async fn delete_saml_provider(pool: &StorePool, id: Uuid) {
     let _ = AuthConfigService::delete_saml(pool, id).await;
 }
 
-async fn delete_saml_user(pool: &PgPool, external_id: &str) {
-    let _ = sqlx::query(
+async fn delete_saml_user(pool: &StorePool, external_id: &str) {
+    let _ = arsenal_store::query(
         "DELETE FROM user_group_members WHERE user_id IN \
          (SELECT id FROM users WHERE external_id = $1 AND auth_provider = 'saml')",
     )
     .bind(external_id)
     .execute(pool)
     .await;
-    let _ = sqlx::query("DELETE FROM users WHERE external_id = $1 AND auth_provider = 'saml'")
-        .bind(external_id)
-        .execute(pool)
-        .await;
+    let _ =
+        arsenal_store::query("DELETE FROM users WHERE external_id = $1 AND auth_provider = 'saml'")
+            .bind(external_id)
+            .execute(pool)
+            .await;
 }
 
 /// Look up a provisioned SAML user by `external_id` (the assertion NameID).
 async fn get_saml_user(
-    pool: &PgPool,
+    pool: &StorePool,
     external_id: &str,
 ) -> Option<(Uuid, String, Option<String>, bool)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, username, email, is_admin FROM users \
          WHERE external_id = $1 AND auth_provider = 'saml'",
     )
@@ -187,7 +188,7 @@ async fn get_saml_user(
 
 /// Seed a pending SAML SSO session and return the `request_id` (the value the
 /// signed `<Response>` must echo back as `InResponseTo`).
-async fn seed_session(pool: &PgPool, provider_id: Uuid) -> String {
+async fn seed_session(pool: &StorePool, provider_id: Uuid) -> String {
     let request_id = format!("_req{}", Uuid::new_v4().as_simple());
     AuthConfigService::create_sso_session_with_state(pool, "saml", provider_id, &request_id)
         .await
@@ -237,7 +238,7 @@ fn happy_spec(request_id: &str, name_id: &str) -> SamlResponseSpec {
 /// establishes a session (307 to the frontend `/callback` with auth cookies)
 /// and provisions the user with the mapped username/email.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_happy_path() {
     let Some(pool) = try_pool().await else {
         return;
@@ -289,7 +290,7 @@ async fn test_saml_acs_happy_path() {
 /// signing so the digest no longer matches; (b) sign with a different key that
 /// does not match the provider certificate.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_invalid_signature_rejected() {
     let Some(pool) = try_pool().await else {
         return;
@@ -350,7 +351,7 @@ async fn test_saml_acs_invalid_signature_rejected() {
 ///   (b) unknown `InResponseTo` → 401,
 ///   (c) replay: a valid response accepted once, then re-POSTed → 401.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_replay_and_unsolicited_rejected() {
     let Some(pool) = try_pool().await else {
         return;
@@ -418,7 +419,7 @@ async fn test_saml_acs_replay_and_unsolicited_rejected() {
 /// binding is derived from the trusted external URL regardless of the wire
 /// format the AuthnRequest advertised, migration 139).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_destination_recipient_binding() {
     let Some(pool) = try_pool().await else {
         return;
@@ -470,7 +471,7 @@ async fn test_saml_acs_destination_recipient_binding() {
 /// Group → role mapping: the configured admin group in the assertion promotes
 /// the user to admin; its absence yields a non-admin user.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_admin_group_mapping() {
     let Some(pool) = try_pool().await else {
         return;
@@ -530,16 +531,16 @@ async fn test_saml_acs_admin_group_mapping() {
 // Group → membership sync (#2333, parity with OIDC #1094)
 // ---------------------------------------------------------------------------
 
-async fn group_id_by_name(pool: &PgPool, name: &str) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT id FROM groups WHERE name = $1")
+async fn group_id_by_name(pool: &StorePool, name: &str) -> Option<Uuid> {
+    arsenal_store::query_scalar("SELECT id FROM groups WHERE name = $1")
         .bind(name)
         .fetch_optional(pool)
         .await
         .expect("group lookup")
 }
 
-async fn group_external_source(pool: &PgPool, group_id: Uuid) -> Option<String> {
-    sqlx::query_scalar("SELECT external_source FROM groups WHERE id = $1")
+async fn group_external_source(pool: &StorePool, group_id: Uuid) -> Option<String> {
+    arsenal_store::query_scalar("SELECT external_source FROM groups WHERE id = $1")
         .bind(group_id)
         .fetch_optional(pool)
         .await
@@ -547,8 +548,8 @@ async fn group_external_source(pool: &PgPool, group_id: Uuid) -> Option<String> 
         .flatten()
 }
 
-async fn user_is_in_group(pool: &PgPool, user_id: Uuid, group_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, Uuid>(
+async fn user_is_in_group(pool: &StorePool, user_id: Uuid, group_id: Uuid) -> bool {
+    arsenal_store::query_scalar::<_, Uuid>(
         "SELECT group_id FROM user_group_members WHERE user_id = $1 AND group_id = $2",
     )
     .bind(user_id)
@@ -559,13 +560,13 @@ async fn user_is_in_group(pool: &PgPool, user_id: Uuid, group_id: Uuid) -> bool 
     .is_some()
 }
 
-async fn cleanup_groups(pool: &PgPool, ids: &[Uuid]) {
+async fn cleanup_groups(pool: &StorePool, ids: &[Uuid]) {
     for id in ids {
-        let _ = sqlx::query("DELETE FROM user_group_members WHERE group_id = $1")
+        let _ = arsenal_store::query("DELETE FROM user_group_members WHERE group_id = $1")
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -581,7 +582,7 @@ async fn cleanup_groups(pool: &PgPool, ids: &[Uuid]) {
 ///      OIDC-managed membership (external_source='oidc', same provider UUID)
 ///      both survive the SAML re-sync (source-scoped prune).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_group_membership_sync_and_isolation() {
     let Some(pool) = try_pool().await else {
         return;
@@ -631,14 +632,14 @@ async fn test_saml_acs_group_membership_sync_and_isolation() {
     // the SAME provider UUID to prove the prune is source-scoped, not just
     // provider-scoped.
     let op_group = Uuid::new_v4();
-    sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+    arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
         .bind(op_group)
         .bind(format!("saml-e2e-op-{suffix}"))
         .execute(&pool)
         .await
         .expect("operator group");
     let oidc_group = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO groups (id, name, external_source, external_provider_id) \
          VALUES ($1, $2, 'oidc', $3)",
     )
@@ -649,7 +650,7 @@ async fn test_saml_acs_group_membership_sync_and_isolation() {
     .await
     .expect("oidc group");
     for gid in [op_group, oidc_group] {
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
             .bind(user_id)
             .bind(gid)
             .execute(&pool)
@@ -692,7 +693,7 @@ async fn test_saml_acs_group_membership_sync_and_isolation() {
 /// memberships — the pre-157 behavior (groups only feed admin_group role
 /// mapping) is preserved.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_group_sync_disabled_by_default() {
     let Some(pool) = try_pool().await else {
         return;
@@ -719,7 +720,7 @@ async fn test_saml_acs_group_sync_disabled_by_default() {
     );
     let (user_id, _, _, _) = get_saml_user(&pool, &name_id).await.expect("provisioned");
     let memberships: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE user_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(&pool)
             .await
@@ -744,7 +745,7 @@ async fn test_saml_acs_group_sync_disabled_by_default() {
 /// This pins the escalation guarantee: an SSO-completing attacker cannot inject
 /// an unsigned `groups=[<any-group>]` to join arbitrary local groups.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_out_of_subtree_groups_confer_no_membership() {
     let Some(pool) = try_pool().await else {
         return;
@@ -788,7 +789,7 @@ async fn test_saml_acs_out_of_subtree_groups_confer_no_membership() {
         "an out-of-subtree groups attribute must NOT auto-create a group"
     );
     let memberships: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE user_id = $1")
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE user_id = $1")
             .bind(user_id)
             .fetch_one(&pool)
             .await
@@ -806,7 +807,7 @@ async fn test_saml_acs_out_of_subtree_groups_confer_no_membership() {
 /// for the provisioned user; a rejected assertion emits a `LOGIN_FAILED` row
 /// with `details.provider="saml"`.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_emits_audit_records() {
     let Some(pool) = try_pool().await else {
         return;
@@ -883,7 +884,7 @@ async fn test_saml_acs_emits_audit_records() {
 /// response drives a successful ACS. Locks the login→acs wiring, not just the
 /// ACS half.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_login_then_acs_full_flow() {
     let Some(pool) = try_pool().await else {
         return;
@@ -909,7 +910,7 @@ async fn test_saml_login_then_acs_full_flow() {
     );
 
     // Read the pending AuthnRequest id the login persisted.
-    let request_id: String = sqlx::query_scalar(
+    let request_id: String = arsenal_store::query_scalar(
         "SELECT state FROM sso_sessions \
          WHERE provider_id = $1 AND provider_type = 'saml' \
          ORDER BY created_at DESC LIMIT 1",
@@ -951,7 +952,7 @@ async fn test_saml_login_then_acs_full_flow() {
 /// rejects any multi-assertion response outright → 401, and NO user (admin or
 /// otherwise) is provisioned for the attacker NameID.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_xsw_dual_assertion_rejected() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1002,7 +1003,7 @@ async fn test_saml_acs_xsw_dual_assertion_rejected() {
 /// assertion's ID — the second unsigned one carrying the admin group. Rejected
 /// (multi-assertion) → 401, no admin user provisioned.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_xsw_duplicate_id_rejected() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1046,7 +1047,7 @@ async fn test_saml_acs_xsw_duplicate_id_rejected() {
 /// reject), but claims are now scoped to the verified assertion, so the injected
 /// group must NOT grant admin. Login succeeds (307) as a non-admin.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_xsw_attribute_before_assertion_not_admin() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1089,7 +1090,7 @@ async fn test_saml_acs_xsw_attribute_before_assertion_not_admin() {
 /// spliced AFTER `</saml:Assertion>` (still a `<Response>` child, still outside
 /// the signed subtree) likewise must not grant admin.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_xsw_attribute_after_assertion_not_admin() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1134,7 +1135,7 @@ async fn test_saml_acs_xsw_attribute_after_assertion_not_admin() {
 /// claims to the assertion subtree WITHOUT excluding the Signature subtree would
 /// harvest the injected group. Login must succeed (307) as a NON-admin.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_ds_object_groups_injection_not_admin() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1181,7 +1182,7 @@ async fn test_saml_acs_ds_object_groups_injection_not_admin() {
 /// provisioned `external_id` is the FULL signed NameID — not the trailing
 /// segment a last-wins parser would have stored.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_comment_split_nameid_uses_full_value() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1223,7 +1224,7 @@ async fn test_saml_acs_comment_split_nameid_uses_full_value() {
 /// the account is keyed on the full NameID, and the group matches the
 /// configured admin group by its real name.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_signed_values_with_escaped_characters_are_kept() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1311,7 +1312,7 @@ fn decode_authn_request(redirect_url: &str) -> String {
 /// A validly signed assertion POSTed to `/saml/{slug}/acs` authenticates
 /// exactly as the UUID-addressed form does, and provisions the same user.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_resolves_provider_by_slug() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1385,7 +1386,7 @@ async fn test_saml_acs_resolves_provider_by_slug() {
 /// for a configuration does not become a second accepted audience for an
 /// assertion bound to the first.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_slug_binding_follows_the_requested_segment() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1455,7 +1456,7 @@ async fn test_saml_acs_slug_binding_follows_the_requested_segment() {
 /// `AssertionConsumerServiceURL` and the callback's binding agreeing on the
 /// slug form.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_login_then_acs_by_slug_full_flow() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1508,7 +1509,7 @@ async fn test_saml_login_then_acs_by_slug_full_flow() {
 
     // The login persists its pending session against the provider's real
     // UUID — the slug is a route-level alias, not a new session key.
-    let request_id: String = sqlx::query_scalar(
+    let request_id: String = arsenal_store::query_scalar(
         "SELECT state FROM sso_sessions \
          WHERE provider_id = $1 AND provider_type = 'saml' \
          ORDER BY created_at DESC LIMIT 1",
@@ -1543,7 +1544,7 @@ async fn test_saml_login_then_acs_by_slug_full_flow() {
 /// backfilled — keeps working at exactly its old UUID ACS URL, with the same
 /// `Destination` binding string as before.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_acs_uuid_addressing_unchanged_without_a_slug() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1587,7 +1588,7 @@ async fn test_saml_acs_uuid_addressing_unchanged_without_a_slug() {
 /// assertion at its ACS, whether addressed by UUID or by slug — including for
 /// a login that was already pending when the operator disabled it.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_disabled_provider_cannot_log_in() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1651,7 +1652,7 @@ async fn test_saml_disabled_provider_cannot_log_in() {
 /// first ACS, before enrolment, is the control: its session comes from the
 /// same-site `/complete` step (#5486).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 #[allow(clippy::disallowed_methods)] // streaming-invariant: test exempt — buffering a small JSON body in a test assertion is not an artifact path (#1608)
 async fn test_saml_acs_challenges_a_totp_enrolled_user_5484() {
     let Some(pool) = try_pool().await else {
@@ -1663,7 +1664,7 @@ async fn test_saml_acs_challenges_a_totp_enrolled_user_5484() {
     let mut outcomes = Vec::new();
     for enrolled in [false, true] {
         if enrolled {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE users SET totp_enabled = true, totp_secret = 'JBSWY3DPEHPK3PXP' \
                  WHERE external_id = $1 AND auth_provider = 'saml'",
             )
@@ -1784,7 +1785,7 @@ async fn get_with_cookie(
 /// attacker could auto-submit their own signed response from a victim's
 /// browser and sign the victim in to the attacker's account.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 async fn test_saml_sign_in_completes_only_in_the_starting_browser_5486() {
     let Some(pool) = try_pool().await else {
         return;
@@ -1815,7 +1816,7 @@ async fn test_saml_sign_in_completes_only_in_the_starting_browser_5486() {
         assert!(set_cookie.contains(attr), "{attr} missing: {set_cookie}");
     }
     let cookie = set_cookie.split(';').next().unwrap().to_string();
-    let request_id: String = sqlx::query_scalar(
+    let request_id: String = arsenal_store::query_scalar(
         "SELECT state FROM sso_sessions \
          WHERE provider_id = $1 AND provider_type = 'saml' \
          ORDER BY created_at DESC LIMIT 1",
@@ -1904,7 +1905,7 @@ async fn test_saml_sign_in_completes_only_in_the_starting_browser_5486() {
 /// and does not redirect: it shows the exchange code, which only the client's
 /// cookie redeems.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 #[allow(clippy::disallowed_methods)] // streaming-invariant: test exempt — buffering a small text body in a test assertion is not an artifact path (#1608)
 async fn test_saml_cli_login_shows_a_code_only_the_cli_can_redeem_5486() {
     let Some(pool) = try_pool().await else {
@@ -1930,7 +1931,7 @@ async fn test_saml_cli_login_shows_a_code_only_the_cli_can_redeem_5486() {
         .next()
         .unwrap()
         .to_string();
-    let request_id: String = sqlx::query_scalar(
+    let request_id: String = arsenal_store::query_scalar(
         "SELECT state FROM sso_sessions \
          WHERE provider_id = $1 AND provider_type = 'saml' \
          ORDER BY created_at DESC LIMIT 1",

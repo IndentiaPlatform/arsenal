@@ -16,6 +16,7 @@
 //! NOTHING`, then read back). Reading a certificate needs an authenticated
 //! caller; nothing here is on the anonymous table.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
@@ -26,7 +27,6 @@ use axum::{
 use base64::Engine;
 use chrono::Datelike;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatUser;
@@ -132,8 +132,8 @@ fn internal(e: impl std::fmt::Display) -> AccessError {
     AccessError::internal(e)
 }
 
-async fn read_doc(db: &PgPool) -> Result<Option<Value>, AccessError> {
-    sqlx::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
+async fn read_doc(db: &StorePool) -> Result<Option<Value>, AccessError> {
+    arsenal_store::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
         .bind(SETTING_KEY)
         .fetch_optional(db)
         .await
@@ -141,7 +141,7 @@ async fn read_doc(db: &PgPool) -> Result<Option<Value>, AccessError> {
 }
 
 /// The certificate document, created on first use.
-pub async fn certificates(db: &PgPool) -> Result<Value, AccessError> {
+pub async fn certificates(db: &StorePool) -> Result<Value, AccessError> {
     if let Some(doc) = read_doc(db).await? {
         if stored_der(&doc, Which::Root).is_some() && stored_der(&doc, Which::Ca).is_some() {
             return Ok(doc);
@@ -155,7 +155,7 @@ pub async fn certificates(db: &PgPool) -> Result<Value, AccessError> {
     }
     // A broken (partial) row is replaced; a complete row written by a racing
     // caller in the meantime wins.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO system_settings (key, value) VALUES ($1, $2) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW() \
          WHERE NOT (system_settings.value ? 'root' AND system_settings.value ? 'ca')",
@@ -170,7 +170,7 @@ pub async fn certificates(db: &PgPool) -> Result<Value, AccessError> {
         .ok_or_else(|| internal("certificate document vanished"))
 }
 
-async fn serve(db: &PgPool, which: Which) -> Result<Response, AccessError> {
+async fn serve(db: &StorePool, which: Which) -> Result<Response, AccessError> {
     let doc = certificates(db).await?;
     let der = stored_der(&doc, which).ok_or_else(|| internal("certificate missing"))?;
     Ok((

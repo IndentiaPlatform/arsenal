@@ -122,20 +122,21 @@ async fn health_impl(
     q: &HashMap<String, String>,
 ) -> Result<Json<ServerHealth>> {
     let include_deleted = include_deleted(q)?;
-    let repo_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1 AND format::text = 'mcp'")
-            .bind(key)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(not_found)?;
+    let repo_id: Uuid = arsenal_store::query_scalar(
+        "SELECT id FROM repositories WHERE key = $1 AND format::text = 'mcp'",
+    )
+    .bind(key)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(not_found)?;
     let Some(caller) = auth else {
         return Err(not_found());
     };
     if !super::quarantine::caller_passes_reason_gate(&state.db, caller, repo_id).await? {
         return Err(not_found());
     }
-    let row: Option<(Uuid, serde_json::Value)> = sqlx::query_as(
+    let row: Option<(Uuid, serde_json::Value)> = arsenal_store::query_as(
         "SELECT a.id, m.metadata FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.name = $2 AND a.version = $3 \
@@ -223,7 +224,7 @@ mod tests {
         }
 
         async fn config(&self, key: &str, value: &str) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = $3",
             )
@@ -311,7 +312,7 @@ mod tests {
                 .put(&cfg_key, Bytes::from(cfg.clone()))
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, $4)")
+            arsenal_store::query("INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, $4)")
                 .bind(oci.id).bind(&cfg_digest).bind(cfg.len() as i64).bind(&cfg_key)
                 .execute(&self.fx.pool).await.unwrap();
             let mt = "application/vnd.oci.image.manifest.v1+json";
@@ -330,7 +331,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) VALUES ($1, 'acme/mcp', '1.2', $2, $3)")
+            arsenal_store::query("INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) VALUES ($1, 'acme/mcp', '1.2', $2, $3)")
                 .bind(oci.id).bind(&digest).bind(mt).execute(&self.fx.pool).await.unwrap();
             self.seed(
                 &oci,
@@ -359,7 +360,7 @@ mod tests {
         }
 
         async fn lint_rows(&self, artifact_id: Uuid) -> i64 {
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1 AND scan_type = 'mcp_lint'")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1 AND scan_type = 'mcp_lint'")
                 .bind(artifact_id)
                 .fetch_one(&self.fx.pool)
                 .await
@@ -368,7 +369,7 @@ mod tests {
 
         async fn teardown(self) {
             for (id, dir) in &self.extra {
-                let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+                let _ = arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
                     .bind(id)
                     .execute(&self.fx.pool)
                     .await;
@@ -378,7 +379,7 @@ mod tests {
                 "DELETE FROM scan_policies WHERE repository_id = $1",
                 "DELETE FROM packages WHERE repository_id = $1",
             ] {
-                let _ = sqlx::query(sql)
+                let _ = arsenal_store::query(sql)
                     .bind(self.fx.repo_id)
                     .execute(&self.fx.pool)
                     .await;
@@ -437,7 +438,7 @@ mod tests {
             (StatusCode::UNPROCESSABLE_ENTITY, Some("dangerous_args"))
         );
         let stored: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(env.fx.repo_id)
                 .fetch_one(&env.fx.pool)
                 .await
@@ -526,7 +527,7 @@ mod tests {
         // A package scan with a critical finding makes the server critical.
         let svc = crate::services::scan_result_service::ScanResultService::new(env.fx.pool.clone());
         let npm_repo: Uuid =
-            sqlx::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
                 .bind(npm_id)
                 .fetch_one(&env.fx.pool)
                 .await
@@ -562,7 +563,7 @@ mod tests {
         assert!(h["packages"][0]["score"].as_i64().unwrap() < 100);
 
         // A scan policy at `high` holds the version on the MCP surface.
-        sqlx::query("INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned) VALUES ('mcp-lint-test', $1, 'high', false)")
+        arsenal_store::query("INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned) VALUES ('mcp-lint-test', $1, 'high', false)")
             .bind(env.fx.repo_id).execute(&env.fx.pool).await.unwrap();
         let (s, _) = env
             .mcp("GET", "/servers/com.acme%2Fw/versions/1.0.0", None)
@@ -574,12 +575,12 @@ mod tests {
         );
         // Acknowledging every lint finding releases it.
         let checksum: String =
-            sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
                 .bind(id)
                 .fetch_one(&env.fx.pool)
                 .await
                 .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO finding_acknowledgements (lineage_id, repository_id, checksum_sha256, finding_class, \
                advisory_key, component_key, component_version_key, max_severity_rank, created_via) \
              SELECT gen_random_uuid(), $2, $3, f.finding_class, finding_advisory_key(f.cve_id, f.title), \
@@ -691,7 +692,7 @@ mod tests {
             .any(|f| f.rule == LintRule::ShellLikeToolName.as_str()
                 && f.action == LintAction::Review
                 && f.path == "tools[0].name"));
-        let counts: (i32, i32, i32) = sqlx::query_as(
+        let counts: (i32, i32, i32) = arsenal_store::query_as(
             "SELECT findings_count, high_count, low_count FROM scan_results WHERE id = $1",
         )
         .bind(first.scan_id)

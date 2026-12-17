@@ -9,7 +9,7 @@
 //! `/v0` alias, writes refused, and the holds/openapi extension routes.
 //!
 //! ```sh
-//! DATABASE_URL=... AK_TESTS_REQUIRE_DB=1 \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test mcp_virtual_resolution_tests
 //! ```
 
@@ -71,19 +71,21 @@ impl Harness {
     }
 
     async fn set_type(&self, key: &str, repo_type: &str) {
-        sqlx::query("UPDATE repositories SET repo_type = $2::repository_type WHERE key = $1")
-            .bind(key)
-            .bind(repo_type)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE repositories SET repo_type = $2::repository_type WHERE key = $1",
+        )
+        .bind(key)
+        .bind(repo_type)
+        .execute(&self.pool)
+        .await
+        .unwrap();
     }
 
     /// Publish `name@version` into `key`. A Remote's rows come from its
     /// upstream sync in production; here the Remote briefly accepts a
     /// hosted publish, which stores the same row shape.
     async fn publish(&self, key: &str, name: &str, version: &str, description: &str) {
-        let remote: bool = sqlx::query_scalar(
+        let remote: bool = arsenal_store::query_scalar(
             "SELECT repo_type::text = 'remote' FROM repositories WHERE key = $1",
         )
         .bind(key)
@@ -100,7 +102,7 @@ impl Harness {
         if remote {
             self.set_type(key, "remote").await;
             // A Remote serves only names its curation approved.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO curation_packages \
                    (staging_repo_id, remote_repo_id, format, package_name, version, \
                     upstream_path, status, evaluated_at) \
@@ -280,7 +282,7 @@ async fn holds_listing_and_openapi_extension_routes() {
     let local = h.repo("holds", "local", true).await;
     h.publish(&local, "com.acme/a", "1.0.0", "a").await;
     h.publish(&local, "com.acme/b", "1.0.0", "b").await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = 'admin', \
          quarantine_until = NULL WHERE name = 'com.acme/b' AND repository_id = \
          (SELECT id FROM repositories WHERE key = $1)",

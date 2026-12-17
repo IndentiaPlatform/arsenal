@@ -181,7 +181,7 @@ pub async fn serve(
         return Err(Box::new(request));
     };
     let upstream: Option<String> =
-        sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
             .bind(repo.id)
             .fetch_optional(&state.db)
             .await

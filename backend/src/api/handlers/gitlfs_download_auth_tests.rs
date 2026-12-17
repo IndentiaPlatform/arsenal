@@ -30,7 +30,7 @@ mod tests {
     const HOST: &str = "lfs.example.test";
 
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         repo_id: Uuid,
         repo_key: String,
@@ -42,7 +42,7 @@ mod tests {
     }
 
     impl Rig {
-        async fn new(pool: sqlx::PgPool) -> Self {
+        async fn new(pool: arsenal_store::StorePool) -> Self {
             let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "local", "gitlfs").await;
             let (reader, reader_name) = tdh::create_user(&pool).await;
             let (outsider, outsider_name) = tdh::create_user(&pool).await;
