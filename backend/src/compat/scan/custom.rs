@@ -26,6 +26,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
+use crate::api::handlers::escape_like_literal;
 use crate::compat::error::XrayError;
 use crate::compat::scan::findings::{name_version, pypi_name, scheme_of, ComponentId, Hit};
 use crate::compat::xray::wire::{parse_object, BodyError};
@@ -585,21 +586,22 @@ pub async fn delete(db: &PgPool, id: &str) -> sqlx::Result<bool> {
 /// (`npm://lodash:%`).
 pub fn component_patterns(issue: &CustomIssue) -> Vec<String> {
     let scheme = scheme_of(&issue.package_type).0;
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    };
     issue
         .components
         .iter()
-        .map(|c| format!("{scheme}://{}:%", esc(&package_name(&c.id, scheme))))
+        .map(|c| {
+            format!(
+                "{scheme}://{}:%",
+                escape_like_literal(&package_name(&c.id, scheme))
+            )
+        })
         .collect()
 }
 
 /// Marks the artifacts holding a package of `issue` stale, so their
 /// findings are derived again on the next read.
 pub async fn touch(db: &PgPool, issue: &CustomIssue) -> sqlx::Result<()> {
+    // PostgreSQL LIKE ANY uses the default backslash escape for every pattern.
     sqlx::query(
         "UPDATE compat_xr_artifacts SET findings_at = NULL, updated_at = now() \
          WHERE artifact_id IN (SELECT artifact_id FROM compat_xr_components \

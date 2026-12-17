@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::api::handlers::escape_like_literal;
 use crate::compat::scan::inventory::archive::{self, Nested};
 use crate::compat::scan::inventory::{image, model, sbom};
 use crate::compat::scan::{cvss, license_text};
@@ -937,11 +938,11 @@ async fn maven_pom_licenses(
     let dir = a.path.rsplit_once('/').map_or("", |(d, _)| d);
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
-         AND path LIKE $2 AND path LIKE '%.pom' AND size_bytes <= $3 \
+         AND path LIKE $2 ESCAPE '\\' AND path LIKE '%.pom' AND size_bytes <= $3 \
          ORDER BY (path = $4) DESC, path LIMIT 1",
     )
     .bind(a.repository_id)
-    .bind(format!("{}/%", dir.replace('%', "\\%").replace('_', "\\_")))
+    .bind(format!("{}/%", escape_like_literal(dir)))
     .bind(POM_LIMIT as i64)
     .bind(&a.path)
     .fetch_optional(db)

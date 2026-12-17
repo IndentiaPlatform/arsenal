@@ -31,6 +31,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 
+use crate::api::handlers::escape_like_literal;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::compat::auth::{readable_repos_named, CompatUser};
@@ -353,13 +354,6 @@ macro_rules! impact_select {
     };
 }
 
-/// `s` with the LIKE wildcards escaped.
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 pub async fn impacted(db: &sqlx::PgPool, search: &Search) -> sqlx::Result<Vec<ImpactRow>> {
     let mut rows: Vec<ImpactRow> = match search {
         Search::Vulnerability(id) => {
@@ -377,10 +371,10 @@ pub async fn impacted(db: &sqlx::PgPool, search: &Search) -> sqlx::Result<Vec<Im
         }
         Search::Package(f) => {
             // A coarse LIKE on the name, made exact by `PkgFilter::matches`.
-            let pattern = format!("%{}%", like_escape(&f.name.to_ascii_lowercase()));
+            let pattern = format!("%{}%", escape_like_literal(&f.name.to_ascii_lowercase()));
             let rows: Vec<ImpactRow> = sqlx::query_as(concat!(
                 impact_select!(),
-                " WHERE lower(c.component_id) LIKE $1 \
+                " WHERE lower(c.component_id) LIKE $1 ESCAPE '\\' \
                  ORDER BY r.key, a.path, c.component_id"
             ))
             .bind(pattern)
@@ -797,6 +791,6 @@ mod tests {
         assert_eq!(scheme_of_type("gav"), "gav");
         assert_eq!(scheme_of_type("pypi"), "pypi");
         assert_eq!(scheme_of_type("generic"), "generic");
-        assert_eq!(like_escape("a_b%"), "a\\_b\\%");
+        assert_eq!(escape_like_literal("a_b%"), "a\\_b\\%");
     }
 }
