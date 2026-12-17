@@ -33,9 +33,7 @@ use arsenal_backend::services::promotion_policy_service::{
 use arsenal_backend::services::promotion_rule_service::PromotionRuleService;
 use arsenal_backend::services::quarantine_service::enforce_download_gate;
 use arsenal_backend::services::sbom_service::SbomService;
-use arsenal_backend::services::scan_result_service::{
-    FindingListFilter, ScanResultService,
-};
+use arsenal_backend::services::scan_result_service::{FindingListFilter, ScanResultService};
 
 const LODASH: &str = "lodash";
 const CVE_A: &str = "CVE-2021-23337";

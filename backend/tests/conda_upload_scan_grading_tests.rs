@@ -59,9 +59,8 @@ fn build_scan_state(
     storage_path: &str,
     scan_workspace: &str,
 ) -> arsenal_backend::api::SharedState {
-    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-    );
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(
         arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
@@ -73,14 +72,10 @@ fn build_scan_state(
         pool.clone(),
         Arc::new(AdvisoryClient::new(None)),
         Arc::new(
-            arsenal_backend::services::scan_result_service::ScanResultService::new(
-                pool.clone(),
-            ),
+            arsenal_backend::services::scan_result_service::ScanResultService::new(pool.clone()),
         ),
         Arc::new(
-            arsenal_backend::services::scan_config_service::ScanConfigService::new(
-                pool.clone(),
-            ),
+            arsenal_backend::services::scan_config_service::ScanConfigService::new(pool.clone()),
         ),
         None,
         None,
@@ -92,12 +87,10 @@ fn build_scan_state(
         scan_workspace.to_string(),
         None,
         String::new(),
-        Arc::new(
-            arsenal_backend::services::auth_service::AuthService::new(
-                pool.clone(),
-                Arc::new(cs::test_config(storage_path)),
-            ),
-        ),
+        Arc::new(arsenal_backend::services::auth_service::AuthService::new(
+            pool.clone(),
+            Arc::new(cs::test_config(storage_path)),
+        )),
         None,
         3600,
     );

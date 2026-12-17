@@ -165,9 +165,7 @@ impl Scenario {
         .await;
     }
 
-    async fn record(
-        &self,
-    ) -> arsenal_backend::services::image_build_service::ImageBuildRecord {
+    async fn record(&self) -> arsenal_backend::services::image_build_service::ImageBuildRecord {
         ImageBuildStore::new(&self.pool)
             .get(self.repo_id, self.record_id)
             .await

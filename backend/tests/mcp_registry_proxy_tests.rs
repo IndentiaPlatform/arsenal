@@ -133,9 +133,7 @@ impl Harness {
             state.set_age_gate_service(Arc::new(
                 arsenal_backend::services::age_gate_service::AgeGateService::new(
                     pool.clone(),
-                    Arc::new(arsenal_backend::services::event_bus::EventBus::new(
-                        4,
-                    )),
+                    Arc::new(arsenal_backend::services::event_bus::EventBus::new(4)),
                 ),
             ));
         }

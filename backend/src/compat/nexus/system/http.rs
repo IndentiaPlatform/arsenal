@@ -523,7 +523,10 @@ mod tests {
         let c = instance_proxy(&s).unwrap();
         assert_eq!(c.mode, EgressProxyMode::Explicit);
         assert_eq!(c.proxy_url.as_deref(), Some("http://u%40x:p%3Aw@hp:3128"));
-        assert_eq!(c.no_proxy.as_deref(), Some(".internal.example.com,a.example.org"));
+        assert_eq!(
+            c.no_proxy.as_deref(),
+            Some(".internal.example.com,a.example.org")
+        );
         s.https_proxy = ProxySettings {
             enabled: true,
             host: "sp".into(),

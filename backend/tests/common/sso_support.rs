@@ -71,9 +71,8 @@ pub fn build_state(pool: PgPool) -> SharedState {
 /// [`build_state`] over a caller-adjusted [`test_config`].
 pub fn build_state_with_config(pool: PgPool, cfg: Config) -> SharedState {
     std::fs::create_dir_all(&cfg.storage_path).expect("create storage dir");
-    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(&cfg.storage_path),
-    );
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(&cfg.storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),

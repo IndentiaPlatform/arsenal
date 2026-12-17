@@ -122,8 +122,7 @@ async fn create_scans_with_findings(
                     fixed_version: Some("1.0.1".to_string()),
                     source: Some("test".to_string()),
                     source_url: None,
-                    finding_class:
-                        arsenal_backend::models::security::FindingClass::Vulnerability,
+                    finding_class: arsenal_backend::models::security::FindingClass::Vulnerability,
                 }
             })
             .collect();

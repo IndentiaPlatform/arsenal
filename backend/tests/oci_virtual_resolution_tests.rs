@@ -71,9 +71,8 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
 /// [`build_state`] with a caller-supplied [`Config`], so a test can drive the
 /// resolvers with non-default negative-cache bounds (#1424).
 fn build_state_with_config(pool: PgPool, storage_path: &str, config: Config) -> SharedState {
-    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-    );
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),
@@ -589,9 +588,8 @@ async fn resolve_virtual_manifest_honors_configured_zero_max_entries() {
         arsenal_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
         digest
     );
-    let backend: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(&storage_path),
-    );
+    let backend: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(&storage_path));
     backend
         .put(&storage_key, bytes::Bytes::from(body.clone()))
         .await

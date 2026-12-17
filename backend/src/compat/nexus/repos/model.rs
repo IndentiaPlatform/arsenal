@@ -1098,10 +1098,8 @@ mod tests {
     /// deployment-specific data.
     #[test]
     fn production_documents_round_trip() {
-        let fixture: Vec<Value> = serde_json::from_str(include_str!(
-            "fixtures/repositorySettings.golden.json"
-        ))
-        .unwrap();
+        let fixture: Vec<Value> =
+            serde_json::from_str(include_str!("fixtures/repositorySettings.golden.json")).unwrap();
         assert_eq!(fixture.len(), 36);
         for mut e in fixture {
             if e["httpClient"]["authentication"] == "<redacted>" {

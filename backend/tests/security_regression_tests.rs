@@ -518,9 +518,8 @@ mod qc_metadata_leak_2437 {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
         let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
@@ -773,9 +772,8 @@ mod age_gate_config_2264 {
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             ..Default::default()
         };
-        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
         let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
@@ -1017,9 +1015,8 @@ mod scan_sbom_leak_2439 {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
         let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
@@ -1430,9 +1427,8 @@ mod xrepo_authz_2443 {
             setup_password_hint: None,
             ..Default::default()
         };
-        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
         let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             HashMap::new(),
             "filesystem".to_string(),
@@ -1709,9 +1705,7 @@ mod guest_access_oci_3854 {
     use tower::ServiceExt;
 
     use arsenal_backend::api::handlers::oci_v2;
-    use arsenal_backend::api::middleware::guest_access::{
-        guest_access_guard, GuestAccessState,
-    };
+    use arsenal_backend::api::middleware::guest_access::{guest_access_guard, GuestAccessState};
     use arsenal_backend::api::{AppState, SharedState};
     use arsenal_backend::config::Config;
     use arsenal_backend::services::auth_service::AuthService;
@@ -1929,9 +1923,8 @@ mod guest_access_oci_3854 {
             guest_access_env_pinned: true,
             ..Default::default()
         };
-        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+        let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
         let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
             "filesystem".to_string(),
@@ -2061,9 +2054,8 @@ mod guest_access_oci_3854 {
             arsenal_backend::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
             digest
         );
-        let backend: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+        let backend: Arc<dyn arsenal_backend::storage::StorageBackend> =
+            Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
         backend
             .put(&storage_key, bytes::Bytes::from(body))
             .await

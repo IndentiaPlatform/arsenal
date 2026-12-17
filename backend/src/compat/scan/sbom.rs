@@ -424,7 +424,10 @@ pub fn cyclonedx_xml(sbom: &Sbom) -> String {
 // ---------------------------------------------------------------------------
 
 fn namespace(sbom: &Sbom) -> String {
-    format!("https://github.com/IndentiaPlatform/arsenal/spdx/{}", sbom.serial)
+    format!(
+        "https://github.com/IndentiaPlatform/arsenal/spdx/{}",
+        sbom.serial
+    )
 }
 
 /// The SPDX 2.3 JSON document.

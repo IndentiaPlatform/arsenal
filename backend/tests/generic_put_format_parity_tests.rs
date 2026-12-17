@@ -44,9 +44,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use arsenal_backend::api::handlers::{
-    alpine, debian, incus, maven, npm, pypi, repositories, rpm,
-};
+use arsenal_backend::api::handlers::{alpine, debian, incus, maven, npm, pypi, repositories, rpm};
 use arsenal_backend::api::middleware::auth::AuthExtension;
 use arsenal_backend::api::{AppState, SharedState};
 use arsenal_backend::config::Config;
@@ -345,15 +343,11 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
         setup_password_hint: None,
         ..Default::default()
     };
-    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-    );
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(
-        arsenal_backend::storage::StorageRegistry::new(
-            HashMap::new(),
-            "filesystem".to_string(),
-        )
-        .with_filesystem_bucket_root(storage_path),
+        arsenal_backend::storage::StorageRegistry::new(HashMap::new(), "filesystem".to_string())
+            .with_filesystem_bucket_root(storage_path),
     );
     Arc::new(AppState::new(config, pool, storage, registry))
 }

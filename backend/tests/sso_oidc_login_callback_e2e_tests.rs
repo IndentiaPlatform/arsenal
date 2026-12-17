@@ -72,9 +72,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use arsenal_backend::api::SharedState;
 use arsenal_backend::services::audit_service::AuditService;
-use arsenal_backend::services::auth_config_service::{
-    AuthConfigService, CreateOidcConfigRequest,
-};
+use arsenal_backend::services::auth_config_service::{AuthConfigService, CreateOidcConfigRequest};
 
 use common::sso_support::{
     allow_private_sso_ip, audit_row_eventually, build_state, build_state_with_config,
@@ -1494,10 +1492,8 @@ async fn test_oidc_redirect_uri_forwarded_headers_only_from_trusted_proxy() {
     .await;
 
     let mut cfg = test_config();
-    cfg.rate_limit_trusted_proxy_cidrs = vec![
-        arsenal_backend::api::middleware::rate_limit::CidrRange::parse("10.0.0.0/8")
-            .unwrap(),
-    ];
+    cfg.rate_limit_trusted_proxy_cidrs =
+        vec![arsenal_backend::api::middleware::rate_limit::CidrRange::parse("10.0.0.0/8").unwrap()];
     let state = build_state_with_config(pool.clone(), cfg);
 
     let trusted = login_redirect_uri_from_peer(
@@ -1725,9 +1721,7 @@ async fn test_oidc_disabled_provider_cannot_log_in() {
 #[tokio::test]
 #[ignore = "requires DATABASE_URL"]
 async fn test_ldap_login_on_disabled_provider_returns_404() {
-    use arsenal_backend::services::auth_config_service::{
-        CreateLdapConfigRequest, ToggleRequest,
-    };
+    use arsenal_backend::services::auth_config_service::{CreateLdapConfigRequest, ToggleRequest};
     let Some(pool) = try_pool().await else {
         return;
     };

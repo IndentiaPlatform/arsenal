@@ -3645,9 +3645,7 @@ async fn internal_repo_reads_ignore_path_excludes_but_changes_do_not() {
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
 async fn a_revoked_encrypted_password_is_not_served_from_the_token_cache() {
     use arsenal_backend::api::middleware::auth::AuthExtension;
-    use arsenal_backend::compat::system::{
-        issue_encrypted_password, revoke_encrypted_passwords,
-    };
+    use arsenal_backend::compat::system::{issue_encrypted_password, revoke_encrypted_passwords};
 
     let mut fx = fixture!();
     let (user, _) = fx.user("r46-cache").await;

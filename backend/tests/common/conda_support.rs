@@ -51,9 +51,8 @@ pub async fn require_pool() -> PgPool {
 
 /// Build a `SharedState` over filesystem storage rooted at `storage_path`.
 pub fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-    );
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(
         arsenal_backend::storage::StorageRegistry::new(
             std::collections::HashMap::new(),
@@ -164,10 +163,7 @@ fn vis_state(state: &SharedState) -> RepoVisibilityState {
 /// under `repo_visibility_middleware`, exactly as `api::routes` nests it.
 pub fn conda_full_stack(state: SharedState) -> Router {
     Router::new()
-        .nest(
-            "/conda",
-            arsenal_backend::api::handlers::conda::router(),
-        )
+        .nest("/conda", arsenal_backend::api::handlers::conda::router())
         .layer(middleware::from_fn_with_state(
             vis_state(&state),
             repo_visibility_middleware,

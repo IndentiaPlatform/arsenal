@@ -104,8 +104,7 @@ fn test_config(storage_path: &str) -> Config {
         blob_gc_enabled: false,
         maven_flat_gc_enabled: false,
         blob_gc_sweep_grace_secs: 3600,
-        blob_gc_min_age_secs:
-            arsenal_backend::services::storage_gc_service::MIN_BLOB_AGE_SECS,
+        blob_gc_min_age_secs: arsenal_backend::services::storage_gc_service::MIN_BLOB_AGE_SECS,
         lifecycle_check_interval_secs: 60,
         stuck_scan_threshold_secs: 1800,
         stuck_scan_check_interval_secs: 600,
@@ -208,8 +207,7 @@ fn test_config(storage_path: &str) -> Config {
         npm_upstream_feed_enabled: false,
         upstream_jobs_paused: false,
         npm_upstream_feed_url:
-            arsenal_backend::services::upstream_feed::NPM_REPLICATION_FEED_DEFAULT_URL
-                .to_string(),
+            arsenal_backend::services::upstream_feed::NPM_REPLICATION_FEED_DEFAULT_URL.to_string(),
     }
 }
 
@@ -314,10 +312,9 @@ fn auth_service(state: &SharedState, storage_path: &str) -> Arc<AuthService> {
 
 /// Build a SharedState for the incus router.
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: std::sync::Arc<dyn arsenal_backend::storage::StorageBackend> =
-        std::sync::Arc::new(
-            arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-        );
+    let storage: std::sync::Arc<dyn arsenal_backend::storage::StorageBackend> = std::sync::Arc::new(
+        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
+    );
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         std::collections::HashMap::new(),
         "filesystem".to_string(),
@@ -1282,11 +1279,10 @@ async fn test_incus_download_honours_range() {
 
     // Stage the artifact directly (row + stored bytes) so the test isolates the
     // *download* path rather than exercising the async upload/finalize flow.
-    let repo =
-        arsenal_backend::services::repository_service::RepositoryService::new(pool.clone())
-            .get_by_id(repo_id)
-            .await
-            .unwrap();
+    let repo = arsenal_backend::services::repository_service::RepositoryService::new(pool.clone())
+        .get_by_id(repo_id)
+        .await
+        .unwrap();
     let storage = state.storage_for_repo(&repo.storage_location()).unwrap();
     let storage_key = format!("range-test/{}", Uuid::new_v4());
     storage

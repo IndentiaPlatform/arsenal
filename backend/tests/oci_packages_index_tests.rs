@@ -96,9 +96,8 @@ async fn create_docker_repo(pool: &PgPool) -> (Uuid, String, PathBuf) {
 }
 
 fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
-    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> = Arc::new(
-        arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
-    );
+    let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
+        Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
         HashMap::new(),
         "filesystem".to_string(),

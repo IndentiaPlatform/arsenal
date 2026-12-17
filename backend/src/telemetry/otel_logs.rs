@@ -347,8 +347,6 @@ mod tests {
         assert!(!exported_target("tower::buffer"));
         assert!(exported_target("tower_http::trace"));
         assert!(!exported_target("opentelemetry_otlp::exporter"));
-        assert!(exported_target(
-            "arsenal_backend::services::proxy_service"
-        ));
+        assert!(exported_target("arsenal_backend::services::proxy_service"));
     }
 }

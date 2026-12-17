@@ -72,9 +72,7 @@ use uuid::Uuid;
 
 use arsenal_backend::api::SharedState;
 use arsenal_backend::services::audit_service::AuditService;
-use arsenal_backend::services::auth_config_service::{
-    AuthConfigService, CreateSamlConfigRequest,
-};
+use arsenal_backend::services::auth_config_service::{AuthConfigService, CreateSamlConfigRequest};
 
 use common::sso_support::{
     audit_row_eventually, base64_standard, build_state, ensure_sso_encryption_key,
