@@ -1758,6 +1758,7 @@ fn api_v1_routes(
             Router::new()
                 .nest("/governance", handlers::governance::router())
                 .nest("/distribution", handlers::distribution::router())
+                .nest("/dragonfly", handlers::dragonfly::router())
                 .nest("/runtime", handlers::runtime_security::router())
                 .layer(middleware::from_fn(require_instance_admin))
                 .layer(middleware::from_fn_with_state(

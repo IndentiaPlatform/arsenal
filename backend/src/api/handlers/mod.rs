@@ -632,6 +632,7 @@ pub mod dependency_track;
 pub mod device;
 pub mod distribution;
 pub mod download_holds;
+pub mod dragonfly;
 pub mod email_subscriptions;
 pub mod environments;
 pub mod events;
