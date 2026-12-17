@@ -4831,7 +4831,8 @@ mod tests {
 
     /// Run `gpgv` over `signed` (cleartext, or detached when `data` is given)
     /// with a keyring holding only `trusted`; returns whether it reported a
-    /// GOODSIG. `None` when gpgv is not installed.
+    /// GOODSIG. Ask GnuPG for all signatures if gpgv stops at the first
+    /// unknown signer. `None` when gpgv is not installed.
     fn gpgv_goodsig(trusted: &SigningKey, signed: &str, data: Option<&[u8]>) -> Option<bool> {
         use pgp::ser::Serialize as _;
         let dir = tempfile::tempdir().unwrap();
@@ -4839,20 +4840,53 @@ mod tests {
         std::fs::write(&keyring, public_of(trusted).to_bytes().unwrap()).unwrap();
         let sig = dir.path().join("sig.asc");
         std::fs::write(&sig, signed).unwrap();
-        let mut cmd = std::process::Command::new("gpgv");
-        cmd.env("GNUPGHOME", dir.path())
-            .arg("--status-fd")
-            .arg("1")
-            .arg("--keyring")
-            .arg(&keyring)
-            .arg(&sig);
-        if let Some(data) = data {
+        let detached = data.map(|bytes| {
             let path = dir.path().join("data");
-            std::fs::write(&path, data).unwrap();
-            cmd.arg(&path);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        });
+        let check = |program: &str, options: &[&str]| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.env("GNUPGHOME", dir.path())
+                .args(options)
+                .args(["--status-fd", "1", "--keyring"])
+                .arg(&keyring);
+            if program == "gpg" {
+                cmd.arg("--verify");
+            }
+            cmd.arg(&sig).args(&detached).output()
+        };
+        let out = check("gpgv", &[]).ok()?;
+        let status = String::from_utf8_lossy(&out.stdout);
+        let has = |tag: &str| status.lines().any(|line| line.starts_with(tag));
+        if has("[GNUPG:] GOODSIG ") {
+            return Some(true);
         }
-        let out = cmd.output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).contains("[GNUPG:] GOODSIG"))
+        // gpgv 2.5.18 can stop on the first NO_PUBKEY without even
+        // inspecting the second packet. Verify the unchanged input against
+        // the same isolated keyring. Never retry a bad signature.
+        if status.lines().filter(|l| *l == "[GNUPG:] NEWSIG").count() == 1
+            && has("[GNUPG:] NO_PUBKEY ")
+            && !has("[GNUPG:] BADSIG ")
+        {
+            let out = check(
+                "gpg",
+                &[
+                    "--no-options",
+                    "--batch",
+                    "--proc-all-sigs",
+                    "--no-auto-key-retrieve",
+                    "--no-default-keyring",
+                ],
+            )
+            .expect("gpg is needed to examine all signatures after gpgv stopped early");
+            let all = String::from_utf8_lossy(&out.stdout);
+            return Some(
+                all.lines().any(|l| l.starts_with("[GNUPG:] VALIDSIG "))
+                    && !all.lines().any(|l| l.starts_with("[GNUPG:] BADSIG ")),
+            );
+        }
+        Some(false)
     }
 
     #[test]
@@ -5078,7 +5112,7 @@ mod tests {
         msg.verify(&public_of(&new)).unwrap();
         msg.verify(&public_of(&old)).unwrap();
 
-        // What apt actually does: gpgv against a keyring holding ONE key. An
+        // Verify against a keyring holding ONE key at a time. An
         // unrelated key must not verify, or the helper proves nothing.
         let stranger = openpgp_key_of(passphrase, ED25519_ALGORITHM).await;
         if let Some(good) = gpgv_goodsig(&stranger, &inrelease, None) {

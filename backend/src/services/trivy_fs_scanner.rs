@@ -971,10 +971,16 @@ mod tests {
             .join(GEMFILE_LOCK_NAME);
         std::fs::create_dir_all(&obstruction).expect("obstruct the pin path");
 
-        let scanner = TrivyFsScanner::new(
-            "http://127.0.0.1:1".to_string(),
-            base.to_string_lossy().into_owned(),
-        );
+        // Use the same workspace path on hosts with and without a Trivy CLI.
+        let server = wiremock::MockServer::start().await;
+        crate::services::scanner_adapter_client::test_support::mount_fs_scan_success(
+            &server,
+            "pin-control",
+            serde_json::json!({"report":{"Results":[]},"stderr":"","scanner_version":"0.71.2"}),
+        )
+        .await;
+        let scanner =
+            TrivyFsScanner::new_with_adapter(server.uri(), base.to_string_lossy().into_owned());
         let pin = ExpectedComponent::new(ComponentEcosystem::RubyGems, "rack", "2.0.7");
         let target = ScanTarget {
             artifact: &artifact,
@@ -998,16 +1004,14 @@ mod tests {
             "scan_target must route the pin into prepare_pinned; got: {err}"
         );
 
-        // Control: the same bytes with NO pin never write a control file, so
-        // the obstruction is irrelevant and the failure comes from elsewhere.
-        let err = scanner
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // The unpinned control must reach the adapter and complete.
+        scanner
             .scan(&artifact, None, &content)
             .await
-            .expect_err("no trivy engine is available in the test environment");
-        assert!(
-            !err.to_string().contains("component pin"),
-            "an unpinned scan must fabricate nothing; got: {err}"
-        );
+            .expect("unpinned scan");
+        assert!(!server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]
