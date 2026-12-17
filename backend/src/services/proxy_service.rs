@@ -15057,16 +15057,12 @@ mod tests {
         }
     }
 
-    /// Build a `ProxyService` whose storage is the supplied mock. The DB
-    /// pool is a lazy connection to an unresolvable host: `is_cache_fresh`
-    /// looks the repository's TTL policy up by key (#3832), and that lookup
-    /// must fail fast (falling back to the stamped expiry) rather than wait
-    /// out the pool's acquire timeout against a real local server.
+    /// Mock storage with an unavailable catalog. The TTL policy lookup must
+    /// fall back to the stamped expiry without waiting for DNS or a live DB.
     fn build_proxy_service_with_storage(
         storage: Arc<dyn crate::services::storage_service::StorageBackend>,
     ) -> ProxyService {
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/")
-            .expect("connect_lazy should not fail");
+        let pool = test_catalog_pool();
         ProxyService::new(
             pool,
             Arc::new(StorageService::new(storage)),
@@ -15103,10 +15099,7 @@ mod tests {
     /// in-flight backfills rather than drifting.
     #[tokio::test]
     async fn test_lazy_catalog_backfill_permit_is_acquired_then_released() {
-        // R47: a pool that fails without DNS and gives up after 1s, so the
-        // task's lifetime has a known bound. `test_catalog_pool` resolves the
-        // host `invalid`, which under the full parallel run on a workstation
-        // outlived the old fixed 500ms poll.
+        // Keep this backfill alive long enough to observe its in-flight permit.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(1))
             .connect_lazy("postgres://invalid@127.0.0.1:1/none")
@@ -16498,10 +16491,13 @@ mod tests {
         )
     }
 
-    /// Lazy, never-connecting pool for tests that exercise the persister without
-    /// a live DB; the best-effort catalog write logs and returns.
-    fn test_catalog_pool() -> PgPool {
-        sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap()
+    /// These tests deliberately have no catalog. Bound each fallback lookup
+    /// rather than waiting for the default 30-second acquire timeout.
+    pub(super) fn test_catalog_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("postgres://invalid@127.0.0.1:1/none")
+            .unwrap()
     }
 
     fn template() -> CacheMetadataTemplate {
@@ -22301,9 +22297,7 @@ mod tests {
         let backend = Arc::new(FilesystemBackend::new(tmp.clone()));
         let storage = Arc::new(StorageService::new(backend));
 
-        // Build the service with a `lazy` PgPool: we never call any
-        // code path that touches the DB on this test.
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let proxy = ProxyService::new(pool, storage, ProxyCacheScope::unscoped())
             .without_origin_policy_gate();
 
@@ -24156,7 +24150,7 @@ mod tests {
     async fn test_get_cached_token_returns_fresh_entry_within_90pct_ttl() {
         // A token cached "just now" with a 1000s TTL is well inside the 90%
         // freshness window and must be returned verbatim.
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         {
             let mut cache = client.token_cache.write().await;
@@ -24176,7 +24170,7 @@ mod tests {
     async fn test_get_cached_token_treats_aged_entry_past_90pct_as_miss() {
         // created_at far enough in the past that elapsed() >= ttl*9/10. With a
         // 10s TTL the window is 9s; backdate the entry by 20s so it is stale.
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         {
             let mut cache = client.token_cache.write().await;
@@ -24193,7 +24187,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_cached_token_absent_key_is_miss() {
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         assert!(client.get_cached_token("nope").await.is_none());
     }
@@ -24206,7 +24200,7 @@ mod tests {
         // any token-endpoint request. The realm points at an unroutable host
         // so a network attempt would fail the test; the cache hit makes it
         // never happen.
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = "http://127.0.0.1:0/token";
         let service = "registry.example";
@@ -24244,7 +24238,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
 
@@ -24314,7 +24308,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         // Generated per run so no credential-shaped literal is committed.
         let secret = Uuid::new_v4().simple().to_string();
@@ -24605,7 +24599,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
         let service = "registry.test";
@@ -25174,7 +25168,7 @@ mod tests {
                 .await;
         }
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
 
         // Same-origin realm: the exchange passes the configured auth through,
@@ -25238,7 +25232,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/realm", server.uri());
 
@@ -25270,7 +25264,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
 
@@ -25300,7 +25294,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
 
@@ -29844,7 +29838,7 @@ mod tests {
     /// (no port is exempt), so the production policy applies to every literal.
     /// The pool is never touched: a refused literal fails before any lookup.
     fn enforcing_upstream_client() -> UpstreamClient {
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let uc = UpstreamClient::new(pool, Client::new());
         uc.restrict_test_loopback_to_ports(&[]);
         uc
@@ -30007,7 +30001,7 @@ mod tests {
     #[tokio::test]
     async fn test_test_loopback_allowance_is_loopback_only() {
         let _env = OutboundPolicyEnv::cleared().await;
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = test_catalog_pool();
         let uc = UpstreamClient::new(pool, Client::new());
         uc.ensure_initial_destination_allowed("http://127.0.0.1:1234/")
             .expect("default test allowance");
@@ -31573,7 +31567,7 @@ mod cache_read_overlap_tests {
     }
 
     fn service(backend: Arc<SlowSidecarBackend>) -> ProxyService {
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = super::tests::test_catalog_pool();
         ProxyService::new(
             pool,
             Arc::new(StorageService::new(backend).with_kind("filesystem")),
@@ -31721,7 +31715,7 @@ mod cache_read_overlap_tests {
         let path = "com/acme/lib/1.0/lib-1.0.jar";
         let (content, metadata) =
             seed(&backend, &repo_key, path, chrono::Duration::seconds(10)).await;
-        let pool = sqlx::PgPool::connect_lazy("postgres://invalid/").unwrap();
+        let pool = super::tests::test_catalog_pool();
         let proxy = ProxyService::new(
             pool,
             Arc::new(
