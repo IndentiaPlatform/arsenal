@@ -4127,3 +4127,51 @@ async fn bearer_only_services_refuse_an_admin_api_key() {
 
     fx.teardown().await;
 }
+
+/// Instance operations can span repositories. Even an administrator cannot
+/// use a repository-restricted token for these reads or for preheat jobs.
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn instance_operations_require_an_unrestricted_admin() {
+    let mut fx = fixture!();
+    let (_, user) = fx.user("instance").await;
+    let restricted = fx.token(&fx.admin, None, Some(vec![Uuid::new_v4()]));
+    for uri in [
+        "/api/v1/governance/applications",
+        "/api/v1/distribution/edges",
+        "/api/v1/runtime/overview",
+        "/api/v1/dragonfly/preheat/1",
+    ] {
+        for bearer in [&user, &restricted] {
+            let r = fx.get(uri, bearer).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.body);
+        }
+        // Never contact a real Manager from this test.
+        if !uri.contains("/dragonfly/") {
+            let r = fx.get(uri, &fx.admin_bearer).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.body);
+        }
+    }
+    let uri = "/api/v1/dragonfly/preheat";
+    for bearer in [&user, &restricted] {
+        let r = fx
+            .json(
+                "POST",
+                uri,
+                bearer,
+                json!({"image":"local/team/app","reference":"v1"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.body);
+    }
+    let r = fx
+        .json(
+            "POST",
+            uri,
+            &fx.admin_bearer,
+            json!({"image":"local/team/app","reference":"v1","url":"https://other.example.org"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    fx.teardown().await;
+}
