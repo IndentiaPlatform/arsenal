@@ -4872,7 +4872,8 @@ pub(crate) async fn record_oci_gc_candidates(
             -- journal row cascades away this candidate is its only record.
             SELECT c.storage_key FROM oci_upload_cleanup_keys c
              WHERE c.repository_id = $1 AND c.storage_key LIKE '{blob}%'
-        ) AS k(storage_key)
+        ) AS k
+        WHERE true
         ON CONFLICT (storage_backend, storage_path, storage_key) DO NOTHING
         "#,
         manifest = crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX,
@@ -13560,24 +13561,21 @@ mod tests {
     /// A cloud-shaped (shared namespace) storage backend that records every
     /// delete and, at the moment of each delete, counts the GC pool's
     /// connections that are inside a transaction. The GC runs on its own pool
-    /// tagged with a unique `application_name`, so other tests' sessions in
-    /// the shared database never show up in the probe.
+    /// dedicated to this GC run, so unrelated work cannot affect the probe.
     struct TxProbeStorage {
         objects: std::sync::Mutex<std::collections::HashMap<String, Bytes>>,
         deleted: std::sync::Mutex<Vec<String>>,
         probe_pool: StorePool,
-        gc_application_name: String,
         max_open_tx_during_delete: std::sync::atomic::AtomicI64,
         fail_deletes: std::sync::atomic::AtomicUsize,
     }
 
     impl TxProbeStorage {
-        fn new(probe_pool: StorePool, gc_application_name: String) -> Self {
+        fn new(probe_pool: StorePool) -> Self {
             Self {
                 objects: Default::default(),
                 deleted: Default::default(),
                 probe_pool,
-                gc_application_name,
                 max_open_tx_during_delete: std::sync::atomic::AtomicI64::new(0),
                 fail_deletes: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -13612,14 +13610,7 @@ mod tests {
             Ok(self.holds(key))
         }
         async fn delete(&self, key: &str) -> crate::error::Result<()> {
-            let open: i64 = arsenal_store::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE application_name = $1 AND xact_start IS NOT NULL",
-            )
-            .bind(&self.gc_application_name)
-            .fetch_one(&self.probe_pool)
-            .await
-            .expect("probe pg_stat_activity");
+            let open = i64::from(self.probe_pool.projection_in_use());
             self.max_open_tx_during_delete
                 .fetch_max(open, std::sync::atomic::Ordering::SeqCst);
             let fail = self
@@ -13661,7 +13652,6 @@ mod tests {
             let fx = tdh::Fixture::setup("local", format).await?;
             let tag = Uuid::new_v4().simple().to_string();
             let backend = format!("probe-{}", &tag[..12]);
-            let application_name = format!("ak-gc-probe-{}", &tag[..12]);
             let url = std::env::var("INDENTIADB_URL").ok()?;
 
             let gc_pool = arsenal_store::driver::PoolOptions::new()
@@ -13675,7 +13665,7 @@ mod tests {
                 .execute(&fx.pool)
                 .await
                 .expect("probe-backed repository");
-            let storage = Arc::new(TxProbeStorage::new(fx.pool.clone(), application_name));
+            let storage = Arc::new(TxProbeStorage::new(gc_pool.clone()));
             Some(Self {
                 fx,
                 backend,

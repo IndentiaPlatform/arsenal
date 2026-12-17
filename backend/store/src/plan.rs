@@ -483,7 +483,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)jsonb_object_agg\(","json_group_object("),
  (r"(?i)jsonb_exists\(","json_has("),
  (r"(?i)\b(xmax\s*=\s*0)\b","registry_inserted()"),
- (r"(?i)(\b[\w.]+|\([\w.]+\s*->\s*@\d+@\s*->\s*@\d+@\))\s*@>\s*(\?\d+|json_array\(json_object\([^)]+\)\)|[\w.]+)","json_contains($1,$2)"),
+ (r"(?i)(\b[\w.]+(?:\s*->\s*@\d+@)*|\([\w.]+\s*->\s*@\d+@\s*->\s*@\d+@\))\s*@>\s*(\?\d+|json_array\(json_object\((?:[^()]|\([^()]*\))*\)\)|[\w.]+)","json_contains($1,$2)"),
  (r"(?i)\b(UNNEST)\((\?\d+)\)\s+WITH ORDINALITY AS (\w+)\((\w+),\s*(\w+)\)","(SELECT value AS $4,key+1 AS $5 FROM json_each($2)) AS $3"),
  (r"(?i)jsonb_array_elements\(staged_parts\)->>(@\d+@)\s+FROM incus_upload_sessions WHERE id", "parts.value->>$1 FROM incus_upload_sessions i, json_each(i.staged_parts) AS parts WHERE i.id"),
  (r"(?i)(@\d+@|\?\d+)\s+~\s+","$1 REGEXP "),
@@ -559,9 +559,17 @@ pub fn lower(sql: &str) -> String {
         }
     }
     let q = mutation(distinct(unnest(q)));
-    static SLOT: LazyLock<Regex> = LazyLock::new(|| Regex::new("@([0-9]+)@").unwrap());
+    static SLOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\bESCAPE\s+)?@([0-9]+)@").unwrap());
     SLOT.replace_all(&q, |c: &regex::Captures<'_>| {
-        literals[c[1].parse::<usize>().unwrap()].clone()
+        let literal = &literals[c[2].parse::<usize>().unwrap()];
+        match c.get(1) {
+            // SQLite already treats backslashes literally in LIKE. An
+            // explicit escape must be exactly one character there.
+            Some(_) if literal == "''" => String::new(),
+            Some(prefix) => format!("{}{literal}", prefix.as_str()),
+            None => literal.clone(),
+        }
     })
     .into_owned()
 }

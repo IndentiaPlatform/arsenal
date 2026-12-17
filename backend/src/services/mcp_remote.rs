@@ -2069,9 +2069,8 @@ async fn lock_repo(
         .ok_or(SyncError::Busy)
 }
 
-/// Whether any replica runs a sync of the repository right now: its sync
-/// lock is held (read from `pg_locks`, so the check never takes the lock and
-/// cannot make a starting pass answer [`SyncError::Busy`]).
+/// Check the IndentiaDB lease without acquiring it. A status request cannot
+/// make a concurrent sync return [`SyncError::Busy`].
 pub async fn sync_running(db: &StorePool, repo_id: Uuid) -> Result<bool, String> {
     db.lease_held(SYNC_LOCK_CLASS, lock_object_id(repo_id))
         .await

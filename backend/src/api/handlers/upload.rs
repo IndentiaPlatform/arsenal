@@ -6706,25 +6706,14 @@ mod tests {
         };
         let path = format!("s4/upsert-fails-{}.bin", Uuid::new_v4().simple());
         let suffix = Uuid::new_v4().simple().to_string();
-        let func = format!("ak_test_s4_fail_{suffix}");
         let trigger = format!("ak_test_s4_trg_{suffix}");
-        let create_fn = format!(
-            "CREATE FUNCTION {func}() RETURNS trigger AS $$ BEGIN \
-               IF NEW.path = '{path}' THEN RAISE EXCEPTION 'injected upsert failure'; END IF; \
-               RETURN NEW; END; $$ LANGUAGE plpgsql"
-        );
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*create_fn))
-            .execute(&f.pool)
+        f.pool
+            .fixture_sql(&format!(
+                "CREATE TRIGGER {trigger} BEFORE INSERT ON artifacts
+            WHEN NEW.path = '{path}' BEGIN SELECT RAISE(ABORT,'injected upsert failure'); END"
+            ))
             .await
-            .expect("create failing trigger function");
-        let create_trg = format!(
-            "CREATE TRIGGER {trigger} BEFORE INSERT ON artifacts \
-             FOR EACH ROW EXECUTE FUNCTION {func}()"
-        );
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*create_trg))
-            .execute(&f.pool)
-            .await
-            .expect("create failing trigger");
+            .unwrap();
 
         let payload: &[u8] = b"upsert-failure-retry-payload";
         let (session_id, staged) = stage_completable_session_at(&f, payload, &path).await;
@@ -6732,14 +6721,10 @@ mod tests {
         let app = upload_router_with_auth(f.state.clone(), auth);
         let (status, _body) = tdh::send(app, complete_req(session_id)).await;
 
-        let drop_trg = format!("DROP TRIGGER IF EXISTS {trigger} ON artifacts");
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*drop_trg))
-            .execute(&f.pool)
-            .await;
-        let drop_fn = format!("DROP FUNCTION IF EXISTS {func}()");
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*drop_fn))
-            .execute(&f.pool)
-            .await;
+        f.pool
+            .fixture_sql(&format!("DROP TRIGGER {trigger}"))
+            .await
+            .unwrap();
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         let (state, token, deadline) = lease_state(&f, session_id).await;

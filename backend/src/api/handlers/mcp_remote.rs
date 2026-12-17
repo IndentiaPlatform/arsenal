@@ -1938,29 +1938,20 @@ mod tests {
         let Some(env) = Env::new().await else { return };
         let func = format!("ak_test_6249_{}", Uuid::new_v4().simple());
         let pool = env.fx.pool.clone();
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $f$ \
-             BEGIN \
-               IF NEW.repository_id = '{repo}'::uuid THEN \
-                 IF position('ak-test-6249' IN coalesce(NEW.last_error, '')) = 0 THEN \
-                   RAISE EXCEPTION 'ak-test-6249 injected failure'; \
-                 END IF; \
-                 PERFORM pg_sleep(3); \
-               END IF; \
-               RETURN NEW; \
-             END $f$",
-            repo = env.fx.repo_id
-        )))
-        .execute(&pool)
-        .await
-        .expect("create trigger function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON mcp_remote_sync_state \
-             FOR EACH ROW EXECUTE FUNCTION {func}()"
-        )))
-        .execute(&pool)
-        .await
-        .expect("create trigger");
+        for verb in ["INSERT", "UPDATE"] {
+            pool.fixture_sql(&format!(
+                "CREATE TRIGGER {func}_{verb} BEFORE {verb} ON mcp_remote_sync_state
+                WHEN NEW.repository_id = '{repo}'
+                BEGIN
+                  SELECT CASE WHEN instr(coalesce(NEW.last_error,''),'ak-test-6249')=0
+                       THEN RAISE(ABORT,'ak-test-6249 injected failure') END;
+                  SELECT fixture_pause(3000);
+                END",
+                repo = env.fx.repo_id
+            ))
+            .await
+            .unwrap();
+        }
 
         let (s, b) = env.admin("POST", "/sync", None).await;
         let mut ended = None;
@@ -1975,16 +1966,11 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "DROP TRIGGER IF EXISTS {func} ON mcp_remote_sync_state"
-        )))
-        .execute(&pool)
-        .await;
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "DROP FUNCTION IF EXISTS {func}()"
-        )))
-        .execute(&pool)
-        .await;
+        pool.fixture_sql(&format!(
+            "DROP TRIGGER {func}_INSERT; DROP TRIGGER {func}_UPDATE;"
+        ))
+        .await
+        .unwrap();
         let _ = arsenal_store::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
             .bind(env.fx.repo_id)
             .execute(&pool)

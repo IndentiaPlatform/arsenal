@@ -2209,7 +2209,7 @@ mod tests {
             "INSERT INTO scan_queue (kind, priority, repository_id, cache_path, digest, created_at) \
              SELECT 'proxy_file', $1, $2, $3 || g, $3 || g, \
                     NOW() - make_interval(secs => ($4 - g + 1)::float8) \
-             FROM generate_series(1, $5) g",
+             FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $5 UNION ALL SELECT g + 1 FROM nums WHERE g < $5) SELECT g FROM nums) AS g",
         )
         .bind(PRIORITY_BACKFILL)
         .bind(repo)
@@ -2446,7 +2446,7 @@ mod tests {
         let q = ScanQueue::new(pool.clone());
         arsenal_store::query(
             "INSERT INTO scan_queue (kind, priority, digest) \
-             SELECT 'rescan', $1, 'backlog' || g FROM generate_series(1, 200) g",
+             SELECT 'rescan', $1, 'backlog' || g FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 200 UNION ALL SELECT g + 1 FROM nums WHERE g < 200) SELECT g FROM nums) AS g",
         )
         .bind(PRIORITY_RESCAN)
         .execute(&pool)

@@ -1070,7 +1070,9 @@ jobs:
 
       - name: Validate registry plans against the embedded projection
         if: matrix.shard == 'handlers-1'
-        run: node scripts/indentiadb/check-plans.cjs
+        run: |
+          cargo test --locked -p arsenal-store --lib --features test-support
+          node scripts/indentiadb/check-plans.cjs
 
       - name: Check durable transactions, competing workers and offline import
         if: matrix.shard == 'handlers-1'
@@ -1078,7 +1080,7 @@ jobs:
           IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
         run: |
           node scripts/indentiadb/registry-e2e.mjs --with-engine \
-            cargo test --locked -p arsenal-store --lib durable_registry -- --ignored
+            cargo test --locked -p arsenal-store --lib --features test-support durable_registry -- --ignored
 
       # One step of its own, so a BUILD failure is visibly distinct from a
       # test failure (#3154). The lib-test and bin-test targets are compiled
@@ -1364,6 +1366,7 @@ jobs:
           if ! ./scripts/ci/run-measured-build.sh integration-tier1 \
               cargo nextest run --workspace --no-run \
               --test workflow_scan_gate_tests \
+              --test finding_acknowledgement_tests \
               --test security_tests \
               --test security_regression_tests \
               --test streaming_invariant \
@@ -1405,6 +1408,8 @@ jobs:
       #     pypi_version_conformance (24) — PyPI conformance-corpus checks.
       #   * scan_dedup_short_circuit_tests (1 of 8) — the pure helper check;
       #     its 7 #[ignore]d DB cases run in the Tier 2 step.
+      #   * finding_acknowledgement_tests checks the scan deletion rule in
+      #     the projection schema. Tier 2 runs its live registry cases.
       #
       # The `every_integration_target_is_wired_into_ci_or_exempt` gate in
       # backend/src/ci_test_surface.rs fails if a target with non-#[ignore]d
@@ -1424,6 +1429,7 @@ jobs:
           trap 'mkdir -p junit && cp target/nextest/ci/junit.xml junit/tier1.xml 2>/dev/null || true' EXIT
           cargo nextest run --workspace --no-tests=fail --test-threads 8 --profile ci \
             --test workflow_scan_gate_tests \
+            --test finding_acknowledgement_tests \
             --test security_tests \
             --test security_regression_tests \
             --test streaming_invariant \
@@ -1570,7 +1576,7 @@ jobs:
             --test incus_upload_tests
 
       # Cargo builds the server binary for the backend integration tests.
-      # Each import mode starts its own engine, then cold-restarts both processes.
+      # Each run starts its own engine, then cold-restarts both processes.
       - name: Verify the registry import and authenticated search with and without the index
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
         env:
@@ -1578,6 +1584,8 @@ jobs:
         run: |
           test -x target/debug/arsenal
           cargo build --locked -p arsenal-store --bin arsenal-import
+          node scripts/indentiadb/registry-e2e.mjs
+          node scripts/indentiadb/registry-e2e.mjs --with-index
           cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 
       # The Tier 2 suites assert instance-wide aggregates (e.g. the scan

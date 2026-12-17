@@ -78,13 +78,45 @@ pub fn on_connect_result<T>(result: Result<T, arsenal_store::Error>) -> Option<T
 
 pub async fn try_pool_with(max_connections: u32) -> Option<StorePool> {
     let url = require_db_url()?;
-    on_connect_result(
+    let pool = on_connect_result(
         arsenal_store::PoolOptions::new()
             .max_connections(max_connections)
             .connect(&url)
             .await,
-    )
+    )?;
+    ensure_download_event_dispatch(&url);
+    Some(pool)
 }
+
+/// The dispatcher is global, but each async test drops its runtime and may
+/// close its own pool. Keep the workers and their connection alive together
+/// for the lifetime of this test process, on the shared test tenant only.
+fn ensure_download_event_dispatch(url: &str) {
+    use crate::services::download_event_dispatch::{
+        dispatch_installed, start_download_event_dispatch,
+    };
+    use std::sync::OnceLock;
+    static WORKERS: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-download-events")
+            .enable_all()
+            .build()
+            .expect("create download event runtime");
+        {
+            let _guard = runtime.enter();
+            let pool = arsenal_store::PoolOptions::new()
+                .max_connections(2)
+                .connect_lazy(url)
+                .expect("create download event pool");
+            start_download_event_dispatch(pool, tokio_util::sync::CancellationToken::new());
+            assert!(dispatch_installed(), "download dispatcher unavailable");
+        }
+        runtime
+    });
+}
+
 pub async fn bounded_connect(
     url: &str,
 ) -> Result<arsenal_store::StoreConnection, arsenal_store::Error> {

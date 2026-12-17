@@ -12,6 +12,47 @@ fn package(v: &mut View, repo: &str, path: &str) -> Result<String> {
 }
 
 #[test]
+fn repository_cleanup_journals_and_returns_the_deleted_batch_atomically() {
+    let mut view = View::new().unwrap();
+    let repo = repository(&mut view, "generic");
+    package(&mut view, &repo, "one.bin").unwrap();
+    package(&mut view, &repo, "two.bin").unwrap();
+    // The first write has no RETURNING clause. The second returns the
+    // sizes used by the progress counter. Only the journal uses $2.
+    let sql = "WITH batch AS (
+                   SELECT id, storage_key FROM artifacts
+                   WHERE repository_id = $1 ORDER BY path LIMIT 1
+               ), journal AS (
+                   INSERT INTO oci_gc_candidates (storage_key, storage_backend)
+                   SELECT storage_key, $2 FROM batch
+               ), gone AS (
+                   DELETE FROM artifacts WHERE id IN (SELECT id FROM batch)
+                   RETURNING size_bytes
+               )
+               SELECT COUNT(*), SUM(size_bytes) FROM gone";
+    let totals = "SELECT (SELECT COUNT(*) FROM artifacts),
+                         (SELECT COUNT(*) FROM oci_gc_candidates)";
+    let counts = |v: &mut View| {
+        let response = v.run(totals, vec![]).unwrap();
+        (
+            response.rows[0].get::<i64, _>(0),
+            response.rows[0].get::<i64, _>(1),
+        )
+    };
+    assert_eq!(counts(&mut view), (2, 0));
+    view.db.execute_batch("BEGIN").unwrap();
+    let result = view
+        .run(sql, vec![repo.encode(), "filesystem".encode()])
+        .unwrap();
+    assert_eq!(result.rows[0].get::<i64, _>(0), 1);
+    assert_eq!(result.rows[0].get::<i64, _>(1), 100);
+    assert_eq!(counts(&mut view), (1, 1));
+    view.abort();
+    assert_eq!(counts(&mut view), (2, 0));
+    assert!(view.run("SELECT $1", vec![1.encode(), 2.encode()]).is_err());
+}
+
+#[test]
 fn repository_visibility_is_normalized_before_notification() {
     let mut v = View::new().unwrap();
     repository(&mut v, "generic");
@@ -87,6 +128,37 @@ fn retry_deadline_and_scan_reuse_are_time_comparisons() {
         assert_eq!(row.get::<i64, _>(1), days * 86_400);
     }
     assert_eq!(response.rows.len(), 2);
+}
+
+#[test]
+fn maven_cleanup_protects_companions_sidecars_and_literal_backslashes() {
+    let mut v = View::new().unwrap();
+    for spelling in ["storageKey", "storage_key"] {
+        let data = serde_json::json!({"files": [{(spelling): "g/lib.jar", "size": 20}]});
+        let result = v.run(
+            r"SELECT metadata->'files' @> jsonb_build_array(jsonb_build_object('storageKey', storage_key))
+                     OR metadata->'files' @> jsonb_build_array(jsonb_build_object('storage_key', storage_key)),
+                     metadata->'files' @> jsonb_build_array(jsonb_build_object('storageKey', regexp_replace(sidecar, '\.(md5|sha1)$', '')))
+                     OR metadata->'files' @> jsonb_build_array(jsonb_build_object('storage_key', regexp_replace(sidecar, '\.(md5|sha1)$', ''))),
+                     metadata->'files' @> jsonb_build_array(jsonb_build_object('storageKey', 'unrelated.jar')),
+                     'a\b/lib' LIKE 'a\b/' || '%' ESCAPE '',
+                     'ab/lib' LIKE 'a\b/' || '%' ESCAPE '',
+                     'a_b' LIKE 'a\_b' ESCAPE '\',
+                     'axb' LIKE 'a\_b' ESCAPE '\'
+                FROM (SELECT $1 AS metadata, 'g/lib.jar' AS storage_key, 'g/lib.jar.sha1' AS sidecar)",
+            vec![data.to_string().encode()],
+        ).unwrap();
+        for (i, expected) in [true, true, false, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                result.rows[0].get::<bool, _>(i),
+                expected,
+                "{spelling} check {i}"
+            );
+        }
+    }
 }
 
 #[test]

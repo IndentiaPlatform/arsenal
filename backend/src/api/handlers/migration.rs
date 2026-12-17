@@ -3450,7 +3450,7 @@ mod tests {
         arsenal_store::query(
             "INSERT INTO migration_items (job_id, item_type, source_path, status, error_message) \
              SELECT $1, 'artifact', 'f/' || g, 'failed', 'boom' \
-             FROM generate_series(1, $2::int) g",
+             FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT g + 1 FROM nums WHERE g < $2) SELECT g FROM nums) AS g",
         )
         .bind(job)
         .bind((REPORT_FAILED_ITEMS_CAP + extra) as i32)

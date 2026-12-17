@@ -1262,13 +1262,8 @@ package:
         fx.teardown().await;
     }
 
-    /// Performance acceptance: with hundreds of stored environments the
-    /// membership lookup is an index scan over the purl index, not a table
-    /// scan that degrades linearly with stored rows. Asserts the query shape
-    /// via EXPLAIN (with the sequential scan disabled, so the assertion is
-    /// about the index being *usable for this predicate*, not about the
-    /// planner's row-count estimate on a test-sized table), then runs the
-    /// real lookup against the seeded set.
+    /// Check the plan selected by the projection and run the membership
+    /// lookup against hundreds of stored environments.
     #[tokio::test]
     async fn lookup_is_an_index_scan_at_realistic_environment_counts() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
@@ -1307,12 +1302,8 @@ package:
         ingest(&svc, fx.repo_id, "needle-env", ENV_A).await;
 
         let mut tx = fx.pool.begin().await.expect("tx");
-        arsenal_store::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut *tx)
-            .await
-            .expect("seqscan off");
-        let plan: Vec<(String,)> = arsenal_store::query_as(
-            "EXPLAIN SELECT p.environment_id FROM environment_packages p \
+        let plan: Vec<(i64, i64, i64, String)> = arsenal_store::query_as(
+            "EXPLAIN QUERY PLAN SELECT p.environment_id FROM environment_packages p \
              WHERE p.purl_base = 'pkg:pypi/perfpkg3@1.0.0'",
         )
         .fetch_all(&mut *tx)
@@ -1321,7 +1312,7 @@ package:
         tx.rollback().await.expect("rollback");
         let plan_text = plan
             .iter()
-            .map(|(line,)| line.as_str())
+            .map(|row| row.3.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(

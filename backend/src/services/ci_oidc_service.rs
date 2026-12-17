@@ -4149,39 +4149,22 @@ mod tests {
     /// trigger's name for [`allow_membership_writes`].
     async fn fail_membership_writes(pool: &arsenal_store::StorePool, group_id: Uuid) -> String {
         let name = format!("ci_test_fail_{}", group_id.simple());
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN \
-               IF COALESCE(NEW.group_id, OLD.group_id) = '{group_id}'::uuid THEN \
-                 RAISE EXCEPTION 'injected membership write failure'; \
-               END IF; \
-               RETURN COALESCE(NEW, OLD); \
-             END $$"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE TRIGGER {name} BEFORE INSERT OR DELETE ON user_group_members \
-             FOR EACH ROW EXECUTE FUNCTION {name}()"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
+        for (verb, row) in [("INSERT", "NEW"), ("DELETE", "OLD")] {
+            pool.fixture_sql(&format!(
+                "CREATE TRIGGER {name}_{verb} BEFORE {verb} ON user_group_members
+                 WHEN {row}.group_id = '{group_id}'
+                 BEGIN SELECT RAISE(ABORT,'injected membership write failure'); END"
+            ))
+            .await
+            .unwrap();
+        }
         name
     }
 
     async fn allow_membership_writes(pool: &arsenal_store::StorePool, name: &str) {
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {name} ON user_group_members"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {name}()"
-        )))
-        .execute(pool)
+        pool.fixture_sql(&format!(
+            "DROP TRIGGER IF EXISTS {name}_INSERT; DROP TRIGGER IF EXISTS {name}_DELETE;"
+        ))
         .await
         .unwrap();
     }

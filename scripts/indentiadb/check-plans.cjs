@@ -72,6 +72,9 @@ record(stats + ':recompute_path_stats', template(stats, /r#"\s*(WITH RECURSIVE p
   union: constant(stats, 'PATH_REF_UNION_SQL'), max_depth:16
 }));
 const gc = 'services/storage_gc_service.rs';
+record(gc + ':record_oci_gc_candidates', template(gc,
+  /fn record_oci_gc_candidates[\s\S]*?r#"\s*(INSERT INTO oci_gc_candidates[\s\S]*?)"#/,
+  { manifest: 'oci-manifests/', blob: 'oci-blobs/' }));
 record(gc + ':orphan', 'SELECT a.id FROM artifacts a JOIN repositories r ON a.repository_id = r.id WHERE ' +
   constant(gc, 'ORPHAN_PREDICATE_SQL'));
 const repos = 'api/handlers/repositories.rs';
@@ -94,6 +97,16 @@ function quoted(file, pattern) {
   return sql;
 }
 const mcp = 'services/mcp_introspection.rs';
+const deletion = 'api/handlers/repositories/delete_job.rs';
+const purgeable = quoted(repos, /fn purgeable_key_sql[\s\S]*?("(?:[^"\\]|\\[\s\S])*")/)
+  .replaceAll('{manifest}', constant('storage/keys.rs', 'OCI_MANIFEST_STORAGE_PREFIX'));
+const batch = quoted(deletion, /async fn delete_batch[\s\S]*?("WITH batch AS [^"]+")/);
+for (const table of ['artifacts', 'artifact_versions']) {
+  record(deletion + ':' + table, batch.replaceAll('{table}', table)
+    .replace('{purgeable}', purgeable.replaceAll('{col}', 'b.storage_key')));
+}
+record(deletion + ':purge', quoted(deletion, /async fn purge\([\s\S]*?("SELECT id, storage_key [^"]+")/)
+  .replace('{purgeable}', purgeable.replaceAll('{col}', 'storage_key')));
 const claim = quoted(mcp, /("WITH busy AS \([\s\S]*?RETURNING \{\}")/);
 const authorization = quoted(mcp, /fn repo_authorized[\s\S]*?("[(][^"]+")/)
   .replaceAll('{j}', 'p').replaceAll('{n}', '5');

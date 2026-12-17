@@ -1072,32 +1072,19 @@ mod db_tests {
             b"double-count-originaX",
         )
         .await;
-        for sql in [
-            format!(
-                "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS \
-                 $$BEGIN IF NEW.storage_key = '{key}' THEN RAISE EXCEPTION 'test'; END IF; \
-                 RETURN NEW; END$$"
-            ),
-            format!(
-                "CREATE TRIGGER {func} BEFORE INSERT ON storage_scrub_findings \
-                 FOR EACH ROW EXECUTE FUNCTION {func}()"
-            ),
-        ] {
-            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
-                .execute(&fx.pool)
-                .await
-                .expect("install trigger");
-        }
+        fx.pool
+            .fixture_sql(&format!(
+                "CREATE TRIGGER {func} BEFORE INSERT ON storage_scrub_findings
+            WHEN NEW.storage_key = '{key}' BEGIN SELECT RAISE(ABORT,'test'); END"
+            ))
+            .await
+            .unwrap();
         let svc = StorageScrubService::new(fx.pool.clone(), fx.state.storage_registry.clone());
         let res = svc.run(&opts(&fx, false)).await;
-        for sql in [
-            format!("DROP TRIGGER {func} ON storage_scrub_findings"),
-            format!("DROP FUNCTION {func}()"),
-        ] {
-            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
-                .execute(&fx.pool)
-                .await;
-        }
+        fx.pool
+            .fixture_sql(&format!("DROP TRIGGER {func}"))
+            .await
+            .unwrap();
         fx.teardown().await;
         let res = res.expect("scrub run");
         assert_eq!(res.errors.len(), 1, "{res:?}");

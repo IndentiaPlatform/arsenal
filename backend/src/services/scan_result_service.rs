@@ -7390,45 +7390,18 @@ mod tests {
             cleanup_repo(&pool, repo_id).await;
         }
 
-        /// Poll until a backend other than `exclude` is waiting on a lock held
-        /// by one of `holders`, and return its pid (#5006).
-        async fn wait_for_blocked_backend_5006(
-            pool: &StorePool,
-            holders: &[i32],
-            exclude: &[i32],
-        ) -> i32 {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                let pid: Option<i32> = arsenal_store::query_scalar(
-                    "SELECT pid FROM pg_stat_activity \
-                     WHERE pg_blocking_pids(pid) && $1::int4[] AND NOT (pid = ANY($2::int4[])) \
-                     LIMIT 1",
-                )
-                .bind(holders)
-                .bind(exclude)
-                .fetch_optional(pool)
-                .await
-                .expect("poll pg_stat_activity");
-                if let Some(pid) = pid {
-                    return pid;
+        async fn wait_for_recalculations(pool: &StorePool, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while pool.projection_waiters() < expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no recalculation blocked behind {holders:?} within 15 s"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            })
+            .await
+            .expect("recalculation did not queue at the projection");
         }
 
-        /// #5006: two scans of one repository complete together, and the
-        /// final score reflects both. The interleaving is the one the DTF
-        /// tier hit: recalculation R1 takes its snapshot before the jar's scan
-        /// has committed and is held at its upsert (a row lock on the score
-        /// row stands in for the slow part of R1); the jar's scan then
-        /// completes and its recalculation R2 starts. Before the fix R1
-        /// committed the stale score and R2 failed with 40001, so the score
-        /// kept counting the jar as unscanned. Now R2 waits for R1 and
-        /// recomputes from a fresh snapshot.
+        /// Hold both recalculations while a second replica publishes the new
+        /// scan. Both must see it when they acquire their snapshots.
         #[tokio::test]
         async fn concurrent_recalculations_keep_every_completed_scan_5006() {
             let Some(pool) = crate::testing::try_pool_with(8).await else {
@@ -7448,12 +7421,8 @@ mod tests {
             let before = svc.recalculate_score(repo_id).await.expect("recalculate");
             assert_eq!(before.status(), GradeStatus::Unrated, "jar not scanned yet");
 
-            // Hold the score row so R1 stops at its upsert after its reads.
+            // Hold the projection while both recalculations queue.
             let mut blocker = pool.begin().await.expect("begin blocker");
-            let blocker_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *blocker)
-                .await
-                .expect("blocker pid");
             arsenal_store::query(
                 "SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE",
             )
@@ -7466,11 +7435,11 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            let r1_pid = wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
+            wait_for_recalculations(&pool, 1).await;
 
             // Second scan completion: the jar, cataloged with one finding.
             seed_scan_4338(
-                &svc,
+                &ScanResultService::new(crate::testing::try_pool_with(4).await.unwrap()),
                 jar,
                 repo_id,
                 "grype",
@@ -7481,7 +7450,7 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[blocker_pid, r1_pid], &[r1_pid]).await;
+            wait_for_recalculations(&pool, 2).await;
 
             blocker.commit().await.expect("release score row");
             let r1 = r1.await.expect("join r1");
@@ -7595,10 +7564,6 @@ mod tests {
             // Hold the score row so the recalculation stops at its upsert,
             // with the lock held.
             let mut blocker = pool.begin().await.expect("begin blocker");
-            let blocker_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *blocker)
-                .await
-                .expect("blocker pid");
             arsenal_store::query(
                 "SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE",
             )
@@ -7610,7 +7575,7 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
+            wait_for_recalculations(&pool, 1).await;
             held.abort();
             let _ = held.await;
             blocker.commit().await.expect("release score row");
@@ -7631,9 +7596,8 @@ mod tests {
                 .expect("score row")
         }
 
-        /// #5006: a recalculation whose upsert loses to a concurrent write of
-        /// the score row (40001 under REPEATABLE READ) is retried with a fresh
-        /// snapshot instead of returning the error.
+        /// A competing writer cannot overwrite a newer graph revision. After
+        /// that conflict a recalculation must see the latest scan.
         #[tokio::test]
         async fn recalculation_retries_a_serialization_failure_5006() {
             let Some(pool) = crate::testing::try_pool_with(6).await else {
@@ -7646,10 +7610,6 @@ mod tests {
 
             // A concurrent writer updates the score row and holds it.
             let mut writer = pool.begin().await.expect("begin writer");
-            let writer_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *writer)
-                .await
-                .expect("writer pid");
             arsenal_store::query(
                 "UPDATE repo_security_scores SET score = 0 WHERE repository_id = $1",
             )
@@ -7659,7 +7619,7 @@ mod tests {
             .expect("update score row");
 
             seed_scan_4338(
-                &svc,
+                &ScanResultService::new(crate::testing::try_pool_with(4).await.unwrap()),
                 jar,
                 repo_id,
                 "grype",
@@ -7670,8 +7630,18 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[writer_pid], &[]).await;
-            writer.commit().await.expect("commit writer");
+            wait_for_recalculations(&pool, 1).await;
+            let conflict = writer
+                .commit()
+                .await
+                .expect_err("the other replica advanced the head");
+            assert_eq!(
+                conflict
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("40P01")
+            );
 
             let score = recalc
                 .await

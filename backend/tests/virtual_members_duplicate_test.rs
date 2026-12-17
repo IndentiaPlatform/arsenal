@@ -1,7 +1,7 @@
 //! Integration test: posting the same virtual-repo member twice must
 //! produce HTTP 409 Conflict, not a generic 500.
 //!
-//! This test exercises the live end-to-end mapping of the Postgres
+//! This test exercises the live end-to-end mapping of the registry
 //! `unique_violation` (SQLSTATE 23505) on the
 //! `virtual_repo_members_virtual_repo_id_member_repo_id_key` constraint
 //! through `RepositoryService::add_virtual_member` and through the
@@ -317,4 +317,38 @@ async fn remove_already_removed_member_returns_not_found() {
         .execute(&pool)
         .await
         .ok();
+}
+
+/// Both writers can start with the empty graph. The second writer must
+/// observe the first edge under the graph lease and reject its reverse.
+#[tokio::test]
+#[ignore = "requires an isolated IndentiaDB tenant"]
+async fn opposite_edges_on_two_replicas_cannot_form_a_cycle() {
+    let url = std::env::var("INDENTIADB_URL").unwrap();
+    let pool = StorePool::connect(&url).await.unwrap();
+    let suffix = Uuid::new_v4();
+    let a = insert_repo(&pool, &format!("left-{suffix}"), "virtual", "generic").await;
+    let b = insert_repo(&pool, &format!("right-{suffix}"), "virtual", "generic").await;
+    let left = RepositoryService::new(pool.clone());
+    let right = RepositoryService::new(StorePool::connect(&url).await.unwrap());
+    let results = tokio::join!(
+        left.add_virtual_member(a, b, None),
+        right.add_virtual_member(b, a, None)
+    );
+    match results {
+        (Ok(1), Err(AppError::Validation(reason))) | (Err(AppError::Validation(reason)), Ok(1)) => {
+            assert!(reason.contains("cycle"), "{reason}");
+        }
+        pair => panic!("expected one insert and one rejected cycle, got {pair:?}"),
+    }
+    let count: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM virtual_repo_members WHERE virtual_repo_id IN ($1, $2)",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    cleanup(&pool, a, b).await;
 }

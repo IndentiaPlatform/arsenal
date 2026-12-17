@@ -1,10 +1,8 @@
 //! Shared test scaffolding for DB-backed handler tests.
 //!
-//! Every helper here is a no-op stub when `INDENTIADB_URL` is unset (so the
-//! tests skip cleanly in environments without Graph). The CI coverage
-//! job seeds Postgres + applies migrations before running `cargo llvm-cov
-//! --lib`, so these helpers are exercised in CI and instrument the
-//! handler-call paths refactored to use `proxy_helpers`.
+//! CI runs registry tests against an isolated IndentiaDB tenant. When
+//! AK_TESTS_REQUIRE_DB is set, missing configuration or a failed connection
+//! fails the test. Local runs without an engine can skip registry fixtures.
 //!
 //! Tests in sibling modules call:
 //!
@@ -4819,41 +4817,29 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
     ]
 }
 
-/// Install an `INSERT OR UPDATE` row trigger on `artifacts`, fired at
-/// `timing` (`"BEFORE"` or `"AFTER"`), that runs the PL/pgSQL `body` for the
-/// row whose SHA-256 is `checksum_sha256` (#4892, #5399). A test uses it to
-/// park one publish inside its publishing transaction, while it holds the
-/// per-key publish lock, without delaying any other artifact. An `AFTER`
-/// trigger parks it with its row already in the unique index, so a competing
-/// insert of the same path waits for it instead of committing first. Returns
-/// the SQL that removes it again.
+/// Pause the transaction for one checksum and let the competing publisher
+/// observe the write before commit without trying to acquire its projection.
 pub(crate) async fn install_artifact_row_fault(
     pool: &arsenal_store::StorePool,
     suffix: &str,
     checksum_sha256: &str,
     timing: &str,
-    body: &str,
-) -> String {
-    let func = format!("ak_test_artifact_fault_{suffix}");
-    arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-        "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger AS $$ \
-         BEGIN \
-           IF NEW.checksum_sha256 = '{checksum_sha256}' THEN {body} END IF; \
-           RETURN NEW; \
-         END; \
-         $$ LANGUAGE plpgsql"
-    )))
-    .execute(pool)
-    .await
-    .expect("create artifact fault function");
-    arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-        "CREATE TRIGGER {func} {timing} INSERT OR UPDATE ON artifacts \
-         FOR EACH ROW EXECUTE FUNCTION {func}()"
-    )))
-    .execute(pool)
-    .await
-    .expect("create artifact fault trigger");
-    format!("DROP TRIGGER IF EXISTS {func} ON artifacts; DROP FUNCTION IF EXISTS {func}()")
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let name = format!("fixture_publish_{suffix}");
+    let calls = pool.fixture_counter(&name).await.unwrap();
+    for verb in ["INSERT", "UPDATE"] {
+        pool.fixture_sql(&format!(
+            "CREATE TRIGGER {name}_{verb} {timing} {verb} ON artifacts
+             WHEN NEW.checksum_sha256 = '{checksum_sha256}'
+             BEGIN SELECT {name}(); SELECT fixture_pause(4000); END"
+        ))
+        .await
+        .unwrap();
+    }
+    (
+        format!("DROP TRIGGER {name}_INSERT; DROP TRIGGER {name}_UPDATE"),
+        calls,
+    )
 }
 
 // In a `#[cfg(test)]` module (this whole file is test-only anyway) so the

@@ -374,6 +374,22 @@ pub(crate) enum VisibilityBind {
     Ids(Vec<Uuid>),
 }
 
+impl VisibilityBind {
+    /// A trailing visibility clause only adds a parameter for a principal
+    /// or a scoped token. Queries with later numbered slots still need the
+    /// placeholder for the unused middle slot.
+    pub(crate) fn bind_last<'q, D, O>(
+        self,
+        query: arsenal_store::Query<'q, D, O>,
+    ) -> arsenal_store::Query<'q, D, O> {
+        match self {
+            Self::User(None) => query,
+            Self::User(Some(id)) => query.bind(id),
+            Self::Ids(ids) => query.bind(ids),
+        }
+    }
+}
+
 /// Controls which repositories a caller can see when they are reached
 /// *through* an already-authorized parent — today, a virtual repository's
 /// members, whose bytes are folded into the parent's storage total (#3081).
@@ -1683,23 +1699,13 @@ impl RepositoryService {
         }
 
         let (visibility_clause, visibility_bind) = build_visibility_clause_for(visibility, "r", 2);
-        // Split the visibility bind into the two concrete `$2` shapes. Exactly
-        // one is `Some` per call; the unused one stays `None` and binds as a
-        // typed NULL, which the generated clause never references.
-        let (user_id_bind, ids_bind): (Option<Uuid>, Option<Vec<Uuid>>) = match visibility_bind {
-            VisibilityBind::User(uid) => (uid, None),
-            VisibilityBind::Ids(ids) => (None, Some(ids)),
-        };
         let sql = format!(
             "SELECT r.id FROM repositories r \
              WHERE r.id = ANY($1) AND ({visibility_clause})"
         );
         let query =
             arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*sql)).bind(candidate_ids);
-        let query = match &ids_bind {
-            Some(ids) => query.bind(ids.clone()),
-            None => query.bind(user_id_bind),
-        };
+        let query = visibility_bind.bind_last(query);
         let visible: Vec<Uuid> = query
             .fetch_all(&self.db)
             .await
@@ -1715,6 +1721,13 @@ impl RepositoryService {
 
     /// Get a repository by ID
     pub async fn get_by_id(&self, id: Uuid) -> Result<Repository> {
+        Self::get_by_id_on(&self.db, id).await
+    }
+
+    async fn get_by_id_on<'e>(
+        db: impl arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
+        id: Uuid,
+    ) -> Result<Repository> {
         let repo = arsenal_store::query_as!(
             Repository,
             r#"
@@ -1735,7 +1748,7 @@ impl RepositoryService {
             "#,
             id
         )
-        .fetch_optional(&self.db)
+        .fetch_optional(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Repository not found".to_string()))?;
@@ -2236,14 +2249,14 @@ impl RepositoryService {
         // changed `repo_type` would have to wait for our advisory lock if
         // it also goes through this path; direct admin updates of
         // `repo_type` are out of scope for membership-graph integrity.
-        let virtual_repo = self.get_by_id(virtual_repo_id).await?;
+        let virtual_repo = Self::get_by_id_on(&mut *tx, virtual_repo_id).await?;
         if virtual_repo.repo_type != RepositoryType::Virtual {
             return Err(AppError::Validation(
                 "Target repository must be a virtual repository".to_string(),
             ));
         }
 
-        let member_repo = self.get_by_id(member_repo_id).await?;
+        let member_repo = Self::get_by_id_on(&mut *tx, member_repo_id).await?;
 
         if virtual_repo.format != member_repo.format {
             return Err(AppError::Validation(
@@ -2251,22 +2264,30 @@ impl RepositoryService {
             ));
         }
 
-        // Cycle check: only meaningful when the candidate is itself
-        // virtual. Non-virtual repositories are leaves in the membership
-        // graph and cannot participate in a cycle. Reads use `&self.db`,
-        // not the tx, but the advisory lock guarantees no other
-        // `add_virtual_member` tx can be mutating `virtual_repo_members`
-        // concurrently, so any committed state we read is stable for the
-        // remainder of this tx.
-        if member_repo.repo_type == RepositoryType::Virtual
-            && self
-                .would_create_cycle(virtual_repo_id, member_repo_id)
-                .await?
-        {
-            return Err(AppError::Validation(format!(
-                "Adding repository {} as a member of virtual repository {} would create a cycle",
-                member_repo.key, virtual_repo.key
-            )));
+        // Read the virtual edges from this transaction. Re-entering the
+        // pool here would wait for the projection we already hold.
+        if member_repo.repo_type == RepositoryType::Virtual {
+            let rows: Vec<(Uuid, Uuid)> = arsenal_store::query_as(
+                "SELECT m.virtual_repo_id, m.member_repo_id FROM virtual_repo_members m \
+                 JOIN repositories r ON r.id = m.member_repo_id WHERE r.repo_type = 'virtual'",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            let mut edges = std::collections::HashMap::<Uuid, Vec<Uuid>>::new();
+            for (parent, child) in rows {
+                edges.entry(parent).or_default().push(child);
+            }
+            if would_create_cycle_in_graph(virtual_repo_id, member_repo_id, |node| {
+                std::future::ready(Ok(edges.remove(&node).unwrap_or_default()))
+            })
+            .await?
+            {
+                return Err(AppError::Validation(format!(
+                    "Adding repository {} as a member of virtual repository {} would create a cycle",
+                    member_repo.key, virtual_repo.key
+                )));
+            }
         }
 
         // Resolve priority inside the locked tx. ak-jhdq: doing the MAX read
@@ -2288,7 +2309,7 @@ impl RepositoryService {
             }
         };
 
-        arsenal_store::query(
+        if let Err(e) = arsenal_store::query(
             r#"
             INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority)
             VALUES ($1, $2, $3)
@@ -2299,9 +2320,16 @@ impl RepositoryService {
         .bind(resolved_priority)
         .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            map_virtual_member_insert_error(e, virtual_repo.key.as_str(), member_repo.key.as_str())
-        })?;
+        {
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            return Err(map_virtual_member_insert_error(
+                e,
+                &virtual_repo.key,
+                &member_repo.key,
+            ));
+        }
 
         tx.commit()
             .await
@@ -3589,12 +3617,7 @@ impl RepositoryService {
     }
 }
 
-/// PostgreSQL SQLSTATE for unique constraint violations.
-const PG_UNIQUE_VIOLATION: &str = "23505";
-
-/// Auto-generated PostgreSQL constraint name for
-/// `UNIQUE(virtual_repo_id, member_repo_id)` declared in
-/// `backend/migrations/003_repositories.sql`. This is the only unique
+/// The projection declares a unique membership pair. This is the only unique
 /// constraint on `virtual_repo_members` whose violation should map to a 409
 /// "already a member" error. If a future migration adds another UNIQUE on
 /// this table (e.g. `(virtual_repo_id, priority)`), violations of that
@@ -3617,7 +3640,7 @@ fn map_virtual_member_insert_error(
     member_key: &str,
 ) -> AppError {
     if let arsenal_store::Error::Database(db_err) = &err {
-        if db_err.code().as_deref() == Some(PG_UNIQUE_VIOLATION)
+        if db_err.is_unique_violation()
             && db_err.constraint() == Some(VIRTUAL_REPO_MEMBERS_PAIR_UNIQUE_CONSTRAINT)
         {
             return AppError::Conflict(format!(

@@ -50,36 +50,19 @@ pub const DOWNLOAD_STATS_RETENTION_BATCH_SIZE: i64 = 5000;
 /// an `n` near `i32::MAX`, which would fail every pass.
 pub const MAX_RETENTION_DAYS: i32 = 365_000;
 
-/// The tables a pass trims, in the order it trims them, each with its batch
-/// statement.
-///
-/// Each picks its rows through the table's `downloaded_at` index (migrations
-/// 313, 315), so a batch reads what it deletes and a batch with nothing to
-/// delete reads a few index pages, plus the entries of rows already deleted
-/// that vacuum has not removed yet. Two details of the statements serve that:
-///
-/// - `id = ANY (ARRAY(...))`: with `id IN (SELECT ...)`, a generic plan, which
-///   a prepared statement can switch to, hash-joins the batch against a
-///   sequential scan of the whole table, on every batch and with the index in
-///   place.
-/// - `ORDER BY downloaded_at`: the index is then the one cheap way to satisfy
-///   the `LIMIT`, wherever expired rows sit in the heap, and the oldest rows go
-///   first.
+/// Each batch selects the oldest matching ids from the time index and
+/// deletes those rows by primary key in the same registry transaction.
+const HOSTED_BATCH: &str = "DELETE FROM download_statistics WHERE id IN ( \
+         SELECT id FROM download_statistics \
+         WHERE downloaded_at < NOW() - make_interval(days => $1) \
+         ORDER BY downloaded_at LIMIT $2)";
+const PROXY_BATCH: &str = "DELETE FROM proxy_download_statistics WHERE id IN ( \
+         SELECT id FROM proxy_download_statistics \
+         WHERE downloaded_at < NOW() - make_interval(days => $1) \
+         ORDER BY downloaded_at LIMIT $2)";
 const RETAINED_TABLES: [(&str, &str); 2] = [
-    (
-        "download_statistics",
-        "DELETE FROM download_statistics WHERE id = ANY (ARRAY( \
-             SELECT id FROM download_statistics \
-             WHERE downloaded_at < NOW() - make_interval(days => $1) \
-             ORDER BY downloaded_at LIMIT $2))",
-    ),
-    (
-        "proxy_download_statistics",
-        "DELETE FROM proxy_download_statistics WHERE id = ANY (ARRAY( \
-             SELECT id FROM proxy_download_statistics \
-             WHERE downloaded_at < NOW() - make_interval(days => $1) \
-             ORDER BY downloaded_at LIMIT $2))",
-    ),
+    ("download_statistics", HOSTED_BATCH),
+    ("proxy_download_statistics", PROXY_BATCH),
 ];
 
 /// The retention period an environment value configures: `Some(days)` for a
@@ -332,51 +315,8 @@ mod tests {
         assert!(!report.interrupted);
     }
 
-    /// `EXPLAIN (ANALYZE, BUFFERS)` of a batch statement that has nothing to
-    /// delete, which is the last batch of every pass, under `plan_cache_mode`:
-    /// the connection pool prepares the statement, so after five executions
-    /// PostgreSQL may switch it to a generic plan that cannot see the period.
-    /// Returns the plan and the shared buffers it touched.
-    async fn explain_empty_batch(
-        pool: &StorePool,
-        sql: &str,
-        plan_cache_mode: &str,
-    ) -> (serde_json::Value, i64) {
-        // Far past any age a test seeds, so this deletes nothing.
-        const NOTHING_THIS_OLD_DAYS: i32 = 300_000;
-        let mut conn = pool.acquire().await.expect("connection");
-        let setup = [
-            format!("SET plan_cache_mode = {plan_cache_mode}"),
-            format!("PREPARE retention_batch (int, bigint) AS {sql}"),
-        ];
-        for statement in setup {
-            arsenal_store::query(AssertSqlSafe(statement))
-                .execute(&mut *conn)
-                .await
-                .expect("prepare batch statement");
-        }
-        let plan: serde_json::Value = arsenal_store::query_scalar(AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE retention_batch \
-             ({NOTHING_THIS_OLD_DAYS}, {DOWNLOAD_STATS_RETENTION_BATCH_SIZE})"
-        )))
-        .fetch_one(&mut *conn)
-        .await
-        .expect("explain batch statement");
-        for statement in ["DEALLOCATE retention_batch", "RESET plan_cache_mode"] {
-            arsenal_store::query(statement)
-                .execute(&mut *conn)
-                .await
-                .expect("restore connection");
-        }
-        let root = &plan[0]["Plan"];
-        let buffers = root["Shared Hit Blocks"].as_i64().unwrap_or(0)
-            + root["Shared Read Blocks"].as_i64().unwrap_or(0);
-        (plan, buffers)
-    }
-
-    /// #4963: a batch that finds nothing to delete reads the time index and a
-    /// handful of pages. Before, with no index on the download time, it read
-    /// every page of the table, and the last batch of every pass is that batch.
+    /// #4963: even the final batch that finds no expired rows must use
+    /// the time index without scanning the full download history.
     #[tokio::test]
     async fn empty_batch_reads_the_time_index_not_the_table() {
         let Some(pool) = tdh::try_pool().await else {
@@ -385,7 +325,7 @@ mod tests {
         let s = seed(&pool).await;
         arsenal_store::query(
             "INSERT INTO download_statistics (artifact_id, downloaded_at) \
-             SELECT $1, NOW() - (g % 30) * INTERVAL '1 day' FROM generate_series(1, 20000) g",
+             SELECT $1, NOW() - make_interval(days => (g % 30)) FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 20000 UNION ALL SELECT g + 1 FROM nums WHERE g < 20000) SELECT g FROM nums) AS g",
         )
         .bind(s.artifact_id)
         .execute(&pool)
@@ -393,35 +333,48 @@ mod tests {
         .expect("seed hosted downloads");
         arsenal_store::query(
             "INSERT INTO proxy_download_statistics (repository_id, path, downloaded_at) \
-             SELECT $1, 'retention/pulled.bin', NOW() - (g % 30) * INTERVAL '1 day' \
-             FROM generate_series(1, 20000) g",
+             SELECT $1, 'retention/pulled.bin', NOW() - make_interval(days => (g % 30)) \
+             FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 20000 UNION ALL SELECT g + 1 FROM nums WHERE g < 20000) SELECT g FROM nums) AS g",
         )
         .bind(s.repo_id)
         .execute(&pool)
         .await
         .expect("seed proxy downloads");
 
-        let mut observed = Vec::new();
         for ((table, sql), index) in RETAINED_TABLES.into_iter().zip([
             "idx_download_stats_downloaded_at",
             "idx_proxy_dl_stats_downloaded_at",
         ]) {
-            arsenal_store::query(AssertSqlSafe(format!("ANALYZE {table}")))
+            let plan: Vec<(i64, i64, i64, String)> =
+                arsenal_store::query_as(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .bind(MAX_RETENTION_DAYS)
+                    .bind(DOWNLOAD_STATS_RETENTION_BATCH_SIZE)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("explain retention batch");
+            let details = plan
+                .iter()
+                .map(|row| row.3.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                plan.iter()
+                    .any(|row| row.3.starts_with("SEARCH ") && row.3.contains(index)),
+                "{table} needs {index}: {details}"
+            );
+            assert!(
+                !details.contains(&format!("SCAN {table}")),
+                "{table} scanned: {details}"
+            );
+            let deleted = arsenal_store::query(sql)
+                .bind(MAX_RETENTION_DAYS)
+                .bind(DOWNLOAD_STATS_RETENTION_BATCH_SIZE)
                 .execute(&pool)
                 .await
-                .expect("analyze");
-            for mode in ["force_custom_plan", "force_generic_plan"] {
-                let (plan, buffers) = explain_empty_batch(&pool, sql, mode).await;
-                observed.push((table, mode, index, plan.to_string(), buffers));
-            }
+                .expect("empty batch");
+            assert_eq!(deleted.rows_affected(), 0, "{table}");
         }
         drop_seed(&pool, &s).await;
-
-        for (table, mode, index, plan, buffers) in observed {
-            assert!(!plan.contains("Seq Scan"), "{table} {mode} scanned: {plan}");
-            assert!(plan.contains(index), "{table} {mode} needs {index}: {plan}");
-            assert!(buffers <= 32, "{table} {mode} touched {buffers}: {plan}");
-        }
     }
 
     /// Both time indexes must be present in every materialized revision.

@@ -1612,13 +1612,7 @@ mod db_tests {
     /// than by a sleep. Panics rather than hanging if nothing ever blocks.
     async fn wait_for_a_blocked_backend(pool: &StorePool) {
         for _ in 0..200 {
-            let waiting: i64 = arsenal_store::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity \
-                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
-            )
-            .fetch_one(pool)
-            .await
-            .expect("read pg_stat_activity");
+            let waiting = pool.projection_waiters();
             if waiting > 0 {
                 return;
             }

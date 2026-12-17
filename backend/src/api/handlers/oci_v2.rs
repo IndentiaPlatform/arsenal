@@ -25406,30 +25406,12 @@ mod manifest_digest_db_tests {
         .expect("seed refs");
 
         let suffix = Uuid::new_v4().simple().to_string();
-        let function_name = format!("ak_test_fail_mbr_delete_{}", suffix);
-        let trigger_name = format!("ak_test_fail_mbr_delete_{}", suffix);
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE FUNCTION {function_name}() RETURNS trigger
-             LANGUAGE plpgsql AS $$
-             BEGIN
-                 RAISE EXCEPTION 'forced manifest_blob_refs delete failure';
-             END;
-             $$"
-        )))
-        .execute(&fx.pool)
-        .await
-        .expect("create failure function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE TRIGGER {trigger_name}
-             BEFORE DELETE ON manifest_blob_refs
-             FOR EACH ROW
-             WHEN (OLD.repository_id = '{}'::uuid)
-             EXECUTE FUNCTION {function_name}()",
+        let trigger_name = format!("ak_test_fail_mbr_delete_{suffix}");
+        fx.pool.fixture_sql(&format!(
+            "CREATE TRIGGER {trigger_name} BEFORE DELETE ON manifest_blob_refs
+             WHEN OLD.repository_id = '{}' BEGIN SELECT RAISE(ABORT,'forced manifest_blob_refs delete failure'); END",
             fx.repo_id
-        )))
-        .execute(&fx.pool)
-        .await
-        .expect("create failure trigger");
+        )).await.unwrap();
 
         let (status, _, _) = send(
             router(None).with_state(fx.state.clone()),
@@ -25460,16 +25442,10 @@ mod manifest_digest_db_tests {
         .await
         .expect("count refs");
 
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON manifest_blob_refs"
-        )))
-        .execute(&fx.pool)
-        .await;
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {function_name}()"
-        )))
-        .execute(&fx.pool)
-        .await;
+        fx.pool
+            .fixture_sql(&format!("DROP TRIGGER IF EXISTS {trigger_name}"))
+            .await
+            .unwrap();
         cleanup(&fx).await;
 
         assert_eq!(
@@ -27052,89 +27028,30 @@ mod oci_blob_upload_streaming_tests {
         }
     }
 
-    struct DeferredCommitFailureTrigger {
-        table: &'static str,
-        trigger_name: String,
-        function_name: String,
-    }
-
+    // The marker is transactional. A savepoint rollback clears it, and
+    // the outer commit checks it before publishing anything to the graph.
+    struct DeferredCommitFailureTrigger(String);
     impl DeferredCommitFailureTrigger {
         async fn install_for_upload_session_repo(pool: &StorePool, repository_id: Uuid) -> Self {
-            let trigger = Self::create(pool, "oci_upload_sessions").await;
-            let sql = format!(
-                "CREATE CONSTRAINT TRIGGER {trigger_name}
-                 AFTER INSERT ON oci_upload_sessions
-                 DEFERRABLE INITIALLY DEFERRED
-                 FOR EACH ROW
-                 WHEN (NEW.repository_id = '{repository_id}'::uuid)
-                 EXECUTE FUNCTION {function_name}()",
-                trigger_name = trigger.trigger_name,
-                function_name = trigger.function_name,
-            );
-            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
-                .execute(pool)
-                .await
-                .expect("create deferred upload-session trigger");
-            trigger
+            Self::create(pool, "oci_upload_sessions", "repository_id", repository_id).await
         }
-
         async fn install_for_upload_session_part(pool: &StorePool, session_id: Uuid) -> Self {
-            let trigger = Self::create(pool, "oci_upload_parts").await;
-            let sql = format!(
-                "CREATE CONSTRAINT TRIGGER {trigger_name}
-                 AFTER INSERT ON oci_upload_parts
-                 DEFERRABLE INITIALLY DEFERRED
-                 FOR EACH ROW
-                 WHEN (NEW.upload_session_id = '{session_id}'::uuid)
-                 EXECUTE FUNCTION {function_name}()",
-                trigger_name = trigger.trigger_name,
-                function_name = trigger.function_name,
-            );
-            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
-                .execute(pool)
-                .await
-                .expect("create deferred upload-part trigger");
-            trigger
+            Self::create(pool, "oci_upload_parts", "upload_session_id", session_id).await
         }
-
+        async fn create(pool: &StorePool, table: &str, column: &str, id: Uuid) -> Self {
+            let name = format!("oci_commit_{}", Uuid::new_v4().simple());
+            pool.fixture_sql(&format!(
+                "CREATE TRIGGER {name} AFTER INSERT ON {table} WHEN NEW.{column}='{id}'
+                 BEGIN INSERT INTO fixture_veto VALUES ('OCI upload'); END"
+            ))
+            .await
+            .unwrap();
+            Self(name)
+        }
         async fn drop(self, pool: &StorePool) {
-            let drop_trigger = format!(
-                "DROP TRIGGER IF EXISTS {} ON {}",
-                self.trigger_name, self.table
-            );
-            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*drop_trigger))
-                .execute(pool)
-                .await;
-
-            let drop_function = format!("DROP FUNCTION IF EXISTS {}()", self.function_name);
-            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*drop_function))
-                .execute(pool)
-                .await;
-        }
-
-        async fn create(pool: &StorePool, table: &'static str) -> Self {
-            let suffix = Uuid::new_v4().simple().to_string();
-            let function_name = format!("ak_test_force_commit_failure_{}", suffix);
-            let trigger_name = format!("ak_test_force_commit_failure_{}", suffix);
-            let sql = format!(
-                "CREATE FUNCTION {function_name}() RETURNS trigger
-                 LANGUAGE plpgsql AS $$
-                 BEGIN
-                     RAISE EXCEPTION 'forced deferred commit failure for OCI upload test';
-                 END;
-                 $$",
-                function_name = function_name,
-            );
-            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
-                .execute(pool)
+            pool.fixture_sql(&format!("DROP TRIGGER {}", self.0))
                 .await
-                .expect("create deferred failure function");
-
-            Self {
-                table,
-                trigger_name,
-                function_name,
-            }
+                .unwrap();
         }
     }
 
@@ -27650,31 +27567,13 @@ mod oci_blob_upload_streaming_tests {
         digest: &str,
         trigger_name: &str,
     ) {
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            r#"
-            CREATE OR REPLACE FUNCTION {trigger_name}_fn() RETURNS trigger AS $$
-            BEGIN
-                IF NEW.repository_id = '{repository_id}'::uuid AND NEW.digest = '{digest}' THEN
-                    RAISE EXCEPTION 'injected oci_blobs insert failure';
-                END IF;
-                RETURN NEW;
-            END;
-            $$ LANGUAGE plpgsql;
-            "#,
-        )))
-        .execute(pool)
+        pool.fixture_sql(&format!(
+            "CREATE TRIGGER {trigger_name} BEFORE INSERT ON oci_blobs
+             WHEN NEW.repository_id = '{repository_id}' AND NEW.digest = '{digest}'
+             BEGIN SELECT RAISE(ABORT,'injected oci_blobs insert failure'); END"
+        ))
         .await
-        .expect("create reject-blob function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            r#"
-            CREATE TRIGGER {trigger_name}
-                BEFORE INSERT ON oci_blobs
-                FOR EACH ROW EXECUTE FUNCTION {trigger_name}_fn()
-            "#,
-        )))
-        .execute(pool)
-        .await
-        .expect("create reject-blob trigger");
+        .unwrap();
     }
 
     /// Make the `oci_blobs` INSERT for one repo+digest fail, so a completion
@@ -27690,18 +27589,9 @@ mod oci_blob_upload_streaming_tests {
     }
 
     async fn drop_reject_blob_insert_trigger(pool: &StorePool, trigger_name: &str) {
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON oci_blobs"
-        )))
-        .execute(pool)
-        .await
-        .expect("drop reject-blob trigger");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {trigger_name}_fn()"
-        )))
-        .execute(pool)
-        .await
-        .expect("drop reject-blob function");
+        pool.fixture_sql(&format!("DROP TRIGGER IF EXISTS {trigger_name}"))
+            .await
+            .unwrap();
     }
 
     /// Storage backend whose `copy` succeeds (so the `oci-blobs/<digest>`
@@ -29530,22 +29420,7 @@ mod oci_blob_upload_streaming_tests {
             "orphaned blob journal entry must be NULL-marked for the pending reaper"
         );
 
-        // Drop the injected trigger so it cannot affect other tests sharing the
-        // `oci_blobs` table.
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trig} ON oci_blobs",
-            trig = storage.trigger_name
-        )))
-        .execute(&f.inner.pool)
-        .await
-        .expect("drop injected trigger");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {trig}_fn()",
-            trig = storage.trigger_name
-        )))
-        .execute(&f.inner.pool)
-        .await
-        .expect("drop injected trigger function");
+        drop_reject_blob_insert_trigger(&f.inner.pool, &storage.trigger_name).await;
 
         f.teardown().await;
     }
@@ -35366,29 +35241,12 @@ mod proxy_manifest_artifact_indexing_tests {
         // repository raises, so the ref insert inside the transaction fails
         // while the tag upsert before it would otherwise have succeeded.
         let suffix = Uuid::new_v4().simple().to_string();
-        let function_name = format!("ak_test_force_ref_insert_failure_{}", suffix);
-        let trigger_name = format!("ak_test_force_ref_insert_failure_{}", suffix);
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE FUNCTION {function_name}() RETURNS trigger
-             LANGUAGE plpgsql AS $$
-             BEGIN
-                 RAISE EXCEPTION 'forced manifest_blob_refs insert failure for atomicity test';
-             END;
-             $$"
-        )))
-        .execute(&pool)
-        .await
-        .expect("create failure function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE TRIGGER {trigger_name}
-             BEFORE INSERT ON manifest_blob_refs
-             FOR EACH ROW
-             WHEN (NEW.repository_id = '{repo_id}'::uuid)
-             EXECUTE FUNCTION {function_name}()"
-        )))
-        .execute(&pool)
-        .await
-        .expect("create failure trigger");
+        let trigger_name = format!("ak_test_force_ref_insert_failure_{suffix}");
+        pool.fixture_sql(&format!(
+            "CREATE TRIGGER {trigger_name} BEFORE INSERT ON manifest_blob_refs
+             WHEN NEW.repository_id = '{repo_id}'
+             BEGIN SELECT RAISE(ABORT,'forced manifest_blob_refs insert failure for atomicity test'); END"
+        )).await.unwrap();
 
         let cfg = format!("sha256:{}", "c".repeat(64));
         let l0 = format!("sha256:{}", "0".repeat(64));
@@ -35424,16 +35282,9 @@ mod proxy_manifest_artifact_indexing_tests {
         .expect("count refs");
 
         // Cleanup (trigger first, so the cascade delete on repositories works).
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP TRIGGER IF EXISTS {trigger_name} ON manifest_blob_refs"
-        )))
-        .execute(&pool)
-        .await;
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP FUNCTION IF EXISTS {function_name}()"
-        )))
-        .execute(&pool)
-        .await;
+        pool.fixture_sql(&format!("DROP TRIGGER IF EXISTS {trigger_name}"))
+            .await
+            .unwrap();
         let _ = arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)

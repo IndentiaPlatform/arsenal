@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { IndentiaDB } from '../../registry/indentiadb.mjs';
 import { publish, report } from '../../registry/graph.mjs';
+import { seedCatalog } from './catalog-fixture.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -194,11 +195,10 @@ async function searchSurfaces(permitted) {
   const recent=await (await request('/api/v1/search/recent')).json();
   const suggestions=(await (await request('/api/v1/search/suggest?prefix=log4j')).json()).suggestions;
   const trending=await (await request('/api/v1/search/trending')).json();
-  for(const [surface,list] of Object.entries({advanced,checksums,recent})){
+  for(const [surface,list] of Object.entries({advanced,checksums,recent,trending})){
     assert.equal(list.some(hit=>hit.path===path),permitted,surface+' visibility');
   }
   assert.equal(suggestions.some(value=>value.includes('log4j')),permitted,'suggest visibility');
-  if(!permitted) assert(!trending.some(hit=>hit.path===path),'trending visibility');
 }
 async function verify() {
   const hits=(await (await request('/api/v1/search/quick?q=log4j')).json()).results;
@@ -258,6 +258,7 @@ try {
     if (withIndex) await verifyIndex(app);
     const id=await verify();
     assert(id);
+    const verifyCatalog = !withIndex && !withImport ? await seedCatalog(request, work) : null;
     const repo=await (await request('/api/v1/repositories/libs')).json();
     const account=await (await request('/api/v1/users','POST',{
       username:'reader',password:readerSecret,email:'reader@example.invalid',is_admin:false
@@ -282,6 +283,7 @@ try {
     assert.equal((await (await request('/api/v1/auth/me')).json()).username,'reader');
     if (verifyImported) await verifyImported(true);
     await login();
+    if (verifyCatalog) await verifyCatalog();
     if (withIndex) await verifyIndex(app);
     assert.equal(await verify(),id);
     const adminAfterRestart=bearer;

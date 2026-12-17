@@ -5575,14 +5575,7 @@ mod tests {
         // Let the demotion reach the locked row before the reset commits.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let waiting: i64 = arsenal_store::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE wait_event_type = 'Lock' \
-                   AND query LIKE 'UPDATE peer_instances SET status%'",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("pg_stat_activity");
+            let waiting = pool.projection_waiters();
             if waiting > 0 || std::time::Instant::now() > deadline {
                 break;
             }

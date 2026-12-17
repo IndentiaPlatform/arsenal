@@ -226,7 +226,7 @@ pub async fn readable_repos_named(
     user: Option<&AuthExtension>,
     keys: &[String],
 ) -> crate::error::Result<Vec<(uuid::Uuid, String)>> {
-    use crate::services::repository_service::{build_visibility_clause_for, VisibilityBind};
+    use crate::services::repository_service::build_visibility_clause_for;
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -248,10 +248,7 @@ pub async fn readable_repos_named(
         ),
     >(arsenal_store::AssertSqlSafe(sql))
     .bind(keys);
-    let query = match bind {
-        VisibilityBind::User(id) => query.bind(id),
-        VisibilityBind::Ids(ids) => query.bind(ids),
-    };
+    let query = bind.bind_last(query);
     let rows = query
         .fetch_all(&state.db)
         .await

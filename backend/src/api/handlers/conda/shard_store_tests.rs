@@ -1233,35 +1233,22 @@ async fn only_package_rows_mark_their_shard_dirty_6090() {
     );
 }
 
-/// #6090: a write in another format no longer calls the conda trigger
-/// functions at all. Counted with `pg_stat_get_xact_function_calls` in one
-/// transaction (`track_functions` is superuser-only; a database that refuses
-/// it skips the count). A `.conda` path in the same transaction is the
-/// control: the trigger still runs there, and returns at the format check.
+/// Observe entries into the same mark view that the Conda triggers use,
+/// even on a generic repository where the format guard filters out the row.
 #[tokio::test]
 async fn other_format_writes_call_no_conda_trigger_6090() {
     let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
         return;
     };
-    let mut tx = fx.pool.begin().await.unwrap();
-    if arsenal_store::query("SET LOCAL track_functions = 'pl'")
-        .execute(&mut *tx)
-        .await
-        .is_err()
-    {
-        eprintln!("track_functions needs a superuser; skipping the call count");
-        return;
-    }
-    async fn calls(tx: &mut arsenal_store::StoreConnection) -> (i64, i64, i64) {
-        arsenal_store::query_as(
-            "SELECT COALESCE(pg_stat_get_xact_function_calls('conda_artifacts_mark_dirty'::regproc), 0), \
-                    COALESCE(pg_stat_get_xact_function_calls('conda_mark_artifact_dirty'::regproc), 0), \
-                    COALESCE(pg_stat_get_xact_function_calls('conda_artifact_metadata_mark_dirty'::regproc), 0)",
+    let calls = fx.pool.fixture_counter("observe_conda_mark").await.unwrap();
+    fx.pool
+        .fixture_sql(
+            "CREATE TRIGGER observe_conda INSTEAD OF INSERT ON registry_conda_mark
+        BEGIN SELECT observe_conda_mark(); END",
         )
-        .fetch_one(tx)
         .await
-        .unwrap()
-    }
+        .unwrap();
+    let mut tx = fx.pool.begin().await.unwrap();
     let insert = |path: &'static str| {
         arsenal_store::query_scalar::<_, uuid::Uuid>(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
@@ -1295,10 +1282,9 @@ async fn other_format_writes_call_no_conda_trigger_6090() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let (artifact_fn, mark_fn, _) = calls(&mut tx).await;
     assert_eq!(
-        (artifact_fn, mark_fn),
-        (0, 0),
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
         "a generic row's insert, metadata, update and delete call no conda trigger"
     );
 
@@ -1306,10 +1292,9 @@ async fn other_format_writes_call_no_conda_trigger_6090() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    let (artifact_fn, mark_fn, _) = calls(&mut tx).await;
     assert_eq!(
-        (artifact_fn, mark_fn),
-        (1, 1),
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
         "control: a package path still runs the trigger"
     );
     tx.rollback().await.unwrap();

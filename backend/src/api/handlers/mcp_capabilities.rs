@@ -2348,18 +2348,10 @@ mod db_tests {
         env.snapshots(artifact_id, Source::RemoteProbe).await
     }
 
-    /// Post every result in `results` to `job` at once, deterministically
-    /// interleaved: a side connection holds the job row `FOR UPDATE` while
-    /// the completions pass the handler's token check and queue on the claim
-    /// lock (as many as the completion cap of the fixture pool lets open a
-    /// transaction, `jobs::gated_completions`, #5533), and only then lets
-    /// them go. Without the claim lock's
-    /// re-check (#5389) every queued completion would store.
+    /// Hold the shared projection until competing completion requests are
+    /// queued. The claim must still be consumed only once.
     async fn race(env: &Env, job: Uuid, results: Vec<Value>) -> Vec<(StatusCode, Value)> {
-        // Two side connections: the lock holder, and a poller outside its
-        // transaction (`pg_stat_activity` is a snapshot within one).
-        let side = crate::testing::try_pool_with(2).await.expect("side pool");
-        let mut holder = side.begin().await.unwrap();
+        let mut holder = env.fx.pool.begin().await.unwrap();
         arsenal_store::query("SELECT id FROM mcp_introspection_jobs WHERE id = $1 FOR UPDATE")
             .bind(job)
             .execute(&mut *holder)
@@ -2379,15 +2371,8 @@ mod db_tests {
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let waiting: i64 = arsenal_store::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                   AND query LIKE '%FROM mcp_introspection_jobs j%FOR UPDATE OF j%'",
-            )
-            .fetch_one(&side)
-            .await
-            .unwrap();
-            if waiting as usize >= queued {
+            let waiting = env.fx.pool.projection_waiters();
+            if waiting >= queued {
                 break;
             }
             assert!(
@@ -2648,10 +2633,6 @@ mod db_tests {
         // A concurrent writer holds the version row, so the completion waits
         // at its version lock.
         let mut blocker = pool.begin().await.unwrap();
-        let blocker_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *blocker)
-            .await
-            .unwrap();
         arsenal_store::query("SELECT id FROM artifacts WHERE id = $1 FOR UPDATE")
             .bind(version)
             .execute(&mut *blocker)
@@ -2661,24 +2642,22 @@ mod db_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut blocked = false;
             while std::time::Instant::now() < deadline {
-                blocked = arsenal_store::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(blocker_pid)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+                blocked = pool.projection_waiters() > 0;
                 if blocked {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            env.config(
-                crate::services::mcp_settings::SERVER_DENY_KEY,
-                &json!(["com.acme/weather"]).to_string(),
+            arsenal_store::query(
+                "INSERT INTO repository_config (repository_id,key,value) VALUES ($1,$2,$3)
+                ON CONFLICT(repository_id,key) DO UPDATE SET value=excluded.value",
             )
-            .await;
+            .bind(env.fx.repo_id)
+            .bind(crate::services::mcp_settings::SERVER_DENY_KEY)
+            .bind(json!(["com.acme/weather"]).to_string())
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
             blocker.commit().await.unwrap();
             blocked
         };

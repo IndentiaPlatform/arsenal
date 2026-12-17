@@ -576,10 +576,6 @@ async fn repository_deletion_and_policy_mutations_share_lock_order_3794() {
         req.repository_id = Some(repository);
         let policy = svc.create_policy(req).await.unwrap();
         let mut deletion = pool.begin().await.unwrap();
-        let blocker: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *deletion)
-            .await
-            .unwrap();
         arsenal_store::query("SELECT id FROM repositories WHERE id=$1 FOR UPDATE")
             .bind(repository)
             .execute(&mut *deletion)
@@ -604,15 +600,17 @@ async fn repository_deletion_and_policy_mutations_share_lock_order_3794() {
                 _ => svc.delete_policy(policy.id).await,
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5),async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let waiting:bool = arsenal_store::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
-                ).bind(blocker).fetch_one(&pool).await.unwrap();
-                if waiting { break; }
+                let waiting = pool.projection_waiters() > 0;
+                if waiting {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.expect("mutation should wait on repository, without holding the policy lock");
+        })
+        .await
+        .expect("mutation should wait on repository, without holding the policy lock");
         arsenal_store::query("SELECT id FROM lifecycle_policies WHERE id=$1 FOR UPDATE NOWAIT")
             .bind(policy.id)
             .execute(&mut *deletion)

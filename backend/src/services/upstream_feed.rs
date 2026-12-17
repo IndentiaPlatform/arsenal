@@ -724,8 +724,7 @@ pub struct NpmUpstreamFeedStatus {
     /// a load balancer this is usually `false` on a healthy cluster; read
     /// `cluster_leader_active` for "is anyone consuming".
     pub is_leader: bool,
-    /// Whether ANY replica currently holds the feed's advisory lock (read from
-    /// `pg_locks`), i.e. whether the feed is being consumed cluster-wide.
+    /// True when any replica holds the current IndentiaDB lease for this feed.
     pub cluster_leader_active: bool,
     /// Leadership term length: a leader steps down and re-contends at most
     /// this often, which bounds failover after a silently lost lock.
@@ -777,10 +776,7 @@ async fn load_feed_state_row(
     .await?)
 }
 
-/// Whether any session in this database holds the feed's advisory lock. The
-/// two-key `registry_try_lease(int4, int4)` form shows in `pg_locks` as
-/// `classid`/`objid` (as `oid`, i.e. the int4 bit pattern) with
-/// `objsubid = 2`.
+/// Look up the active feed lease by class and feed key without acquiring it.
 async fn feed_lock_held_cluster_wide(pool: &StorePool, feed_key: &str) -> Result<bool> {
     Ok(pool
         .lease_held(UPSTREAM_FEED_LOCK_CLASS, lease_object_id(feed_key))
@@ -2287,8 +2283,7 @@ mod tests {
         );
     }
 
-    /// #3069 (DB-backed): the status reflects the persisted cursor row and a
-    /// lock held by ANY session (`pg_locks`), not just this process.
+    /// #3069. The status includes the persisted cursor and any active feed lease.
     #[tokio::test]
     async fn npm_feed_status_reads_cursor_row_and_cluster_lock_db() {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {

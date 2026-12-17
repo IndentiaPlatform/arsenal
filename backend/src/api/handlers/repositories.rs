@@ -17417,8 +17417,7 @@ mod tests {
     // record into `download_statistics`, the table the streaming path's
     // `ArtifactService::finish_download` uses.
     //
-    // The DB-backed tests run only when INDENTIADB_URL points at a migrated
-    // Postgres (as in CI); they skip cleanly otherwise.
+    // The shared harness connects to the isolated IndentiaDB test tenant.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -17479,13 +17478,15 @@ mod tests {
 
         // The table the old code wrote to must not exist — writing there was
         // pure data loss, never a fallback.
-        let legacy: Option<String> =
-            arsenal_store::query_scalar(concat!("SELECT to_regclass('download_", "events')::text"))
-                .fetch_one(&pool)
-                .await
-                .expect("to_regclass query failed");
+        let legacy: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = $1)",
+        )
+        .bind(concat!("download_", "events"))
+        .fetch_one(&pool)
+        .await
+        .expect("failed to inspect the registry projection");
         assert!(
-            legacy.is_none(),
+            !legacy,
             "the legacy table unexpectedly exists; this regression test assumes it does not"
         );
 
@@ -26108,39 +26109,19 @@ mod tests {
         .await
         .unwrap();
 
-        // Drop first, unconditionally, so a previously panicked run cannot leak
-        // the trigger into this one.
-        let drop_trigger = "DROP TRIGGER IF EXISTS ak_test_block_delete_3475 ON artifacts";
-        arsenal_store::query(arsenal_store::AssertSqlSafe(drop_trigger))
-            .execute(&rig.pool)
+        rig.pool
+            .fixture_sql(&format!(
+                "CREATE TRIGGER ak_test_block_delete_3475 BEFORE UPDATE ON artifacts
+             WHEN NEW.is_deleted AND NEW.id = '{artifact_id}'
+             BEGIN SELECT RAISE(ABORT,'ak-test-3475 injected failure'); END"
+            ))
             .await
-            .ok();
-        arsenal_store::query(
-            "CREATE OR REPLACE FUNCTION ak_test_block_delete_3475() RETURNS trigger AS \
-             $$ BEGIN RAISE EXCEPTION 'ak-test-3475 injected failure'; END $$ LANGUAGE plpgsql",
-        )
-        .execute(&rig.pool)
-        .await
-        .expect("create abort function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE TRIGGER ak_test_block_delete_3475 BEFORE UPDATE ON artifacts \
-             FOR EACH ROW WHEN (NEW.is_deleted AND NEW.id = '{artifact_id}') \
-             EXECUTE FUNCTION ak_test_block_delete_3475()"
-        )))
-        .execute(&rig.pool)
-        .await
-        .expect("create abort trigger");
-
+            .unwrap();
         let result = rig.delete(path).await;
-
-        arsenal_store::query(arsenal_store::AssertSqlSafe(drop_trigger))
-            .execute(&rig.pool)
+        rig.pool
+            .fixture_sql("DROP TRIGGER ak_test_block_delete_3475")
             .await
-            .ok();
-        arsenal_store::query("DROP FUNCTION IF EXISTS ak_test_block_delete_3475()")
-            .execute(&rig.pool)
-            .await
-            .ok();
+            .unwrap();
 
         assert!(
             result.is_err(),
@@ -31289,25 +31270,15 @@ mod tests {
             .expect("resolve storage");
         let temp_key = seed_oci_upload_temp_object(&fx.pool, &storage, fx.repo_id).await;
 
-        // A trigger name/function unique to this repo so concurrent DB tests
-        // sharing the `repositories` table never collide.
-        let fn_name = format!("ph_block_repo_delete_{}", fx.repo_id.simple());
         let trg_name = format!("ph_block_repo_delete_trg_{}", fx.repo_id.simple());
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE FUNCTION {fn_name}() RETURNS trigger AS \
-             $$ BEGIN RAISE EXCEPTION 'ph blocked repo delete'; END; $$ LANGUAGE plpgsql"
-        )))
-        .execute(&fx.pool)
-        .await
-        .expect("create blocking trigger function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "CREATE TRIGGER {trg_name} BEFORE DELETE ON repositories \
-             FOR EACH ROW WHEN (OLD.id = '{}'::uuid) EXECUTE FUNCTION {fn_name}()",
-            fx.repo_id
-        )))
-        .execute(&fx.pool)
-        .await
-        .expect("create blocking trigger");
+        fx.pool
+            .fixture_sql(&format!(
+                "CREATE TRIGGER {trg_name} BEFORE DELETE ON repositories
+             WHEN OLD.id = '{}' BEGIN SELECT RAISE(ABORT,'ph blocked repo delete'); END",
+                fx.repo_id
+            ))
+            .await
+            .unwrap();
 
         let mut auth = tdh::make_auth(fx.user_id, &fx.username);
         auth.is_admin = true;
@@ -31347,19 +31318,10 @@ mod tests {
             "a FAILED repository delete must NOT purge the OCI upload temp object"
         );
 
-        // Drop the trigger (and function) so the fixture can tear down cleanly.
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP TRIGGER {trg_name} ON repositories"
-        )))
-        .execute(&fx.pool)
-        .await
-        .expect("drop blocking trigger");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
-            "DROP FUNCTION {fn_name}()"
-        )))
-        .execute(&fx.pool)
-        .await
-        .expect("drop blocking trigger function");
+        fx.pool
+            .fixture_sql(&format!("DROP TRIGGER {trg_name}"))
+            .await
+            .unwrap();
         let _ = storage.delete(&temp_key).await;
         fx.teardown().await;
     }

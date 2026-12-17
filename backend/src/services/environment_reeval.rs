@@ -1240,11 +1240,7 @@ package:
         fx.teardown().await;
     }
 
-    /// The delta-path lookup can run as an index scan over the (ecosystem,
-    /// name) identity index, not a scan over environments. Mirrors #4054's
-    /// EXPLAIN fence for the purl_base index — sequential scan disabled, so
-    /// the assertion is about the index being *usable for this predicate*,
-    /// not about the planner's row-count estimate on a test-sized table.
+    /// The projection should use the partial identity index for delta lookups.
     #[tokio::test]
     async fn delta_lookup_uses_identity_index() {
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
@@ -1252,19 +1248,19 @@ package:
         };
         ingest_requests(&fx.pool, fx.repo_id, "req4055-explain").await;
         let mut tx = fx.pool.begin().await.expect("tx");
-        arsenal_store::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut *tx)
-            .await
-            .expect("seqscan off");
-        let plans: Vec<String> = arsenal_store::query_scalar(
-            "EXPLAIN SELECT DISTINCT environment_id, version FROM environment_packages \
+        let plan: Vec<(i64, i64, i64, String)> = arsenal_store::query_as(
+            "EXPLAIN QUERY PLAN SELECT DISTINCT environment_id, version FROM environment_packages \
              WHERE ecosystem = 'pypi' AND name = 'requests' AND version IS NOT NULL",
         )
         .fetch_all(&mut *tx)
         .await
         .expect("explain");
         tx.rollback().await.expect("rollback");
-        let plan_text = plans.join("\n");
+        let plan_text = plan
+            .iter()
+            .map(|row| row.3.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             plan_text.contains("idx_environment_packages_identity"),
             "delta lookup must use the identity index, got:\n{plan_text}"

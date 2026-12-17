@@ -7,6 +7,13 @@ if grep -Ei '^(sqlx(-[^ ]*)?|postgres(-[^ ]*)?|tokio-postgres|diesel-postgres|op
   echo 'A retired database dependency is reachable from Arsenal' >&2
   exit 1
 fi
+# The statement checker skips test modules and cannot expand every Rust macro.
+# Catch server-only functions in those paths as well as in literal queries.
+if grep -Erni --include='*.rs' '(^|[^a-z0-9_])(to_regclass|pg_(try_)?advisory_[a-z_]+|pg_backend_pid|pg_sleep|pg_notify|pg_terminate_backend)[[:space:]]*\(|FROM[[:space:]]+(pg_locks|pg_stat_activity|pg_catalog)([^a-z0-9_]|$)' \
+    backend/src backend/tests backend/store/src; then
+  echo 'Registry code or a test still calls a retired database function or catalog' >&2
+  exit 1
+fi
 shopt -s nullglob
 runtime=(.env.example docker-compose*.yml docker/Dockerfile.backend*
   deploy/*/*compose*.y*ml proof/compose*.y*ml scripts/*/*compose*.y*ml

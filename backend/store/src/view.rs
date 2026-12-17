@@ -52,6 +52,8 @@ fn decode(v: Value) -> Result<Cell> {
 type Dirty = Arc<Mutex<BTreeSet<(String, i64)>>>;
 pub(crate) struct View {
     pub db: Connection,
+    #[cfg(feature = "test-support")]
+    pause: Arc<std::sync::atomic::AtomicU64>,
     dirty: Dirty,
     head: String,
     pub invalidations: Arc<Mutex<Vec<(String, String)>>>,
@@ -64,6 +66,8 @@ impl View {
         )?;
         let invalidations = Arc::new(Mutex::new(Vec::new()));
         plan::register(&db, invalidations.clone())?;
+        #[cfg(feature = "test-support")]
+        let pause = crate::fixtures::install(&db)?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch("BEGIN; PRAGMA defer_foreign_keys=ON;")?;
         db.execute_batch(BOOTSTRAP)?;
@@ -98,6 +102,8 @@ impl View {
         ))?;
         Ok(Self {
             db,
+            #[cfg(feature = "test-support")]
+            pause,
             dirty,
             head: String::new(),
             invalidations,
@@ -212,6 +218,20 @@ impl View {
         Ok(events)
     }
     fn delta(&self) -> Result<Option<String>> {
+        #[cfg(feature = "test-support")]
+        if self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE name='fixture_veto' AND type='table'",
+            )?
+            .exists([])?
+            && self
+                .db
+                .prepare_cached("SELECT 1 FROM fixture_veto LIMIT 1")?
+                .exists([])?
+        {
+            return Err(Error::fault("23514", "injected deferred commit failure"));
+        }
         let keys = self.dirty.lock().unwrap().clone();
         let events = self.invalidations.lock().unwrap().clone();
         if keys.is_empty() && events.is_empty() {
@@ -269,9 +289,22 @@ impl View {
         let events = std::mem::take(&mut *self.invalidations.lock().unwrap());
         Ok(events)
     }
+    pub async fn statement(&mut self, sql: &str, params: Vec<Cell>) -> Result<Response> {
+        let result = self.run(sql, params);
+        #[cfg(feature = "test-support")]
+        {
+            // Hold the transaction open without blocking the Tokio runtime.
+            let ms = self.pause.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if ms != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
+        result
+    }
+
     pub fn run(&mut self, sql: &str, params: Vec<Cell>) -> Result<Response> {
         let query = plan::lower(sql);
-        let result = self.execute(&query, params);
+        let result = self.execute(&query, params, false);
         if let Err(e) = &result {
             if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("HY000") {
                 tracing::warn!(statement=%&crate::graph::hash(sql)[..12],error=%e,"unsupported registry query");
@@ -301,7 +334,7 @@ impl View {
             let values = all
                 .get(..count)
                 .ok_or_else(|| Error::invalid("CTE parameters"))?;
-            Some(self.execute(&step.first, values.to_vec())?)
+            Some(self.execute(&step.first, values.to_vec(), false)?)
         } else {
             None
         };
@@ -334,20 +367,19 @@ impl View {
         Ok(())
     }
 
-    fn execute(&self, sql: &str, params: Vec<Cell>) -> Result<Response> {
+    fn execute(&self, sql: &str, mut params: Vec<Cell>, cte_tail: bool) -> Result<Response> {
         if let Some(step) = plan::modifying_cte(sql) {
+            // A journal write can be followed by a second write returning
+            // rows. Lower each step before asking SQLite to prepare the tail.
             return self.step(step, Some(&params), |q| {
-                let count = self.db.prepare(q)?.parameter_count();
-                self.execute(
-                    q,
-                    params
-                        .get(..count)
-                        .ok_or_else(|| Error::invalid("statement parameters"))?
-                        .to_vec(),
-                )
+                self.execute(q, params.clone(), true)
             });
         }
         let mut stmt = self.db.prepare_cached(sql)?;
+        if cte_tail {
+            // Some numbered parameters were consumed only by earlier steps.
+            params.truncate(stmt.parameter_count());
+        }
         let n = stmt.column_count();
         let names = Arc::new(
             stmt.column_names()

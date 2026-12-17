@@ -80,6 +80,55 @@ impl Error {
         }))
     }
 }
+// SQLite identifies a violated UNIQUE constraint by its ordered column
+// list. Restore the declared name so handlers can distinguish conflicts
+// on different keys of the same table.
+fn constraint_name(detail: &str) -> Option<String> {
+    if let Some(name) = detail.strip_prefix("CHECK constraint failed: ") {
+        return Some(name.to_string());
+    }
+    let columns = detail.strip_prefix("UNIQUE constraint failed: ")?;
+    if let Some(name) = columns
+        .strip_prefix("index '")
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(name.to_string());
+    }
+    static KEYS: std::sync::LazyLock<std::collections::HashMap<String, &str>> =
+        std::sync::LazyLock::new(|| {
+            let mut keys = std::collections::HashMap::new();
+            let mut table = "";
+            for line in include_str!("schema.sql").lines().map(str::trim) {
+                if let Some(name) = line.strip_prefix("CREATE TABLE \"") {
+                    table = name.split('"').next().unwrap_or_default();
+                }
+                let Some((name, def)) = line
+                    .strip_prefix("CONSTRAINT \"")
+                    .and_then(|s| s.split_once("\" "))
+                else {
+                    continue;
+                };
+                let Some(cols) = def
+                    .strip_prefix("UNIQUE (")
+                    .or_else(|| def.strip_prefix("PRIMARY KEY ("))
+                else {
+                    continue;
+                };
+                let Some((fields, _)) = cols.split_once(')') else {
+                    continue;
+                };
+                let key = fields
+                    .split(',')
+                    .map(|col| format!("{table}.{}", col.trim().trim_matches('"')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                keys.insert(key, name);
+            }
+            keys
+        });
+    KEYS.get(columns).map(|name| name.to_string())
+}
+
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         let state = match e.sqlite_error().map(|x| x.extended_code) {
@@ -94,6 +143,10 @@ impl From<rusqlite::Error> for Error {
             rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
             _ => e.to_string(),
         };
-        Self::fault(state, &detail)
+        Self::Database(Box::new(Fault {
+            state,
+            constraint: constraint_name(&detail),
+            message: detail,
+        }))
     }
 }

@@ -4226,7 +4226,7 @@ mod tests {
     /// `FOR SHARE` locks. The interleaving is forced: a tag move (the
     /// tag-path row rewritten in place to other bytes, its rejection moved
     /// onto a digest-path row the gate has not seen) is held open, the
-    /// gate starts and is observed blocked on it (`pg_blocking_pids`), and
+    /// gate starts and is observed blocked on it (via the projection queue), and
     /// only then does the move commit. The gate's first read predates the
     /// move; before the fix its lock returned the rewritten, clean tag row
     /// and the version passed while the pinned digest was rejected.
@@ -4307,10 +4307,6 @@ mod tests {
 
         // The tag move, held open.
         let mut mover = pool.begin().await.unwrap();
-        let mover_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *mover)
-            .await
-            .unwrap();
         arsenal_store::query(
             "UPDATE artifacts SET checksum_sha256 = $2, quarantine_status = NULL, \
              quarantine_source = NULL WHERE id = $1",
@@ -4329,19 +4325,11 @@ mod tests {
         .await
         .unwrap();
 
-        let mut gate_tx = pool.begin().await.unwrap();
         let commit_once_blocked = async {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut blocked = false;
             while std::time::Instant::now() < deadline {
-                blocked = arsenal_store::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(mover_pid)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+                blocked = pool.projection_waiters() > 0;
                 if blocked {
                     break;
                 }
@@ -4351,11 +4339,15 @@ mod tests {
             blocked
         };
         let (held, blocked) = tokio::join!(
-            mcp_packages::held_backing_package(&mut gate_tx, &stored),
+            async {
+                let mut gate_tx = pool.begin().await.unwrap();
+                let result = mcp_packages::held_backing_package(&mut gate_tx, &stored).await;
+                gate_tx.rollback().await.unwrap();
+                result
+            },
             commit_once_blocked
         );
         assert!(blocked, "precondition: the gate waited on the tag move");
-        gate_tx.rollback().await.unwrap();
         assert_eq!(
             held.unwrap(),
             Some(label),
@@ -7622,7 +7614,7 @@ mod tests {
     /// cleared with the rewrite. The interleaving is forced: the hold's
     /// UPDATE (the statement `quarantine_now` or the reject runs) is held
     /// open in a transaction, the push starts and is observed blocked on
-    /// that transaction (`pg_blocking_pids`), and only then does the hold
+    /// that transaction (via the projection queue), and only then does the hold
     /// commit. The push's statement therefore started before the hold was
     /// visible and decides the carry after it committed.
     async fn hold_committed_during_a_tag_move_is_carried(how: Refusal) {
@@ -7639,10 +7631,6 @@ mod tests {
             Refusal::Scanner => "rejected",
         };
         let mut admin = pool.begin().await.unwrap();
-        let admin_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *admin)
-            .await
-            .unwrap();
         let held = arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
              quarantine_reason = 'admin hold', quarantine_source = 'admin' \
@@ -7659,14 +7647,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut blocked = false;
             while std::time::Instant::now() < deadline {
-                blocked = arsenal_store::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(admin_pid)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+                blocked = pool.projection_waiters() > 0;
                 if blocked {
                     break;
                 }
@@ -7838,10 +7819,6 @@ mod tests {
         let d2 = format!("sha256:{}", "e".repeat(64));
 
         let mut push = pool.begin().await.unwrap();
-        let push_pid: i32 = arsenal_store::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *push)
-            .await
-            .unwrap();
         crate::api::handlers::oci_v2::upsert_manifest_artifact(
             &mut *push,
             rig.docker.id,
@@ -7860,14 +7837,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut blocked = false;
             while std::time::Instant::now() < deadline {
-                blocked = arsenal_store::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(push_pid)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+                blocked = pool.projection_waiters() > 0;
                 if blocked {
                     break;
                 }
@@ -8958,11 +8928,11 @@ mod tests {
                    checksum_sha256, content_type, storage_key, uploaded_by, origin, \
                    quarantine_status, quarantine_source) \
                SELECT src.repository_id, \
-                   'servers/com.acme/held-' || lpad(i::text, 4, '0') || '/7.7.7/server.json', \
-                   'com.acme/held-' || lpad(i::text, 4, '0'), src.version, src.size_bytes, \
+                   'servers/com.acme/held-' || printf('%04d',i) || '/7.7.7/server.json', \
+                   'com.acme/held-' || printf('%04d',i), src.version, src.size_bytes, \
                    src.checksum_sha256, src.content_type, src.storage_key, src.uploaded_by, \
                    src.origin, 'quarantined', 'admin' \
-               FROM src, generate_series($2, $2 + $3 - 1) AS i \
+               FROM src, (WITH RECURSIVE nums(i) AS (SELECT $2 WHERE $2 <= $2 + $3 - 1 UNION ALL SELECT i + 1 FROM nums WHERE i < $2 + $3 - 1) SELECT i FROM nums) AS i \
                RETURNING id, name) \
              INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              SELECT made.id, 'mcp', jsonb_set(m.metadata, '{server,name}', to_jsonb(made.name)) \

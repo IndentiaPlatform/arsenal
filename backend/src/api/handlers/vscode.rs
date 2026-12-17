@@ -9925,7 +9925,7 @@ mod hosted_gallery_db_tests {
                  a.name, '0.0.' || g, a.size_bytes, a.checksum_sha256, a.content_type,
                  'vscode/acme/big/acme.big-0.0.' || g || '.vsix', a.uploaded_by,
                  a.created_at - make_interval(mins => g), a.origin
-             FROM artifacts a, generate_series(1, 2000) g
+             FROM artifacts a, (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 2000 UNION ALL SELECT g + 1 FROM nums WHERE g < 2000) SELECT g FROM nums) AS g
              WHERE a.id = $1",
         )
         .bind(newest)

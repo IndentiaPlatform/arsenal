@@ -2417,7 +2417,7 @@ mod tests {
         .expect("build");
         arsenal_store::query(
             "INSERT INTO build_artifacts (build_id, name, path, checksum_sha256) \
-             SELECT $1, 'a' || g, 'dist/a' || g, repeat('0', 64) FROM generate_series(1, 60) g",
+             SELECT $1, 'a' || g, 'dist/a' || g, repeat('0', 64) FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 60 UNION ALL SELECT g + 1 FROM nums WHERE g < 60) SELECT g FROM nums) AS g",
         )
         .bind(build_id)
         .execute(&pool)

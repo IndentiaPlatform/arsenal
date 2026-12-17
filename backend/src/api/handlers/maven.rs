@@ -9105,60 +9105,28 @@ mod tests {
         tdh::cleanup(&pool, repo_id, user_id).await;
     }
 
-    /// Install a BEFORE INSERT OR UPDATE trigger on `artifact_metadata` that
-    /// runs `body` (PL/pgSQL statements) for rows whose metadata mentions
-    /// `artifact_id`, so a test can fail or delay the ledger write of exactly
-    /// one coordinate without touching any other test sharing the database
-    /// (#4837). Returns the SQL that removes it again.
     async fn install_maven_metadata_fault_4837(
         pool: &arsenal_store::StorePool,
         suffix: &str,
         artifact_id: &str,
-        declare: &str,
-        body: &str,
+        race: bool,
     ) -> String {
-        let func = format!("ak_test_meta_fault_{suffix}");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $f$ \
-             {declare} BEGIN \
-               IF NEW.metadata::text LIKE '%{artifact_id}%' THEN {body} END IF; \
-               RETURN NEW; \
-             END $f$"
-        )))
-        .execute(pool)
-        .await
-        .expect("create fault function");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON artifact_metadata \
-             FOR EACH ROW EXECUTE FUNCTION {func}()"
-        )))
-        .execute(pool)
-        .await
-        .expect("create fault trigger");
-        format!(
-            "DROP TRIGGER IF EXISTS {func} ON artifact_metadata; DROP FUNCTION IF EXISTS {func}()"
-        )
-    }
-
-    /// Install a BEFORE INSERT OR UPDATE trigger on `artifacts` that runs
-    /// `body` for the row whose SHA-256 is `checksum_sha256` (#4892). A test
-    /// uses it to park one upload inside its publish transaction -- after the
-    /// upsert and therefore while it holds the per-key publish lock -- without
-    /// delaying any other artifact. Returns the SQL that removes it again.
-    async fn install_maven_artifact_fault_4892(
-        pool: &arsenal_store::StorePool,
-        suffix: &str,
-        checksum_sha256: &str,
-        body: &str,
-    ) -> String {
-        crate::api::handlers::test_db_helpers::install_artifact_row_fault(
-            pool,
-            suffix,
-            checksum_sha256,
-            "BEFORE",
-            body,
-        )
-        .await
+        let name = format!("fixture_metadata_{suffix}");
+        let body = if race {
+            pool.fixture_counter(&name).await.unwrap();
+            format!("SELECT fixture_pause(2000); SELECT CASE WHEN {name}()=1 THEN RAISE(ABORT,'injected artifact_metadata failure (first publisher)') END;")
+        } else {
+            "SELECT RAISE(ABORT,'injected artifact_metadata failure (#4837)');".to_owned()
+        };
+        for verb in ["INSERT", "UPDATE"] {
+            pool.fixture_sql(&format!(
+                "CREATE TRIGGER {name}_{verb} BEFORE {verb} ON artifact_metadata
+                WHEN instr(NEW.metadata,'{artifact_id}')>0 BEGIN {body} END"
+            ))
+            .await
+            .unwrap();
+        }
+        format!("DROP TRIGGER {name}_INSERT; DROP TRIGGER {name}_UPDATE")
     }
 
     /// #4837 (a): a hosted upload on the repo-scoped key scheme whose ledger
@@ -9191,14 +9159,7 @@ mod tests {
 
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("orphan4837x{}", &suffix[..12]);
-        let drop_sql = install_maven_metadata_fault_4837(
-            &pool,
-            &suffix,
-            &aid,
-            "",
-            "RAISE EXCEPTION 'injected artifact_metadata failure (#4837)';",
-        )
-        .await;
+        let drop_sql = install_maven_metadata_fault_4837(&pool, &suffix, &aid, false).await;
 
         let path = format!("com/example/orphan4837/{aid}/1.0.0/{aid}-1.0.0.jar");
         let scoped_key = format!("maven/{repo_id}/{path}");
@@ -9208,12 +9169,7 @@ mod tests {
             tdh::put(format!("/{repo_key}/{path}"), jar.clone()),
         )
         .await;
-        for stmt in drop_sql.split("; ") {
-            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        pool.fixture_sql(&drop_sql).await.unwrap();
         let object_left = mem.objects.lock().unwrap().contains_key(&scoped_key);
         let live_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
@@ -9390,26 +9346,7 @@ mod tests {
 
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("race4837x{}", &suffix[..12]);
-        let seq = format!("ak_test_race_seq_{suffix}");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE SEQUENCE {seq}"
-        )))
-        .execute(&pool)
-        .await
-        .expect("create sequence");
-        let drop_sql = install_maven_metadata_fault_4837(
-            &pool,
-            &suffix,
-            &aid,
-            "DECLARE n bigint;",
-            &format!(
-                "n := nextval('{seq}'); \
-                 IF n = 1 THEN PERFORM pg_sleep(2); \
-                   RAISE EXCEPTION 'injected artifact_metadata failure (first publisher)'; \
-                 ELSIF n = 2 THEN PERFORM pg_sleep(2); END IF;"
-            ),
-        )
-        .await;
+        let drop_sql = install_maven_metadata_fault_4837(&pool, &suffix, &aid, true).await;
 
         let path = format!("com/example/race4837/{aid}/1.0.0/{aid}-1.0.0.jar");
         let scoped_key = format!("maven/{repo_id}/{path}");
@@ -9429,17 +9366,7 @@ mod tests {
         let status1 = put1.await.expect("join put 1").expect("put 1").status();
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
-        for stmt in drop_sql.split("; ") {
-            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "DROP SEQUENCE IF EXISTS {seq}"
-        )))
-        .execute(&pool)
-        .await;
+        pool.fixture_sql(&drop_sql).await.unwrap();
         let stored = mem.objects.lock().unwrap().get(&scoped_key).cloned();
         let live_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
@@ -9712,27 +9639,14 @@ mod tests {
 
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("race4892x{}", &suffix[..12]);
-        let seq = format!("ak_test_race_seq_{suffix}");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE SEQUENCE {seq}"
-        )))
-        .execute(&pool)
-        .await
-        .expect("create sequence");
-
         let path = format!("com/example/race4892/{aid}/1.0.0/{aid}-1.0.0.jar");
         let scoped_key = format!("maven/{repo_id}/{path}");
         let first = bytes::Bytes::from_static(b"winner-release-bytes-4892");
         let second = bytes::Bytes::from_static(b"loser-release-bytes-4892");
         let first_sha = proxy_helpers::sha256_hex(&first);
 
-        let drop_sql = install_maven_artifact_fault_4892(
-            &pool,
-            &suffix,
-            &first_sha,
-            &format!("PERFORM nextval('{seq}'); PERFORM pg_sleep(4);"),
-        )
-        .await;
+        let (drop_sql, calls) =
+            tdh::install_artifact_row_fault(&pool, &suffix, &first_sha, "BEFORE").await;
         let _ = arsenal_store::query(
             "DELETE FROM maven_flat_object_owner \
              WHERE storage_backend = 's3' AND storage_key = $1",
@@ -9747,16 +9661,10 @@ mod tests {
                 .oneshot(tdh::put(format!("/{repo_key}/{path}"), first.clone())),
         );
         // Wait until the first upload is inside its upsert, i.e. it holds the
-        // publish lock. The sequence is non-transactional, so `is_called`
-        // flips before the transaction commits.
+        // publish lock. The counter is visible before commit.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let parked: bool = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
-                "SELECT is_called FROM {seq}"
-            )))
-            .fetch_one(&pool)
-            .await
-            .expect("read race sequence");
+            let parked = calls.load(std::sync::atomic::Ordering::SeqCst) > 0;
             if parked {
                 break;
             }
@@ -9778,17 +9686,7 @@ mod tests {
         let status1 = put1.await.expect("join put 1").expect("put 1").status();
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
-        for stmt in drop_sql.split("; ") {
-            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "DROP SEQUENCE IF EXISTS {seq}"
-        )))
-        .execute(&pool)
-        .await;
+        pool.fixture_sql(&drop_sql).await.unwrap();
 
         let stored = mem.objects.lock().unwrap().get(&scoped_key).cloned();
         let live_rows: i64 = arsenal_store::query_scalar(

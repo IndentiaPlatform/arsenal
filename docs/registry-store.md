@@ -26,6 +26,13 @@ The client verifies the SHA-256 chain on read. A conditional SPARQL update
 advances the head only when the expected previous head is still current.
 A writer that loses the race cannot replace a newer revision.
 
+Arsenal splits changes larger than 4 MiB into immutable UTF-8 blocks. It
+reads each block back, verifies its digest and stages an ordered manifest
+before advancing the head. This keeps individual reads under the 64 MiB
+response limit. A transaction can contain up to 128 blocks. Split larger
+operations into batches. An interrupted or competing writer can leave
+unreferenced blocks, but readers cannot observe part of a transaction.
+
 Each process reconstructs a private SQLite projection in memory. It executes
 parameterized queries and transaction constraints there. There is no local
 registry file. The projection refreshes from the graph on transaction entry.
@@ -103,10 +110,10 @@ login credentials and tenant. It runs without a shared database.
 
 ```sh
 bash scripts/indentiadb/check-dependencies.sh
-cargo test --locked -p arsenal-store --lib
+cargo test --locked -p arsenal-store --lib --features test-support
 node scripts/indentiadb/check-plans.cjs
 node scripts/indentiadb/registry-e2e.mjs --with-engine \
-  cargo test --locked -p arsenal-store --lib durable_registry -- --ignored
+  cargo test --locked -p arsenal-store --lib --features test-support durable_registry -- --ignored
 cargo build --locked -p arsenal-backend --bin arsenal
 cargo build --locked -p arsenal-store --bin arsenal-import
 node scripts/indentiadb/registry-e2e.mjs
@@ -114,7 +121,13 @@ node scripts/indentiadb/registry-e2e.mjs --with-index
 cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 ```
 
-The first API run keeps the optional search listener disabled. The second
+The first API run keeps the optional search listener disabled. It creates
+five repositories through the API and uploads six files to the Maven, npm
+and generic repositories. It uses `tar` on PATH to generate npm archives.
+It also submits a background deletion for a separate disposable repository.
+After a cold restart it checks the completed job, the absence of the deleted
+repository and each retained file by checksum, ID and content.
+This tests storage and search, not installation by package clients. The second
 starts that listener on loopback, checks the index count directly and finds
 `log4j` via the misspelling `log4k`. It fails if quick search uses the
 catalog after an index error. Both runs upload a private file, compare

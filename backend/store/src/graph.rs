@@ -1,5 +1,5 @@
 //! IndentiaDB is the only durable store. A revision is immutable. Publishing
-//! its rows and advancing the tenant's head is one conditional SPARQL update.
+//! a revision always requires one conditional update of the tenant head.
 //! Late readers reconstruct the same state by following the verified chain.
 use crate::{Error, Result};
 use reqwest::{Client, Url};
@@ -9,6 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 const PREFIX: &str = "PREFIX a: <https://id.indentia.ai/arsenal/_/v1/>\n";
+// SPARQL JSON escapes the serialized revision again. Keep each literal well
+// below the response ceiling, including when most characters need escaping.
+const BLOCK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BLOCKS: usize = 128;
+// A legacy inline revision is a JSON object and can never have this prefix.
+const PARTS: &str = "arsenal-parts-v1 ";
 pub fn hash(s: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(s))
 }
@@ -130,7 +136,7 @@ impl Remote {
         }
         Ok(head)
     }
-    pub async fn load(&self, id: &str) -> Result<String> {
+    async fn read_block(&self, id: &str) -> Result<String> {
         if !valid(id) {
             return Err(Error::invalid("revision"));
         }
@@ -142,6 +148,26 @@ impl Remote {
             return Err(Error::invalid("revision checksum"));
         }
         Ok(data)
+    }
+    pub async fn load(&self, id: &str) -> Result<String> {
+        let data = self.read_block(id).await?;
+        let Some(manifest) = data.strip_prefix(PARTS) else {
+            return Ok(data);
+        };
+        // The manifest hash covers both the block hashes and their order.
+        // Never interpret a block as a nested manifest.
+        let mut delta = String::new();
+        for (i, part) in manifest.split(' ').enumerate() {
+            if i >= MAX_BLOCKS {
+                return Err(Error::invalid("too many revision blocks"));
+            }
+            let block = self.read_block(part).await?;
+            if block.is_empty() || block.len() > BLOCK_BYTES {
+                return Err(Error::invalid("revision block size"));
+            }
+            delta.push_str(&block);
+        }
+        Ok(delta)
     }
     async fn swap(
         &self,
@@ -172,7 +198,7 @@ impl Remote {
         }
     }
     // Staging is invisible to registry readers until the last conditional update.
-    pub(crate) async fn stage(&self, delta: &str) -> Result<String> {
+    async fn stage_block(&self, delta: &str) -> Result<String> {
         let id = hash(delta);
         let g = &self.graph;
         let payload = json!(delta);
@@ -182,10 +208,32 @@ impl Remote {
                 format!("INSERT DATA {{ GRAPH <{g}> {{ <{g}/{id}> a:rows {payload} }} }}"),
             )
             .await?;
-        if res["success"] != true || self.load(&id).await? != delta {
+        if res["success"] != true || self.read_block(&id).await? != delta {
             return Err(unavailable());
         }
         Ok(id)
+    }
+    pub(crate) async fn stage(&self, mut delta: &str) -> Result<String> {
+        if delta.len() <= BLOCK_BYTES {
+            return self.stage_block(delta).await;
+        }
+        if delta.len() > MAX_BLOCKS * BLOCK_BYTES {
+            return Err(Error::invalid("too many revision blocks"));
+        }
+        let mut parts = Vec::new();
+        while !delta.is_empty() {
+            if parts.len() >= MAX_BLOCKS {
+                return Err(Error::invalid("too many revision blocks"));
+            }
+            let mut end = delta.len().min(BLOCK_BYTES);
+            while !delta.is_char_boundary(end) {
+                end -= 1;
+            }
+            parts.push(self.stage_block(&delta[..end]).await?);
+            delta = &delta[end..];
+        }
+        self.stage_block(&format!("{PARTS}{}", parts.join(" ")))
+            .await
     }
     pub(crate) async fn publish_import(&self, head: &str) -> Result<()> {
         if !valid(head) || !self.swap("root", "head", None, head, "").await? {
@@ -194,8 +242,14 @@ impl Remote {
         Ok(())
     }
     pub async fn commit(&self, parent: &str, delta: &str) -> Result<String> {
-        let id = hash(delta);
-        let extra = format!("<{}/{id}> a:rows {} .", self.graph, json!(delta));
+        let (id, extra) = if delta.len() > BLOCK_BYTES {
+            // Blocks are immutable and fully verified before publication.
+            (self.stage(delta).await?, String::new())
+        } else {
+            let id = hash(delta);
+            let extra = format!("<{}/{id}> a:rows {} .", self.graph, json!(delta));
+            (id, extra)
+        };
         if !self
             .swap(
                 "root",
@@ -274,4 +328,39 @@ impl Lease {
         drop(self.release);
         let _ = self.task.await;
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires a running IndentiaDB tenant"]
+async fn durable_registry_large_revision_is_atomic_and_replayable() {
+    let url = std::env::var("INDENTIADB_URL").unwrap();
+    let tenant = std::env::var("ARSENAL_TENANT").unwrap();
+    let scope = Uuid::new_v4().to_string();
+    let connect = || Remote::new(&url, &tenant, Some(&scope)).unwrap();
+    let writer = connect();
+    let first = writer.commit("", r#"{"parent":""}"#).await.unwrap();
+    // Split inside a multi-byte code point, with quotes and backslashes
+    // in the following block. Repeated blocks must also round-trip.
+    let mut payload = "a".repeat(BLOCK_BYTES - 1);
+    payload.push_str("🦀\"\\");
+    payload.push_str(&"b".repeat(BLOCK_BYTES * 2));
+    let staged = writer.stage(&payload).await.unwrap();
+    assert_eq!(connect().head().await.unwrap(), first);
+    let id = writer.commit(&first, &payload).await.unwrap();
+    assert_eq!(id, staged);
+    assert!(writer.commit(&first, "stale").await.is_err());
+    let reader = connect();
+    assert_eq!(reader.head().await.unwrap(), id);
+    assert!(reader.load(&id).await.unwrap() == payload);
+    // Missing data fails the entire read. A block containing a manifest
+    // prefix is returned literally, without following a nested reference.
+    let missing = format!("{PARTS}{}", hash("missing"));
+    let invalid = writer.stage_block(&missing).await.unwrap();
+    assert!(reader.load(&invalid).await.is_err());
+    let literal = writer
+        .stage_block(&format!("{PARTS}{invalid}"))
+        .await
+        .unwrap();
+    assert_eq!(reader.load(&literal).await.unwrap(), missing);
 }

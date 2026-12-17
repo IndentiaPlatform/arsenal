@@ -24982,21 +24982,8 @@ mod publish_race_5399_tests {
         let tarballs: Vec<Vec<u8>> = (0..PUBLISHERS)
             .map(|i| format!("tgz-{pkg}-{version}-publisher-{i}-{suffix}").into_bytes())
             .collect();
-        let seq = format!("ak_test_race_seq_{suffix}");
-        arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "CREATE SEQUENCE {seq}"
-        )))
-        .execute(&pool)
-        .await
-        .expect("create sequence");
-        let drop_sql = tdh::install_artifact_row_fault(
-            &pool,
-            &suffix,
-            &sha_hex(&tarballs[0]),
-            "AFTER",
-            &format!("PERFORM nextval('{seq}'); PERFORM pg_sleep(4);"),
-        )
-        .await;
+        let (drop_sql, calls) =
+            tdh::install_artifact_row_fault(&pool, &suffix, &sha_hex(&tarballs[0]), "AFTER").await;
 
         let put = |tarball: &[u8]| {
             tokio::spawn(router.clone().oneshot(tdh::put_json(
@@ -25007,12 +24994,7 @@ mod publish_race_5399_tests {
         let mut handles = vec![put(&tarballs[0])];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let parked: bool = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
-                "SELECT is_called FROM {seq}"
-            )))
-            .fetch_one(&pool)
-            .await
-            .expect("read race sequence");
+            let parked = calls.load(std::sync::atomic::Ordering::SeqCst) > 0;
             if parked {
                 break;
             }
@@ -25028,17 +25010,7 @@ mod publish_race_5399_tests {
             statuses.push(h.await.expect("join").expect("publish").status());
         }
 
-        for stmt in drop_sql.split("; ") {
-            arsenal_store::query(arsenal_store::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
-        let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
-            "DROP SEQUENCE IF EXISTS {seq}"
-        )))
-        .execute(&pool)
-        .await;
+        pool.fixture_sql(&drop_sql).await.unwrap();
 
         let rows: Vec<(String, String)> = arsenal_store::query_as(
             "SELECT checksum_sha256, storage_key FROM artifacts \

@@ -73,6 +73,8 @@ impl PoolOptions {
             options: self,
             view: Arc::new(Mutex::new(View::new()?)),
             closed: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
             events: broadcast::channel(2048).0,
         };
         Ok(StorePool(
@@ -93,6 +95,8 @@ struct Pool {
     permits: Arc<Semaphore>,
     view: Arc<Mutex<View>>,
     closed: AtomicBool,
+    #[cfg(feature = "test-support")]
+    waiters: std::sync::atomic::AtomicUsize,
     events: broadcast::Sender<Option<(String, String)>>,
 }
 #[derive(Clone)]
@@ -152,14 +156,45 @@ impl StorePool {
     }
     async fn snapshot(&self) -> Result<OwnedMutexGuard<View>> {
         let remote = self.remote()?;
+        #[cfg(feature = "test-support")]
+        let waiting = crate::fixtures::Waiting::new(&self.0.waiters);
         let mut view =
             tokio::time::timeout(self.0.options.timeout, self.0.view.clone().lock_owned())
                 .await
                 .map_err(|_| Error::PoolTimedOut)?;
+        #[cfg(feature = "test-support")]
+        drop(waiting);
         for event in view.refresh(remote).await? {
             let _ = self.0.events.send(Some(event));
         }
         Ok(view)
+    }
+    #[cfg(feature = "test-support")]
+    pub fn projection_waiters(&self) -> usize {
+        self.0.waiters.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn projection_in_use(&self) -> bool {
+        self.0.view.try_lock().is_err()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn fixture_sql(&self, sql: &str) -> Result<()> {
+        // Use the ordinary in-memory schema. Unlike TEMP triggers, its
+        // triggers are disabled while applying another replica's revisions.
+        // WITHOUT ROWID also keeps markers out of the registry update hook.
+        let view = self.snapshot().await?;
+        view.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS fixture_veto (reason TEXT PRIMARY KEY) WITHOUT ROWID",
+        )?;
+        view.db.execute_batch(sql)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn fixture_counter(&self, name: &str) -> Result<Arc<std::sync::atomic::AtomicUsize>> {
+        crate::fixtures::counter(&self.snapshot().await?.db, name)
     }
     pub async fn acquire(&self) -> Result<PoolConnection<Graph>> {
         #[cfg(feature = "test-support")]
@@ -229,6 +264,7 @@ pub struct StoreConnection {
     pool: StorePool,
     view: Option<OwnedMutexGuard<View>>,
     depth: usize,
+    pristine: bool,
     #[cfg(feature = "test-support")]
     savepoints_opened: usize,
     locks: HashMap<String, Lease>,
@@ -243,6 +279,7 @@ impl StoreConnection {
             pool,
             view: None,
             depth: 0,
+            pristine: false,
             #[cfg(feature = "test-support")]
             savepoints_opened: 0,
             locks: HashMap::new(),
@@ -271,6 +308,7 @@ impl StoreConnection {
     }
     async fn start(&mut self) -> Result<()> {
         if let Some(view) = &mut self.view {
+            self.pristine = false;
             view.db.execute_batch("SAVEPOINT nested")?;
             #[cfg(feature = "test-support")]
             {
@@ -283,6 +321,7 @@ impl StoreConnection {
             let view = self.pool.snapshot().await?;
             view.db.execute_batch("BEGIN")?;
             self.view = Some(view);
+            self.pristine = true;
         }
         self.depth += 1;
         Ok(())
@@ -327,7 +366,9 @@ impl StoreConnection {
         }
         self.view = None;
         self.depth = 0;
-        self.txlocks.clear();
+        for (_, lease) in self.txlocks.drain() {
+            lease.release().await;
+        }
         Ok(())
     }
     async fn lock(&mut self, query: &str, args: Vec<Cell>) -> Result<Response> {
@@ -419,17 +460,37 @@ impl StoreConnection {
         }
 
         if crate::plan::is_lease(trimmed) {
-            return self.lock(trimmed, args).await;
+            let result = self.lock(trimmed, args).await?;
+            // A writer in another process may have advanced the head while
+            // we waited for its lease. Refresh under the lease only before
+            // the first data statement. Never discard prior reads or edits.
+            if self.pristine && self.depth == 1 && !self.txlocks.is_empty() {
+                let view = self.view.as_mut().ok_or(Error::BeginFailed)?;
+                for event in view.refresh(self.pool.remote()?).await? {
+                    let _ = self.pool.0.events.send(Some(event));
+                }
+                view.db.execute_batch("BEGIN")?;
+            }
+            return Ok(result);
         }
         if let Some(v) = &mut self.view {
+            self.pristine = false;
+            if v.db.is_autocommit() {
+                return Err(Error::BeginFailed);
+            }
             if self.read_only && !v.db.prepare(&crate::plan::lower(&query))?.readonly() {
                 return Err(Error::fault("25006", "read-only transaction"));
             }
-            return v.run(&query, args);
+            return v.statement(&query, args).await;
         }
         for attempt in 0..4 {
             self.start().await?;
-            let result = self.view.as_mut().unwrap().run(&query, args.clone());
+            let result = self
+                .view
+                .as_mut()
+                .unwrap()
+                .statement(&query, args.clone())
+                .await;
             if result.is_err() {
                 self.abort();
                 return result;
@@ -502,8 +563,14 @@ impl<D> Transaction<'_, D> {
         Ok(())
     }
     pub async fn rollback(mut self) -> Result<()> {
+        let locks = (self.depth == 1).then(|| std::mem::take(&mut self.txlocks));
         self.abort();
         self.done = true;
+        if let Some(locks) = locks {
+            for (_, lease) in locks {
+                lease.release().await;
+            }
+        }
         Ok(())
     }
 }

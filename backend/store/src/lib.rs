@@ -2,6 +2,8 @@
 
 pub mod archive;
 pub mod error;
+#[cfg(feature = "test-support")]
+mod fixtures;
 pub mod pool;
 pub mod query;
 mod row;

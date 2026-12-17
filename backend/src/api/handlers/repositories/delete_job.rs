@@ -734,7 +734,7 @@ async fn delete_batch(
               WHERE {purgeable} \
              ON CONFLICT (storage_backend, storage_path, storage_key) DO NOTHING), \
          gone AS ( \
-             DELETE FROM {table} t USING batch b WHERE t.id = b.id RETURNING b.size_bytes) \
+             DELETE FROM {table} WHERE id IN (SELECT id FROM batch) RETURNING size_bytes) \
          SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)::BIGINT FROM gone",
         purgeable = super::purgeable_key_sql("b.storage_key"),
     );
@@ -1049,7 +1049,7 @@ mod tests {
                  (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              SELECT $1, 'bulk/' || g || '.bin', g || '.bin', 3, md5(g::text || $2), \
                     'application/octet-stream', 'bulk/' || md5(g::text || $2) \
-               FROM generate_series(1, $3) g \
+               FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $3 UNION ALL SELECT g + 1 FROM nums WHERE g < $3) SELECT g FROM nums) AS g \
              RETURNING storage_key",
         )
         .bind(fx.repo_id)

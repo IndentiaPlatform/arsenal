@@ -507,7 +507,6 @@ pub async fn get_package(
 
     // The visibility parameter is bound at $3, after the package id and context.
     let (clause, bind) = build_visibility_clause_for(&visibility, "r", 3);
-    let (user_id, ids) = split_visibility_bind(bind);
 
     // #3660: the detail view must agree with the listing — a ghost row is a
     // 404 here, and reappears the moment its artifact is restored.
@@ -529,11 +528,7 @@ pub async fn get_package(
     let query = arsenal_store::query_as::<_, PackageRow>(arsenal_store::AssertSqlSafe(&*sql))
         .bind(id)
         .bind(filter.repo_ids);
-    // $3 shape depends on the visibility variant (single uuid vs uuid[]).
-    let query = match &ids {
-        Some(ids) => query.bind(ids.clone()),
-        None => query.bind(user_id),
-    };
+    let query = bind.bind_last(query);
     let package: PackageRow = query
         .fetch_optional(&state.db)
         .await
@@ -634,7 +629,6 @@ pub async fn get_package_versions(
     // Verify the package exists and belongs to a repository visible to the
     // caller. The visibility parameter is bound at $3, after id and context.
     let (clause, bind) = build_visibility_clause_for(&visibility, "r", 3);
-    let (user_id, ids) = split_visibility_bind(bind);
 
     let live_packages = live_package_predicate();
 
@@ -654,11 +648,7 @@ pub async fn get_package_versions(
         arsenal_store::query_scalar::<_, bool>(arsenal_store::AssertSqlSafe(&*exists_sql))
             .bind(id)
             .bind(filter.repo_ids);
-    // $3 shape depends on the visibility variant (single uuid vs uuid[]).
-    let exists_query = match &ids {
-        Some(ids) => exists_query.bind(ids.clone()),
-        None => exists_query.bind(user_id),
-    };
+    let exists_query = bind.bind_last(exists_query);
     let package_exists: bool = exists_query.fetch_one(&state.db).await.unwrap_or(false);
 
     if !package_exists {

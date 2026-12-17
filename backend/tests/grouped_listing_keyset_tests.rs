@@ -175,11 +175,11 @@ async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
         "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
-         SELECT $1, 'v2/app/manifests/t' || lpad(i::text, 6, '0'), 'app', NULL, 100 + i, \
-                lpad(i::text, 64, '0'), \
+         SELECT $1, 'v2/app/manifests/t' || printf('%06d',i), 'app', NULL, 100 + i, \
+                printf('%064d',i), \
                 'application/vnd.docker.distribution.manifest.v2+json', \
-                'pf003/' || lpad(i::text, 6, '0') \
-         FROM generate_series(1, $2) AS g(i)",
+                'pf003/' || printf('%06d',i) \
+         FROM (WITH RECURSIVE nums(i) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT i + 1 FROM nums WHERE i < $2) SELECT i FROM nums) AS g",
     )
     .bind(repo_id)
     .bind(SEEDED)
@@ -189,10 +189,10 @@ async fn docker_tag_grouping_is_exact_above_ten_thousand_tags() {
     arsenal_store::query(
         "INSERT INTO oci_tags \
              (repository_id, name, tag, manifest_digest, manifest_content_type) \
-         SELECT $1, 'app', 't' || lpad(i::text, 6, '0'), \
-                'sha256:' || lpad(i::text, 64, '0'), \
+         SELECT $1, 'app', 't' || printf('%06d',i), \
+                'sha256:' || printf('%064d',i), \
                 'application/vnd.docker.distribution.manifest.v2+json' \
-         FROM generate_series(1, $2) AS g(i)",
+         FROM (WITH RECURSIVE nums(i) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT i + 1 FROM nums WHERE i < $2) SELECT i FROM nums) AS g",
     )
     .bind(repo_id)
     .bind(SEEDED)
@@ -261,8 +261,8 @@ async fn remote_maven_component_grouping_is_exact_above_ten_thousand_components(
     // both the exact count and the walked pages.
     arsenal_store::query(
         "INSERT INTO packages (repository_id, name, version, size_bytes, download_count) \
-         SELECT $1, 'com.example:lib' || lpad(i::text, 6, '0'), '1.0.0', 10 + i, 0 \
-         FROM generate_series(1, $2) AS g(i)",
+         SELECT $1, 'com.example:lib' || printf('%06d',i), '1.0.0', 10 + i, 0 \
+         FROM (WITH RECURSIVE nums(i) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT i + 1 FROM nums WHERE i < $2) SELECT i FROM nums) AS g",
     )
     .bind(repo_id)
     .bind(SEEDED)

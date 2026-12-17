@@ -3134,7 +3134,7 @@ mod tests {
     /// by its cache publish, and by then the object is in the (shared) cache,
     /// so its re-enter serves from cache with zero upstream opens.
     #[tokio::test]
-    async fn pg_cross_replica_waiter_serves_from_cache_after_leader_publish() {
+    async fn registry_cross_replica_waiter_serves_from_cache_after_leader_publish() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::cluster_lock::RegistryLock;
         let Some(pool_a) = tdh::try_pool().await else {
@@ -3214,11 +3214,11 @@ mod tests {
 
     /// Tier-2 (#4013, hardware verification): the leader replica dies
     /// mid-fill (its session ended, as the keepalive reaper does for a
-    /// vanished node; here `pg_terminate_backend`). The waiting replica must
+    /// vanished node). The waiting replica must
     /// not sit out its wait budget: it wakes, re-enters onto the miss, and
     /// re-elects itself as leader, all within about 2 s.
     #[tokio::test]
-    async fn pg_waiting_replica_reelects_when_the_leader_session_dies() {
+    async fn registry_waiting_replica_reelects_when_the_leader_session_dies() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::cluster_lock::RegistryLock;
         let Some(pool_a) = tdh::try_pool().await else {
@@ -3227,15 +3227,14 @@ mod tests {
         let Some(pool_b) = tdh::try_pool().await else {
             return;
         };
-        let admin = pool_a.clone();
         let replica_a = RegistryLock::new(pool_a);
         let replica_b: Arc<dyn ClusterLock> = Arc::new(RegistryLock::new(pool_b));
         let key = format!("proxy-stream:pg-dead-leader-{}", uuid::Uuid::new_v4());
 
         // Replica A leads and never publishes (it is about to die).
-        let (inner, _never_published) = handle_with_publish(&[b"partial"]);
+        let (inner, never_published) = handle_with_publish(&[b"partial"]);
         let permits = tokio::sync::Semaphore::new(4);
-        let LeaderOpen::Body(_leader_body) = open_as_cluster_leader(
+        let LeaderOpen::Body(leader_body) = open_as_cluster_leader(
             ClusterWait {
                 lock: &replica_a,
                 timeout: Duration::from_secs(60),
@@ -3264,17 +3263,10 @@ mod tests {
         assert!(!waiting.is_finished(), "B waits while A's session is alive");
 
         let started = std::time::Instant::now();
-        let terminated: i64 = arsenal_store::query_scalar(
-            "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_locks \
-             WHERE locktype = 'advisory' AND classid::bigint = $1 \
-               AND objid::bigint = $2 AND granted) t",
-        )
-        .bind(i64::from(PROXY_HYDRATION_LOCK_CLASS))
-        .bind(i64::from(lease_object_id(&key) as u32))
-        .fetch_one(&admin)
-        .await
-        .expect("terminate A's session");
-        assert_eq!(terminated, 1);
+        // Simulate cancellation of the leader and its cache fill. Dropping
+        // both ends releases the IndentiaDB lease without a publication.
+        drop(never_published);
+        drop(leader_body);
 
         let reentered = tokio::time::timeout(Duration::from_secs(2), waiting)
             .await
@@ -3309,7 +3301,7 @@ mod tests {
     /// Tier-2 (#4013) timeout path on the real lock: a waiter whose remote
     /// leader outlives `wait_timeout` opens upstream itself, once.
     #[tokio::test]
-    async fn pg_cross_replica_waiter_fetches_itself_after_lock_timeout() {
+    async fn registry_cross_replica_waiter_fetches_itself_after_lock_timeout() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::cluster_lock::RegistryLock;
         let Some(pool_a) = tdh::try_pool().await else {

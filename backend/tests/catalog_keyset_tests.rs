@@ -163,11 +163,11 @@ async fn seed_artifacts(pool: &StorePool, repo_id: Uuid, prefix: &str, from: i64
         "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
-         SELECT $1, 'pkgs/' || $2 || lpad(i::text, 6, '0') || '/file.bin', \
-                $2 || lpad(i::text, 6, '0'), '1.0.0', 10 + i, \
-                lpad(i::text, 64, '0'), 'application/octet-stream', \
-                'pf001/' || $2 || lpad(i::text, 6, '0') \
-         FROM generate_series($3, $4) AS g(i)",
+         SELECT $1, 'pkgs/' || $2 || printf('%06d',i) || '/file.bin', \
+                $2 || printf('%06d',i), '1.0.0', 10 + i, \
+                printf('%064d',i), 'application/octet-stream', \
+                'pf001/' || $2 || printf('%06d',i) \
+         FROM (WITH RECURSIVE nums(i) AS (SELECT $3 WHERE $3 <= $4 UNION ALL SELECT i + 1 FROM nums WHERE i < $4) SELECT i FROM nums) AS g",
     )
     .bind(repo_id)
     .bind(prefix)

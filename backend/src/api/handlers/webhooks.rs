@@ -7176,7 +7176,7 @@ mod tests {
                      (webhook_id, event, payload, success, attempts, max_attempts, next_retry_at) \
                  SELECT $1, 'artifact.created', '{}'::jsonb, false, 1, 5, \
                         NOW() - make_interval(secs => ($3 - g)::double precision) \
-                 FROM generate_series(1, $2) AS g \
+                 FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT g + 1 FROM nums WHERE g < $2) SELECT g FROM nums) AS g \
                  ORDER BY g \
                  RETURNING id",
             )

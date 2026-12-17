@@ -1106,11 +1106,11 @@ mod tests {
         arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) \
-             SELECT (left($2, 24) || lpad(n::text, 12, '0'))::uuid, $1, \
+             SELECT (substr($2, 1, 24) || printf('%012d',n))::uuid, $1, \
                     'pool/main/f/filler/filler' || n || '_1.0_amd64.deb', 'filler', 1, \
                     repeat('0', 64), 'application/vnd.debian.binary-package', \
                     'debian-backfill-missing-' || $2 || '-' || n \
-             FROM generate_series(1, $3::bigint) n",
+             FROM (WITH RECURSIVE nums(n) AS (SELECT 1 WHERE 1 <= $3 UNION ALL SELECT n + 1 FROM nums WHERE n < $3) SELECT n FROM nums) AS n",
         )
         .bind(f.repo_id)
         .bind(&low)
