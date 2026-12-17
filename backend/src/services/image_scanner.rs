@@ -2460,7 +2460,9 @@ mod tests {
         let submit = requests
             .iter()
             .find(|r| r.url.path() == "/api/v1/scan")
-            .expect("scan submit request was sent");
+            .unwrap_or_else(|| {
+                panic!("no scan submit request; error: {:?}", result.as_ref().err())
+            });
         let body: serde_json::Value =
             serde_json::from_slice(&submit.body).expect("submit body is JSON");
         (body, result)
@@ -2752,13 +2754,10 @@ mod tests {
     }
 
     /// #3169 ON THE WIRE, in the configuration that was actually reported:
-    /// nothing configured at all and a REMOTE adapter. The mock adapter is
-    /// bound to a non-loopback local address, so the expected registry URL is
-    /// anchored to the address the adapter is genuinely reachable at — a fact
-    /// the successful scan through that listener proves — rather than to
-    /// anything the derivation computes. On the pre-fix tree the submitted body
-    /// carries `http://localhost:8080`, which inside a real adapter container
-    /// is the adapter's own Go server.
+    /// nothing configured at all and a REMOTE adapter. The client talks to
+    /// a loopback HTTP proxy so no inbound LAN access is required. The actual
+    /// destination is TEST-NET-1 and the kernel's independent UDP route probe
+    /// gives the expected registry address without sending a packet.
     #[tokio::test]
     async fn test_scan_request_registry_url_substitutes_for_remote_adapter_on_the_wire() {
         let _env = RegistryEnvGuard::new();
@@ -2767,27 +2766,22 @@ mod tests {
         let Some(bind_ip) = test_owned_route_probe() else {
             eprintln!(
                 "SKIP test_scan_request_registry_url_substitutes_for_remote_adapter_on_the_wire: \
-                 no non-loopback local address available to host a remote-shaped mock adapter."
+                 no non-loopback route toward TEST-NET-1."
             );
             return;
         };
-        let listener =
-            std::net::TcpListener::bind((bind_ip, 0)).expect("bind remote-shaped mock adapter");
-        let server = wiremock::MockServer::builder()
-            .listener(listener)
-            .start()
-            .await;
-        // The fixture really is remote-shaped: a loopback adapter URL would
-        // take the same-netns branch and prove nothing about #3169. Checked
-        // with test-owned logic only, so this test compiles (and fails) against
-        // the pre-fix tree, where none of the new helpers exist.
-        assert!(
-            !bind_ip.is_loopback() && server.uri().contains(&bind_ip.to_string()),
-            "fixture must bind the mock adapter off loopback, got {}",
-            server.uri()
-        );
-
-        let scanner = ImageScanner::new(server.uri());
+        let server = wiremock::MockServer::start().await;
+        let mut scanner = ImageScanner::new("http://192.0.2.1:8080".into());
+        let proxy = reqwest::Proxy::http(server.uri()).unwrap();
+        let client = crate::services::http_client::internal_service_client_builder()
+            .no_proxy()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        scanner.http = client.clone();
+        scanner.poll_http = client;
         let (body, result) = run_scan_and_capture_request(&scanner, &server).await;
 
         let expected = match bind_ip {

@@ -109,7 +109,14 @@ pub fn http_body_matches(body: &[u8], expected: &str) -> bool {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    crate::services::http_client::base_client_builder()
+    let builder = crate::services::http_client::base_client_builder();
+    // Keep URL validation active. Only the reserved test hostname is pinned
+    // to the local wiremock listener, independent of LAN and system DNS.
+    #[cfg(test)]
+    let builder = builder
+        .no_proxy()
+        .resolve("proof.arsenal.test", ([127, 0, 0, 1], 0).into());
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .build()
@@ -240,10 +247,10 @@ mod tests {
     async fn checks_fetch_through_the_guarded_client() {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, ResponseTemplate};
-        let (server, _guard) =
-            crate::api::handlers::test_db_helpers::non_loopback_mock_server().await;
+        let server = wiremock::MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/dns-query"))
+            .and(query_param("type", "TXT"))
             .and(query_param("name", "_ak-mcp-challenge.acme.com"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "Status": 0, "Answer": [{"type": 16, "data": "\"ak-mcp-verification=tok\""}],
@@ -265,9 +272,11 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("a".repeat(MAX_BODY + 1)))
             .mount(&server)
             .await;
-        let base = server.uri();
+        let base = format!("http://proof.arsenal.test:{}", server.address().port());
         let doh = format!("{base}/dns-query");
-        assert!(check_dns_via(&doh, "acme.com", "tok").await.is_ok());
+        check_dns_via(&doh, "acme.com", "tok")
+            .await
+            .expect("local TXT proof");
         assert!(check_dns_via(&doh, "acme.com", "other").await.is_err());
         assert!(check_http_via(&format!("{base}{HTTP_PATH}"), "tok")
             .await

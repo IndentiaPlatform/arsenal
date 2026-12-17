@@ -18851,11 +18851,10 @@ mod tests {
     /// **once**, and every answer is still a `404` carrying upstream's body.
     #[tokio::test]
     async fn test_attestation_404_is_fetched_once_and_served_from_cache() {
-        use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
 
-        let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let server = wiremock::MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(format!("/-/{ATTESTATION_PATH}")))
             .respond_with(
@@ -18901,11 +18900,10 @@ mod tests {
     /// therefore contacted on every request.
     #[tokio::test]
     async fn test_attestation_200_is_never_cached() {
-        use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
 
-        let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let server = wiremock::MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(format!("/-/{ATTESTATION_PATH}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -18942,12 +18940,11 @@ mod tests {
     /// replayed to another.
     #[tokio::test]
     async fn test_transient_and_auth_failures_are_never_cached() {
-        use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
 
         for status in [401, 403, 429, 500, 503] {
-            let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+            let server = wiremock::MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path(format!("/-/{ATTESTATION_PATH}")))
                 .respond_with(ResponseTemplate::new(status))
