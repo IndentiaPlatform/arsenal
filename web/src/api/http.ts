@@ -57,7 +57,7 @@ export type RequestOptions = {
  * that mounts the UI under a sub-path of a shared host (e.g. `/arsenal` on a
  * tenant origin) sets it to that sub-path and strips it before the backend,
  * so the backend surfaces in `API_PREFIXES` (`/artifactory`, `/access`,
- * `/lifecycle`, `/event`, `/evidence`, `/onemodel`, `/router`, `/api`) never
+ * `/lifecycle`, `/event`, `/evidence`, `/onemodel`, `/router`, `/xray`, `/api`) never
  * collide with the other apps on that host. Read per call so tests can stub it.
  */
 export function apiBase(): string {

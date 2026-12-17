@@ -5,16 +5,10 @@
 @import "@indentia/ui/tw-theme.css";
 @import "tailwindcss";
 
-/* Tailwind v4 does not scan node_modules: list only the primitives we use. */
-@source "../../node_modules/@indentia/ui/dist/primitives/button.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/card.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/input.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/label.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/table.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/badge.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/alert.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/skeleton.js";
-@source "../../node_modules/@indentia/ui/dist/primitives/native-select.js";
+/* Collect utilities used inside the shared components as well. */
+@source "../../node_modules/@indentia/ui/dist/primitives";
+@source "../../node_modules/@indentia/ui/dist/ops/{data,forms,shell,kpi,agentic}";
+@source "../../node_modules/@indentia/ui/dist/components/file-browser";
 
 @layer base {
   :root {

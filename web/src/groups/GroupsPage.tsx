@@ -9,7 +9,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { MoreHorizontal, Pencil, Plus, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { DataTable } from "@indentia/ui/ops/data";
 import { PageHeading, SearchField } from "@indentia/ui/ops/shell";
@@ -62,10 +62,11 @@ export function GroupsPage() {
     },
     onSettled: () => client.invalidateQueries({ queryKey: queries.keys.groupList }),
   });
-  const askDelete = (name: string) => {
-    remove.reset();
+  const resetRemoval = remove.reset;
+  const askDelete = useCallback((name: string) => {
+    resetRemoval();
     setDeleting(name);
-  };
+  }, [resetRemoval,setDeleting]);
 
   function setQ(value: string) {
     setParams(
@@ -154,7 +155,7 @@ export function GroupsPage() {
       ),
     },
     ],
-    [t],
+    [t, askDelete,setEditing],
   );
 
   const newButton = (

@@ -3,3 +3,9 @@ dist/
 playwright-report/
 test-results/
 *.tsbuildinfo
+
+/arsenal-web.tar.gz
+/arsenal-web.tar.gz.sha256
+dist-stack/
+/arsenal-web-stack.tar.gz
+/arsenal-web-stack.tar.gz.sha256

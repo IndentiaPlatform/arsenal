@@ -2,74 +2,141 @@ import { createBrowserRouter, Navigate, useLocation, type RouteObject } from "re
 import { BASENAME } from "./base";
 import { AdminRoute } from "./AdminRoute";
 import { AuthGate } from "./AuthGate";
-import { NAV_SECTIONS } from "./nav";
 import { Shell } from "./Shell";
 import { SpaLinks } from "./SpaLinks";
-import type { ReactNode } from "react";
+import { lazy, type ReactNode } from "react";
 import { SYSTEM_CONFIG, type Call } from "../api/served";
 import { NotServed, Served } from "../components/State";
 import { LoginPage } from "../pages/LoginPage";
 import { AuthCallbackPage } from "../pages/AuthCallbackPage";
-import { GovernancePage } from "../governance/GovernancePage";
-import { ModelsPage } from "../models/ModelsPage";
-import { DistributionPage } from "../distribution/DistributionPage";
-import { RuntimeSecurityPage } from "../runtime/RuntimeSecurityPage";
 import { LogoutPage } from "../pages/LogoutPage";
 import { OverviewPage } from "../pages/OverviewPage";
-import { PlannedPage } from "../pages/PlannedPage";
-import { ArtifactsPage } from "../artifacts/ArtifactsPage";
 import { SearchPage } from "../pages/SearchPage";
-import { AqlPage } from "../search/AqlPage";
-import { PackagesPage } from "../packages/PackagesPage";
-import { PackagePage } from "../packages/PackagePage";
-import { VersionPage } from "../packages/VersionPage";
-import { TokensPage, TokensRoute } from "../tokens/TokensPage";
-import { ProfilePage } from "../profile/ProfilePage";
-import { RepositoriesAdminPage } from "../repositories/RepositoriesAdminPage";
-import { RepositoryCreatePage, RepositoryEditPage } from "../repositories/RepositoryEditorPage";
-import { QuickCreatePage } from "../repositories/QuickCreatePage";
-import { ReplicationsAdminPage } from "../repositories/ReplicationsAdminPage";
-import { FederationConnectionsPage } from "../monitoring/FederationConnectionsPage";
-import { FederationDashboardPage } from "../monitoring/FederationDashboardPage";
-import { ServiceStatusPage } from "../monitoring/ServiceStatusPage";
-import { StorageMonitorPage } from "../monitoring/StorageMonitorPage";
-import { SupportBundlesPage } from "../monitoring/SupportBundlesPage";
-import { SystemLogsPage } from "../monitoring/SystemLogsPage";
 import { NotFoundPage } from "../pages/NotFoundPage";
-import { EnvironmentsPage } from "../environments/EnvironmentsPage";
-import { LifecycleAdminPage } from "../lifecycle/LifecycleAdminPage";
-import { WebhookEditorPage } from "../webhooks/WebhookEditorPage";
-import { WebhooksPage } from "../webhooks/WebhooksPage";
-import { BuildsPage } from "../builds/BuildsPage";
-import { BuildRoute } from "../builds/BuildPage";
-import { RunRoute } from "../builds/RunPage";
-import { ReleaseBundlesPage } from "../releases/ReleaseBundlesPage";
-import { BundleRoute } from "../releases/BundlePage";
-import { CreateBundlePage } from "../releases/CreateBundlePage";
-import { VersionRoute } from "../releases/VersionPage";
-import { SettingsIndexPage } from "../settings/SettingsIndexPage";
-import { LayoutsPage } from "../settings/LayoutsPage";
-import { PropertySetEditorPage, PropertySetsPage } from "../settings/PropertySetsPage";
-import { PackageSettingsPage } from "../settings/PackageSettingsPage";
-import { GeneralSettingsPage } from "../settings/GeneralSettingsPage";
-import { MailSettingsPage } from "../settings/MailSettingsPage";
-import { ProxiesPage } from "../settings/ProxiesPage";
-import { SecuritySettingsPage } from "../security/SecuritySettingsPage";
-import { KeysPage } from "../security/KeysPage";
-import { ImportExportPage } from "../importexport/ImportExportPage";
-import { SystemTransferPage } from "../importexport/SystemTransferPage";
-import { MaintenancePage } from "../maintenance/MaintenancePage";
-import { BackupsPage } from "../maintenance/BackupsPage";
-import { CleanupPage } from "../cleanup/CleanupPage";
-import { PolicyEditorPage } from "../cleanup/PolicyEditorPage";
-import { UsersPage } from "../users/UsersPage";
-import { GroupsPage } from "../groups/GroupsPage";
-import { RolesPage } from "../roles/RolesPage";
-import { ProjectsPage } from "../projects/ProjectsPage";
-import { ProjectPage } from "../projects/ProjectPage";
-import { PermissionsPage } from "../permissions/PermissionsPage";
-import { PermissionCreatePage, PermissionEditPage } from "../permissions/PermissionEditorPage";
 
+// Load feature modules when their routes are visited.
+const ProvidersPage = lazy(() => import("../identity/ProvidersPage").then((m) => ({ default: m.ProvidersPage })));
+const ScanningPage = lazy(() => import("../scanning/ScanningPage").then((m) => ({ default: m.ScanningPage })));
+const GovernancePage = lazy(() => import("../governance/GovernancePage").then((m) => ({ default: m.GovernancePage })));
+const ModelsPage = lazy(() => import("../models/ModelsPage").then((m) => ({ default: m.ModelsPage })));
+const DistributionPage = lazy(() =>
+  import("../distribution/DistributionPage").then((m) => ({ default: m.DistributionPage })),
+);
+const RuntimeSecurityPage = lazy(() =>
+  import("../runtime/RuntimeSecurityPage").then((m) => ({ default: m.RuntimeSecurityPage })),
+);
+const ArtifactsPage = lazy(() => import("../artifacts/ArtifactsPage").then((m) => ({ default: m.ArtifactsPage })));
+const AqlPage = lazy(() => import("../search/AqlPage").then((m) => ({ default: m.AqlPage })));
+const PackagesPage = lazy(() => import("../packages/PackagesPage").then((m) => ({ default: m.PackagesPage })));
+const PackagePage = lazy(() => import("../packages/PackagePage").then((m) => ({ default: m.PackagePage })));
+const VersionPage = lazy(() => import("../packages/VersionPage").then((m) => ({ default: m.VersionPage })));
+const TokensPage = lazy(() => import("../tokens/TokensPage").then((m) => ({ default: m.TokensPage })));
+const TokensRoute = lazy(() => import("../tokens/TokensPage").then((m) => ({ default: m.TokensRoute })));
+const ProfilePage = lazy(() => import("../profile/ProfilePage").then((m) => ({ default: m.ProfilePage })));
+const RepositoriesAdminPage = lazy(() =>
+  import("../repositories/RepositoriesAdminPage").then((m) => ({ default: m.RepositoriesAdminPage })),
+);
+const RepositoryCreatePage = lazy(() =>
+  import("../repositories/RepositoryEditorPage").then((m) => ({ default: m.RepositoryCreatePage })),
+);
+const RepositoryEditPage = lazy(() =>
+  import("../repositories/RepositoryEditorPage").then((m) => ({ default: m.RepositoryEditPage })),
+);
+const QuickCreatePage = lazy(() =>
+  import("../repositories/QuickCreatePage").then((m) => ({ default: m.QuickCreatePage })),
+);
+const ReplicationsAdminPage = lazy(() =>
+  import("../repositories/ReplicationsAdminPage").then((m) => ({ default: m.ReplicationsAdminPage })),
+);
+const FederationConnectionsPage = lazy(() =>
+  import("../monitoring/FederationConnectionsPage").then((m) => ({ default: m.FederationConnectionsPage })),
+);
+const FederationDashboardPage = lazy(() =>
+  import("../monitoring/FederationDashboardPage").then((m) => ({ default: m.FederationDashboardPage })),
+);
+const ServiceStatusPage = lazy(() =>
+  import("../monitoring/ServiceStatusPage").then((m) => ({ default: m.ServiceStatusPage })),
+);
+const StorageMonitorPage = lazy(() =>
+  import("../monitoring/StorageMonitorPage").then((m) => ({ default: m.StorageMonitorPage })),
+);
+const SupportBundlesPage = lazy(() =>
+  import("../monitoring/SupportBundlesPage").then((m) => ({ default: m.SupportBundlesPage })),
+);
+const SystemLogsPage = lazy(() => import("../monitoring/SystemLogsPage").then((m) => ({ default: m.SystemLogsPage })));
+const EnvironmentsPage = lazy(() =>
+  import("../environments/EnvironmentsPage").then((m) => ({ default: m.EnvironmentsPage })),
+);
+const LifecycleAdminPage = lazy(() =>
+  import("../lifecycle/LifecycleAdminPage").then((m) => ({ default: m.LifecycleAdminPage })),
+);
+const WebhookEditorPage = lazy(() =>
+  import("../webhooks/WebhookEditorPage").then((m) => ({ default: m.WebhookEditorPage })),
+);
+const WebhooksPage = lazy(() => import("../webhooks/WebhooksPage").then((m) => ({ default: m.WebhooksPage })));
+const BuildsPage = lazy(() => import("../builds/BuildsPage").then((m) => ({ default: m.BuildsPage })));
+const BuildRoute = lazy(() => import("../builds/BuildPage").then((m) => ({ default: m.BuildRoute })));
+const RunRoute = lazy(() => import("../builds/RunPage").then((m) => ({ default: m.RunRoute })));
+const ReleaseBundlesPage = lazy(() =>
+  import("../releases/ReleaseBundlesPage").then((m) => ({ default: m.ReleaseBundlesPage })),
+);
+const BundleRoute = lazy(() => import("../releases/BundlePage").then((m) => ({ default: m.BundleRoute })));
+const CreateBundlePage = lazy(() =>
+  import("../releases/CreateBundlePage").then((m) => ({ default: m.CreateBundlePage })),
+);
+const VersionRoute = lazy(() => import("../releases/VersionPage").then((m) => ({ default: m.VersionRoute })));
+const SettingsIndexPage = lazy(() =>
+  import("../settings/SettingsIndexPage").then((m) => ({ default: m.SettingsIndexPage })),
+);
+const LayoutsPage = lazy(() => import("../settings/LayoutsPage").then((m) => ({ default: m.LayoutsPage })));
+const PropertySetEditorPage = lazy(() =>
+  import("../settings/PropertySetsPage").then((m) => ({ default: m.PropertySetEditorPage })),
+);
+const PropertySetsPage = lazy(() =>
+  import("../settings/PropertySetsPage").then((m) => ({ default: m.PropertySetsPage })),
+);
+const PackageSettingsPage = lazy(() =>
+  import("../settings/PackageSettingsPage").then((m) => ({ default: m.PackageSettingsPage })),
+);
+const GeneralSettingsPage = lazy(() =>
+  import("../settings/GeneralSettingsPage").then((m) => ({ default: m.GeneralSettingsPage })),
+);
+const MailSettingsPage = lazy(() =>
+  import("../settings/MailSettingsPage").then((m) => ({ default: m.MailSettingsPage })),
+);
+const ProxiesPage = lazy(() => import("../settings/ProxiesPage").then((m) => ({ default: m.ProxiesPage })));
+const SecuritySettingsPage = lazy(() =>
+  import("../security/SecuritySettingsPage").then((m) => ({ default: m.SecuritySettingsPage })),
+);
+const KeysPage = lazy(() => import("../security/KeysPage").then((m) => ({ default: m.KeysPage })));
+const ImportExportPage = lazy(() =>
+  import("../importexport/ImportExportPage").then((m) => ({ default: m.ImportExportPage })),
+);
+const SystemTransferPage = lazy(() =>
+  import("../importexport/SystemTransferPage").then((m) => ({ default: m.SystemTransferPage })),
+);
+const MaintenancePage = lazy(() =>
+  import("../maintenance/MaintenancePage").then((m) => ({ default: m.MaintenancePage })),
+);
+const BackupsPage = lazy(() => import("../maintenance/BackupsPage").then((m) => ({ default: m.BackupsPage })));
+const CleanupPage = lazy(() => import("../cleanup/CleanupPage").then((m) => ({ default: m.CleanupPage })));
+const PolicyEditorPage = lazy(() =>
+  import("../cleanup/PolicyEditorPage").then((m) => ({ default: m.PolicyEditorPage })),
+);
+const UsersPage = lazy(() => import("../users/UsersPage").then((m) => ({ default: m.UsersPage })));
+const GroupsPage = lazy(() => import("../groups/GroupsPage").then((m) => ({ default: m.GroupsPage })));
+const RolesPage = lazy(() => import("../roles/RolesPage").then((m) => ({ default: m.RolesPage })));
+const ProjectsPage = lazy(() => import("../projects/ProjectsPage").then((m) => ({ default: m.ProjectsPage })));
+const ProjectPage = lazy(() => import("../projects/ProjectPage").then((m) => ({ default: m.ProjectPage })));
+const PermissionsPage = lazy(() =>
+  import("../permissions/PermissionsPage").then((m) => ({ default: m.PermissionsPage })),
+);
+const PermissionCreatePage = lazy(() =>
+  import("../permissions/PermissionEditorPage").then((m) => ({ default: m.PermissionCreatePage })),
+);
+const PermissionEditPage = lazy(() =>
+  import("../permissions/PermissionEditorPage").then((m) => ({ default: m.PermissionEditPage })),
+);
 
 /** `page`, or the "not available" notice on a server that does not route `calls`. */
 function needs(calls: Call[], page: ReactNode): ReactNode {
@@ -79,24 +146,6 @@ function needs(calls: Call[], page: ReactNode): ReactNode {
     </Served>
   );
 }
-
-const BUILT = new Set(["/", "/artifacts", "/packages", "/search", "/builds", "/release-bundles", "/governance", "/distribution", "/admin/models", "/runtime"]);
-
-/** Navigation targets whose page comes in a later PLAN.md task. */
-const planned: RouteObject[] = NAV_SECTIONS.flatMap((s) =>
-  s.items
-    .filter((i) => !BUILT.has(i.to))
-    .map((i) => ({
-      path: `${i.to.slice(1)}/*`,
-      element: s.adminOnly ? (
-        <AdminRoute>
-          <PlannedPage />
-        </AdminRoute>
-      ) : (
-        <PlannedPage />
-      ),
-    })),
-);
 
 /** Old `/repositories[/<repo>/<path>]` links open the artifact browser. */
 function ToArtifacts() {
@@ -139,6 +188,7 @@ function AppLayout() {
 
 export const routes: RouteObject[] = [
   { path: "/login", element: <LoginPage /> },
+  { path: "/callback", element: <AuthCallbackPage /> },
   { path: "/auth/callback", element: <AuthCallbackPage /> },
   { path: "/logout", element: <LogoutPage /> },
   {
@@ -158,15 +208,43 @@ export const routes: RouteObject[] = [
       { path: "builds", element: <BuildsPage /> },
       { path: "builds/:name", element: <BuildRoute /> },
       { path: "builds/:name/:number", element: <RunRoute /> },
-      // Release bundles and their versions (task 8.1); the wizard (8.2) and a version's page (8.3) come later.
+      // Release bundles and their versions (task 8.1); creation wizard and version details.
       { path: "release-bundles", element: <ReleaseBundlesPage /> },
       { path: "release-bundles/new", element: <CreateBundlePage /> },
       { path: "release-bundles/:name", element: <BundleRoute /> },
       { path: "release-bundles/:name/:version", element: <VersionRoute /> },
-      { path: "governance", element: <AdminRoute><GovernancePage /></AdminRoute> },
-      { path: "admin/models", element: <AdminRoute><ModelsPage /></AdminRoute> },
-      { path: "distribution", element: <AdminRoute><DistributionPage /></AdminRoute> },
-      { path: "runtime", element: <AdminRoute><RuntimeSecurityPage /></AdminRoute> },
+      {
+        path: "governance",
+        element: (
+          <AdminRoute>
+            <GovernancePage />
+          </AdminRoute>
+        ),
+      },
+      {
+        path: "admin/models",
+        element: (
+          <AdminRoute>
+            <ModelsPage />
+          </AdminRoute>
+        ),
+      },
+      {
+        path: "distribution",
+        element: (
+          <AdminRoute>
+            <DistributionPage />
+          </AdminRoute>
+        ),
+      },
+      {
+        path: "runtime",
+        element: (
+          <AdminRoute>
+            <RuntimeSecurityPage />
+          </AdminRoute>
+        ),
+      },
       { path: "release-lifecycle/*", element: <ToReleaseBundles /> },
       {
         path: "admin/repositories",
@@ -223,8 +301,20 @@ export const routes: RouteObject[] = [
         [
           ["admin/monitoring/services", <ServiceStatusPage />],
           ["admin/monitoring/storage", <StorageMonitorPage />],
-          ["admin/monitoring/logs", needs(["GET /artifactory/api/system/logs/config", "GET /artifactory/api/system/logs/data"], <SystemLogsPage />)],
-          ["admin/monitoring/support", needs(["POST /artifactory/api/system/support/bundle", "GET /artifactory/api/system/support/bundle/:p/archive"], <SupportBundlesPage />)],
+          [
+            "admin/monitoring/logs",
+            needs(
+              ["GET /artifactory/api/system/logs/config", "GET /artifactory/api/system/logs/data"],
+              <SystemLogsPage />,
+            ),
+          ],
+          [
+            "admin/monitoring/support",
+            needs(
+              ["POST /artifactory/api/system/support/bundle", "GET /artifactory/api/system/support/bundle/:p/archive"],
+              <SupportBundlesPage />,
+            ),
+          ],
         ] as const
       ).map(([path, page]) => ({ path, element: <AdminRoute>{page}</AdminRoute> })),
       {
@@ -245,7 +335,10 @@ export const routes: RouteObject[] = [
           ["admin/settings/property-sets/:name", needs(SYSTEM_CONFIG, <PropertySetEditorPage />)],
           ["admin/settings/packages", needs(SYSTEM_CONFIG, <PackageSettingsPage />)],
           ["admin/settings/security", <SecuritySettingsPage />],
-          ["admin/settings/general", needs([...SYSTEM_CONFIG, "PUT /artifactory/api/system/configuration/baseUrl"], <GeneralSettingsPage />)],
+          [
+            "admin/settings/general",
+            needs([...SYSTEM_CONFIG, "PUT /artifactory/api/system/configuration/baseUrl"], <GeneralSettingsPage />),
+          ],
           ["admin/settings/proxies", needs(SYSTEM_CONFIG, <ProxiesPage />)],
           ["admin/settings/mail", needs(SYSTEM_CONFIG, <MailSettingsPage />)],
           ["admin/security/keys", <KeysPage />],
@@ -258,7 +351,13 @@ export const routes: RouteObject[] = [
         [
           ["admin/maintenance", <MaintenancePage />],
           ["admin/backups", needs([...SYSTEM_CONFIG, "POST /artifactory/api/export/system"], <BackupsPage />)],
-          ["admin/import-export/system", needs(["POST /artifactory/api/export/system", "POST /artifactory/api/import/system"], <SystemTransferPage />)],
+          [
+            "admin/import-export/system",
+            needs(
+              ["POST /artifactory/api/export/system", "POST /artifactory/api/import/system"],
+              <SystemTransferPage />,
+            ),
+          ],
           // Cleanup policies (task 9.9).
           ["admin/cleanup", <CleanupPage />],
           ["admin/cleanup/new/:kind", <PolicyEditorPage />],
@@ -341,7 +440,22 @@ export const routes: RouteObject[] = [
       },
       // AQL query (task 4.3).
       { path: "search/aql", element: <AqlPage /> },
-      ...planned,
+      {
+        path: "admin/oidc",
+        element: (
+          <AdminRoute>
+            <ProvidersPage />
+          </AdminRoute>
+        ),
+      },
+      {
+        path: "admin/scanning/*",
+        element: (
+          <AdminRoute>
+            <ScanningPage />
+          </AdminRoute>
+        ),
+      },
       { path: "*", element: <NotFoundPage /> },
     ],
   },

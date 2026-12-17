@@ -18,7 +18,7 @@ const COOKIE: &str = "__Host-arsenal-session";
 const LIFE: i64 = 900;
 const MAX_LIFE: i64 = 28800;
 
-fn same_origin(headers: &HeaderMap) -> ApiResult<()> {
+pub(super) fn same_origin(headers: &HeaderMap) -> ApiResult<()> {
     if headers
         .get("sec-fetch-site")
         .is_some_and(|s| s != "same-origin" && s != "none")
@@ -134,6 +134,9 @@ pub(super) async fn login(
 ) -> ApiResult<Response> {
     same_origin(&headers)?;
     let user = check_key(&db, &form.username, &form.password).await?;
+    start(&db, &user).await
+}
+pub(super) async fn start(db: &Db, user: &Identity) -> ApiResult<Response> {
     let g = format!("{}sessions", db.ns);
     let old = format!("GRAPH <{g}> {{ ?id a:session ?s ; a:expires ?e }}");
     db.post(
@@ -144,7 +147,7 @@ pub(super) async fn login(
         ),
     )
     .await?;
-    issue(&db, &user, Utc::now().timestamp() + MAX_LIFE).await
+    issue(db, user, Utc::now().timestamp() + MAX_LIFE).await
 }
 pub(super) async fn refresh(State(db): State<Db>, headers: HeaderMap) -> ApiResult<Response> {
     let id = cookie(&headers)?;
@@ -165,6 +168,6 @@ pub(super) async fn logout(State(db): State<Db>, headers: HeaderMap) -> ApiResul
 }
 pub(super) async fn me(Extension(user): Extension<Identity>) -> Json<Value> {
     Json(
-        json!({"id":user.id,"username":user.name,"email":"","is_admin":user.admin,"totp_enabled":false}),
+        json!({"runtime":"indentiadb","id":user.id,"username":user.name,"email":"","is_admin":user.admin,"totp_enabled":false}),
     )
 }

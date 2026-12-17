@@ -165,7 +165,7 @@ describe("login", () => {
       ),
     );
     renderApp("/login");
-    const dialog = await screen.findByRole("alertdialog", { name: "Indentia Arsenal is unavailable" });
+    const dialog = await screen.findByRole("alertdialog", { name: "Arsenal is unavailable" });
     up = true;
     await userEvent.setup().click(dialog.querySelector("button")!);
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
@@ -174,7 +174,7 @@ describe("login", () => {
   it("renders in Dutch", async () => {
     resetMockState(false);
     renderApp("/login", "nl");
-    expect(await screen.findByRole("heading", { name: "Inloggen bij Indentia Arsenal" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Inloggen bij Arsenal" })).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "Onthoud mij" })).toBeInTheDocument();
   });
 });
@@ -218,7 +218,7 @@ describe("login through the Indentia gateway", () => {
     resetMockState(false);
     renderApp("/login");
     expect(await screen.findByLabelText("Username")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Sign in with Indentia" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign in with your organization" })).not.toBeInTheDocument();
   });
 
   it("waits for the button after signing out", async () => {
@@ -227,7 +227,7 @@ describe("login through the Indentia gateway", () => {
     const { router } = renderApp("/login?signed_out=1");
     expect(await screen.findByLabelText("Username")).toBeInTheDocument();
     expect(state.signedIn).toBe(false);
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sign in with Indentia" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sign in with your organization" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
   });
 
@@ -273,8 +273,8 @@ describe("login through the Indentia gateway", () => {
     );
     renderApp("/login");
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Signing in with your Indentia account did not work: No gateway identity on this request");
+    expect(alert).toHaveTextContent("Signing in with your organization account did not work: No gateway identity on this request");
     expect(screen.getByLabelText("Username")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Sign in with Indentia" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in with your organization" })).toBeInTheDocument();
   });
 });

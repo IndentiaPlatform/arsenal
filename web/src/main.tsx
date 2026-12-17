@@ -3,13 +3,18 @@ import { createRoot } from "react-dom/client";
 import { RouterProvider } from "react-router";
 import { createQueryClient, Providers } from "./app/providers";
 import { createRouter } from "./app/router";
+import "@indentia/ui/styles.css";
 import "./styles/globals.css";
-import "@indentia/ui/styles.css"; // .iu-* shell classes (header/footer/launcher/user menu)
+import "./styles/workbench.css";
 
 async function enableMocks() {
   if (import.meta.env.VITE_MOCK !== "1") return;
   const { worker } = await import("./mocks/browser");
-  await worker.start({ onUnhandledRequest: "bypass" });
+  await worker.start({
+    onUnhandledRequest(request, print) {
+      if (request.method !== "GET" && request.method !== "HEAD") print.error();
+    },
+  });
 }
 
 enableMocks().then(() => {

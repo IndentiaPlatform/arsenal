@@ -82,6 +82,67 @@ pub(super) async fn report(
     ))
 }
 
+// Read-only indexes for the native workspace. Keep result payloads and
+// imported scan records behind the individual, admin-only lookup.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Page {
+    #[serde(default)]
+    offset: u32,
+}
+
+pub(super) async fn list(
+    State(db): State<Db>,
+    Extension(user): Extension<Identity>,
+    Query(page): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
+    let rows = db
+        .select(&format!(
+        "SELECT ?v WHERE {{ GRAPH <{}jobs> {{ ?s a:value ?v }} }} ORDER BY ?s LIMIT 26 OFFSET {}",
+        db.ns, page.offset
+    ))
+        .await?;
+    let more = rows.len() > 25;
+    let items = rows
+        .iter()
+        .take(25)
+        .map(|row| {
+            let rec: Value = serde_json::from_str(row.get("v").ok_or(Code::SERVICE_UNAVAILABLE)?)
+                .map_err(super::db::unavailable)?;
+            let data = &rec["data"];
+            Ok(
+                json!({"id":rec["key"],"kind":data["task"]["kind"],"createdAt":data["createdAt"],
+            "state":data["state"],"attempts":data["attempts"]}),
+            )
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(Json(json!({"items":items, "more":more})))
+}
+
+pub(super) async fn revisions(
+    State(db): State<Db>,
+    Extension(user): Extension<Identity>,
+    Query(page): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    user.require_admin()?;
+    let rows = db.select(&format!(
+        "SELECT DISTINCT ?revision WHERE {{ GRAPH <{}snapshots> {{ ?g a:revision ?revision }} }} ORDER BY ?revision LIMIT 26 OFFSET {}",
+        db.ns, page.offset
+    )).await?;
+    let more = rows.len() > 25;
+    let items = rows
+        .iter()
+        .take(25)
+        .map(|r| {
+            r.get("revision")
+                .filter(|s| digest(s))
+                .ok_or(Code::SERVICE_UNAVAILABLE)
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(Json(json!({"items":items, "more":more})))
+}
+
 pub(super) async fn get_job(
     State(db): State<Db>,
     Extension(user): Extension<Identity>,

@@ -168,7 +168,7 @@ describe("command palette", () => {
     const { router } = renderApp("/");
     await within(await header()).findByRole("search");
     await user.keyboard("{Control>}k{/Control}");
-    const dialog = await screen.findByRole("dialog", { name: "Search Indentia Arsenal" });
+    const dialog = await screen.findByRole("dialog", { name: "Search Arsenal" });
     expect(within(dialog).getByText("No recent searches yet.")).toBeInTheDocument();
 
     await user.type(within(dialog).getByRole("combobox", { name: "Search everything…" }), "arsenal");

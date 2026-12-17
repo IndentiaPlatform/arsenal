@@ -33,6 +33,14 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
 - **Artifact Signing** - GPG and RSA signing integrated into Debian, RPM, Alpine, Pacman, and Conda handlers
 
+## Web workspace
+
+The [web client](web/README.md) runs as a standalone static application or
+behind a gateway. It supports local accounts and OpenID Connect. See the
+[provider setup](web/README.md#connect-an-identity-provider) for Keycloak,
+ZITADEL and other issuers. The [coverage notes](web/spec/DELIVERY.md)
+describe the workflows available on each backend.
+
 ## Run Arsenal on IndentiaDB
 
 The native Rust registry stores accounts, permissions, browser sessions,
@@ -68,15 +76,16 @@ CLI and worker together.
 **Migration boundary.** The same native service can run inside the combined
 `arsenal` binary with `ARSENAL_RUNTIME=indentiadb`. This selects the generic
 registry, search, sessions, reports and jobs described here. The combined
-binary defaults to legacy mode. Its full set of package protocols, SSO,
-legacy package replication, other queues and the original Compose deployment
+binary defaults to legacy mode. Native [OIDC sign-in](web/README.md#native-registry-sign-in)
+maps one issuer to existing registry accounts. The full set of package protocols,
+multi-provider administration, legacy package replication, other queues and the original Compose deployment
 still depend on PostgreSQL. Retain the source for any workflows that have
 not been migrated.
 
 ## Model hub, MatrixHub and SeaweedFS
 
 Arsenal can host private models on the native IndentiaDB runtime. Open
-**Administration → Model hub** at `/admin/models` to import a pinned model
+**Model hub** at `/admin/models` to import a pinned model
 from a MatrixHub or Hugging Face-compatible source, inspect its files and
 checksums, and release or revoke a snapshot. Uploaded and replicated versions
 start in review. Only an administrator can release them.

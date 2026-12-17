@@ -5,8 +5,8 @@
  * body-less 405 or 404 from the router, or the Enterprise Plus refusal) is
  * hidden instead of failing when used.
  *
- * `routes.guard.test.ts` keeps this honest: every web call must be in the
- * manifest, every unserved call must be gated by a `served(...)` check in the
+ * `routes.guard.test.ts` keeps this honest: new calls require a probe or explicit
+ * source-only registration in source-routes.json, every unserved call must be gated by a `served(...)` check in the
  * UI, and every `served(...)` argument must be a real web call.
  *
  * Mock mode (`VITE_MOCK=1`) and the unit tests (`VITE_SHOW_UNSERVED=1`, set in

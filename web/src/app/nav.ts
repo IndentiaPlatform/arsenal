@@ -1,5 +1,5 @@
 /**
- * Navigation model: two sections, Platform and Administration. The header
+ * Navigation model: two sections, Platform and Administration. The rail
  * switches between them; the sidebar lists the active section's pages.
  * Administration is only offered to admins (and route-guarded, see AdminRoute).
  */
@@ -36,6 +36,8 @@ export const NAV_SECTIONS: NavSection[] = [
       { id: "distribution", to: "/distribution", key: "nav.distribution" },
       { id: "runtime", to: "/runtime", key: "nav.runtime" },
       { id: "admin-replications", to: "/admin/replications", key: "nav.admin.replications" },
+      { id: "assurance", to: "/admin/scanning", key: "nav.scanning" },
+      { id: "providers", to: "/admin/oidc", key: "nav.oidc" },
       { id: "admin-users", to: "/admin/users", key: "nav.admin.users" },
       { id: "admin-groups", to: "/admin/groups", key: "nav.admin.groups" },
       { id: "admin-permissions", to: "/admin/permissions", key: "nav.admin.permissions" },
@@ -89,7 +91,7 @@ export function visibleSections(isAdmin: boolean): NavSection[] {
 }
 
 export function sectionForPath(pathname: string): NavSectionId {
-  return pathname === "/admin" || pathname.startsWith("/admin/") ? "admin" : "platform";
+  return NAV_SECTIONS[1].items.some((item) => matches(item, pathname)) || pathname === "/admin" || pathname.startsWith("/admin/") ? "admin" : "platform";
 }
 
 function matches(item: NavItem, pathname: string): boolean {

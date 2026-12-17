@@ -66,6 +66,7 @@ pub(super) async fn artifact(
         let encoded=path.split('/').map(urlencoding::encode).collect::<Vec<_>>().join("/");
         let uri=format!("/artifactory/api/storage/{repo}/{encoded}");
         if info{json!({"uri":uri,"repo":repo,"path":format!("/{path}"),"size":r["size"].to_string(),
+            "sha256":r["sha256"],"quarantine":r["quarantine"],"downloadable":visible(r),
             "created":r["createdAt"],"lastModified":r["createdAt"],"downloadUri":format!("/artifactory/{repo}/{encoded}")})}
         else {json!({"uri":uri})}
     }).collect::<Vec<_>>();

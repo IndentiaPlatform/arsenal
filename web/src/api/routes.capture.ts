@@ -124,6 +124,7 @@ const SEARCH_KINDS = ["prop", "checksum", "badChecksum", "gavc", "dates", "creat
  * Keyed `<module>:<export>.<member>`; each list is one call.
  */
 const ARGS: Record<string, unknown[][]> = {
+  "scanning:scanning.report": each(["vulnerabilities","licenses","operationalRisks","violations"]),
   "cleanup:cleanup.get": each(POLICY_KINDS),
   "cleanup:cleanup.create": each(POLICY_KINDS),
   "cleanup:cleanup.update": each(POLICY_KINDS),

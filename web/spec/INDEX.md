@@ -890,7 +890,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | ID | Capability | Expected behaviour |
 |---|---|---|
 | [L-89b784e23b](api-endpoints.jsonl#L56) | DELETE /artifactory/api/storage/{repoKey}/{itemPath} | Client match |
-| [L-a79b8c1466](api-endpoints.jsonl#L68) | DELETE /artifactory/{repoKey}/{filePath} | No exact client match |
+| [L-a79b8c1466](api-endpoints.jsonl#L68) | DELETE /artifactory/{repoKey}/{filePath} | Client match, source only |
 | [L-7f11bf0381](api-endpoints.jsonl#L145) | GET /artifactory/api/archive/download/{repoKey}/{path} | No exact client match |
 | [L-54d559c7d9](api-endpoints.jsonl#L170) | GET /artifactory/api/download/{repoKey}/{filePath} | No exact client match |
 | [L-4eea8b329c](api-endpoints.jsonl#L183) | GET /artifactory/api/gems/{repoName}/api/v1/versions/{gemName} | No exact client match |
@@ -1588,6 +1588,55 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-64242028fe](api-endpoints.jsonl#L605) | POST /worker/api/v1/test/{workerKey} | No exact client match |
 | [L-bc0254bc92](api-endpoints.jsonl#L606) | POST /worker/api/v1/workers | No exact client match |
 | [L-a7c33694dc](api-endpoints.jsonl#L682) | PUT /worker/api/v1/workers | No exact client match |
+
+## Client calls verified against route declarations only (46)
+
+- `DELETE /api/v1/admin/sso/oidc/:p`
+- `DELETE /api/v1/security/findings/:p/acknowledge`
+- `DELETE /artifactory/:p/:p`
+- `DELETE /xray/api/v1/ignore_rules/:p`
+- `DELETE /xray/api/v1/reports/:p`
+- `DELETE /xray/api/v2/policies/:p`
+- `DELETE /xray/api/v2/watches/:p`
+- `GET /api/v1/admin/sso/oidc`
+- `GET /api/v1/curation/packages`
+- `GET /api/v1/jobs`
+- `GET /api/v1/jobs/:p`
+- `GET /api/v1/me`
+- `GET /api/v1/sbom`
+- `GET /api/v1/sbom/:p`
+- `GET /api/v1/search/quick`
+- `GET /api/v1/security/scans`
+- `GET /api/v1/security/scans/:p/findings`
+- `GET /api/v1/supply-chain`
+- `GET /api/v1/supply-chain/:p/:p`
+- `GET /xray/api/v1/ignore_rules`
+- `GET /xray/api/v1/reports/export/:p`
+- `GET /xray/api/v2/policies`
+- `GET /xray/api/v2/watches`
+- `PATCH /api/v1/admin/sso/oidc/:p/toggle`
+- `POST /api/v1/admin/sso/oidc`
+- `POST /api/v1/admin/sso/oidc/:p/groups`
+- `POST /api/v1/curation/packages/:p/approve`
+- `POST /api/v1/curation/packages/:p/block`
+- `POST /api/v1/jobs`
+- `POST /api/v1/models/snapshots/:p/evidence`
+- `POST /api/v1/sbom`
+- `POST /api/v1/security/findings/:p/acknowledge`
+- `POST /api/v1/security/scan`
+- `POST /xray/api/v1/ignore_rules`
+- `POST /xray/api/v1/reports`
+- `POST /xray/api/v1/reports/abort/:p`
+- `POST /xray/api/v1/reports/licenses`
+- `POST /xray/api/v1/reports/operationalRisks`
+- `POST /xray/api/v1/reports/violations`
+- `POST /xray/api/v1/reports/vulnerabilities`
+- `POST /xray/api/v1/violations`
+- `POST /xray/api/v2/policies`
+- `POST /xray/api/v2/watches`
+- `PUT /api/v1/admin/sso/oidc/:p`
+- `PUT /xray/api/v2/policies/:p`
+- `PUT /xray/api/v2/watches/:p`
 
 ## Behaviour references (462)
 

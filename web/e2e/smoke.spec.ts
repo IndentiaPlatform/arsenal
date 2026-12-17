@@ -1,10 +1,10 @@
 import { expect, test } from "@playwright/test";
 
 // Runs against `pnpm dev:mock` (msw in the browser) by default.
-test("overview renders inside the Indentia shell @smoke", async ({ page }) => {
+test("overview renders inside the Arsenal shell @smoke", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
-  await expect(page.getByText("Indentia Arsenal").first()).toBeVisible();
+  await expect(page.getByText("Arsenal").first()).toBeVisible();
 });
 
 test("artifact browser: repository → folder → file with details @smoke", async ({ page }) => {
@@ -38,7 +38,7 @@ test("item details: General, Effective permissions and Builds tabs @smoke", asyn
 // whole flow stays inside one load.
 test("sign out, then sign in again @smoke", async ({ page }) => {
   await page.goto("/logout");
-  await expect(page.getByRole("heading", { name: "Sign in to Indentia Arsenal" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Sign in to Arsenal" })).toBeVisible();
   await page.getByLabel("Username").fill("admin");
   await page.getByLabel("Password").fill("password");
   await page.getByRole("button", { name: "Sign in" }).click();
@@ -52,7 +52,7 @@ test("shell: switch to Administration and scope by project @smoke", async ({ pag
   await page.getByRole("option", { name: "Alpha" }).click();
   await expect(page).toHaveURL(/\?project=alpha$/);
   await page.getByRole("navigation", { name: "Section navigation" }).getByRole("button", { name: "Artifacts" }).click();
-  await expect(page).toHaveURL(/\/artifacts\?project=alpha$/);
+  await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/\?project=alpha$/);
   const repos = page.getByRole("region", { name: "Repository browser" }).getByRole("navigation", { name: "Repositories" });
   await expect(repos.getByRole("button", { name: "libs-release-local" })).toBeVisible();
   await expect(repos.getByRole("button", { name: "pypi-local" })).toHaveCount(0);
@@ -69,7 +69,7 @@ test("header search: Enter opens results, Ctrl+K opens the palette @smoke", asyn
   await page.getByRole("link", { name: "example-1.0.jar", exact: true }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/com\/example-1\.0\.jar$/);
   await page.keyboard.press("Control+k");
-  const dialog = page.getByRole("dialog", { name: "Search Indentia Arsenal" });
+  const dialog = page.getByRole("dialog", { name: "Search Arsenal" });
   await dialog.getByRole("combobox").fill("nightly");
   await dialog.getByRole("option", { name: "nightly", exact: true }).click();
   await expect(page).toHaveURL(/\/builds\/nightly$/);
@@ -271,7 +271,7 @@ test("federated repository: add a member, resume sync, save, then the federation
   const dialog = page.getByRole("dialog", { name: "Add a member repository" });
   await dialog.getByRole("radio", { name: "Member URL" }).click();
   await dialog.getByRole("textbox", { name: "Repository URL" }).fill("https://us.example.test/artifactory/libs-federated");
-  await dialog.getByRole("button", { name: "Add to project" }).click();
+  await dialog.getByRole("button", { name: "Add", exact: true }).click();
   await expect(page.getByRole("group", { name: /us\.example\.test/ }).getByText("Not saved")).toBeVisible();
   await page.getByRole("group", { name: /arsenal-eu\.example\.test/ }).getByRole("switch", { name: "Sync" }).click();
   await page.getByRole("button", { name: "Save" }).click();
@@ -303,7 +303,7 @@ test("replication: add a push target, change the schedule, run now, then block p
   await page.getByRole("button", { name: "Add target" }).click();
   const dialog = page.getByRole("dialog", { name: "Add a replication target" });
   await dialog.getByRole("textbox", { name: "Target repository URL" }).fill("https://eu.example.test/artifactory/libs-release-local");
-  await dialog.getByRole("button", { name: "Add to project" }).click();
+  await dialog.getByRole("button", { name: "Add", exact: true }).click();
   await expect(page.getByText("Replication target https://eu.example.test/artifactory/libs-release-local added.")).toBeVisible();
   await page.getByRole("textbox", { name: "Cron expression" }).fill("0 0/30 * * * ?");
   await expect(page.getByText("Every 30 minute(s)", { exact: true })).toBeVisible();
@@ -414,7 +414,7 @@ test("AQL query: insert an example, run it with Ctrl+Enter, table and JSON views
   await results.getByRole("tab", { name: "JSON" }).click();
   await expect(results.locator("pre")).toContainText('"start_pos": 0');
   await page.getByRole("textbox", { name: "Query" }).fill("items.find({repo:x})");
-  await page.getByRole("button", { name: "Run" }).click();
+  await page.getByRole("button", { name: "Run", exact:true }).click();
   await expect(page.getByRole("alert")).toContainText("The query could not be run");
 });
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Indentia Arsenal web UI quality gate: install, typecheck, lint, unit tests, build.
+# Arsenal web UI quality gate: install, typecheck, lint, unit tests, build.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -7,6 +7,9 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "pnpm install --frozen-lockfile"
 pnpm install --frozen-lockfile
+
+step "inventory"
+pnpm run inventory
 
 step "typecheck"
 pnpm run typecheck

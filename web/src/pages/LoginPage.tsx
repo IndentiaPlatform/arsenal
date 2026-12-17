@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router";
-import { BrandLogo, ServiceUnavailableOverlay, useServiceHealth } from "@indentia/ui";
+import { Attribution, Brand } from "../app/Brand";
+import { ServiceUnavailableOverlay, useServiceHealth } from "@indentia/ui";
 import { Alert, AlertDescription, AlertTitle } from "@indentia/ui/primitives/alert";
 import { Button } from "@indentia/ui/primitives/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@indentia/ui/primitives/card";
@@ -143,7 +144,9 @@ export function TotpEnrollmentForm({
       <div className="flex flex-col gap-4">
         <Alert role="status">
           <AlertTitle>2FA enabled — save your backup codes</AlertTitle>
-          <AlertDescription>Store these one-time recovery codes in a safe place (e.g. Bitwarden). They are shown once.</AlertDescription>
+          <AlertDescription>
+            Store these one-time recovery codes in a safe place (e.g. Bitwarden). They are shown once.
+          </AlertDescription>
         </Alert>
         <pre className="rounded-md border bg-muted p-3 font-mono text-xs leading-relaxed select-all">
           {enrolledRes.backup_codes?.join("\n")}
@@ -167,7 +170,9 @@ export function TotpEnrollmentForm({
     >
       <Alert role="status">
         <AlertTitle>Set up two-factor authentication</AlertTitle>
-        <AlertDescription>Add this secret key to your authenticator app, then enter the 6-digit code below.</AlertDescription>
+        <AlertDescription>
+          Add this secret key to your authenticator app, then enter the 6-digit code below.
+        </AlertDescription>
       </Alert>
       {setup.isPending ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -303,7 +308,8 @@ function LoginForm({ next }: { next: string }) {
   );
 }
 
-function OidcButtons({ providers }: { providers: SsoProviderInfo[] }) {
+function OidcButtons({ providers, next }: { providers: SsoProviderInfo[]; next: string }) {
+  const { locale } = useI18n();
   const oidc = providers.filter((p) => p.provider_type === "oidc" || p.provider_type === "saml");
   if (oidc.length === 0) return null;
   return (
@@ -313,13 +319,18 @@ function OidcButtons({ providers }: { providers: SsoProviderInfo[] }) {
           key={p.id}
           type="button"
           onClick={() => {
-            const url = p.login_url.startsWith("http")
-              ? p.login_url
-              : buildUrl(p.login_url.startsWith("/") ? p.login_url : `/api/v1/auth/sso/oidc/${p.id}/login`);
-            window.location.assign(url);
+            try {
+              sessionStorage.setItem("arsenal.sso.next", safeNext(next));
+            } catch {
+              /* Continue without a return path. */
+            }
+            const protocol = p.provider_type === "saml" ? "saml" : "oidc";
+            window.location.assign(
+              buildUrl("/api/v1/auth/sso/" + protocol + "/" + encodeURIComponent(p.id) + "/login"),
+            );
           }}
         >
-          Sign in with {p.name}
+          {locale === "nl" ? "Inloggen met" : "Sign in with"} {p.name}
         </Button>
       ))}
     </div>
@@ -334,7 +345,7 @@ function OidcButtons({ providers }: { providers: SsoProviderInfo[] }) {
  * primary sign-in option, with local credentials + TOTP as fallback.
  */
 function SignIn({ next, auto }: { next: string; auto: boolean }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const finish = useFinishSignIn(next);
   const started = useRef(false);
   const gate = useMutation({
@@ -377,16 +388,24 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
   if (gate.data?.totp_required && gate.data.totp_token) {
     return <SecondFactorForm totpToken={gate.data.totp_token} onSignedIn={finish} />;
   }
-  const noGateway = gate.error instanceof ApiError && gate.error.status === 404;
+  const noGateway = import.meta.env.VITE_STACK !== "1" || (gate.error instanceof ApiError && gate.error.status === 404);
   const ssoList = providers.data ?? [];
   const hasOidc = ssoList.some((p) => p.provider_type === "oidc" || p.provider_type === "saml");
 
   return (
     <div className="flex flex-col gap-4">
+      {providers.isError && (
+        <p className="ar-caption">
+          {locale === "nl" ? "SSO-providers konden niet worden geladen." : "Unable to load SSO providers."}{" "}
+          <button type="button" className="text-primary" onClick={() => providers.refetch()}>
+            {t("common.retry")}
+          </button>
+        </p>
+      )}
       {hasOidc ? (
         <>
-          <OidcButtons providers={ssoList} />
-          <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>
+          <OidcButtons next={next} providers={ssoList} />
+          {noGateway && <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>}
         </>
       ) : null}
       {noGateway ? null : (
@@ -421,10 +440,10 @@ export function LoginPage() {
   if (me.isSuccess) return <Navigate to={next} replace />;
 
   return (
-    <main className="relative flex min-h-screen items-center justify-center bg-muted/40 p-6">
+    <main className="ar-login relative flex min-h-screen items-center justify-center bg-muted/40 p-6">
       {me.isPending ? (
         <div className="flex flex-col items-center gap-6">
-          <BrandLogo />
+          <Brand />
           <div role="status" aria-label={t("login.checking")}>
             <Spinner role="presentation" aria-hidden="true" aria-label={undefined} className="size-6" />
           </div>
@@ -433,7 +452,7 @@ export function LoginPage() {
         <Card className="w-full max-w-sm">
           <CardHeader>
             <div className="mb-2">
-              <BrandLogo />
+              <Brand />
             </div>
             <CardTitle>
               <h1 className="text-xl">{t("login.title")}</h1>
@@ -441,10 +460,14 @@ export function LoginPage() {
             <CardDescription>{t("login.subtitle")}</CardDescription>
           </CardHeader>
           <CardContent>
-            <SignIn next={next} auto={!params.has("signed_out") && !params.has("local")} />
+            <SignIn
+              next={next}
+              auto={import.meta.env.VITE_STACK === "1" && !params.has("signed_out") && !params.has("local")}
+            />
           </CardContent>
         </Card>
       )}
+      <Attribution />
       <ServiceHealth />
     </main>
   );

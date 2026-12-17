@@ -118,9 +118,18 @@ digest and account version. The JSON token fields stay empty. A session
 lasts 15 minutes. POST to `/api/v1/auth/refresh` to rotate the cookie, up
 to eight hours from login. POST to `/api/v1/auth/logout` to invalidate it.
 Rotation, disablement and permission edits invalidate prior cookies.
-Use the bearer API for service integrations. Source SSO, MFA and password
-flows require the legacy installation. Do not remove required controls
-when selecting accounts for migration.
+Use the bearer API for service integrations. An optional [native OIDC
+provider](../web/README.md#native-registry-sign-in) binds verified issuer
+and subject pairs to active registry accounts. Configure MFA at the issuer.
+Legacy provider settings, passwords and MFA credentials are not imported.
+Preserve required controls when selecting accounts for migration.
+
+The native web client reads the current user's repository grants from
+`GET /api/v1/me`. Administrators can list jobs with `GET /api/v1/jobs` and
+published revision identifiers with `GET /api/v1/supply-chain`. Both indexes
+accept `?offset=0` and return up to 25 entries in `items`. When `more` is true,
+advance the offset by the number of items returned. Retrieve job details
+and report rows separately.
 
 ### Generic files
 
@@ -130,7 +139,7 @@ when selecting accounts for migration.
 | `GET` or `HEAD /artifactory/{repository}/{path}` | Requires read permission. Visible files are clean, released or verified as previously unheld. Downloads verify the digest before sending bytes. |
 | `GET /api/v1/search/quick?repository=libs&q=demo` | Searches visible paths and exact SHA-256 values within the authorized repository. Narrow searches with more than 100 matches. |
 | `GET /api/v1/search/quick?q=demo&limit=10` | Returns `results` across readable repositories. The default limit is 10, maximum 50. Single alphanumeric terms of 4–32 characters tolerate one edit. |
-| `GET /artifactory/api/search/artifact?name=*demo*&repos=libs` | File name glob with * and ?. Omit repos for all readable repositories. Send `X-Result-Detail: info` for paths, sizes and dates. |
+| `GET /artifactory/api/search/artifact?name=*demo*&repos=libs` | File name glob with * and ?. Omit repos for all readable repositories. Send `X-Result-Detail: info` for paths, sizes, dates, `sha256`, `quarantine` and `downloadable`. |
 | `DELETE /artifactory/{repository}/{path}` | Requires delete permission and the current X-Checksum-Sha256. A tombstone prevents the original import from reappearing. |
 
 Administrators can inspect rejected file names through global quick search

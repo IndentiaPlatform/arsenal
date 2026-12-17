@@ -1,10 +1,11 @@
+import { ConfirmAction, OperationErrors } from "../components/ConfirmAction";
 /**
  * Runtime Security UI (`/runtime`):
  * Live Kubernetes/OKD cluster inventory, verified vs shadow image assessment,
  * and vulnerability posture for running workloads.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, Plus, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { Boxes, Plus, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { KpiStrip } from "@indentia/ui/ops/kpi";
@@ -43,7 +44,9 @@ export function RuntimeSecurityPage() {
     onSuccess: async (c) => {
       setName("");
       setSelectedClusterId(c.id);
-      setStatusMsg(`Cluster '${c.name}' registered. Push snapshots to POST /api/v1/runtime/clusters/${c.id}/snapshots.`);
+      setStatusMsg(
+        `Cluster '${c.name}' registered. Push snapshots to POST /api/v1/runtime/clusters/${c.id}/snapshots.`,
+      );
       await qc.invalidateQueries({ queryKey: ["runtime"] });
     },
   });
@@ -60,6 +63,7 @@ export function RuntimeSecurityPage() {
   if (overview.isPending || clusters.isPending) return <Loading />;
   if (clusters.isError) return <ErrorState error={clusters.error} onRetry={() => void clusters.refetch()} />;
 
+  if (overview.isError) return <ErrorState error={overview.error} onRetry={() => overview.refetch()} />;
   const ov = overview.data;
   const clusterList = clusters.data ?? [];
 
@@ -74,6 +78,7 @@ export function RuntimeSecurityPage() {
         title="Runtime Security"
         description="Live cluster inventory correlating running container image digests with Arsenal artifacts, scans, and governance."
       />
+      <OperationErrors operations={[registerCluster, deleteCluster]} />
       {statusMsg ? (
         <Alert role="status">
           <AlertTitle>Runtime Security</AlertTitle>
@@ -101,7 +106,13 @@ export function RuntimeSecurityPage() {
             <form onSubmit={submitCluster} className="grid gap-3 sm:grid-cols-4 items-end">
               <Field>
                 <FieldLabel htmlFor="rt-name">Cluster name</FieldLabel>
-                <Input id="rt-name" placeholder="indentia-ap" value={name} onChange={(e) => setName(e.target.value)} required />
+                <Input
+                  id="rt-name"
+                  placeholder="production-eu"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
               </Field>
               <Field>
                 <FieldLabel htmlFor="rt-provider">Provider</FieldLabel>
@@ -147,7 +158,9 @@ export function RuntimeSecurityPage() {
                 <CardTitle className="text-base flex items-center gap-2">
                   <Boxes className="size-4" /> {c.display_name}
                 </CardTitle>
-                <CardDescription>{c.provider} · {c.environment} · {c.region}</CardDescription>
+                <CardDescription>
+                  {c.provider} · {c.environment} · {c.region}
+                </CardDescription>
               </div>
               <Badge variant={c.status === "connected" ? "default" : "secondary"}>{c.status}</Badge>
             </CardHeader>
@@ -156,9 +169,12 @@ export function RuntimeSecurityPage() {
                 Inspect workloads
               </Button>
               {isAdmin ? (
-                <Button size="sm" variant="ghost" onClick={() => deleteCluster.mutate(c.id)}>
-                  <Trash2 className="size-3.5" />
-                </Button>
+                <ConfirmAction
+                  label="Delete"
+                  subject={c.name}
+                  action={() => deleteCluster.mutate(c.id)}
+                  pending={deleteCluster.isPending}
+                />
               ) : null}
             </CardContent>
           </Card>
@@ -171,23 +187,31 @@ export function RuntimeSecurityPage() {
             <div>
               <CardTitle className="text-base">Live Workload Assessment</CardTitle>
               <CardDescription>
-                Ingest endpoint: <code className="font-mono text-xs">POST /api/v1/runtime/clusters/{selectedClusterId}/snapshots</code>
+                Ingest endpoint:{" "}
+                <code className="font-mono text-xs">POST /api/v1/runtime/clusters/{selectedClusterId}/snapshots</code>
               </CardDescription>
             </div>
             <Field orientation="horizontal">
               <Checkbox id="rt-shadow" checked={shadowOnly} onCheckedChange={(v) => setShadowOnly(v === true)} />
-              <FieldLabel htmlFor="rt-shadow" className="font-normal">Shadow images only</FieldLabel>
+              <FieldLabel htmlFor="rt-shadow" className="font-normal">
+                Shadow images only
+              </FieldLabel>
             </Field>
           </CardHeader>
           <CardContent className="flex flex-col gap-2 text-sm">
-            {(workloads.data ?? []).length === 0 ? (
+            {workloads.isError ? (
+              <ErrorState error={workloads.error} onRetry={() => workloads.refetch()} />
+            ) : workloads.isPending ? (
+              <Loading />
+            ) : (workloads.data ?? []).length === 0 ? (
               <p className="text-muted-foreground">No workloads reported for this cluster yet.</p>
             ) : (
               (workloads.data ?? []).map((w) => (
                 <div key={w.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3">
                   <div>
                     <div className="font-medium">
-                      {w.namespace}/{w.workload_name} <span className="text-xs text-muted-foreground">({w.container_name})</span>
+                      {w.namespace}/{w.workload_name}{" "}
+                      <span className="text-xs text-muted-foreground">({w.container_name})</span>
                     </div>
                     <div className="font-mono text-xs text-muted-foreground break-all">{w.image_ref}</div>
                   </div>
@@ -202,7 +226,13 @@ export function RuntimeSecurityPage() {
                       </Badge>
                     )}
                     <Badge variant="outline">
-                      {w.vuln_summary.scanned ? <>C:{w.vuln_summary.critical} H:{w.vuln_summary.high}</> : "Unscanned"}
+                      {w.vuln_summary.scanned ? (
+                        <>
+                          C:{w.vuln_summary.critical} H:{w.vuln_summary.high}
+                        </>
+                      ) : (
+                        "Unscanned"
+                      )}
                     </Badge>
                   </div>
                 </div>

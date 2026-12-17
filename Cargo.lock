@@ -375,6 +375,7 @@ dependencies = [
  "futures",
  "hex",
  "object_store",
+ "openidconnect",
  "regex",
  "reqwest",
  "serde",

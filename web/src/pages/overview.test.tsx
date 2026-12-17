@@ -1,7 +1,7 @@
-import { screen, within } from "@testing-library/react";
+import { screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { state } from "../mocks/handlers";
 import { server } from "../mocks/server";
 import { renderApp } from "../test/render";
@@ -13,7 +13,7 @@ describe("overview", () => {
   it("shows status, version, repository and storage figures", async () => {
     renderApp("/");
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
-    expect(await within(kpis()).findByText("3.4 MB")).toBeInTheDocument();
+    expect(await within(kpis()).findByText("4.4 GB")).toBeInTheDocument();
     expect(within(kpis()).getByText("15")).toBeInTheDocument();
     expect(within(kpis()).getByText("of 100 GB")).toBeInTheDocument();
     expect(within(kpis()).getByText("14")).toBeInTheDocument();
@@ -24,7 +24,8 @@ describe("overview", () => {
   it("counts only the scoped project's repositories", async () => {
     renderApp("/?project=alpha");
     await screen.findByRole("heading", { name: "Overview" });
-    expect(await within(kpis()).findByText("1")).toBeInTheDocument();
+    const label = await within(kpis()).findByText("Repositories");
+    await waitFor(() => expect(label.nextElementSibling).toHaveTextContent(/^1$/));
   });
 
   it("shows an error with retry when storage figures fail", async () => {
@@ -65,11 +66,14 @@ describe("overview", () => {
 
   it("does not show Get started or admin links to non-admins", async () => {
     state.isAdmin = false;
+    const storage=vi.fn(() => HttpResponse.json({}));
+    server.use(http.get("*/artifactory/api/storageinfo",storage));
     server.use(http.get("*/artifactory/api/repositories", () => HttpResponse.json([])));
     renderApp("/");
     expect(await screen.findByText("No repositories yet")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Get started" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Create a repository" })).not.toBeInTheDocument();
+    expect(storage).not.toHaveBeenCalled();
   });
 
   it("renders the shell in Dutch", async () => {

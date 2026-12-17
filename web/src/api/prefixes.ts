@@ -13,4 +13,5 @@ export const API_PREFIXES = [
   "/onemodel",
   "/router",
   "/api",
+  "/xray",
 ] as const;

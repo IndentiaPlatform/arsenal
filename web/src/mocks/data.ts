@@ -491,7 +491,7 @@ export const mockRepoSizes: Record<string, { usedSpace: string; usedSpaceInBytes
 
 export const mockStorageInfo: StorageInfo = {
   binariesSummary: { binariesCount: "12", binariesSize: "3.4 MB", artifactsCount: "15", artifactsSize: "5.1 MB", optimization: "33.33%", itemsCount: "21" },
-  fileStoreSummary: { storageType: "file-system", totalSpace: "100 GB", usedSpace: "3.4 MB", freeSpace: "99.9 GB" },
+  fileStoreSummary: { storageType: "file-system", totalSpace: "100 GB", usedSpace: "4.4 GB", freeSpace: "95.6 GB" },
 };
 
 /** Files the name and pattern searches look through (`<repo>/<path>`). */

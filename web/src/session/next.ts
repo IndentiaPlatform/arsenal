@@ -4,8 +4,15 @@
  * signing in (`//host`, `/\host`, `https://…` all fall back to `/`).
  */
 export function safeNext(raw: string | null | undefined): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) return "/";
-  if (raw === "/login" || raw.startsWith("/login?") || raw.startsWith("/logout")) return "/";
+  if (!raw?.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || [...raw].some((c) => c.charCodeAt(0) < 32))
+    return "/";
+  const url = new URL(raw, "https://arsenal.invalid");
+  if (
+    url.origin !== "https://arsenal.invalid" ||
+    url.pathname.startsWith("//") ||
+    /^\/(?:auth\/callback|callback|login|logout)(?:\/|$)/i.test(url.pathname)
+  )
+    return "/";
   return raw;
 }
 

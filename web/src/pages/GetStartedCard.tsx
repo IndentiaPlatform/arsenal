@@ -55,7 +55,7 @@ export function GetStartedCard({ hasRepositories }: { hasRepositories: boolean }
         </CardAction>
       </CardHeader>
       <CardContent>
-        <ol className="flex flex-col gap-2">
+        <ol className="flex flex-wrap gap-x-8 gap-y-3">
           {steps.map((s, i) => (
             <li key={s.key} className="flex items-center gap-3 text-sm">
               <span className="w-5 text-muted-foreground tabular-nums">{i + 1}.</span>

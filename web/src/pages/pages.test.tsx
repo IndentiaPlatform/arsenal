@@ -6,7 +6,7 @@ describe("pages", () => {
   it("renders the shell with product name and overview", async () => {
     renderApp("/");
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
-    expect(screen.getAllByText("Indentia Arsenal").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Arsenal").length).toBeGreaterThan(0);
     expect(await screen.findByText("Online")).toBeInTheDocument();
     expect(await screen.findByText("0.0.0-mock")).toBeInTheDocument();
   });

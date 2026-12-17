@@ -34,7 +34,12 @@ export type Model = {
 };
 export type Snapshot = Pick<Model, "id" | "sha256" | "state" | "metadata" | "repository"> & {
   imported_by: string;
-  manifest: { endpoint: string; model: string; commit: string; files: { path: string; size: number; sha256: string }[] };
+  manifest: {
+    endpoint: string;
+    model: string;
+    commit: string;
+    files: { path: string; size: number; sha256: string }[];
+  };
   decisions: { at: string; actor: string; state: "released" | "revoked" }[];
   evidence: { actor: string; profile: string; report_sha256: string }[];
 };
@@ -46,6 +51,11 @@ export const models = {
   status: (id: string) => request<Job>(root + "/sync/" + encodeURIComponent(id)),
   cancel: (id: string) => request<void>(root + "/sync/" + encodeURIComponent(id), { method: "DELETE" }),
   snapshot: (id: string) => request<Snapshot>(root + "/snapshots/" + encodeURIComponent(id)),
+  evidence: (id: string, sha256: string, profile: string, report_sha256: string) =>
+    request<void>(root + "/snapshots/" + encodeURIComponent(id) + "/evidence", {
+      method: "POST",
+      body: { sha256, profile, report_sha256 },
+    }),
   decide: (id: string, sha256: string, expected_decisions: number, state: "released" | "revoked") =>
     request<Model>(root + "/snapshots/" + encodeURIComponent(id) + "/decision", {
       method: "POST",

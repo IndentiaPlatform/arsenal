@@ -81,7 +81,7 @@ describe("create repository wizard", () => {
     const continueBtn = screen.getByRole("button", { name: /Continue/ });
     expect(continueBtn).toBeDisabled();
 
-    await user.click(within(screen.getByRole("radiogroup", { name: "Package type" })).getByRole("radio", { name: "Maven" }));
+    await user.click(within(await screen.findByRole("radiogroup", { name: "Package type" })).getByRole("radio", { name: "Maven" }));
     expect(screen.getByRole("radio", { name: "Maven" })).toHaveAttribute("aria-checked", "true");
     await user.click(continueBtn);
 

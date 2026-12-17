@@ -226,7 +226,7 @@ export function ArtifactsPage() {
     return <Navigate replace to={artifactsUrl(listed[0].key, "", true, search)} />;
   } else {
     body = (
-      <div ref={landmarks} className="h-[calc(100vh-16rem)] min-h-96">
+      <div ref={landmarks} className="ar-browser">
         <FileBrowser
           key={`${mount.key}#${rev}`}
           adapters={adapters}

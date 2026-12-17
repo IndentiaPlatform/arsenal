@@ -95,6 +95,9 @@ if (bin && endpoint) {
         assert.deepEqual(await hits(), []);
         await decide({ db }, 'libs', path, digest, 'released');
         assert.equal((await hits())[0].uri, '/artifactory/api/storage/libs/my%20folder/log4j-2.14.jar');
+        const info = await (await fetch(url + web, { headers: { cookie, 'X-Result-Detail': 'info' } })).json();
+        assert.equal(info.results[0].sha256, digest);
+        assert.equal(info.results[0].downloadable, true);
         const quick = await get('/api/v1/search/quick?q=log4k', cookie);
         assert.equal((await quick.json()).results[0].path, path);
         assert.equal(await (await get(endpointPath, cookie)).text(), bytes);
@@ -104,6 +107,13 @@ if (bin && endpoint) {
         assert.deepEqual(await work(db, { storage: root }), { key: id, completed: true });
         const job = await (await fetch(url + '/api/v1/jobs/' + id, { headers: auth })).json();
         assert.equal(job.result.verified, true);
+        for (const route of ['/api/v1/jobs', '/api/v1/supply-chain']) {
+          assert.equal((await get(route, cookie)).status, 403);
+          const index = await (await fetch(url + route, { headers: auth })).json();
+          assert.equal(index.more, false);
+          if (route.endsWith('jobs')) assert.equal(index.items.find(i => i.id === id).state, 'completed');
+          else assert.deepEqual(index.items, []);
+        }
         const del = await fetch(url + endpointPath, {
           method: 'DELETE',
           headers: { ...auth, 'x-checksum-sha256': digest },

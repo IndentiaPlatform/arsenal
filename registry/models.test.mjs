@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { modelSource } from './testdata/model-source.mjs';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,79 +16,8 @@ import { IndentiaDB, sha } from './indentiadb.mjs';
 const bin = process.env.ARSENAL_NATIVE_BIN,
   endpoint = process.env.ARSENAL_TEST_DB;
 const real = process.env.ARSENAL_TEST_MATRIXHUB;
-const git = (data) =>
-  createHash('sha1')
-    .update('blob ' + data.length + '\0')
-    .update(data)
-    .digest('hex');
 const model = 'test-user/tiny';
-const tensor = Buffer.from('{"weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}');
-const weights = Buffer.concat([Buffer.alloc(8), tensor, Buffer.alloc(8)]);
-weights.writeBigUInt64LE(BigInt(tensor.length));
-const commit = 'a'.repeat(40);
 const secret = () => randomBytes(32).toString('base64url');
-
-async function mock(t, token) {
-  const paths = new Map([
-    ['config.json', Buffer.from('{"model_type":"mini"}')],
-    ['docs/README.md', Buffer.from('# Demo')],
-    ['weights.safetensors', weights],
-  ]);
-  let fault = '';
-  const server = createServer((req, res) => {
-    const path = new URL(req.url, 'http://localhost').pathname;
-    if (req.headers.authorization !== 'Bearer ' + token) {
-      res.writeHead(401).end();
-      return;
-    }
-    if (path.endsWith('/revision/main')) {
-      res.end(
-        JSON.stringify({
-          id: model,
-          sha: commit,
-          siblings: [...paths.keys()].map((rfilename) => ({ rfilename })),
-        }),
-      );
-      return;
-    }
-    if (path.endsWith('/tree/' + commit)) {
-      const rows = [...paths].map(([path, data]) => ({
-        path,
-        type: 'file',
-        oid: git(data),
-        size: data.length,
-        ...(path.startsWith('weights') ? { lfs: { size: data.length, oid: sha(data), pointerSize: 124 } } : {}),
-      }));
-      if (fault === 'missing') rows.pop();
-      if (fault === 'duplicate') rows.push(rows[0]);
-      res.end(JSON.stringify(rows));
-      return;
-    }
-    const key = path.split('/resolve/' + commit + '/')[1];
-    if (!paths.has(key)) {
-      res.writeHead(404).end();
-      return;
-    }
-    if (fault === 'redirect') {
-      res.writeHead(307, { Location: 'http://127.0.0.1:1/leak' }).end();
-      return;
-    }
-    if (fault === 'pause') {
-      setTimeout(() => res.end(), 500);
-      return;
-    }
-    res.setHeader('X-Repo-Commit', fault === 'moved' ? 'b'.repeat(40) : commit);
-    res.end(fault === 'bad-lfs' && key.startsWith('weights') ? Buffer.alloc(weights.length) : paths.get(key));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
-  return {
-    url: 'http://127.0.0.1:' + server.address().port,
-    fail(mode) {
-      fault = mode;
-    },
-  };
-}
 
 for (const live of real ? [false, true] : [false]) {
   test(
@@ -106,7 +35,8 @@ for (const live of real ? [false, true] : [false]) {
       await account(db, 'reader', { action: 'create' }, reader);
       const permissions = (actions) =>
         account(db, 'reader', { action: 'permissions', grants: [{ repository: 'models', actions }] });
-      const fixture = await mock(t, upstream);
+      const fixture = await modelSource(upstream);
+      t.after(() => fixture.server.close());
       const url = live ? real : fixture.url;
       assert.equal(new URL(url).hostname, '127.0.0.1');
       const storage = live && process.env.ARSENAL_TEST_WEED ? await seaweed(t, root) : null;

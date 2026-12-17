@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 
-declare const __BUILD_IMAGE_VERSION__: string;
+declare const __ARSENAL_VERSION__: string;
 
 interface ImportMetaEnv {
   readonly VITE_MOCK?: string;

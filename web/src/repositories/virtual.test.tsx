@@ -116,7 +116,7 @@ describe("virtual repository editor", () => {
     const user = userEvent.setup();
     renderApp("/admin/repositories/new/virtual");
     expect(await screen.findByRole("heading", { name: "New virtual repository" })).toBeInTheDocument();
-    await user.click(within(screen.getByRole("radiogroup", { name: "Package type" })).getByRole("radio", { name: "Maven" }));
+    await user.click(within(await screen.findByRole("radiogroup", { name: "Package type" })).getByRole("radio", { name: "Maven" }));
     await user.click(screen.getByRole("button", { name: /Continue/ }));
 
     await user.type(await screen.findByRole("textbox", { name: "Repository key" }), "libs-all");

@@ -9,6 +9,7 @@ publish = false
 anyhow.workspace = true
 base64 = "0.22"
 object_store.workspace = true
+openidconnect = { version = "4.0.1", default-features = false }
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true

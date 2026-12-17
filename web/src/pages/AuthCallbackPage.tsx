@@ -6,7 +6,8 @@
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { BrandLogo } from "@indentia/ui";
+import { Brand, Attribution } from "../app/Brand";
+import { useI18n } from "../i18n/i18n";
 import { Alert, AlertDescription, AlertTitle } from "@indentia/ui/primitives/alert";
 import { Button } from "@indentia/ui/primitives/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@indentia/ui/primitives/card";
@@ -19,7 +20,14 @@ export function AuthCallbackPage() {
   const [params] = useSearchParams();
   const code = params.get("code");
   const errorParam = params.get("error");
-  const next = safeNext(params.get("next"));
+  const nl = useI18n().locale === "nl";
+  const [next] = useState(() => {
+    try {
+      return safeNext(params.get("next") ?? sessionStorage.getItem("arsenal.sso.next"));
+    } catch {
+      return safeNext(params.get("next"));
+    }
+  });
   const finish = useFinishSignIn(next);
   const started = useRef(false);
   const [totpState, setTotpState] = useState<{ token: string; mode: "verify" | "enroll" } | null>(null);
@@ -40,20 +48,27 @@ export function AuthCallbackPage() {
   });
 
   useEffect(() => {
-    if (!code || started.current) return;
+    if (started.current) return;
+    try {
+      sessionStorage.removeItem("arsenal.sso.next");
+    } catch {
+      /* storage disabled */
+    }
+    if (window.location.search) window.history.replaceState(window.history.state, "", window.location.pathname);
+    if (!code || errorParam) return;
     started.current = true;
     exchange.mutate(code);
-  }, [code, exchange]);
+  }, [code, errorParam, exchange]);
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-muted/40 p-6">
+    <main className="ar-login flex min-h-screen items-center justify-center bg-muted/40 p-6">
       <Card className="w-full max-w-sm">
         <CardHeader>
           <div className="mb-2">
-            <BrandLogo />
+            <Brand />
           </div>
           <CardTitle>
-            <h1 className="text-xl">Signing in with SSO</h1>
+            <h1 className="text-xl">{nl ? "Inloggen met SSO" : "Signing in with SSO"}</h1>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
@@ -64,23 +79,30 @@ export function AuthCallbackPage() {
           ) : errorParam || exchange.isError || !code ? (
             <>
               <Alert variant="destructive" role="alert">
-                <AlertTitle>SSO sign-in failed</AlertTitle>
+                <AlertTitle>{nl ? "SSO-aanmelding mislukt" : "SSO sign-in failed"}</AlertTitle>
                 <AlertDescription>
-                  {errorParam || (exchange.isError ? exchange.error.message : "Missing SSO exchange code.")}
+                  {errorParam
+                    ? nl
+                      ? "De provider heeft de aanmelding geweigerd."
+                      : "The provider declined the sign-in."
+                    : nl
+                      ? "De aanmeldcode ontbreekt of is verlopen. Start een nieuwe aanmelding."
+                      : "The sign-in code is missing or could not be exchanged. Start a new sign-in."}
                 </AlertDescription>
               </Alert>
               <Button asChild variant="outline">
-                <Link to="/login?local=1">Back to sign-in</Link>
+                <Link to="/login?local=1">{nl ? "Terug naar inloggen" : "Back to sign-in"}</Link>
               </Button>
             </>
           ) : (
             <div role="status" className="flex items-center gap-3 text-sm text-muted-foreground">
               <Spinner role="presentation" aria-hidden="true" aria-label={undefined} />
-              Completing Indentia SSO sign-in…
+              {nl ? "Aanmelding afronden…" : "Completing sign-in…"}
             </div>
           )}
         </CardContent>
       </Card>
+      <Attribution />
     </main>
   );
 }

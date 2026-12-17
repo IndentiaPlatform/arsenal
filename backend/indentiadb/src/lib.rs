@@ -4,6 +4,7 @@ mod db;
 mod files;
 mod jobs;
 mod models;
+mod oidc;
 mod search;
 mod session;
 
@@ -128,7 +129,8 @@ pub async fn serve(
         .route("/api/v1/auth/me", get(session::me))
         .route("/api/v1/search/quick", get(search::quick))
         .route("/artifactory/api/search/artifact", get(search::artifact))
-        .route("/api/v1/jobs", post(jobs::enqueue))
+        .route("/api/v1/jobs", get(jobs::list).post(jobs::enqueue))
+        .route("/api/v1/supply-chain", get(jobs::revisions))
         .route("/api/v1/jobs/:id", get(jobs::get_job))
         .route("/api/v1/supply-chain/:revision/:kind", get(jobs::report))
         .route(
@@ -150,10 +152,8 @@ pub async fn serve(
         .route("/api/v1/auth/login", post(session::login))
         .route("/api/v1/auth/logout", post(session::logout))
         .route("/api/v1/auth/refresh", post(session::refresh))
-        .route(
-            "/api/v1/auth/sso/providers",
-            get(|| async { Json(json!([])) }),
-        )
+        .merge(oidc::router()?)
+        .route("/artifactory/api/system/ping", get(|| async { "OK" }))
         .route("/readyz", get(ready))
         .route("/health", get(|| async { Code::OK }))
         .layer(middleware::map_response(|mut res: Response| async move {

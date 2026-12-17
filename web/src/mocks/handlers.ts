@@ -2,6 +2,8 @@
  * msw handlers for the public REST surface + native auth. Used by unit/page
  * tests (node) and by `VITE_MOCK=1` dev mode (browser service worker).
  */
+import {operationHandlers,resetOperations} from "./operations";
+import { workspaceHandlers,resetWorkspace } from "./workspace";
 import { http, HttpResponse } from "msw";
 import type { AccessGroup, KeyPair, LifecycleAnswer, PromotionRequest, PromotionStatus, ReleaseBundlePatch, ReleaseBundleRecord, ReleaseBundleCreateRequest, ReleaseBundleExportRequest, ReleaseBundleExportStatus, ReleaseBundleName, BuildDeleteRequest, BuildDiff, BuildDiffGroup, BuildInfo, BuildPromotionRequest, BuildRetentionRequest, Project, ProjectBody, ProjectMember, ProjectMemberKind, GlobalRole, AccessPermission, AccessUser, MavenIndexer, PackageSettings, PropertySet, ReplicationConfig, RepoLayout, RepositoryConfig, RepositoryExportRequest, Stage } from "../api/types";
 import { defaultLayout } from "../repositories/editorModel";
@@ -406,6 +408,8 @@ export const state = {
  */
 export function resetMockState(signedIn = true, refreshable = false) {
   resetWebhookState();
+  resetWorkspace();
+  resetOperations();
   resetKeyState();
   resetLogState();
   resetMonitoringState();
@@ -1207,6 +1211,8 @@ const evidenceHandlers = [
 ];
 
 export const handlers = [
+  ...workspaceHandlers,
+  ...operationHandlers,
   ...trashHandlers,
   // --- native auth (/api/v1/auth) ---
   http.post("*/api/v1/auth/login", async ({ request }) => {
@@ -1218,7 +1224,6 @@ export const handlers = [
     }
     return HttpResponse.json({ code: "UNAUTHORIZED", message: "Invalid credentials" }, { status: 401 });
   }),
-  http.get("*/api/v1/auth/sso/providers", () => HttpResponse.json([])),
   http.post("*/api/v1/auth/sso/gate", () => {
     if (!state.gate) return HttpResponse.json({ code: "NOT_FOUND", message: "Gate sign-in is not enabled" }, { status: 404 });
     state.signedIn = true;

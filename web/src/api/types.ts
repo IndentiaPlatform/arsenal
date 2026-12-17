@@ -328,6 +328,7 @@ export type TotpEnableResponse = {
   backup_codes: string[];
 };
 export type CurrentUser = {
+  runtime?: "indentiadb";
   id: string;
   username: string;
   email: string;
@@ -459,6 +460,9 @@ export type ArtifactSearchResult = { results: { uri: string }[] };
 
 /** One hit of the name search asked with `X-Result-Detail: info`: the item's facts come along. */
 export type ArtifactSearchInfo = {
+  sha256?: string;
+  quarantine?: string;
+  downloadable?: boolean;
   uri: string;
   repo?: string;
   path?: string;

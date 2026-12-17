@@ -18,7 +18,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (me.isPending) return <Loading />;
   if (me.isError) {
     if (me.error instanceof ApiError && me.error.status === 401) {
-      return <Navigate to={loginPath(location.pathname + location.search)} replace />;
+      return <Navigate to={loginPath(location.pathname + location.search + location.hash)} replace />;
     }
     return <ErrorState error={me.error} onRetry={() => me.refetch()} />;
   }
