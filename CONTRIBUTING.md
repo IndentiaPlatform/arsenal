@@ -303,4 +303,7 @@ Please do **not** open a public issue for security vulnerabilities. Instead, ema
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions will be licensed under the
+[Apache License 2.0](LICENSE), as provided for in section 5 of that license. Portions of this
+repository derived from Artifact Keeper remain under the MIT License; see [LICENSE-MIT](LICENSE-MIT)
+and [NOTICE](NOTICE).

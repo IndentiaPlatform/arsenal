@@ -1,13 +1,14 @@
 # Arsenal
 
 **Arsenal is a fork of [Artifact Keeper](https://github.com/artifact-keeper/artifact-keeper)** — the
-open-source artifact registry by Brandon Geraci and contributors, used under the MIT License.
+open-source artifact registry by Brandon Geraci and contributors, licensed under the MIT License.
+Arsenal itself is distributed under the Apache License 2.0, with those portions retained under MIT.
 Arsenal is maintained by [Indentia Platform](https://github.com/IndentiaPlatform) and is **not
 affiliated with, endorsed by, or supported by** the Artifact Keeper project or its maintainers.
 See [NOTICE](NOTICE) for provenance and attribution.
 
 [![CI](https://github.com/IndentiaPlatform/arsenal/actions/workflows/ci.yml/badge.svg)](https://github.com/IndentiaPlatform/arsenal/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
 
 An enterprise-grade, open-source artifact registry supporting **45+ package formats**. Built with Rust.
@@ -455,7 +456,9 @@ Have questions or ideas? Open an issue in [this repository](https://github.com/I
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+Apache License 2.0 — see [LICENSE](LICENSE) for details. Portions derived from Artifact Keeper remain
+under the MIT License; the retained upstream text is in [LICENSE-MIT](LICENSE-MIT). See
+[NOTICE](NOTICE) for the full provenance.
 
 ---
 

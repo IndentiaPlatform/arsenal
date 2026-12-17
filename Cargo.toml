@@ -5,7 +5,7 @@ members = ["backend"]
 [workspace.package]
 version = "1.12.3"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/yourorg/artifact-keeper"
 
 # Release codegen settings. All three are about the SIZE of the shipped binary
