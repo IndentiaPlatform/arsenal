@@ -394,7 +394,10 @@ fn rebound(
 }
 
 /// The bindings of every target (or of `only` one), by target name.
-async fn load_bindings(db: &PgPool, only: Option<&str>) -> ApiResult<HashMap<String, Bindings>> {
+async fn load_bindings<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    only: Option<&str>,
+) -> ApiResult<HashMap<String, Bindings>> {
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT b.target, b.kind, b.name, COALESCE(u.username, g.name) \
          FROM compat_permission_principals b \
@@ -447,6 +450,15 @@ fn first_unbound(
 /// A user or group that is gone by now (deleted after `validated`) is a 400
 /// and nothing is written: a target never silently grants nothing to a name.
 pub(crate) async fn store_target(db: &PgPool, t: &Target, replace: bool) -> ApiResult<bool> {
+    store_target_as(db, t, replace, None).await
+}
+
+async fn store_target_as(
+    db: &PgPool,
+    t: &Target,
+    replace: bool,
+    delegate: Option<Uuid>,
+) -> ApiResult<bool> {
     let sql = if replace {
         "INSERT INTO compat_permission_targets (name, document) VALUES ($1, $2) \
          ON CONFLICT (name) DO UPDATE SET document = $2, updated_at = now()"
@@ -460,6 +472,36 @@ pub(crate) async fn store_target(db: &PgPool, t: &Target, replace: bool) -> ApiR
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+    // Authorize the exact version we replace. A concurrent change or deletion
+    // must not let a delegate recreate a target or inherit broader permissions.
+    if let Some(id) = delegate {
+        let doc: Option<Value> = sqlx::query_scalar(
+            "SELECT document FROM compat_permission_targets WHERE name = $1 FOR UPDATE",
+        )
+        .bind(&t.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let bindings = load_bindings(&mut *tx, Some(&t.name)).await?;
+        let existing = doc
+            .as_ref()
+            .and_then(|d| bound_target(&t.name, d, &bindings))
+            .ok_or_else(|| {
+                ArtifactoryError::forbidden("Only administrators can create permission targets")
+            })?;
+        let username: String =
+            sqlx::query_scalar("SELECT username FROM users WHERE id = $1 AND is_active")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| ArtifactoryError::forbidden("Active user required"))?;
+        let groups: Vec<String> = sqlx::query_scalar(
+            "SELECT g.name FROM user_group_members m JOIN groups g ON g.id = m.group_id WHERE m.user_id = $1",
+        ).bind(id).fetch_all(&mut *tx).await.map_err(db_err)?;
+        validate_non_admin_delegation(&existing, t, &username, &groups)
+            .map_err(ArtifactoryError::forbidden)?;
+    }
     let written = sqlx::query(sql)
         .bind(&t.name)
         .bind(t.document())
@@ -905,14 +947,18 @@ pub(crate) fn validate_non_admin_delegation(
     caller_username: &str,
     caller_groups: &[String],
 ) -> Result<(), String> {
+    if existing.sections.keys().ne(updated.sections.keys()) {
+        return Err("Only administrators can change permission target sections".into());
+    }
     let caller_users = vec![caller_username.to_string()];
     for (sec_name, new_sec) in &updated.sections {
-        let Some(old_sec) = existing.sections.get(sec_name) else {
-            return Err(format!(
-                "Non-admin cannot add new section {sec_name} to permission target {}",
-                existing.name
-            ));
-        };
+        let old_sec = &existing.sections[sec_name];
+        if new_sec.repositories != old_sec.repositories
+            || new_sec.include != old_sec.include
+            || new_sec.exclude != old_sec.exclude
+        {
+            return Err("Only administrators can change repository or path coverage".into());
+        }
         let held = old_sec.actions_of(&caller_users, caller_groups);
         if !held.iter().any(|a| a == "manage") {
             return Err(format!(
@@ -969,26 +1015,27 @@ pub async fn create_or_replace(
     Path(name): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let t = validated(&state, &name, &body).await?;
-    if !caller.is_admin {
-        let existing = find_target(&state, &name).await?.ok_or_else(|| {
-            ArtifactoryError::new(
-                StatusCode::FORBIDDEN,
-                "Only administrators can create permission targets",
-            )
-        })?;
-        let groups: Vec<String> = sqlx::query_scalar(
-            "SELECT g.name FROM groups g JOIN user_groups ug ON ug.group_id = g.id WHERE ug.user_id = $1",
-        )
-        .bind(caller.user_id)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-        if let Err(msg) = validate_non_admin_delegation(&existing, &t, &caller.username, &groups) {
-            return Err(ArtifactoryError::new(StatusCode::FORBIDDEN, msg));
-        }
+    if matches!(
+        caller.allowed_repo_ids,
+        crate::models::access_scope::AccessScope::Restricted(_)
+    ) {
+        return Err(ArtifactoryError::forbidden(
+            crate::compat::auth::SCOPED_TOKEN_REFUSED,
+        ));
     }
-    store_target(&state.db, &t, true).await?;
+    if !caller.has_scope("admin") {
+        return Err(ArtifactoryError::forbidden(
+            "Token cannot manage permissions",
+        ));
+    }
+    let t = validated(&state, &name, &body).await?;
+    store_target_as(
+        &state.db,
+        &t,
+        true,
+        (!caller.is_admin).then_some(caller.user_id),
+    )
+    .await?;
     sync_grants(&state).await?;
     Ok(text_ok(StatusCode::OK, String::new()))
 }
