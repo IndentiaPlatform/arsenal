@@ -111,7 +111,7 @@ sha1 = { version = "0.10", features = ["oid"] }
 hmac = "0.12"
 
 # Encryption
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 
 # Secret-material zeroization: wipes plaintext key buffers on drop so the
 # decrypted PEM / OpenPGP armor bytes don't linger in freed heap memory
