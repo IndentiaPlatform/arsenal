@@ -26,7 +26,7 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 - **WASM Plugin System** - Extend with custom format handlers via WebAssembly (WIT-based, Wasmtime runtime)
 - **Security Scanning** - Automated vulnerability detection with Trivy and Grype, policy engine, quarantine workflow
 - **Hardened Containers** - All images built on [DISA STIG](https://www.cyber.mil/stigs/)-approved Red Hat UBI 9 base images, non-root execution, no shell or package manager in runtime
-- **Borg Replication** - Recursive peer mesh with swarm-based artifact distribution and P2P transfers
+- **Borg Replication** - Peer-to-peer replication between full Arsenal instances, so a site keeps serving when the origin is unreachable. Tiered per repository, from immediate to on-demand
 - **Full-Text Search** - OpenSearch-powered search across all repositories and artifacts
 - **Multi-Auth** - JWT, OpenID Connect, LDAP, SAML 2.0, and API token support
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
@@ -258,7 +258,56 @@ flowchart LR
 
 ## Borg Replication
 
-Recursive peer-to-peer replication where every node is a full Arsenal instance. No thin caches — each peer runs the same stack and can serve as an origin for other peers.
+Replication between Arsenal instances, where **every peer is a complete Arsenal
+installation** — its own backend, database and storage. There is no thin cache
+tier.
+
+### The problem it solves
+
+A single-origin registry makes every consumer pay for the distance. Builds in
+another region pull across the WAN, the origin is a single point of failure, and
+when the link drops the far side has nothing. An edge *cache* fixes the
+bandwidth half and none of the availability half: a cache cannot serve what it
+never fetched, so an unreachable origin is still an outage.
+
+Borg Replication inverts that. A peer holds its own copy and can serve it with
+no connection to anyone, and it can itself act as the origin for another peer —
+so regions can chain without funnelling everything through one host.
+
+### When it is worth running
+
+| Situation | Why it fits |
+|---|---|
+| **Multi-region fleets** | Builds pull from a peer in their own region instead of across the WAN. |
+| **Air-gapped and low-side/high-side** | A connected instance pushes into a sealed enclave over the peer mesh; the enclave is self-sufficient afterwards. See [Air-gapped deployments](docs/air-gapped.md). |
+| **Unstable or metered links** | Chunked transfers survive a dropped connection, and on-demand replication keeps the volume down. |
+| **Disaster resilience** | There is no origin to lose. Any peer can serve any other. |
+| **CI far from the origin** | A build farm stops waiting on cross-region pulls for every dependency. |
+
+If you run a single site, or you only want to cache an upstream, you do not want
+this — a [Remote repository](#supported-package-formats) is simpler and cheaper. Borg
+Replication costs you a full stack per peer.
+
+### Steering it: four replication tiers
+
+Replication is set per repository, per peer subscription. The tier is the main
+lever on how much traffic the mesh carries:
+
+| Tier | Behaviour | Reach for it when |
+|---|---|---|
+| `immediate` (P0) | Pushed to every assigned peer as soon as it is uploaded. | The artifact must exist everywhere the moment it is published — release tags, base images. |
+| `scheduled` (P1) | Replicated on a cron schedule. | You want the far side current, but not at upload-time cost. |
+| `on_demand` (P2) | Replicated only when a peer first asks for it. | The usual case: a peer needs a fraction of the catalogue, not all of it. |
+| `local_only` (P3) | Never replicated. | Internal-only artifacts, or ones too large to ship. |
+
+A subscription can also carry **include/exclude patterns**, so a peer can take
+release tags and skip snapshots rather than the whole repository:
+
+```json
+{"include_patterns": ["^v\\d+\\."], "exclude_patterns": [".*-SNAPSHOT$"]}
+```
+
+### What the mesh looks like
 
 ```mermaid
 graph TD
@@ -275,10 +324,41 @@ graph TD
     P2 <-->|"P2P Mesh"| P4
 ```
 
-- **Recursive peers** - Every peer is a full instance (backend, DB, storage) that can originate replication to other peers
-- **Swarm-based distribution** - Artifacts replicate across the mesh based on demand
-- **Chunked transfers** - Large artifacts split for reliable delivery over unstable links
-- **Network-aware scheduling** - Bandwidth and latency profiling for optimal routing
+Links are recorded per direction with measured network metrics, and each peer
+carries a status (`active`, `probing`, `unreachable`, `disabled`) so routing can
+avoid a link that is down. Large artifacts are split into chunks for delivery
+over links that drop.
+
+### Setting one up
+
+Register the peer, subscribe a repository to it, then let the first sync run:
+
+```bash
+curl -X POST "$LOW/api/v1/peers" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"name": "high-side", "endpoint_url": "https://arsenal.internal", "api_key": "<peer-key>"}'
+
+curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories" \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{"repository_id": "<repo-uuid>", "replication_mode": "push"}'
+
+curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories/<repo-uuid>/sync" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Each instance is identified by `PEER_INSTANCE_NAME`, `PEER_PUBLIC_ENDPOINT` and
+`PEER_API_KEY`.
+
+### What it does not do
+
+- **Replication is push-only.** `pull` is not implemented: it was the column
+  default, so a subscription written without a mode silently replicated nothing
+  (#5293). The default is now `push` and the API refuses `pull`.
+- **A peer is a full installation**, not a lightweight agent. Budget a database
+  and storage per peer.
+- **Exporting a bundle across a physical gap** (no network path at all) is
+  planned, not built (#2464). Today you need *some* reachable path between the
+  two sides.
 
 ## WASM Plugin System
 
