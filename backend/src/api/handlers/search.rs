@@ -829,10 +829,9 @@ pub async fn quick_search(
     };
 
     let service = SearchService::new(state.db.clone());
-    let response = service.search(search_query).await?;
-
-    let results = response
-        .items
+    let results = service
+        .quick_matches(search_query, limit)
+        .await?
         .into_iter()
         .map(build_search_result_item)
         .collect();

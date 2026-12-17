@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { check } from './indentiadb.mjs';
-import { account, read, validateGrants, validateName } from './state.mjs';
+import { account, read, validateGrants, validateName, effectiveGrants } from './state.mjs';
 
 // Rerunning the same export must not reactivate an account, roll back a
 // permission edit or replace an existing principal with the same login.
@@ -23,6 +23,13 @@ export async function stageAccounts(db, file) {
   for (const row of rows) {
     validateName(row.name);
     validateGrants(row.grants);
+    if (row.sources !== undefined) {
+      const expected = effectiveGrants(row.grants.map((g) => ({ ...g, groupId: null })));
+      check(
+        JSON.stringify(effectiveGrants(row.sources)) === JSON.stringify(expected),
+        'Inconsistent grant provenance',
+      );
+    }
     check(
       typeof row.sourceId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(row.sourceId),
       'Invalid source identity',
@@ -38,7 +45,14 @@ export async function stageAccounts(db, file) {
       check(current.data.sourceId === row.sourceId, 'Account already owned by another identity');
       continue;
     }
-    await account(db, row.name, { action: 'stage', sourceId: row.sourceId, grants: row.grants });
+    await account(db, row.name, {
+      action: 'stage',
+      sourceId: row.sourceId,
+      grants: row.grants,
+      sources: row.sources,
+      wasAdmin: row.wasAdmin,
+      wasActive: row.wasActive,
+    });
     staged++;
   }
   return { staged, alreadyPresent: rows.length - staged };

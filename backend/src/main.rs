@@ -134,6 +134,23 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
     };
 
+    // Select the native registry before creating any SQL pool, running
+    // migrations or spawning the legacy scheduler. Never switch modes on
+    // a connection failure.
+    match std::env::var("ARSENAL_RUNTIME").as_deref() {
+        Ok("indentiadb") => {
+            return arsenal_indentiadb::serve(runtime_shutdown_token.cancelled_owned())
+                .await
+                .map_err(|e| arsenal_backend::error::AppError::Config(e.to_string()));
+        }
+        Ok("legacy") | Err(std::env::VarError::NotPresent) => {}
+        _ => {
+            return Err(arsenal_backend::error::AppError::Config(
+                "Invalid ARSENAL_RUNTIME".into(),
+            ))
+        }
+    }
+
     // Load environment variables
     if let Ok(env_file) = std::env::var("AK_ENV_FILE") {
         dotenvy::from_path(&env_file).ok();

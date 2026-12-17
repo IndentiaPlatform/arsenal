@@ -7,7 +7,8 @@ import { authenticate, permits, read } from './state.mjs';
 import { enqueue, validTask, validReport } from './jobs.mjs';
 import { report } from './graph.mjs';
 import { blob, verifiedCopy, validPath } from './catalog.mjs';
-import { resolve, visible, search, upload, decide, validRepository } from './objects.mjs';
+import { resolve, visible, upload, decide, validRepository } from './objects.mjs';
+import { searchRequest } from './search.mjs';
 import { check } from './indentiadb.mjs';
 
 function reply(res, status, data) {
@@ -33,6 +34,14 @@ async function parseBody(req) {
 async function handle(ctx, req, res) {
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (req.method === 'GET' && req.url === '/health') return reply(res, 200);
+  if (req.method === 'GET' && req.url === '/readyz') {
+    const query = ctx.catalog
+      ? 'GRAPH <' + ctx.db.ns + 'catalogs> { <' + ctx.db.ns + 'catalog/' + ctx.catalog + '> a:count ?n }'
+      : 'GRAPH <' + ctx.db.ns + 'accounts> { ?s a:value ?n }';
+    const rows = await ctx.db.select('SELECT ?n WHERE { ' + query + ' } LIMIT 1');
+    return reply(res, rows.length ? 200 : 503);
+  }
   const login = () => authenticate(ctx.db, req.headers.authorization);
   const identity = await login();
   if (!identity) {
@@ -68,12 +77,16 @@ async function handle(ctx, req, res) {
       return reply(res, 400);
     return reply(res, 200, await report(ctx.db, revision, kind, issue));
   }
-  if (raw === '/api/v1/search/quick' && method === 'GET') {
-    const repo = params.get('repository'),
-      term = params.get('q');
-    if (!validRepository(repo) || !validPath(term)) return reply(res, 400);
-    if (!permits(identity, repo, 'read')) return reply(res, 403);
-    return reply(res, 200, { items: await search(ctx, repo, term) });
+  const web = raw === '/artifactory/api/search/artifact';
+  if ((web || raw === '/api/v1/search/quick') && method === 'GET') {
+    const [status, body] = await searchRequest(
+      ctx,
+      identity,
+      params,
+      web,
+      req.headers['x-result-detail'] === 'info',
+    );
+    return reply(res, status, body);
   }
   const artifact = /^\/artifactory\/([^/]+)\/(.+)$/.exec(raw);
   if (!artifact) return reply(res, 404);

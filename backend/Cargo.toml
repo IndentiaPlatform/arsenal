@@ -37,6 +37,7 @@ test-shard-services-2 = []
 test-shard-router = []
 
 [dependencies]
+arsenal-indentiadb = { path = "indentiadb" }
 openssl = { workspace = true, optional = true }
 # Async runtime
 tokio.workspace = true

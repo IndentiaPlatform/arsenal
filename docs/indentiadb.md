@@ -2,12 +2,12 @@
 
 ## Standalone registry
 
-The API, CLI and worker require Node.js 22+ and one IndentiaDB tenant. Only
-the SPARQL endpoint is needed. The operator runs the CLI inside the same
-trust boundary as the database. A report worker needs access to snapshots
-and jobs. Inventory workers also need read access to registry objects and
-permission to publish snapshots. The API needs to read accounts and snapshots
-and manage live objects and jobs. Reserve account writes for operators.
+The Rust HTTP server uses IndentiaDB directly. The CLI and worker require
+Node.js 22+. Use the same tenant and catalog revision for all three.
+The API needs read access to accounts and published snapshots and read/write
+access to sessions, jobs and live objects. Reserve account writes for the
+operator. Workers need queue access, read access to the objects they process
+and write access to snapshots for inventory publication.
 
 Use the tenant slug from the service token. Graphs live under
 `https://id.indentia.ai/sources/{tenant}/arsenal/`. Enforce tenant scope in
@@ -22,11 +22,19 @@ never passed as command arguments. No credentials are needed in source files.
 
 ### Package the runtime
 
-Run `sh registry/package.sh > arsenal-indentiadb.tar.gz` at the source root.
-Extract into an empty directory on the target machine. Run the operator
-commands from that directory. The archive includes the runtime modules,
-report queries, example, notices and this guide. The two read-only SQL
-export scripts stay in the source checkout for the migration operator.
+Build the SQL-free HTTP server with `cargo build --locked --release -p arsenal-indentiadb`.
+Package it for the current platform with
+`sh registry/package-native.sh > arsenal-indentiadb.tar.gz`. Set
+`ARSENAL_NATIVE_BIN` for a non-default build path. Extract into an empty
+directory and verify the checksum before running. The migration SQL and
+source download verification script remain in the checkout. The smaller
+`sh registry/package.sh` bundle includes a bearer-only Node.js API
+(`node registry/cli.mjs serve`) for installations without a Rust executable.
+
+The combined Rust binary selects the same API with the process environment
+variable `ARSENAL_RUNTIME=indentiadb` before loading the legacy configuration.
+It never falls back to the old database when IndentiaDB is unavailable.
+The default combined mode still runs the legacy backend.
 
 ### Start the API and worker
 
@@ -39,13 +47,13 @@ Keep the same catalog revision across API processes and operator commands.
 # One-time provisioning with a dedicated administrator key
 bws run -- node registry/cli.mjs account admin operator
 # Run these in separate terminals without the provisioning key
-bws run -- node registry/cli.mjs serve
+bws run -- ./bin/arsenal-indentiadb
 bws run -- node registry/cli.mjs worker
 ```
 
 The API binds only to loopback. `ARSENAL_PORT` defaults to 8080. Terminate
 TLS and apply request limits at a trusted reverse proxy before exposing it
-to clients. API calls require `Authorization: Bearer <login>:<key>`. The API
+to clients. Service clients send `Authorization: Bearer <login>:<key>`. The API
 reads the account on every request. It returns 401 for a disabled account
 or invalid key, 403 for a missing permission and 503 on database failure.
 `GET /api/v1/me` shows the caller's effective grants.
@@ -79,25 +87,54 @@ bws run -- node registry/cli.mjs stage-accounts /private/accounts.jsonl
 bws run -- node registry/cli.mjs account show publisher
 ```
 
-Imported users start **disabled and non-administrative**. The exporter
-flattens unconditional user, group and project rules to existing repository
-keys. It uses repository-specific roles only where no matching rule exists.
-It omits global roles, administrator privileges and any repository with a
-conditional rule for the principal. Group membership changes after export
-require separate permission updates. Review each account against its original
-restrictions, replace its grants if necessary and use `account rotate` to
-activate it with a new key. Reimport skips previously staged identities and
-refuses conflicting logins. A legacy SSO, MFA or password session cannot
-authenticate against this API.
+Imported identities start **disabled and non-administrative**. No previous
+password, session, SSO or MFA enrollment authenticates against this service.
+Review each account before issuing a new BWS key with `account rotate`.
+For a previously active source administrator, an operator may explicitly
+run `bws run -- node registry/cli.mjs account restore-admin NAME` with a
+fresh key while the account is still inactive. This action rejects ordinary
+users. Reimport skips staged identities and refuses conflicting logins.
+
+The export records unconditional direct, project and group grants for
+existing repository keys. It uses repository roles only where no matching
+rule exists. A conditional rule suppresses that principal's repository pair.
+Global roles and conditional grants need manual review. View the original
+group UUIDs in `account show NAME`. Run
+`bws run -- node registry/cli.mjs account revoke-group NAME GROUP_UUID`
+to remove the specified group's contributions for that account. Independent
+grants remain in effect. Replacing the complete permission list removes its
+old group associations. Membership changes in the source do not synchronize.
+
+### Browser sessions
+
+Use the Rust API behind same-origin HTTPS and preserve the original Host
+header. POST the account name and a freshly issued account key as
+`username` and `password` to `/api/v1/auth/login`. The browser receives a
+Secure, HttpOnly, SameSite=Strict cookie. IndentiaDB stores the session
+digest and account version. The JSON token fields stay empty. A session
+lasts 15 minutes. POST to `/api/v1/auth/refresh` to rotate the cookie, up
+to eight hours from login. POST to `/api/v1/auth/logout` to invalidate it.
+Rotation, disablement and permission edits invalidate prior cookies.
+Use the bearer API for service integrations. Source SSO, MFA and password
+flows require the legacy installation. Do not remove required controls
+when selecting accounts for migration.
 
 ### Generic files
 
 | Method and path | Behavior |
 | --- | --- |
 | `PUT /artifactory/{repository}/{path}` | Requires write permission, Content-Length and X-Checksum-Sha256. Maximum 1 GiB. A verified upload starts as unscanned. Existing paths return 409. |
-| `GET` or `HEAD /artifactory/{repository}/{path}` | Requires read permission. Only clean or released files are visible. Downloads verify the digest before sending bytes. |
-| `GET /api/v1/search/quick?repository=libs&q=demo` | Searches released paths and exact SHA-256 values within the authorized repository. Narrow searches with more than 100 matches. |
+| `GET` or `HEAD /artifactory/{repository}/{path}` | Requires read permission. Visible files are clean, released or verified as previously unheld. Downloads verify the digest before sending bytes. |
+| `GET /api/v1/search/quick?repository=libs&q=demo` | Searches visible paths and exact SHA-256 values within the authorized repository. Narrow searches with more than 100 matches. |
+| `GET /api/v1/search/quick?q=demo&limit=10` | Returns `results` across readable repositories. The default limit is 10, maximum 50. Single alphanumeric terms of 4–32 characters tolerate one edit. |
+| `GET /artifactory/api/search/artifact?name=*demo*&repos=libs` | File name glob with * and ?. Omit repos for all readable repositories. Send `X-Result-Detail: info` for paths, sizes and dates. |
 | `DELETE /artifactory/{repository}/{path}` | Requires delete permission and the current X-Checksum-Sha256. A tombstone prevents the original import from reappearing. |
+
+Administrators can inspect rejected file names through global quick search
+and web search. Downloads and scoped registry searches keep them hidden.
+The API returns 422 when an initial query exceeds 4,096 candidates.
+Use `GET /readyz` to verify access to the catalog marker or provisioned accounts.
+A failed database check returns 503. The liveness route is `GET /health`.
 
 After an independent scan and policy review, an operator can release or reject
 the exact digest. This command records a decision. It does not run a scanner.
@@ -147,11 +184,58 @@ a filesystem path outside the registry or a network location.
   Inspect `result.verified` even for a completed job. A successful integrity
   check cannot release an unscanned file.
 
-Existing scan, replication, migration and backup jobs use their original
-handlers and queues. Drain them on the source before retiring it. The
-importer never copies or executes arbitrary pending jobs.
+### Migrate the scan queue
 
-## Database connections
+Freeze writes, stop the source schedulers and wait for active scans to
+finish before exporting. A running lease aborts the export. Capture the
+queue and accounts in the same freeze as the catalog. Keep these files
+private. Use the source checkout for the read-only export commands.
+
+```sh
+umask 077
+bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-jobs.sql > /private/scans.jsonl
+# After importing the catalog, set ARSENAL_CATALOG to its verified revision
+bws run -- node registry/cli.mjs stage-scans /private/scans.jsonl
+```
+
+Each record keeps its UUID, priority, attempts, retry limit and earliest run
+time. Repeating the same import leaves the existing state intact. A different
+catalog or a changed record under the same ID causes a conflict. An instance
+administrator can inspect the job at `GET /api/v1/jobs/{id}`.
+
+- A pending `hosted_upload` or `proxy_file` with an exact digest in the
+  imported repository can run as an offline vulnerability scan. The worker
+  checks the file size and digest before invoking Trivy. Set absolute paths
+  in `ARSENAL_TRIVY_BIN` and `ARSENAL_TRIVY_CACHE` and supply a populated
+  offline database before starting that worker. Check its freshness separately.
+  The scan records findings and never changes the release status.
+- Unresolved digests, unsupported kinds, incomplete scan coverage, prepared
+  scans, identity constraints and requeue requests require review. The
+  importer preserves unsupported entries as `review` and never runs a source
+  command. A scan that identifies no packages also enters `review`. Failed
+  source jobs remain failed. Inspect all such entries before cutover.
+- Replication, backup and migration queues still require their source
+  handlers. Keep the source available until they have drained.
+
+### Retain job status history
+
+The separate history export covers 13 source queues, including backups,
+restore, sync, distribution, MCP, Nexus and migration tasks. Use it during
+the same freeze to preserve the source table, ID, state and creation time.
+Scheduling, commands, destinations and results remain with the source.
+This export contains no executable tasks. A completed, failed or cancelled
+job becomes an `archived` reference. Other states are marked `review`.
+An administrator can inspect each reference at `GET /api/v1/jobs/{id}`.
+For a non-UUID source ID the CLI returns a stable replacement UUID in
+`remapped`. Keep that mapping alongside the private export.
+
+```sh
+umask 077
+bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-job-history.sql > /private/history.jsonl
+bws run -- node registry/cli.mjs stage-history /private/history.jsonl
+```
+
+## Legacy distribution database connections
 
 Use a dedicated tenant, index prefix and service accounts per installation.
 Deny other principals access to both the named graphs and the search indices.
@@ -234,12 +318,23 @@ backups until all workflows have been verified.
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > catalog.jsonl
+bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
+# Optional while the original API is still online
+bws run -- node registry/verify-downloads.mjs source.jsonl > catalog.jsonl
 export ARSENAL_BLOB_ROOT=/private/arsenal/blobs
 catalog=$(bws run -- node registry/cli.mjs migrate catalog.jsonl /mnt/arsenal/storage | jq -er .revision)
 bws run -- node registry/cli.mjs find "$catalog" libs demo
 bws run -- node registry/cli.mjs get "$catalog" libs example/demo.bin ./demo.bin
 ```
+
+The optional verification step uses `ARSENAL_SOURCE_URL` and a BWS-supplied
+`ARSENAL_SOURCE_TOKEN` with the intended audience's read scope. It reads
+only generic local uploads whose quarantine state, hold time and hold source
+were all null. Only HTTP 200 with matching size and SHA-256 preserves the
+state as `not_quarantined`. This is evidence of prior visibility, never a
+clean scan. Denials remain hidden and mismatched bytes stop verification.
+Use the unverified source file directly to keep all unknown entries hidden.
+Protect both exports from modification.
 
 Configure the source via libpq environment variables. Only the export needs
 a source connection. The manifest contains private artifact metadata. Keep it
@@ -248,16 +343,16 @@ deduplicates by digest within a tenant, and compares each batch to the records
 read from IndentiaDB. Missing objects, duplicate coordinates, invalid paths
 and incomplete input prevent catalog publication. Retries reuse verified
 objects. The CLI searches by repository plus path substring or exact SHA-256.
-Retrieval allows only `clean` or `released` entries and refuses to replace an
-existing file. The catalog is a point-in-time operator view and cannot enforce
-subsequent permission changes, holds or revocations. Do not expose it directly
-to users.
+CLI reads honor the latest decisions and tombstones. Retrieval refuses to
+overwrite files. The operator has tenant-wide privileges. Keep the CLI and
+private storage outside the user-facing trust boundary.
 
-The catalog import covers live filesystem artifacts. Use the separate account
-export above to migrate identities and grants. S3 content, policy history,
-queues, replication state and protocol metadata are outside this import.
-The Rust distribution still runs SQL migrations on startup. These commands
-leave the source database intact.
+The catalog import covers live filesystem artifacts. Use the separate
+account and scan imports above for grants and jobs. S3 content, policy
+history, other queues, replication state and package-specific metadata
+remain with the source. Keep a snapshot and prevent concurrent writers.
+If validation fails, keep writes frozen and route clients back to the
+source. Reconcile any destination writes before switching back.
 
 ## Verification
 
@@ -275,3 +370,14 @@ first tenant and `ARSENAL_TEST_OTHER` as a writer for the second. Run
 `bws run -- node --test registry/graph.test.mjs`. The test publishes an
 example in each tenant and checks anonymous, read-only and cross-tenant
 access, including a check for residual triples after denied writes.
+
+For the cross-runtime integration test, set `ARSENAL_NATIVE_BIN` to the
+absolute path of the compiled Rust binary and set `ARSENAL_TEST_DB` as
+above. To include real offline scans, also set `ARSENAL_TRIVY_BIN` and
+`ARSENAL_TRIVY_CACHE` to the executable and a preloaded cache. The test
+suite uses synthetic identities and artifacts in disposable tenant graphs.
+
+```sh
+cargo test --locked -p arsenal-indentiadb
+bws run -- node --test registry/*.test.mjs
+```

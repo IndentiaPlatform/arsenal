@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { check } from './indentiadb.mjs';
+import { scan } from './scans.mjs';
 import { graph, replace } from './state.mjs';
-import { resolve, visible, validRepository } from './objects.mjs';
+import { resolve, validRepository } from './objects.mjs';
 import { blob, validPath } from './catalog.mjs';
 import { publish, report, reports } from './graph.mjs';
 
@@ -56,11 +57,15 @@ export async function claim(db, now = Date.now(), leaseMs = 120000) {
   );
   const candidates = queued
     .map((r) => JSON.parse(r.v))
-    .filter(({ data }) => data.state === 'pending' || (data.state === 'running' && data.until <= now))
-    .sort((a, b) => a.data.createdAt - b.data.createdAt);
+    .filter(
+      ({ data }) =>
+        (data.state === 'pending' && (data.nextAttemptAt ?? 0) <= now) ||
+        (data.state === 'running' && data.until <= now),
+    )
+    .sort((a, b) => (b.data.priority ?? 0) - (a.data.priority ?? 0) || a.data.createdAt - b.data.createdAt);
   for (const prev of candidates) {
     const next = { ...prev.data, attempts: prev.data.attempts + 1, state: 'running', until: now + leaseMs };
-    if (next.attempts > 3) {
+    if (next.attempts > (next.maxAttempts ?? 3)) {
       await replace(db, 'jobs', prev.key, prev, { ...prev.data, state: 'failed' });
       continue;
     }
@@ -73,7 +78,14 @@ export async function claim(db, now = Date.now(), leaseMs = 120000) {
 export async function finish(db, job, success, now = Date.now()) {
   if (job.data.state !== 'running' || now >= job.data.until) return false;
   const { until, ...data } = job.data;
-  data.state = success ? 'completed' : data.attempts >= 3 ? 'failed' : 'pending';
+  data.state = success
+    ? success.requiresReview
+      ? 'review'
+      : 'completed'
+    : data.attempts >= (data.maxAttempts ?? 3)
+      ? 'failed'
+      : 'pending';
+  if (!success && data.source) data.nextAttemptAt = now + 60000;
   data.updatedAt = now;
   if (success) data.result = success;
   return Boolean(await replace(db, 'jobs', job.key, job, data));
@@ -86,7 +98,11 @@ async function processObject(ctx, task) {
   const { row } = await resolve(ctx, repository, path);
   check(row && row.quarantine !== 'deleted' && row.sha256 === sha256, 'Object changed');
   const inventory = kind === 'publish';
-  if (inventory) check(visible(row) && row.size <= 16 * 1024 ** 2, 'Inventory unavailable');
+  if (inventory)
+    check(
+      ['released', 'clean'].includes(row.quarantine) && row.size <= 16 * 1024 ** 2,
+      'Inventory unavailable',
+    );
   const bytes = [],
     hash = createHash('sha256');
   let size = 0;
@@ -99,7 +115,10 @@ async function processObject(ctx, task) {
   const verified = hash.digest('hex') === sha256 && row.size === size;
   if (!inventory) return { repository, path, sha256, size, verified };
   const latest = await resolve(ctx, repository, path);
-  check(verified && visible(latest.row) && latest.row.sha256 === sha256, 'Inventory changed');
+  check(
+    verified && ['released', 'clean'].includes(latest.row?.quarantine) && latest.row.sha256 === sha256,
+    'Inventory changed',
+  );
   return publish(ctx.db, JSON.parse(Buffer.concat(bytes).toString('utf8')));
 }
 
@@ -111,13 +130,18 @@ export async function work(db, { storage, catalog } = {}) {
   let result;
   try {
     const task = job.data.task;
-    check(validTask(task), 'Unknown job');
-    result = reports.includes(task.kind)
-      ? await report(db, task.revision, task.kind, task.issue)
-      : await processObject({ db, storage, catalog }, task);
+    if (task?.kind === 'scan' && job.data.source) result = await scan({ db, storage, catalog }, job);
+    else {
+      check(validTask(task), 'Unknown job');
+      result = reports.includes(task.kind)
+        ? await report(db, task.revision, task.kind, task.issue)
+        : await processObject({ db, storage, catalog }, task);
+    }
     check(Buffer.byteLength(JSON.stringify(result)) <= 256 * 1024, 'Result too large for queue');
   } catch {
     return { key: job.key, completed: false, recorded: await finish(db, job, null) };
   }
-  return { key: job.key, completed: await finish(db, job, result) };
+  const saved = await finish(db, job, result);
+  if (result.requiresReview) return { key: job.key, completed: false, review: saved };
+  return { key: job.key, completed: saved };
 }

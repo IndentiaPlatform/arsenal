@@ -35,37 +35,42 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 
 ## Run Arsenal on IndentiaDB
 
-The standalone registry stores accounts, repository permissions, artifact
-metadata, release decisions, background jobs and the software supply
-chain knowledge graph in **IndentiaDB**. It uses a private directory for
-artifact bytes. The API and workers run without an SQL server or a separate
-search service.
+The native Rust registry stores accounts, permissions, browser sessions,
+artifact metadata, search data, jobs and the software supply chain knowledge
+graph in **IndentiaDB**. It uses one SPARQL endpoint and a private filesystem
+for content-addressed bytes. It can start with PostgreSQL and OpenSearch
+offline. The standalone Rust dependency tree excludes SQLx and database
+drivers for the old stack.
 
-Use Node.js 22+ and a dedicated IndentiaDB tenant. Set `ARSENAL_TENANT`,
-`INDENTIADB_URL` and an absolute `ARSENAL_BLOB_ROOT`. Supply the tenant token
-via BWS. For the one-time administrator setup, also supply
-`ARSENAL_ACCOUNT_KEY`, a unique random 32-byte key encoded as unpadded
+Build the API with `cargo build --locked --release -p arsenal-indentiadb`.
+Use Node.js 22+ for the operator CLI and worker. Set `ARSENAL_TENANT`,
+`INDENTIADB_URL` and an absolute `ARSENAL_BLOB_ROOT`. Supply the database
+token through BWS. For one-time administrator setup, inject a separate
+`ARSENAL_ACCOUNT_KEY` containing 32 random bytes encoded as unpadded
 base64url. Keep this key out of the API and worker environments.
 
 ```sh
 bws run -- node registry/cli.mjs account admin operator
-bws run -- node registry/cli.mjs serve
-# In another terminal, with the same tenant and database
+bws run -- ./target/release/arsenal-indentiadb
+# In another terminal, with the same tenant and storage
 bws run -- node registry/cli.mjs worker
 ```
 
-The API listens on `127.0.0.1:8080`. Use `Authorization: Bearer operator:<key>`
-for administrator calls. Give other accounts explicit repository grants.
-[Operations and migration](docs/indentiadb.md) covers account import, key
-rotation, uploads, quarantine, permission changes and background processing.
+The HTTP service binds to loopback on port 8080. Send a bearer key as
+`Authorization: Bearer operator:<key>` or sign in with the account name and
+its new key through the same-origin HTTPS login route. The fast search
+route and the web client's artifact name search both enforce repository
+permissions. The [migration guide](docs/indentiadb.md) covers verified
+downloads, account activation, inherited grants, queued scans and rollback.
+[Package the Rust runtime](registry/package-native.sh) to deploy the API,
+CLI and worker together.
 
-**Scope of the migration.** This runtime serves generic files. Its workers
-verify artifact integrity, publish released inventories and run the five
-reports below. The existing Rust distribution and its Compose deployment
-still use PostgreSQL for package protocols, identity providers, authorization,
-scanners, replication and other queues. Its accounts and jobs are independent.
-Keep that installation available for the workflows you still use. See the
-[standalone package](registry/package.sh) to build the IndentiaDB runtime alone.
+**Migration boundary.** The same native service can run inside the combined
+`arsenal` binary with `ARSENAL_RUNTIME=indentiadb`. This selects the generic
+registry, search, sessions, reports and jobs described here. The combined
+binary defaults to legacy mode. Its full set of package protocols, SSO,
+replication, other queues and the original Compose deployment still depend on
+PostgreSQL. Retain the source for any workflows that have not been migrated.
 
 ## Software supply chain knowledge graph
 
@@ -108,7 +113,7 @@ Instance administrators can also call
 issue filter shown above. The server selects the tenant. Repository-scoped
 tokens cannot read these cross-repository reports.
 
-## Rust distribution architecture
+## Legacy Rust distribution architecture
 
 ```mermaid
 graph LR

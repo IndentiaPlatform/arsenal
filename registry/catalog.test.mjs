@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { IndentiaDB, sha } from './indentiadb.mjs';
-import { migrate, lookup, retrieve } from './catalog.mjs';
+import { migrate, lookup } from './catalog.mjs';
+import { retrieve } from './objects.mjs';
+import { search } from './search.mjs';
 
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), 'arsenal-test-'));
@@ -76,7 +78,7 @@ if (process.env.ARSENAL_TEST_DB) {
 if (process.env.ARSENAL_TEST_DB) {
   test('real IndentiaDB: deletion and replacement never resurrect the catalog digest', async (t) => {
     const { Readable } = await import('node:stream');
-    const { decide, resolve, search, upload } = await import('./objects.mjs');
+    const { decide, resolve, upload } = await import('./objects.mjs');
     const { dir, file, storage, row, manifest } = await setup(t);
     const endpoint = process.env.ARSENAL_TEST_DB;
     assert.equal(new URL(endpoint).hostname, '127.0.0.1');
@@ -90,6 +92,10 @@ if (process.env.ARSENAL_TEST_DB) {
     await decide(ctx, repository, path, sha256, 'deleted');
     assert.deepEqual(await find(sha256), []);
     assert.equal((await resolve(ctx, repository, path)).row.quarantine, 'deleted');
+    await assert.rejects(
+      retrieve(db, catalog, repository, path, join(dir, 'tombstoned'), storage),
+      /not released/,
+    );
     const changed = Buffer.from('updated');
     await upload(
       ctx,

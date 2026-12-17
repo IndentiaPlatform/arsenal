@@ -407,7 +407,7 @@ impl SearchService {
         let offset = normalize_offset(query.offset);
         let limit = normalize_limit(query.limit);
 
-        let items = self.execute_search(&query, offset, limit).await?;
+        let items = self.execute_search(&query, offset, limit, false).await?;
         let total = self.count_results(&query).await?;
         let facets = self
             .get_facets(
@@ -426,11 +426,42 @@ impl SearchService {
         })
     }
 
+    /// A filename like log4j-core-2.14.1.jar can be tokenized as a single
+    /// host by the text parser. Fill remaining quick-search slots with
+    /// literal filename and path hits under the same repository and MCP scope.
+    /// The generic handler may store only the first directory in a.name.
+    pub(crate) async fn quick_matches(
+        &self,
+        mut query: SearchQuery,
+        limit: i64,
+    ) -> Result<Vec<SearchResult>> {
+        let mut hits = self.execute_search(&query, 0, limit, false).await?;
+        let term = query.q.take().unwrap_or_default();
+        if hits.len() < limit as usize
+            && term.len() >= 3
+            && term
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            query.name = Some(format!("*{term}*"));
+            for hit in self.execute_search(&query, 0, limit, true).await? {
+                if hits.iter().all(|old| old.id != hit.id) {
+                    hits.push(hit);
+                    if hits.len() == limit as usize {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
     async fn execute_search(
         &self,
         query: &SearchQuery,
         offset: i64,
         limit: i64,
+        include_path: bool,
     ) -> Result<Vec<SearchResult>> {
         let q_filter = build_tsquery_filter(query.q.as_deref());
         let name_filter = build_name_filter(query.name.as_deref());
@@ -468,7 +499,7 @@ impl SearchService {
                   AND r.key NOT LIKE '~deleting~%'
                   AND {q_match}
                   AND ($2::text IS NULL OR r.format::text = $2)
-                  AND ($3::text IS NULL OR a.name ILIKE $3 ESCAPE '\')
+                  AND ($3::text IS NULL OR a.name ILIKE $3 ESCAPE '\' {path_match})
                   AND ($7::uuid[] IS NULL OR r.id = ANY($7))
                   AND ($8::uuid[] IS NULL OR r.id <> ALL($8) OR a.id = ANY($9))
                   AND ($6 = false OR r.visibility = 'public')
@@ -477,6 +508,11 @@ impl SearchService {
                 OFFSET $4
                 LIMIT $5
                 "#,
+            path_match = if include_path {
+                r"OR a.path ILIKE $3 ESCAPE '\'"
+            } else {
+                ""
+            },
             q_match = SEARCH_VECTOR_MATCH,
             order_by = order_by,
             field_filters = field_filter_sql(10),

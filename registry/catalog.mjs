@@ -26,11 +26,20 @@ function validate(row) {
   );
   check(['private', 'internal', 'public'].includes(row.visibility), 'Invalid repository visibility');
   check(
-    ['clean', 'released', 'unscanned', 'flagged', 'rejected', 'quarantined', 'unknown'].includes(
-      row.quarantine,
-    ),
+    [
+      'clean',
+      'released',
+      'unscanned',
+      'flagged',
+      'rejected',
+      'quarantined',
+      'unknown',
+      'not_quarantined',
+    ].includes(row.quarantine),
     'Invalid quarantine state',
   );
+  if (row.quarantine === 'not_quarantined')
+    check(row.sourceUnheld === true && row.verifiedDownload === row.sha256, 'Missing verified source read');
 }
 
 async function sourcePath(root, item) {
@@ -188,13 +197,4 @@ export async function lookup(db, revision, repository, term, exact = false) {
     check(row.repository === repository && (!exact || row.path === term), 'Artifact identity mismatch');
     return row;
   });
-}
-
-export async function retrieve(db, revision, repository, path, destination, storage) {
-  const rows = await lookup(db, revision, repository, path, true);
-  check(rows.length === 1, 'Expected exactly one artifact');
-  const row = rows[0];
-  check(['released', 'clean'].includes(row.quarantine), 'Artifact not released');
-  await verifiedCopy(blob(storage, db.tenant, row.sha256), destination, row.sha256, row.size, false);
-  return { destination, sha256: row.sha256, size: row.size };
 }

@@ -1,13 +1,15 @@
-import { migrate, lookup, retrieve } from './catalog.mjs';
+import { migrate } from './catalog.mjs';
 import { readFile, mkdir } from 'node:fs/promises';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { IndentiaDB, check } from './indentiadb.mjs';
 import { publish, report } from './graph.mjs';
 import { stageAccounts } from './accounts.mjs';
+import { stageScans, stageHistory } from './scans.mjs';
 import { work } from './jobs.mjs';
 import { account, read } from './state.mjs';
-import { decide } from './objects.mjs';
+import { search } from './search.mjs';
+import { decide, retrieve } from './objects.mjs';
 import { server } from './server.mjs';
 
 async function main([command, key, kind, issue, ...rest]) {
@@ -41,18 +43,27 @@ async function main([command, key, kind, issue, ...rest]) {
     return;
   }
   if (command === 'work' && !key) return work(db, { storage, catalog });
+  if (command === 'stage-history' && key && !kind) return stageHistory(db, key);
+  if (command === 'stage-scans' && key && !kind) return stageScans({ db, catalog }, key);
   if (command === 'stage-accounts' && key && !kind) return stageAccounts(db, key);
   if (command === 'account' && kind && !rest.length) {
     if (key === 'show' && !issue) {
       const current = await read(db, 'accounts', kind);
       check(current, 'Unknown account');
-      const { active, admin, grants, sourceId } = current.data;
-      return { name: kind, active, admin, grants, sourceId };
+      const { active, admin, grants, sourceId, wasActive, wasAdmin, sources } = current.data;
+      return { name: kind, active, admin, grants, sourceId, wasActive, wasAdmin, sources };
     }
-    check(['admin', 'create', 'rotate', 'disable', 'permissions'].includes(key), 'Unknown account command');
-    check(key === 'permissions' ? !!issue : !issue, 'Only permissions requires a grants file');
+    check(
+      ['admin', 'create', 'rotate', 'disable', 'permissions', 'restore-admin', 'revoke-group'].includes(key),
+      'Unknown account command',
+    );
+    check(
+      ['permissions', 'revoke-group'].includes(key) ? !!issue : !issue,
+      'Invalid account command arguments',
+    );
     const change = { action: key };
-    if (issue) change.grants = JSON.parse(await readFile(issue, 'utf8'));
+    if (key === 'revoke-group') change.groupId = issue;
+    else if (issue) change.grants = JSON.parse(await readFile(issue, 'utf8'));
     return account(db, kind, change, process.env.ARSENAL_ACCOUNT_KEY);
   }
   if (command === 'decision' && ['released', 'rejected'].includes(key) && rest.length === 1) {
@@ -61,12 +72,12 @@ async function main([command, key, kind, issue, ...rest]) {
     return row;
   }
   if (command === 'migrate' && kind && !issue) return migrate(db, key, kind, storage);
-  if (command === 'find' && issue && !rest.length) return lookup(db, key, kind, issue);
+  if (command === 'find' && issue && !rest.length) return search({ db, catalog: key }, kind, issue);
   if (command === 'get' && rest.length === 1) return retrieve(db, key, kind, issue, rest[0], storage);
   if (command === 'publish' && key && !kind) return publish(db, JSON.parse(await readFile(key, 'utf8')));
   if (command === 'report' && kind && !rest.length) return report(db, key, kind, issue);
   throw new Error(
-    'Usage: serve | worker | work | account ACTION NAME [GRANTS.json] | stage-accounts EXPORT.jsonl | decision released|rejected REPO PATH SHA256 | migrate EXPORT.jsonl ROOT | find CATALOG REPO TERM | get CATALOG REPO PATH OUTPUT | publish SNAPSHOT.json | report REVISION KIND [ISSUE]',
+    'Usage: serve | worker | work | account ACTION NAME [GRANTS.json] | stage-accounts EXPORT.jsonl | stage-scans SCANS.jsonl | stage-history HISTORY.jsonl | decision released|rejected REPO PATH SHA256 | migrate EXPORT.jsonl ROOT | find CATALOG REPO TERM | get CATALOG REPO PATH OUTPUT | publish SNAPSHOT.json | report REVISION KIND [ISSUE]',
   );
 }
 

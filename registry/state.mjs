@@ -91,6 +91,24 @@ export function validateGrants(grants) {
   }
 }
 
+export function effectiveGrants(sources) {
+  check(Array.isArray(sources), 'Invalid permission sources');
+  const grants = new Map();
+  for (const { groupId, repository, actions } of sources) {
+    check(
+      groupId === null ||
+        (typeof groupId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(groupId)),
+      'Invalid group identity',
+    );
+    validateGrants([{ repository, actions }]);
+    if (!grants.has(repository)) grants.set(repository, new Set());
+    for (const action of actions) grants.get(repository).add(action);
+  }
+  return [...grants.keys()]
+    .sort()
+    .map((repository) => ({ repository, actions: [...grants.get(repository)].sort() }));
+}
+
 // Only the operator CLI can create accounts or elevate an identity.
 // API keys are independent high-entropy BWS secrets. Bind the verifier
 // to the tenant and login. Rotation or disabling invalidates it immediately.
@@ -111,6 +129,9 @@ export async function account(db, name, change, token) {
     case 'stage':
       check(!current, 'Account already exists');
       data.sourceId = change.sourceId;
+      data.wasAdmin = change.wasAdmin === true;
+      data.wasActive = change.wasActive === true;
+      if (change.sources) data.sources = change.sources;
       data.grants = change.grants;
       validateGrants(data.grants);
       break;
@@ -121,6 +142,23 @@ export async function account(db, name, change, token) {
       data.active = true;
       data.verifier = verifier(db, name, token);
       break;
+    case 'restore-admin':
+      check(
+        data.sourceId && data.wasActive && data.wasAdmin && !data.active && !data.admin,
+        'No inactive source administrator to restore',
+      );
+      data.admin = true;
+      data.verifier = verifier(db, name, token);
+      data.active = true;
+      break;
+    case 'revoke-group':
+      check(
+        data.sources?.some((s) => s.groupId && s.groupId === change.groupId),
+        'Unknown inherited grant',
+      );
+      data.sources = data.sources.filter((s) => s.groupId !== change.groupId);
+      data.grants = effectiveGrants(data.sources);
+      break;
     case 'rotate':
       data.verifier = verifier(db, name, token);
       data.active = true;
@@ -130,6 +168,7 @@ export async function account(db, name, change, token) {
       delete data.verifier;
       break;
     case 'permissions':
+      delete data.sources;
       validateGrants(change.grants);
       data.grants = change.grants;
       break;
