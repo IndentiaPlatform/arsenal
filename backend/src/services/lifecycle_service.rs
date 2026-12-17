@@ -152,6 +152,30 @@ macro_rules! version_pattern_predicate {
     };
 }
 
+/// SQL fragment implementing a policy's `config.match.name_pattern` scope.
+///
+/// `$pattern_param` is a nullable `TEXT` bind of
+/// [`PolicyFilters::name_pattern`]. NULL (no selector) makes the conjunct true
+/// for every row. It matches the artifact `name` — for `docker`/`oci` that is
+/// `<image>:<tag>`, for every other format the package name — which is how a
+/// retention policy targets a *family* of images (Buildah registry caches:
+/// `.*-build-cache:.*`) without a per-repository assignment for each one. Like
+/// `version_pattern` it is a PostgreSQL (ARE) regex, unanchored, validated by
+/// PostgreSQL at create/update time.
+macro_rules! name_pattern_predicate {
+    ($alias:literal, $pattern_param:literal) => {
+        concat!(
+            "    AND (",
+            $pattern_param,
+            "::TEXT IS NULL OR COALESCE(",
+            $alias,
+            "name, '') ~ ",
+            $pattern_param,
+            "::TEXT)\n"
+        )
+    };
+}
+
 /// Every per-policy row filter that is independent of the policy type: the
 /// exclusion list ([`exclusion_predicate!`]) and the `match` scope
 /// ([`path_prefix_predicate!`], [`version_pattern_predicate!`]).
@@ -163,11 +187,12 @@ macro_rules! version_pattern_predicate {
 /// in scope (#2024). The four parameters are always consecutive and start at
 /// the `$versions_param` position.
 macro_rules! policy_filter_predicate {
-    ($alias:literal, $versions_param:literal, $patterns_param:literal, $prefix_param:literal, $version_pattern_param:literal) => {
+    ($alias:literal, $versions_param:literal, $patterns_param:literal, $prefix_param:literal, $version_pattern_param:literal, $name_pattern_param:literal) => {
         concat!(
             exclusion_predicate!($alias, $versions_param, $patterns_param),
             path_prefix_predicate!($alias, $prefix_param),
-            version_pattern_predicate!($alias, $version_pattern_param)
+            version_pattern_predicate!($alias, $version_pattern_param),
+            name_pattern_predicate!($alias, $name_pattern_param)
         )
     };
 }
@@ -182,6 +207,7 @@ macro_rules! bind_policy_filters {
             .bind(&$filters.exclusions.version_patterns)
             .bind(&$filters.path_prefix)
             .bind(&$filters.version_pattern)
+            .bind(&$filters.name_pattern)
     };
 }
 
@@ -357,7 +383,7 @@ macro_rules! max_versions_ranked_cte {
             "\nFROM artifacts a\nJOIN repositories r ON r.id = a.repository_id\n",
             oci_tag_join!(),
             "WHERE a.repository_id = $1\n    AND a.is_deleted = false\n",
-            policy_filter_predicate!("a.", "$3", "$4", "$5", "$6"),
+            policy_filter_predicate!("a.", "$3", "$4", "$5", "$6", "$7"),
             "),\nranked AS (\n    SELECT id,\n           size_bytes,\n           ",
             retention_rank!(),
             " AS rn\n",
@@ -424,7 +450,7 @@ macro_rules! max_versions_ranked_cte {
 /// row still protects the current manifest bytes, but the reference disappears
 /// from artifact-backed listings. Verified both ways against a live database.
 macro_rules! retention_from_where {
-    ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
+    ($repository_predicate:literal, $versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal, $($condition:tt)+) => {
         concat!(
             "\nFROM artifacts a\n",
             oci_tag_join!(),
@@ -433,7 +459,7 @@ macro_rules! retention_from_where {
             "a.is_deleted = false\n    AND ",
             $($condition)+,
             "\n",
-            filters_at!($filter_params)
+            filters_at!($versions, $patterns, $prefix, $version_pattern, $name_pattern)
         )
     };
 }
@@ -441,17 +467,24 @@ macro_rules! retention_from_where {
 /// Expand a `[versions, patterns, prefix, version_pattern]` parameter list
 /// into [`policy_filter_predicate!`] on alias `a.`.
 macro_rules! filters_at {
-    ([$versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal]) => {
-        policy_filter_predicate!("a.", $versions, $patterns, $prefix, $version_pattern)
+    ($versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal) => {
+        policy_filter_predicate!(
+            "a.",
+            $versions,
+            $patterns,
+            $prefix,
+            $version_pattern,
+            $name_pattern
+        )
     };
 }
 
 /// Count/size query over [`retention_from_where!`].
 macro_rules! retention_select_sql {
-    ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
+    ($repository_predicate:literal, $versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal, $($condition:tt)+) => {
         concat!(
             "SELECT COUNT(*) as count, COALESCE(SUM(a.size_bytes), 0)::BIGINT as bytes",
-            retention_from_where!($repository_predicate, $filter_params, $($condition)+)
+            retention_from_where!($repository_predicate, $versions, $patterns, $prefix, $version_pattern, $name_pattern, $($condition)+)
         )
     };
 }
@@ -464,10 +497,10 @@ macro_rules! retention_select_sql {
 /// run agree, and the reason the previous two hand-maintained copies were
 /// collapsed into a macro in the first place.
 macro_rules! retention_update_sql {
-    ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
+    ($repository_predicate:literal, $versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal, $($condition:tt)+) => {
         concat!(
             "UPDATE artifacts AS a SET is_deleted = true, updated_at = NOW()\nWHERE a.id IN (\n    SELECT a.id",
-            retention_from_where!($repository_predicate, $filter_params, $($condition)+),
+            retention_from_where!($repository_predicate, $versions, $patterns, $prefix, $version_pattern, $name_pattern, $($condition)+),
             ")\n"
         )
     };
@@ -488,7 +521,7 @@ macro_rules! retention_update_sql {
 /// in `max_versions`: a pinned `latest` must not occupy one of the slots
 /// `min_keep` reserves for real versions.
 macro_rules! retention_ranked_cte {
-    ($repository_predicate:literal, $filter_params:tt, $($condition:tt)+) => {
+    ($repository_predicate:literal, $versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal, $($condition:tt)+) => {
         concat!(
             "\nWITH grouped AS (\n    SELECT a.id,\n           a.size_bytes,\n           ",
             $($condition)+,
@@ -499,7 +532,7 @@ macro_rules! retention_ranked_cte {
             "WHERE\n    ",
             $repository_predicate,
             "a.is_deleted = false\n",
-            filters_at!($filter_params),
+            filters_at!($versions, $patterns, $prefix, $version_pattern, $name_pattern),
             "),\nranked AS (\n    SELECT id,\n           size_bytes,\n           expired,\n           ",
             retention_rank!(),
             " AS rn\n",
@@ -511,9 +544,9 @@ macro_rules! retention_ranked_cte {
 
 /// Count/size query for a policy with `min_keep`.
 macro_rules! retention_ranked_select_sql {
-    ($repository_predicate:literal, $filter_params:tt, $keep_parameter:literal, $($condition:tt)+) => {
+    ($repository_predicate:literal, $versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal, $keep_parameter:literal, $($condition:tt)+) => {
         concat!(
-            retention_ranked_cte!($repository_predicate, $filter_params, $($condition)+),
+            retention_ranked_cte!($repository_predicate, $versions, $patterns, $prefix, $version_pattern, $name_pattern, $($condition)+),
             "SELECT COUNT(*) as count, COALESCE(SUM(size_bytes), 0)::BIGINT as bytes\nFROM ranked\nWHERE expired AND rn > ",
             $keep_parameter,
             "::BIGINT\n"
@@ -524,9 +557,9 @@ macro_rules! retention_ranked_select_sql {
 /// Soft-delete query for a policy with `min_keep`; same CTE and the same
 /// `expired AND rn > N` test as the count above.
 macro_rules! retention_ranked_update_sql {
-    ($repository_predicate:literal, $filter_params:tt, $keep_parameter:literal, $($condition:tt)+) => {
+    ($repository_predicate:literal, $versions:literal, $patterns:literal, $prefix:literal, $version_pattern:literal, $name_pattern:literal, $keep_parameter:literal, $($condition:tt)+) => {
         concat!(
-            retention_ranked_cte!($repository_predicate, $filter_params, $($condition)+),
+            retention_ranked_cte!($repository_predicate, $versions, $patterns, $prefix, $version_pattern, $name_pattern, $($condition)+),
             "UPDATE artifacts SET is_deleted = true, updated_at = NOW()\nWHERE id IN (SELECT id FROM ranked WHERE expired AND rn > ",
             $keep_parameter,
             "::BIGINT)\n"
@@ -537,34 +570,66 @@ macro_rules! retention_ranked_update_sql {
 // Max-age binds: [$1 repository], days, the four filter parameters, [min_keep].
 const MAX_AGE_SCOPED_SELECT_SQL: &str = retention_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
+    "$3",
+    "$4",
+    "$5",
+    "$6",
+    "$7",
     max_age_expired!("$2")
 );
 const MAX_AGE_GLOBAL_SELECT_SQL: &str =
-    retention_select_sql!("", ["$2", "$3", "$4", "$5"], max_age_expired!("$1"));
+    retention_select_sql!("", "$2", "$3", "$4", "$5", "$6", max_age_expired!("$1"));
 const MAX_AGE_SCOPED_UPDATE_SQL: &str = retention_update_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
+    "$3",
+    "$4",
+    "$5",
+    "$6",
+    "$7",
     max_age_expired!("$2")
 );
 const MAX_AGE_GLOBAL_UPDATE_SQL: &str =
-    retention_update_sql!("", ["$2", "$3", "$4", "$5"], max_age_expired!("$1"));
+    retention_update_sql!("", "$2", "$3", "$4", "$5", "$6", max_age_expired!("$1"));
 const MAX_AGE_MIN_KEEP_SCOPED_SELECT_SQL: &str = retention_ranked_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
+    "$3",
+    "$4",
+    "$5",
+    "$6",
     "$7",
+    "$8",
     max_age_expired!("$2")
 );
-const MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL: &str =
-    retention_ranked_select_sql!("", ["$2", "$3", "$4", "$5"], "$6", max_age_expired!("$1"));
+const MAX_AGE_MIN_KEEP_GLOBAL_SELECT_SQL: &str = retention_ranked_select_sql!(
+    "",
+    "$2",
+    "$3",
+    "$4",
+    "$5",
+    "$6",
+    "$7",
+    max_age_expired!("$1")
+);
 const MAX_AGE_MIN_KEEP_SCOPED_UPDATE_SQL: &str = retention_ranked_update_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$3", "$4", "$5", "$6"],
+    "$3",
+    "$4",
+    "$5",
+    "$6",
     "$7",
+    "$8",
     max_age_expired!("$2")
 );
-const MAX_AGE_MIN_KEEP_GLOBAL_UPDATE_SQL: &str =
-    retention_ranked_update_sql!("", ["$2", "$3", "$4", "$5"], "$6", max_age_expired!("$1"));
+const MAX_AGE_MIN_KEEP_GLOBAL_UPDATE_SQL: &str = retention_ranked_update_sql!(
+    "",
+    "$2",
+    "$3",
+    "$4",
+    "$5",
+    "$6",
+    "$7",
+    max_age_expired!("$1")
+);
 
 /// Pick the `(count, soft-delete)` statement pair for a max-age run.
 ///
@@ -619,7 +684,7 @@ macro_rules! no_downloads_idle {
 /// exclusion list that reached only one of the two copies would report an
 /// artifact as protected and then delete it.
 macro_rules! no_downloads_where {
-    ($alias:literal, $versions_parameter:literal, $patterns_parameter:literal, $prefix_parameter:literal, $version_pattern_parameter:literal) => {
+    ($alias:literal, $versions_parameter:literal, $patterns_parameter:literal, $prefix_parameter:literal, $version_pattern_parameter:literal, $name_pattern_parameter:literal) => {
         concat!(
             "WHERE ",
             $alias,
@@ -633,7 +698,8 @@ macro_rules! no_downloads_where {
                 $versions_parameter,
                 $patterns_parameter,
                 $prefix_parameter,
-                $version_pattern_parameter
+                $version_pattern_parameter,
+                $name_pattern_parameter
             )
         )
     };
@@ -642,14 +708,14 @@ macro_rules! no_downloads_where {
 /// Count/size query for a `no_downloads_days` policy.
 const NO_DOWNLOADS_SELECT_SQL: &str = concat!(
     "SELECT COUNT(*) as count, COALESCE(SUM(a.size_bytes), 0)::BIGINT as bytes\nFROM artifacts a\n",
-    no_downloads_where!("a.", "$3", "$4", "$5", "$6")
+    no_downloads_where!("a.", "$3", "$4", "$5", "$6", "$7")
 );
 
 /// Soft-delete query for a `no_downloads_days` policy. Derives from the same
 /// `no_downloads_where!` definition as the count above.
 const NO_DOWNLOADS_UPDATE_SQL: &str = concat!(
     "UPDATE artifacts SET is_deleted = true, updated_at = NOW()\n",
-    no_downloads_where!("artifacts.", "$3", "$4", "$5", "$6")
+    no_downloads_where!("artifacts.", "$3", "$4", "$5", "$6", "$7")
 );
 
 /// Delete `oci_tags` rows whose matching manifest artifact is soft-deleted.
@@ -1083,7 +1149,12 @@ pub(crate) const MATCH_CONFIG_KEY: &str = "match";
 /// (repository, tag pattern) are deliberately rejected until they are
 /// implemented, so a config written for them fails instead of silently
 /// matching more.
-const MATCH_ALLOWED_KEYS: [&str; 3] = ["path_prefix", "version_pattern", MATCH_FORMAT_KEY];
+const MATCH_ALLOWED_KEYS: [&str; 4] = [
+    "path_prefix",
+    "version_pattern",
+    "name_pattern",
+    MATCH_FORMAT_KEY,
+];
 
 /// `config.match.format`: the repository formats a policy runs in (#2024).
 pub(crate) const MATCH_FORMAT_KEY: &str = "format";
@@ -1113,6 +1184,12 @@ pub(crate) struct PolicyFilters {
     /// `max_versions` ranking, so "keep the 5 newest" counts in-scope
     /// versions only.
     pub(crate) version_pattern: Option<String>,
+    /// `config.match.name_pattern`: only artifacts whose `name` matches this
+    /// regex are candidates. `None` matches all. For `docker`/`oci` the name is
+    /// `<image>:<tag>`, so `.*-build-cache:.*` scopes a policy to the Buildah
+    /// registry caches — the case a per-repository assignment cannot express,
+    /// because every cache is an image inside one shared repository.
+    pub(crate) name_pattern: Option<String>,
 }
 
 /// Read one optional non-empty string selector out of `config.match`.
@@ -1133,9 +1210,11 @@ fn parse_match_string(
 /// Same strictness as `config.exclude`: an unknown key or a malformed value
 /// is a validation error, because a scope that silently matches everything
 /// turns a narrow cleanup into a broad one.
-pub(crate) fn parse_match(config: &serde_json::Value) -> Result<(Option<String>, Option<String>)> {
+pub(crate) fn parse_match(
+    config: &serde_json::Value,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let Some(matcher) = config.get(MATCH_CONFIG_KEY) else {
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     let map = matcher.as_object().ok_or_else(|| {
         AppError::Validation(
@@ -1154,6 +1233,7 @@ pub(crate) fn parse_match(config: &serde_json::Value) -> Result<(Option<String>,
     }
     let path_prefix = parse_match_string(map, "path_prefix")?;
     let version_pattern = parse_match_string(map, "version_pattern")?;
+    let name_pattern = parse_match_string(map, "name_pattern")?;
     // Not compiled here: the pattern is a PostgreSQL regex, compiled by
     // PostgreSQL at create/update time (`validate_regexes_in_postgres`). The
     // Rust `regex` crate both accepts patterns PostgreSQL rejects and rejects
@@ -1161,7 +1241,10 @@ pub(crate) fn parse_match(config: &serde_json::Value) -> Result<(Option<String>,
     if let Some(pattern) = &version_pattern {
         reject_backspace_escape("match.version_pattern", pattern)?;
     }
-    Ok((path_prefix, version_pattern))
+    if let Some(pattern) = &name_pattern {
+        reject_backspace_escape("match.name_pattern", pattern)?;
+    }
+    Ok((path_prefix, version_pattern, name_pattern))
 }
 
 /// Parse `config.match.format` into the repository format keys a policy is
@@ -1212,11 +1295,12 @@ pub(crate) fn parse_match_formats(config: &serde_json::Value) -> Result<Vec<Stri
 
 /// Parse a policy's [`PolicyFilters`] from its `config`.
 pub(crate) fn parse_policy_filters(config: &serde_json::Value) -> Result<PolicyFilters> {
-    let (path_prefix, version_pattern) = parse_match(config)?;
+    let (path_prefix, version_pattern, name_pattern) = parse_match(config)?;
     Ok(PolicyFilters {
         exclusions: parse_exclusions(config)?,
         path_prefix,
         version_pattern,
+        name_pattern,
     })
 }
 
@@ -2257,8 +2341,8 @@ impl LifecycleService {
         // One fragment per alias, both expanded from `policy_filter_predicate!`,
         // so the preview and the soft-delete cannot disagree about which
         // artifacts the exclusion list protects or the `match` scope selects.
-        let select_exclusion = policy_filter_predicate!("a.", "$3", "$4", "$5", "$6");
-        let update_exclusion = policy_filter_predicate!("artifacts.", "$3", "$4", "$5", "$6");
+        let select_exclusion = policy_filter_predicate!("a.", "$3", "$4", "$5", "$6", "$7");
+        let update_exclusion = policy_filter_predicate!("artifacts.", "$3", "$4", "$5", "$6", "$7");
 
         let select_sql = format!(
             r#"
@@ -2358,7 +2442,7 @@ impl LifecycleService {
             ) ds ON true
             WHERE a.repository_id = $1 AND a.is_deleted = false
             "#,
-            policy_filter_predicate!("a.", "$2", "$3", "$4", "$5"),
+            policy_filter_predicate!("a.", "$2", "$3", "$4", "$5", "$6"),
             "ORDER BY ds.last_downloaded_at ASC NULLS FIRST, a.created_at ASC\n"
         ));
         let candidates = bind_policy_filters!(candidates.bind(repo_id), filters)

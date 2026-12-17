@@ -9,7 +9,7 @@ import { Checkbox } from "@indentia/ui/primitives/checkbox";
 import { Field, FieldGroup, FieldLabel } from "@indentia/ui/primitives/field";
 import { Input } from "@indentia/ui/primitives/input";
 import { Spinner } from "@indentia/ui/primitives/spinner";
-import { ApiError, artifactoryPaths, auth, buildUrl, queries, type LoginResponse } from "../api";
+import { ApiError, artifactoryPaths, auth, buildUrl, queries, type LoginResponse, type SsoProviderInfo } from "../api";
 import { useI18n } from "../i18n/i18n";
 import { safeNext } from "../session/next";
 import { recordTokens } from "../session/session";
@@ -53,11 +53,17 @@ function ServiceHealth() {
 }
 
 /**
- * The second sign-in factor: a password or gateway sign-in answered
+ * The second sign-in factor: a password, OIDC, or gateway sign-in answered
  * `totp_required` with a pending `totp_token`; the code (or a backup code)
  * exchanges it for a session (`POST /api/v1/auth/totp/verify`).
  */
-function SecondFactorForm({ totpToken, onSignedIn }: { totpToken: string; onSignedIn: (res: LoginResponse) => Promise<void> }) {
+export function SecondFactorForm({
+  totpToken,
+  onSignedIn,
+}: {
+  totpToken: string;
+  onSignedIn: (res: LoginResponse) => Promise<void>;
+}) {
   const { t } = useI18n();
   const [code, setCode] = useState("");
   const verify = useMutation({
@@ -100,8 +106,115 @@ function SecondFactorForm({ totpToken, onSignedIn }: { totpToken: string; onSign
   );
 }
 
+/**
+ * Forced TOTP enrollment during login (`totp_enrollment_required: true`):
+ * provisions a secret via `/api/v1/auth/totp/enroll/setup`, verifies the first
+ * 6-digit code via `/api/v1/auth/totp/enroll/complete`, and shows the generated
+ * backup codes before completing sign-in.
+ */
+export function TotpEnrollmentForm({
+  totpToken,
+  onSignedIn,
+}: {
+  totpToken: string;
+  onSignedIn: (res: LoginResponse) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [code, setCode] = useState("");
+  const [enrolledRes, setEnrolledRes] = useState<LoginResponse | null>(null);
+  const setup = useQuery({
+    queryKey: ["totp-enroll-setup", totpToken],
+    queryFn: () => auth.totpEnrollSetup({ totp_token: totpToken }),
+    retry: false,
+  });
+  const complete = useMutation({
+    mutationFn: auth.totpEnrollComplete,
+    onSuccess: (res) => {
+      if (res.backup_codes && res.backup_codes.length > 0) {
+        setEnrolledRes(res);
+      } else {
+        void onSignedIn(res);
+      }
+    },
+  });
+
+  if (enrolledRes) {
+    return (
+      <div className="flex flex-col gap-4">
+        <Alert role="status">
+          <AlertTitle>2FA enabled — save your backup codes</AlertTitle>
+          <AlertDescription>Store these one-time recovery codes in a safe place (e.g. Bitwarden). They are shown once.</AlertDescription>
+        </Alert>
+        <pre className="rounded-md border bg-muted p-3 font-mono text-xs leading-relaxed select-all">
+          {enrolledRes.backup_codes?.join("\n")}
+        </pre>
+        <Button type="button" onClick={() => void onSignedIn(enrolledRes)}>
+          Continue to Arsenal
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        complete.mutate({ totp_token: totpToken, code: code.trim() });
+      }}
+      className="flex flex-col gap-4"
+      noValidate
+      aria-busy={complete.isPending}
+    >
+      <Alert role="status">
+        <AlertTitle>Set up two-factor authentication</AlertTitle>
+        <AlertDescription>Add this secret key to your authenticator app, then enter the 6-digit code below.</AlertDescription>
+      </Alert>
+      {setup.isPending ? (
+        <div className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Spinner role="presentation" aria-hidden="true" aria-label={undefined} />
+          Generating TOTP secret…
+        </div>
+      ) : setup.isError ? (
+        <Alert variant="destructive" role="alert">
+          <AlertTitle>{t("login.failedTitle")}</AlertTitle>
+          <AlertDescription>{setup.error.message}</AlertDescription>
+        </Alert>
+      ) : (
+        <div className="flex flex-col gap-2 rounded-md border bg-muted/50 p-3 text-xs">
+          <div className="font-medium text-muted-foreground">Secret key</div>
+          <code className="break-all font-mono text-sm select-all">{setup.data.secret}</code>
+          <div className="font-medium text-muted-foreground pt-1">otpauth URI</div>
+          <code className="break-all font-mono text-[11px] select-all">{setup.data.qr_code_url}</code>
+        </div>
+      )}
+      <Field>
+        <FieldLabel htmlFor="totp-enroll-code">{t("login.totp.code")}</FieldLabel>
+        <Input
+          id="totp-enroll-code"
+          autoComplete="one-time-code"
+          inputMode="numeric"
+          placeholder="123456"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          required
+        />
+      </Field>
+      {complete.isError ? (
+        <Alert variant="destructive" role="alert">
+          <AlertTitle>{t("login.failedTitle")}</AlertTitle>
+          <AlertDescription>{complete.error.message}</AlertDescription>
+        </Alert>
+      ) : null}
+      <Button type="submit" disabled={complete.isPending || !code.trim() || !setup.isSuccess}>
+        {complete.isPending ? <Spinner role="presentation" aria-hidden="true" aria-label={undefined} /> : null}
+        Verify and enable 2FA
+      </Button>
+    </form>
+  );
+}
+
 /** Finish a sign-in: record the session and continue to `next`. */
-function useFinishSignIn(next: string) {
+export function useFinishSignIn(next: string) {
   const navigate = useNavigate();
   const qc = useQueryClient();
   return async (res: LoginResponse | undefined) => {
@@ -117,14 +230,18 @@ function LoginForm({ next }: { next: string }) {
   const [username, setUsername] = useState(rememberedUsername);
   const [password, setPassword] = useState("");
   const [remember, setRemember] = useState(() => rememberedUsername() !== "");
-  const [totpToken, setTotpToken] = useState<string | null>(null);
+  const [totpState, setTotpState] = useState<{ token: string; mode: "verify" | "enroll" } | null>(null);
 
   const login = useMutation({
     mutationFn: auth.login,
     onSuccess: async (res) => {
       storeRemembered(username, remember);
+      if (res?.totp_enrollment_required && res.totp_token) {
+        setTotpState({ token: res.totp_token, mode: "enroll" });
+        return;
+      }
       if (res?.totp_required && res.totp_token) {
-        setTotpToken(res.totp_token);
+        setTotpState({ token: res.totp_token, mode: "verify" });
         return;
       }
       await finish(res);
@@ -136,7 +253,8 @@ function LoginForm({ next }: { next: string }) {
     login.mutate({ username, password });
   };
 
-  if (totpToken) return <SecondFactorForm totpToken={totpToken} onSignedIn={finish} />;
+  if (totpState?.mode === "enroll") return <TotpEnrollmentForm totpToken={totpState.token} onSignedIn={finish} />;
+  if (totpState?.mode === "verify") return <SecondFactorForm totpToken={totpState.token} onSignedIn={finish} />;
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-4" noValidate aria-busy={login.isPending}>
@@ -185,13 +303,35 @@ function LoginForm({ next }: { next: string }) {
   );
 }
 
+function OidcButtons({ providers }: { providers: SsoProviderInfo[] }) {
+  const oidc = providers.filter((p) => p.provider_type === "oidc" || p.provider_type === "saml");
+  if (oidc.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      {oidc.map((p) => (
+        <Button
+          key={p.id}
+          type="button"
+          onClick={() => {
+            const url = p.login_url.startsWith("http")
+              ? p.login_url
+              : buildUrl(p.login_url.startsWith("/") ? p.login_url : `/api/v1/auth/sso/oidc/${p.id}/login`);
+            window.location.assign(url);
+          }}
+        >
+          Sign in with {p.name}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
 /**
  * Behind the Indentia gateway the visitor is already signed in to their
  * Indentia account, so the page first asks the backend for a session for that
- * account (`POST /api/v1/auth/sso/gate`) and shows the password form only when
- * that is not possible. After signing out (`?signed_out=1`) or with `?local=1`
- * it waits for the button instead. A 404 means there is no gateway: then only
- * the form shows.
+ * account (`POST /api/v1/auth/sso/gate`). When no gateway is present, enabled
+ * OIDC providers are shown as the
+ * primary sign-in option, with local credentials + TOTP as fallback.
  */
 function SignIn({ next, auto }: { next: string; auto: boolean }) {
   const { t } = useI18n();
@@ -200,10 +340,17 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
   const gate = useMutation({
     mutationFn: auth.gate,
     onSuccess: async (res) => {
-      if (res?.totp_required || !res?.access_token) return;
+      if (res?.totp_required || res?.totp_enrollment_required || !res?.access_token) return;
       await finish(res);
     },
   });
+  const providers = useQuery({
+    queryKey: ["sso-providers"],
+    queryFn: ({ signal }) => auth.ssoProviders(signal),
+    retry: false,
+    staleTime: 60_000,
+  });
+
   const { mutate } = gate;
   useEffect(() => {
     if (!auto || started.current) return;
@@ -211,7 +358,11 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
     mutate();
   }, [auto, mutate]);
 
-  const signedIn = gate.isSuccess && !gate.data?.totp_required && Boolean(gate.data?.access_token);
+  const signedIn =
+    gate.isSuccess &&
+    !gate.data?.totp_required &&
+    !gate.data?.totp_enrollment_required &&
+    Boolean(gate.data?.access_token);
   if (gate.isPending || (auto && gate.isIdle) || signedIn) {
     return (
       <div role="status" className="flex items-center gap-3 text-sm text-muted-foreground">
@@ -220,14 +371,24 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
       </div>
     );
   }
-  // A gate account has no password to fall back on: a second-factor answer
-  // goes straight to the code form.
+  if (gate.data?.totp_enrollment_required && gate.data.totp_token) {
+    return <TotpEnrollmentForm totpToken={gate.data.totp_token} onSignedIn={finish} />;
+  }
   if (gate.data?.totp_required && gate.data.totp_token) {
     return <SecondFactorForm totpToken={gate.data.totp_token} onSignedIn={finish} />;
   }
   const noGateway = gate.error instanceof ApiError && gate.error.status === 404;
+  const ssoList = providers.data ?? [];
+  const hasOidc = ssoList.some((p) => p.provider_type === "oidc" || p.provider_type === "saml");
+
   return (
     <div className="flex flex-col gap-4">
+      {hasOidc ? (
+        <>
+          <OidcButtons providers={ssoList} />
+          <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>
+        </>
+      ) : null}
       {noGateway ? null : (
         <>
           <Button type="button" variant="outline" onClick={() => mutate()}>
@@ -248,9 +409,8 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
 }
 
 /**
- * `/login`: sign in with the native auth endpoints, then continue to `?next=`.
- * While the existing session is being checked only the logo and a spinner
- * show; a signed-in visitor is sent straight on.
+ * `/login`: sign in with OIDC, host-gate SSO, or native auth
+ * endpoints (+ TOTP challenge/enrollment), then continue to `?next=`.
  */
 export function LoginPage() {
   const { t } = useI18n();

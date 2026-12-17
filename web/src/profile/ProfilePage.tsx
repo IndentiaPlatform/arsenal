@@ -36,6 +36,7 @@ import { TextField } from "../repositories/fields";
 import { SecretField, useDuration } from "../tokens/GenerateTokenDialog";
 import type { TokenRow } from "../tokens/model";
 import { messageOf } from "../users/UserSheet";
+import { TwoFactorSection } from "./TwoFactorSection";
 import {
   changePasswordRequest,
   emptyPasswordDraft,
@@ -66,6 +67,7 @@ export function ProfilePage() {
       <div className="flex flex-col gap-4">
         <AccountSection user={me.data} />
         {served("POST /artifactory/api/security/users/authorization/changePassword") ? <PasswordSection user={me.data} onChanged={setStatus} /> : null}
+        <TwoFactorSection user={me.data} onStatus={setStatus} />
         <IdentityTokensSection user={me.data} onStatus={setStatus} />
       </div>
     );

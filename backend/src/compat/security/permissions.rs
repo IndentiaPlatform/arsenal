@@ -38,7 +38,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
-use crate::compat::auth::CompatAdmin;
+use crate::compat::auth::{CompatAdmin, CompatUser};
 use crate::compat::error::ArtifactoryError;
 use crate::compat::repos::handlers::artifactory_base;
 use crate::services::permission_service::ANONYMOUS_PRINCIPAL_TYPE;
@@ -896,14 +896,98 @@ pub async fn get_one(
     Ok(Json(t.document()))
 }
 
+/// Validate that a non-admin caller who holds `manage` on `existing` only
+/// grants actions they hold themselves in `updated`, and never grants `manage`
+/// (`REQ-LATER-MISC-052`).
+pub(crate) fn validate_non_admin_delegation(
+    existing: &Target,
+    updated: &Target,
+    caller_username: &str,
+    caller_groups: &[String],
+) -> Result<(), String> {
+    let caller_users = vec![caller_username.to_string()];
+    for (sec_name, new_sec) in &updated.sections {
+        let Some(old_sec) = existing.sections.get(sec_name) else {
+            return Err(format!(
+                "Non-admin cannot add new section {sec_name} to permission target {}",
+                existing.name
+            ));
+        };
+        let held = old_sec.actions_of(&caller_users, caller_groups);
+        if !held.iter().any(|a| a == "manage") {
+            return Err(format!(
+                "Caller lacks manage permission on section {sec_name} of {}",
+                existing.name
+            ));
+        }
+        let delegable: std::collections::BTreeSet<&str> = held
+            .iter()
+            .map(String::as_str)
+            .filter(|a| *a != "manage")
+            .collect();
+
+        let check_map = |new_map: &BTreeMap<String, Vec<String>>,
+                         old_map: &BTreeMap<String, Vec<String>>,
+                         kind: &str|
+         -> Result<(), String> {
+            for (principal, new_actions) in new_map {
+                let prev: std::collections::BTreeSet<&str> = old_map
+                    .get(principal)
+                    .map(|v| v.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                for act in new_actions {
+                    if prev.contains(act.as_str()) {
+                        continue;
+                    }
+                    if act == "manage" {
+                        return Err(format!(
+                            "Non-admin cannot grant manage to {kind} {principal}"
+                        ));
+                    }
+                    if !delegable.contains(act.as_str()) {
+                        return Err(format!(
+                            "Non-admin cannot grant {act} to {kind} {principal} without holding it"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        check_map(&new_sec.users, &old_sec.users, "user")?;
+        check_map(&new_sec.groups, &old_sec.groups, "group")?;
+    }
+    Ok(())
+}
+
 /// `PUT /artifactory/api/v2/security/permissions/<name>`: create or replace.
+/// Admins have full access; non-admins with `manage` on an existing target may
+/// update it subject to [`validate_non_admin_delegation`] (`REQ-LATER-MISC-052`).
 pub async fn create_or_replace(
     State(state): State<SharedState>,
-    CompatAdmin(_): CompatAdmin,
+    CompatUser(caller): CompatUser,
     Path(name): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let t = validated(&state, &name, &body).await?;
+    if !caller.is_admin {
+        let existing = find_target(&state, &name).await?.ok_or_else(|| {
+            ArtifactoryError::new(
+                StatusCode::FORBIDDEN,
+                "Only administrators can create permission targets",
+            )
+        })?;
+        let groups: Vec<String> = sqlx::query_scalar(
+            "SELECT g.name FROM groups g JOIN user_groups ug ON ug.group_id = g.id WHERE ug.user_id = $1",
+        )
+        .bind(caller.user_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        if let Err(msg) = validate_non_admin_delegation(&existing, &t, &caller.username, &groups) {
+            return Err(ArtifactoryError::new(StatusCode::FORBIDDEN, msg));
+        }
+    }
     store_target(&state.db, &t, true).await?;
     sync_grants(&state).await?;
     Ok(text_ok(StatusCode::OK, String::new()))

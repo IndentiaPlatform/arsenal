@@ -84,6 +84,62 @@ pub fn view_action(method: &Method, format: &str) -> &'static str {
     }
 }
 
+/// The fork's own `permissions` action for a Nexus view action.
+///
+/// Nexus splits a write into `add` (create) and `edit` (overwrite); the native
+/// model has a single `write`. `browse` maps to `read` for the same reason
+/// [`view_action`] treats a GET as a read: it is the native read ceiling, and
+/// the native gate is the stricter of the two.
+fn native_action(view_action: &str) -> &'static str {
+    match view_action {
+        "add" | "edit" => "write",
+        "delete" => "delete",
+        _ => "read",
+    }
+}
+
+/// Whether the fork's own permission model admits this principal on `repo_id`.
+///
+/// # Why the compat layer asks the native question at all
+///
+/// The Nexus privilege engine and the fork's `permissions` table must agree in
+/// **both** directions. [`crate::compat::nexus::projection`] covers one: it
+/// recomputes native `permissions` rows from every principal's effective Nexus
+/// privileges. The other direction had no answer, and the asymmetry is
+/// observable: a principal granted the action natively — a group `permissions`
+/// row, or a role assignment — but holding no generated
+/// `nx-repository-view-<fmt>-<repo>-<action>` privilege is *admitted* on
+/// `/api/v1/...` and `/v2/...` and *refused* on `/repository/...`, which is the
+/// same repository through a different door.
+///
+/// A CI OIDC service account is exactly that shape: its identity mapping
+/// confers native grants (`allowed_repo_ids` is only a ceiling; the grant comes
+/// from the bound group), and nothing in it produces a Nexus role. Its pushes
+/// therefore failed with an empty 403 on the connector while the REST path
+/// accepted the same write.
+///
+/// Fail-closed: any lookup error answers `false`, and `anonymous` is not
+/// consulted (its native grants are already projected into Nexus privileges).
+async fn native_permits(
+    state: &SharedState,
+    principal: &NexusPrincipal,
+    repo_id: uuid::Uuid,
+    view_action: &str,
+) -> bool {
+    let NexusPrincipal::User(ext) = principal else {
+        return false;
+    };
+    crate::services::permission_service::PermissionService::new(state.db.clone())
+        .check_repository_action(
+            ext.user_id,
+            repo_id,
+            native_action(view_action),
+            ext.is_admin,
+        )
+        .await
+        .unwrap_or(false)
+}
+
 /// `405` with `Allow` and the method name as the text body, as Nexus
 /// answers a write to a read-only repository.
 pub fn method_not_allowed(method: &Method, allow: &'static str) -> Response {
@@ -313,6 +369,10 @@ pub(super) async fn dispatch(
             &path,
         )
         .await
+        // The two authorization models must agree both ways; see
+        // [`native_permits`]. Without this, a principal the native API
+        // authorizes is refused on the Nexus-compatible content path.
+        && !native_permits(&state, &principal, repo.repo.id, action).await
     {
         return deny(&principal, &full);
     }
@@ -1134,6 +1194,22 @@ pub fn translate(format: &str, method: &Method, path: &str, response: Response) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Nexus view action and the native `permissions` action are different
+    /// vocabularies, and the compat layer consults both ([`native_permits`]),
+    /// so the mapping is pinned here: a write through `/repository/...` must
+    /// ask the native model for `write`, not for `add`.
+    #[test]
+    fn a_nexus_view_action_maps_onto_the_native_action_vocabulary() {
+        assert_eq!(native_action("read"), "read");
+        assert_eq!(native_action("browse"), "read");
+        assert_eq!(native_action("add"), "write");
+        assert_eq!(native_action("edit"), "write");
+        assert_eq!(native_action("delete"), "delete");
+        // Anything unmapped is a read: the stricter of the two, never a write.
+        assert_eq!(native_action("*"), "read");
+        assert_eq!(native_action(""), "read");
+    }
 
     #[tokio::test]
     #[allow(clippy::disallowed_methods)]

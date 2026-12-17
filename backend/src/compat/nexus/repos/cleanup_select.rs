@@ -59,7 +59,7 @@ pub fn available_criteria(format: &str) -> Option<&'static [&'static str]> {
         | "terraform" | "yum" => FULL,
         "huggingface" => NO_PRERELEASE,
         "maven2" => NO_RETAIN,
-        "gitlfs" | "oci" => DATES,
+        "gitlfs" => DATES,
         f if formats::by_name(f).is_some() => REGEX_DATES,
         _ => return None,
     })
@@ -604,7 +604,9 @@ mod tests {
         assert_eq!(crit("npm"), json!(FULL));
         assert_eq!(crit("maven2"), json!(NO_RETAIN));
         assert_eq!(crit("huggingface"), json!(NO_PRERELEASE));
-        assert_eq!(crit("oci"), json!(DATES));
+        // `oci` offers the regex criterion too: a docker/oci cache policy needs
+        // it to target a family of images inside the one shared repository.
+        assert_eq!(crit("oci"), json!(REGEX_DATES));
         assert_eq!(crit("raw"), json!(REGEX_DATES));
         assert!(available_criteria("nope").is_none());
     }

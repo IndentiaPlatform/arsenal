@@ -50,7 +50,7 @@ describe("profile page", () => {
   it("shows the account and only the user's own identity tokens", async () => {
     renderApp("/profile");
     expect(await screen.findByRole("heading", { level: 1, name: "Profile" })).toBeInTheDocument();
-    expect(screen.getByText("admin@arsenal.local")).toBeInTheDocument();
+    expect(screen.getByText("admin@arsenal.local", { selector: "dd" })).toBeInTheDocument();
     expect(screen.getByText("Arsenal Admin")).toBeInTheDocument();
     expect(screen.getByText("Administrator")).toBeInTheDocument();
     const rows = within(await tokenList()).getAllByRole("row").slice(1);

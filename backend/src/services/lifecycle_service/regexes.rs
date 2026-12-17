@@ -64,6 +64,13 @@ pub(crate) fn policy_regexes(
     {
         found.push(("match.version_pattern".to_string(), pattern.to_string()));
     }
+    if let Some(pattern) = config
+        .get(MATCH_CONFIG_KEY)
+        .and_then(|m| m.get("name_pattern"))
+        .and_then(|v| v.as_str())
+    {
+        found.push(("match.name_pattern".to_string(), pattern.to_string()));
+    }
     found
 }
 

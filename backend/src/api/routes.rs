@@ -809,6 +809,15 @@ fn build_basic_password_rate_limit_state(
     state
 }
 
+async fn require_instance_admin(
+    axum::Extension(auth): axum::Extension<super::middleware::auth::AuthExtension>,
+    request: Request,
+    next: Next,
+) -> crate::error::Result<Response> {
+    auth.require_unscoped_admin("instance administration")?;
+    Ok(next.run(request).await)
+}
+
 /// API v1 routes.
 ///
 /// `exemptions`, `trusted_proxies`, and `login_rate_limit_state` are built by
@@ -1742,6 +1751,19 @@ fn api_v1_routes(
                 auth_service.clone(),
                 auth_middleware,
             )),
+        )
+        // These inventories and operations span repositories. A repository-
+        // restricted admin credential must not confer instance-wide access.
+        .merge(
+            Router::new()
+                .nest("/governance", handlers::governance::router())
+                .nest("/distribution", handlers::distribution::router())
+                .nest("/runtime", handlers::runtime_security::router())
+                .layer(middleware::from_fn(require_instance_admin))
+                .layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    admin_middleware,
+                )),
         )
         // Dependency-Track proxy routes require admin (#2321 G1).
         //

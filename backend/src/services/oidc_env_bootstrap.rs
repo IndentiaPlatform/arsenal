@@ -29,11 +29,15 @@ pub struct OidcEnvVars {
 }
 
 /// Pure function that assembles a CreateOidcConfigRequest from optional values.
-/// Returns None if issuer, client_id, or client_secret are missing or empty.
+/// Public clients require an explicit PKCE opt-in and an explicit issuer.
 pub fn build_oidc_request_from_values(env: OidcEnvVars) -> Option<CreateOidcConfigRequest> {
     let issuer = env.issuer.filter(|v| !v.is_empty())?;
     let client_id = env.client_id.filter(|v| !v.is_empty())?;
-    let client_secret = env.client_secret.filter(|v| !v.is_empty())?;
+    let client_secret = match env.client_secret.filter(|v| !v.is_empty()) {
+        Some(secret) => secret,
+        None if matches!(env.pkce_enabled.as_deref(), Some("true" | "1")) => String::new(),
+        None => return None,
+    };
     let name = env
         .name
         .filter(|v| !v.is_empty())
@@ -446,6 +450,25 @@ mod tests {
             Some("secret"),
         ));
         assert!(req.is_none());
+    }
+
+    #[test]
+    fn public_pkce_requires_explicit_issuer_and_enablement() {
+        for (issuer, enabled, allowed) in [
+            (Some("https://idp.example.org"), "true", true),
+            (Some("https://idp.example.org"), "false", false),
+            (None, "true", false),
+        ] {
+            let req = build_oidc_request_from_values(OidcEnvVars {
+                pkce_enabled: Some(enabled.into()),
+                ..env(issuer, Some("public"), None)
+            });
+            assert_eq!(req.is_some(), allowed);
+            if let Some(req) = req {
+                assert!(req.client_secret.is_empty());
+                assert_eq!(req.pkce_enabled, Some(true));
+            }
+        }
     }
 
     #[test]

@@ -6,9 +6,11 @@
 //! its repositories through `lifecycle_policy_repositories`, so the native
 //! lifecycle executor runs it. The Nexus-only fields (name rules, format,
 //! criteria as sent, notes) live in `nexus_cleanup_policies` (migration
-//! 603), keyed by the native policy id. Criteria the native executor cannot
-//! express exactly (release type, asset regex, `retain`) leave the native
-//! policy disabled: dropping a criterion would widen the delete.
+//! 603), keyed by the native policy id. `criteriaAssetRegex` becomes
+//! `config.match.name_pattern` — a filter, exactly as Nexus treats it (it
+//! narrows the date criterion, it does not delete on its own). Criteria the
+//! native executor still cannot express exactly (release type, `retain`) leave
+//! the native policy disabled: dropping a criterion would widen the delete.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -101,25 +103,41 @@ pub struct PolicyRequest {
 /// `(policy_type, config, enabled)`.
 pub fn native_policy(criteria: &Map<String, Value>) -> (&'static str, Value, bool) {
     let days = |k: &str| criteria.get(k).and_then(Value::as_i64).filter(|d| *d > 0);
-    let exact = !["criteriaReleaseType", "criteriaAssetRegex", "retain"]
+    // `criteriaAssetRegex` is a FILTER, not a condition: Nexus combines it with
+    // the date criteria, so a policy that sets only a regex still deletes
+    // nothing. It therefore does not make the policy inexact; it becomes
+    // `config.match.name_pattern` below.
+    let exact = !["criteriaReleaseType", "retain"]
         .iter()
         .any(|k| criteria.get(*k).is_some_and(|v| !v.is_null()));
     let disabled = ("max_age_days", json!({ "days": DISABLED_DAYS }), false);
     if !exact {
         return disabled;
     }
+    let name_pattern = criteria
+        .get("criteriaAssetRegex")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty());
+    // The `match` block a regex criterion adds. Absent is no scope at all,
+    // exactly the policy a regex-less criterion produced before.
+    let scope = |mut config: Value| -> Value {
+        if let Some(pattern) = name_pattern {
+            config["match"] = json!({ "name_pattern": pattern });
+        }
+        config
+    };
     match (
         days("criteriaLastBlobUpdated"),
         days("criteriaLastDownloaded"),
     ) {
-        (Some(age), None) => ("max_age_days", json!({ "days": age }), true),
-        (None, Some(idle)) => ("no_downloads_days", json!({ "days": idle }), true),
+        (Some(age), None) => ("max_age_days", scope(json!({ "days": age })), true),
+        (None, Some(idle)) => ("no_downloads_days", scope(json!({ "days": idle })), true),
         (Some(age), Some(idle)) => (
             "composite",
-            json!({ "conditions": [
+            scope(json!({ "conditions": [
                 { "type": "max_age_days", "value": age },
                 { "type": "no_downloads_days", "value": idle },
-            ] }),
+            ] })),
             true,
         ),
         (None, None) => disabled,
@@ -865,10 +883,29 @@ mod tests {
         assert_eq!(c["conditions"].as_array().unwrap().len(), 2);
     }
 
+    /// `criteriaAssetRegex` is a filter, not a condition: it lands in
+    /// `match.name_pattern` and leaves the date criterion as the deletion
+    /// condition. This is what lets a docker/oci policy target a family of
+    /// images (Buildah `*-build-cache`) inside the one shared repository that
+    /// holds them all — a per-repository assignment cannot express that.
+    #[test]
+    fn asset_regex_becomes_a_name_pattern_scope() {
+        let (t, c, on) = native_policy(&obj(
+            json!({"criteriaLastBlobUpdated": 7, "criteriaAssetRegex": ".*-build-cache:.*"}),
+        ));
+        assert_eq!(t, "max_age_days");
+        assert!(on, "a regex must not disable the policy");
+        assert_eq!(c["days"], json!(7));
+        assert_eq!(c["match"], json!({"name_pattern": ".*-build-cache:.*"}));
+
+        // Alone it deletes nothing, exactly as in Nexus.
+        let (_, _, on) = native_policy(&obj(json!({"criteriaAssetRegex": ".*"})));
+        assert!(!on, "a regex without a date criterion is still a no-op");
+    }
+
     #[test]
     fn inexpressible_criteria_disable_the_native_policy() {
         for crit in [
-            json!({"criteriaLastDownloaded": 60, "criteriaAssetRegex": ".*"}),
             json!({"criteriaLastDownloaded": 60, "criteriaReleaseType": "PRERELEASES"}),
             json!({"criteriaLastDownloaded": 60, "retain": 3}),
             json!({}),

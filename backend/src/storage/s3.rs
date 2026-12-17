@@ -94,6 +94,26 @@ const S3_MULTIPART_MAX_IN_FLIGHT_PARTS: usize = 4;
 /// [`S3Config::max_single_copy_bytes`]; also the hard upper clamp, since no
 /// single copy — `CopyObject` or one `UploadPartCopy` part — may exceed it.
 const S3_MAX_SINGLE_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+/// Default size of one server-side copy (a `CopyObject`, or one
+/// `UploadPartCopy` part), deliberately **below** [`S3_MAX_SINGLE_COPY_SIZE`].
+///
+/// Sitting exactly on the 5 GiB ceiling breaks every object larger than it
+/// against Ceph RGW: `rgw_max_put_size` defaults to the same 5 GiB, and RGW
+/// answers a copy at its cap by *closing the connection mid-response* instead
+/// of returning `EntityTooLarge`. Arsenal then reports
+/// `UploadPartCopy part 1 … connection closed before message completed`, which
+/// looks like a network fault and is not.
+///
+/// 1 GiB keeps a wide margin under any provider's 5 GiB cap, is far above the
+/// 5 MiB minimum part size, and still needs only ~5,000 parts for S3's 5 TiB
+/// object ceiling — well inside the 10,000-part budget.
+const S3_DEFAULT_SINGLE_COPY_SIZE: u64 = 1024 * 1024 * 1024;
+/// Smallest part the adaptive multipart copy will fall back to.
+///
+/// Halving stops here: below it the part count explodes and a failure is no
+/// longer about size. 64 MiB is 12.8x S3's 5 MiB minimum part size, so the
+/// retry cannot itself trip that rule.
+const MIN_COPY_PART_BYTES: u64 = 64 * 1024 * 1024;
 /// Overall HTTP request timeout for control-plane S3 calls: head, exists, list,
 /// delete, multipart create/abort. These are all small, fixed-cost round trips,
 /// so a short cliff keeps a wedged endpoint from stalling a worker. This is the
@@ -971,7 +991,7 @@ impl S3Config {
         let max_single_copy_bytes: u64 = std::env::var("S3_MAX_SINGLE_COPY_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(S3_MAX_SINGLE_COPY_SIZE);
+            .unwrap_or(S3_DEFAULT_SINGLE_COPY_SIZE);
         let max_parts: usize = std::env::var("S3_MAX_PARTS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1068,7 +1088,7 @@ impl S3Config {
             pool_idle_timeout_secs: 90,
             bulk_timeout_secs: S3_DEFAULT_BULK_TIMEOUT_SECS,
             control_timeout_secs: S3_CONTROL_TIMEOUT.as_secs(),
-            max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
+            max_single_copy_bytes: S3_DEFAULT_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
             timeouts: crate::storage::StorageTimeouts::default(),
         }
@@ -3441,49 +3461,103 @@ impl S3Backend {
         // tuple per part first: `copy_part_ranges(u64::MAX/2, 5 GiB)` builds
         // 1.7e9 ranges (~27 GiB resident) and completes rather than erroring.
         // The ceiling is clamped to >= 5 MiB at construction, so it is never 0.
-        let part_count = size.div_ceil(self.max_single_copy_bytes);
-        if part_count > self.max_parts as u64 {
-            // Unreachable for real S3 at the default budget (5 TiB object
-            // ceiling / 5 GiB parts = 1,024), but fail fast rather than opaquely
-            // past the part budget if an S3-compatible provider reports a larger
-            // object or caps an upload lower.
-            return Err(AppError::Storage(format!(
-                "Multipart copy of '{}' would need {} parts, exceeding the {}-part limit",
-                source, part_count, self.max_parts,
-            )));
-        }
-        let ranges = copy_part_ranges(size, self.max_single_copy_bytes);
         let copy_source = s3_copy_source_value(&self.bucket, &self.full_key(source));
         let dest_path: ObjectPath = self.full_key(dest).into();
 
-        let upload_id = self.store.create_multipart(&dest_path).await.map_err(|e| {
-            s3_storage_error(
-                format!(
-                    "Failed to start multipart copy of '{}' -> '{}'",
-                    source, dest
-                ),
-                &e,
-            )
-        })?;
-        // Aborts the upload if this future is dropped mid-copy, mirroring
-        // `put_stream`; defused on completion or by the inline aborts below.
+        // Adaptive part size (#RGW-cap). A provider that caps one copy below
+        // the configured ceiling answers a part at its limit by *closing the
+        // connection* rather than returning `EntityTooLarge` — Ceph RGW does
+        // this at `rgw_max_put_size`, which defaults to the same 5 GiB the S3
+        // spec allows. A fixed part size therefore fails the whole upload the
+        // first time a part lands on the cap, and the error
+        // ("connection closed before message completed") reads like a network
+        // fault.
+        //
+        // So: start at the configured ceiling and, when a part fails, abort and
+        // retry the copy with half the part size, down to
+        // [`MIN_COPY_PART_BYTES`]. The first part is the one that hits the cap,
+        // so an attempt costs one failed part, not one failed object. The
+        // upload is re-created per attempt, which keeps part numbering
+        // consecutive without renumbering anything.
+        let mut part_size = self.max_single_copy_bytes;
+        let mut attempt = 0u32;
+        // One guard for every attempt: armed when an upload is created,
+        // disarmed once the multipart copy completes. Re-creating it per
+        // attempt would abort the *previous* upload on drop, which is what the
+        // explicit `abort_now()` below already does deliberately.
         let mut abort_guard =
             MultipartAbortGuard::new(self.store.clone(), dest_path.clone(), dest.to_string());
-        abort_guard.arm(upload_id.clone());
+        let parts = loop {
+            attempt += 1;
+            let part_count = size.div_ceil(part_size);
+            if part_count > self.max_parts as u64 {
+                // Unreachable for real S3 at the default budget (5 TiB object
+                // ceiling / 5 GiB parts = 1,024), but fail fast rather than
+                // opaquely past the part budget if an S3-compatible provider
+                // reports a larger object or caps an upload lower.
+                return Err(AppError::Storage(format!(
+                    "Multipart copy of '{}' would need {} parts, exceeding the {}-part limit",
+                    source, part_count, self.max_parts,
+                )));
+            }
+            let ranges = copy_part_ranges(size, part_size);
 
-        let mut parts = Vec::with_capacity(ranges.len());
-        for (part_idx, range) in ranges.iter().enumerate() {
-            match self
-                .upload_part_copy(&copy_source, &dest_path, &upload_id, part_idx, *range)
-                .await
-            {
-                Ok(part) => parts.push(part),
-                Err(e) => {
-                    abort_guard.abort_now().await;
-                    return Err(e);
+            let upload_id = self.store.create_multipart(&dest_path).await.map_err(|e| {
+                s3_storage_error(
+                    format!(
+                        "Failed to start multipart copy of '{}' -> '{}'",
+                        source, dest
+                    ),
+                    &e,
+                )
+            })?;
+            abort_guard.arm(upload_id.clone());
+
+            let mut parts = Vec::with_capacity(ranges.len());
+            let mut failed = None;
+            for (part_idx, range) in ranges.iter().enumerate() {
+                match self
+                    .upload_part_copy(&copy_source, &dest_path, &upload_id, part_idx, *range)
+                    .await
+                {
+                    Ok(part) => parts.push(part),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
                 }
             }
-        }
+            match failed {
+                None => break (upload_id, parts),
+                Some(e) => {
+                    abort_guard.abort_now().await;
+                    if part_size <= MIN_COPY_PART_BYTES {
+                        return Err(AppError::Storage(format!(
+                            "Server-side copy of '{}' failed with a {}-byte part size, the \
+                             smallest this backend will try: {}. A provider that closes the \
+                             connection on an oversized part usually caps a single copy lower \
+                             than S3's 5 GiB; raise the provider's cap or lower \
+                             S3_MAX_SINGLE_COPY_BYTES.",
+                            source, part_size, e
+                        )));
+                    }
+                    let next = (part_size / 2).max(MIN_COPY_PART_BYTES);
+                    tracing::warn!(
+                        source = %source,
+                        attempt,
+                        from_part_size = part_size,
+                        to_part_size = next,
+                        error = %e,
+                        "server-side copy failed; retrying with smaller parts (likely a \
+                         provider copy-size cap that closes the connection)"
+                    );
+                    part_size = next;
+                }
+            }
+        };
+        let (upload_id, parts) = parts;
+        // `complete_multipart` consumes the vector; keep the count for the log.
+        let parts_len = parts.len();
 
         // CompleteMultipartUpload is the publish point: `dest` only becomes
         // visible here, after every server-side part copy succeeded. It rides
@@ -3506,7 +3580,9 @@ impl S3Backend {
             source = %source,
             dest = %dest,
             size,
-            parts = ranges.len(),
+            part_size,
+            parts = parts_len,
+            attempts = attempt,
             "S3 server-side multipart copy successful"
         );
         Ok(())
@@ -7651,7 +7727,7 @@ mod tests {
     /// only pass when the publish is actually gated on the part copies.
     #[tokio::test]
     async fn test_copy_over_5gib_failed_part_copy_never_publishes_dest() {
-        use wiremock::matchers::{header, method, query_param, query_param_is_missing};
+        use wiremock::matchers::{method, query_param, query_param_is_missing};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         // 5 GiB + 1 byte -> two parts; the second (1-byte) part copy fails.
@@ -7680,28 +7756,13 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        // The second ranged part copy fails server-side.
+        // Every ranged part copy fails server-side. A *persistent* failure is
+        // what this test is about now: the adaptive retry halves the part size
+        // down to its floor and only then gives up, so a provider that refuses
+        // every copy must still leave dest unpublished.
         Mock::given(method("PUT"))
             .and(query_param("uploadId", "copy-upload-id"))
-            .and(header(
-                "x-amz-copy-source-range",
-                "bytes=5368709120-5368709120",
-            ))
             .respond_with(ResponseTemplate::new(500).set_body_string("InternalError"))
-            .mount(&server)
-            .await;
-        // ...and every other part upload succeeds, whether it is the first
-        // ranged copy (fixed shape) or an un-ranged data PUT (old shape reads
-        // the ETag header; new shape parses the CopyPartResult body).
-        Mock::given(method("PUT"))
-            .and(query_param("uploadId", "copy-upload-id"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("ETag", "\"part-etag\"")
-                    .set_body_string(
-                        "<CopyPartResult><ETag>&quot;part-etag&quot;</ETag></CopyPartResult>",
-                    ),
-            )
             .mount(&server)
             .await;
         let complete_guard = Mock::given(method("POST"))
@@ -7731,10 +7792,19 @@ mod tests {
             "#3164: dest must never be published (CompleteMultipartUpload) \
              when a part copy failed — bad bytes must not go live"
         );
-        assert_eq!(
-            abort_guard.received_requests().await.len(),
-            1,
+        let aborts = abort_guard.received_requests().await.len();
+        assert!(
+            aborts >= 1,
             "a failed part copy must abort the pending multipart upload"
+        );
+        // The adaptive retry halves the part size on failure, so a provider that
+        // refuses every copy is retried several times before the floor is
+        // reached. Each attempt creates its own upload (and is aborted), which
+        // is exactly what keeps part numbering consecutive.
+        assert!(
+            aborts > 1,
+            "the copy must be retried with smaller parts before giving up \
+             (got {aborts} attempt(s))"
         );
     }
 

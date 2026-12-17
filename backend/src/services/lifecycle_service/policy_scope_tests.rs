@@ -133,7 +133,10 @@ async fn match_validation_2024() {
             "match {bad} must be rejected"
         );
     }
-    assert_eq!(parse_match(&json!({"match": {}})).unwrap(), (None, None));
+    assert_eq!(
+        parse_match(&json!({"match": {}})).unwrap(),
+        (None, None, None)
+    );
     assert_eq!(
         parse_policy_filters(&json!({"days": 1})).unwrap(),
         PolicyFilters::default(),
@@ -190,7 +193,9 @@ fn every_statement_pair_carries_the_shared_filters_2024() {
 
 #[test]
 fn min_keep_sql_ranks_like_max_versions_and_ages_like_max_age_2024() {
-    for (scoped, keep_param) in [(true, "$7"), (false, "$6")] {
+    // `min_keep` binds after the five filter parameters, so it moved from
+    // $7/$6 to $8/$7 when `match.name_pattern` became the fifth filter.
+    for (scoped, keep_param) in [(true, "$8"), (false, "$7")] {
         let (select, update) = max_age_sql(scoped, true);
         for sql in [select, update] {
             assert!(sql.contains(retention_rank!()), "{sql}");

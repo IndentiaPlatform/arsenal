@@ -81,17 +81,74 @@ pub fn inward(repo: &str, path_and_query: &str) -> Option<String> {
     } else {
         rest.to_string()
     };
-    Some(format!(
-        "{CONTENT_PREFIX}/{}/v2{rest}",
-        urlencoding::encode(repo)
+    Some(prefix_mount_from(
+        repo,
+        &format!("{CONTENT_PREFIX}/{}/v2{rest}", urlencoding::encode(repo)),
     ))
+}
+
+/// Prefix the `from` query parameter of a blob-mount request with the
+/// connector's repository.
+///
+/// An image name on a docker connector is relative to that connector's
+/// repository, so `POST /v2/<image>/blobs/uploads/?mount=<digest>&from=<other>`
+/// names `other` in the SAME repository. The native mount resolver addresses
+/// images as `<repo key>/<image>` (it splits on the first `/`), so handing it
+/// the bare `from=<other>` makes it look for a repository named after the
+/// first path segment, find none and decline the mount. The client then
+/// re-uploads every layer it already had. Rewriting the parameter here — the
+/// one place that knows the connector's repository — keeps the native resolver
+/// untouched and makes `skopeo`/`buildah` layer reuse actually mount.
+///
+/// A `from` that already carries the repository prefix is left alone, so a
+/// caller that addresses the native form explicitly still works.
+fn prefix_mount_from(repo: &str, target: &str) -> String {
+    let Some((path, query)) = target.split_once('?') else {
+        return target.to_string();
+    };
+    let prefixed: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some(("from", value)) if !value.is_empty() => {
+                let decoded_prefix = format!("{}/", urlencoding::encode(repo));
+                if value.starts_with(&decoded_prefix) || value.starts_with(&format!("{repo}/")) {
+                    pair.to_string()
+                } else {
+                    format!("from={decoded_prefix}{value}")
+                }
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", prefixed.join("&"))
 }
 
 /// A `Location` the main port gave back, as the connector client must see
 /// it: `/repository/<repo>/v2/...` → `/v2/...` (absolute URLs too).
 pub fn outward(repo: &str, location: &str) -> String {
     let prefix = format!("{CONTENT_PREFIX}/{}/v2/", urlencoding::encode(repo));
-    location.replacen(&prefix, "/v2/", 1)
+    let location = location.replacen(&prefix, "/v2/", 1);
+    // The native router names a repository-relative image `<repo key>/<image>`
+    // (#5794), which is right on the main port but wrong on a connector: there
+    // the client's whole namespace IS this repository. Without this the `Link`
+    // of a paginated `tags/list` points at `/v2/<repo key>/<image>/tags/list`,
+    // which no connector route serves, so a paginating client (crane, regctl)
+    // gets a 404 on page two. The JSON `name` is already rewritten on the main
+    // port (`compat::oci::tags_list_name`); this is its connector counterpart.
+    let key_prefix = format!("/v2/{}/", urlencoding::encode(repo));
+    if location.starts_with(&key_prefix) {
+        return location.replacen(&key_prefix, "/v2/", 1);
+    }
+    // Absolute URLs (`http://host/repository/<repo>/v2/...`) already matched
+    // above; an absolute URL that still carries the key needs it stripped
+    // after the origin.
+    if let Some(idx) = location.find(&key_prefix) {
+        let mut out = String::with_capacity(location.len());
+        out.push_str(&location[..idx]);
+        out.push_str(&location[idx..].replacen(&key_prefix, "/v2/", 1));
+        return out;
+    }
+    location
 }
 
 /// One connector request through the application router.
@@ -255,6 +312,64 @@ mod tests {
         assert_eq!(port_range(Some("9-1")), 1024..=65535);
     }
     use serde_json::json;
+
+    #[test]
+    fn inward_prefixes_the_mount_source_with_the_connector_repo() {
+        // Bare `from=` (what skopeo and buildah send on a connector) must reach
+        // the native resolver as `<repo>/<image>`.
+        assert_eq!(
+            inward(
+                "dh",
+                "/v2/ep/img/blobs/uploads/?mount=sha256:abc&from=ep/img"
+            )
+            .as_deref(),
+            Some("/repository/dh/v2/ep/img/blobs/uploads/?mount=sha256:abc&from=dh/ep/img")
+        );
+        // An already-qualified `from` is left alone, so the native form still works.
+        assert_eq!(
+            inward(
+                "dh",
+                "/v2/ep/img/blobs/uploads/?mount=sha256:abc&from=dh/ep/img"
+            )
+            .as_deref(),
+            Some("/repository/dh/v2/ep/img/blobs/uploads/?mount=sha256:abc&from=dh/ep/img")
+        );
+        // Requests without a mount are untouched.
+        assert_eq!(
+            inward("dh", "/v2/ep/img/blobs/uploads/").as_deref(),
+            Some("/repository/dh/v2/ep/img/blobs/uploads/")
+        );
+        // A `from` in another position keeps its place in the query.
+        assert_eq!(
+            inward(
+                "dh",
+                "/v2/ep/img/blobs/uploads/?from=ep/img&mount=sha256:abc"
+            )
+            .as_deref(),
+            Some("/repository/dh/v2/ep/img/blobs/uploads/?from=dh/ep/img&mount=sha256:abc")
+        );
+    }
+
+    /// A paginated `tags/list` Link names the image without the repository key,
+    /// because on a connector the client's namespace is the repository.
+    #[test]
+    fn outward_strips_the_repo_key_from_a_tags_list_link() {
+        assert_eq!(
+            outward("dh", "</v2/dh/ep/img/tags/list?n=2&last=v1>; rel=\"next\""),
+            "</v2/ep/img/tags/list?n=2&last=v1>; rel=\"next\""
+        );
+        assert_eq!(
+            outward("dh", "</v2/ep/img/tags/list?n=2&last=v1>; rel=\"next\""),
+            "</v2/ep/img/tags/list?n=2&last=v1>; rel=\"next\""
+        );
+        assert_eq!(
+            outward(
+                "dh",
+                "<http://h:1/v2/dh/ep/img/tags/list?n=2&last=v1>; rel=\"next\""
+            ),
+            "<http://h:1/v2/ep/img/tags/list?n=2&last=v1>; rel=\"next\""
+        );
+    }
 
     #[test]
     fn connector_paths_move_under_the_repository() {

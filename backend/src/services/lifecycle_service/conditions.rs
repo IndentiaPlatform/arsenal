@@ -136,28 +136,45 @@ macro_rules! composite_condition {
     };
 }
 
-// Binds: $1 repository, $2 max_age window, $3 no_downloads window, $4..$7 the
-// shared filters, [$8 min_keep].
+// Binds: $1 repository, $2 max_age window, $3 no_downloads window, $4..$8 the
+// shared filters (exclusions, path_prefix, version_pattern, name_pattern),
+// [$9 min_keep].
 const COMPOSITE_SELECT_SQL: &str = retention_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
+    "$4",
+    "$5",
+    "$6",
+    "$7",
+    "$8",
     composite_condition!()
 );
 const COMPOSITE_UPDATE_SQL: &str = retention_update_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
+    "$4",
+    "$5",
+    "$6",
+    "$7",
+    "$8",
     composite_condition!()
 );
 const COMPOSITE_MIN_KEEP_SELECT_SQL: &str = retention_ranked_select_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
+    "$4",
+    "$5",
+    "$6",
+    "$7",
     "$8",
+    "$9",
     composite_condition!()
 );
 const COMPOSITE_MIN_KEEP_UPDATE_SQL: &str = retention_ranked_update_sql!(
     "a.repository_id = $1\n    AND ",
-    ["$4", "$5", "$6", "$7"],
+    "$4",
+    "$5",
+    "$6",
+    "$7",
     "$8",
+    "$9",
     composite_condition!()
 );
 

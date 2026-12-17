@@ -768,9 +768,13 @@ async fn oidc_callback_inner(
         ("code", &authorization_code),
         ("redirect_uri", &redirect_uri),
         ("client_id", &row.client_id),
-        ("client_secret", &client_secret),
         ("scope", &scope),
     ];
+    if !client_secret.is_empty() {
+        form.push(("client_secret", &client_secret));
+    } else if pkce_code_verifier.is_none() {
+        return Err(AppError::Config("Public OIDC client requires PKCE".into()));
+    }
     if let Some(verifier) = pkce_code_verifier.as_deref() {
         form.push(("code_verifier", verifier));
     }

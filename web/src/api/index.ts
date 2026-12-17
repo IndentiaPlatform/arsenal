@@ -60,3 +60,6 @@ export {
   type CleanupSummary,
   type PolicyKind,
 } from "./cleanup";
+
+export { governance, distribution, runtimeSecurity } from "./enterprise";
+export type * from "./enterprise";

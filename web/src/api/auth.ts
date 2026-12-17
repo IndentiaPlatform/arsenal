@@ -4,7 +4,14 @@
  * httpOnly session cookies on login, so the UI never stores tokens itself.
  */
 import { request } from "./http";
-import type { CurrentUser, LoginRequest, LoginResponse } from "./types";
+import type {
+  CurrentUser,
+  LoginRequest,
+  LoginResponse,
+  SsoProviderInfo,
+  TotpEnableResponse,
+  TotpSetupResponse,
+} from "./types";
 
 const AUTH = "/api/v1/auth";
 
@@ -15,8 +22,17 @@ export const authPaths = {
   me: `${AUTH}/me`,
   /** Session for the user the Indentia gateway signed in (404 when not behind it). */
   gate: `${AUTH}/sso/gate`,
+  /** Enabled SSO providers (OIDC, SAML, LDAP). */
+  ssoProviders: `${AUTH}/sso/providers`,
+  /** Exchange one-time SSO callback code for session tokens. */
+  ssoExchange: `${AUTH}/sso/exchange`,
   /** Second factor: exchanges the pending `totp_token` and a code for a session. */
   totpVerify: `${AUTH}/totp/verify`,
+  totpEnrollSetup: `${AUTH}/totp/enroll/setup`,
+  totpEnrollComplete: `${AUTH}/totp/enroll/complete`,
+  totpSetup: `${AUTH}/totp/setup`,
+  totpEnable: `${AUTH}/totp/enable`,
+  totpDisable: `${AUTH}/totp/disable`,
 } as const;
 
 export const auth = {
@@ -26,6 +42,19 @@ export const auth = {
   refresh: () => request<LoginResponse>(authPaths.refresh, { method: "POST", body: {}, noAuthRetry: true }),
   me: (signal?: AbortSignal) => request<CurrentUser>(authPaths.me, { signal }),
   gate: () => request<LoginResponse>(authPaths.gate, { method: "POST", body: {}, noAuthRetry: true }),
+  ssoProviders: (signal?: AbortSignal) =>
+    request<SsoProviderInfo[]>(authPaths.ssoProviders, { signal, noAuthRetry: true }),
+  ssoExchange: (code: string) =>
+    request<LoginResponse>(authPaths.ssoExchange, { method: "POST", body: { code }, noAuthRetry: true }),
   totpVerify: (body: { totp_token: string; code: string }) =>
     request<LoginResponse>(authPaths.totpVerify, { method: "POST", body, noAuthRetry: true }),
+  totpEnrollSetup: (body: { totp_token: string }) =>
+    request<TotpSetupResponse>(authPaths.totpEnrollSetup, { method: "POST", body, noAuthRetry: true }),
+  totpEnrollComplete: (body: { totp_token: string; code: string }) =>
+    request<LoginResponse>(authPaths.totpEnrollComplete, { method: "POST", body, noAuthRetry: true }),
+  totpSetup: () => request<TotpSetupResponse>(authPaths.totpSetup, { method: "POST", body: {} }),
+  totpEnable: (code: string) =>
+    request<TotpEnableResponse>(authPaths.totpEnable, { method: "POST", body: { code } }),
+  totpDisable: (code: string) =>
+    request<void>(authPaths.totpDisable, { method: "POST", body: { code } }),
 };

@@ -1218,6 +1218,7 @@ export const handlers = [
     }
     return HttpResponse.json({ code: "UNAUTHORIZED", message: "Invalid credentials" }, { status: 401 });
   }),
+  http.get("*/api/v1/auth/sso/providers", () => HttpResponse.json([])),
   http.post("*/api/v1/auth/sso/gate", () => {
     if (!state.gate) return HttpResponse.json({ code: "NOT_FOUND", message: "Gate sign-in is not enabled" }, { status: 404 });
     state.signedIn = true;

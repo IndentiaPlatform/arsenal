@@ -147,10 +147,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let otel_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
     let otel_service_name =
         std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "artifact-keeper".into());
-    let _otel_guard = arsenal_backend::telemetry::init_tracing(
-        otel_endpoint.as_deref(),
-        &otel_service_name,
-    );
+    let _otel_guard =
+        arsenal_backend::telemetry::init_tracing(otel_endpoint.as_deref(), &otel_service_name);
 
     // Resolve LOG_PROBE_REQUESTS now so a typo warns at startup rather than on
     // the first probe request.
@@ -159,8 +157,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Initialize the structured audit-event stream (#2413) from AUDIT_STREAM,
     // following the same pre-Config env-read pattern as telemetry. Default
     // `off`; `stdout` opts in to NDJSON audit records on stdout.
-    let _audit_stream_guard =
-        arsenal_backend::services::audit_export::init_audit_stream_from_env();
+    let _audit_stream_guard = arsenal_backend::services::audit_export::init_audit_stream_from_env();
     tracing::info!(
         audit_stream = _audit_stream_guard.mode().name(),
         "audit event stream configured"
@@ -477,8 +474,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         }
         "azure" => {
             let azure_config = arsenal_backend::storage::azure::AzureConfig::from_env()?;
-            let azure =
-                arsenal_backend::storage::azure::AzureBackend::new(azure_config).await?;
+            let azure = arsenal_backend::storage::azure::AzureBackend::new(azure_config).await?;
             tracing::info!("Azure Blob storage backend initialized");
             Arc::new(azure)
         }
@@ -494,9 +490,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                 config.storage_path
             );
             Arc::new(
-                arsenal_backend::storage::filesystem::FilesystemStorage::new(
-                    &config.storage_path,
-                ),
+                arsenal_backend::storage::filesystem::FilesystemStorage::new(&config.storage_path),
             )
         }
     };
@@ -506,10 +500,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // "filesystem" is always available (handled dynamically by the registry).
     let storage_registry = {
         use std::collections::HashMap;
-        let mut backends: HashMap<
-            String,
-            Arc<dyn arsenal_backend::storage::StorageBackend>,
-        > = HashMap::new();
+        let mut backends: HashMap<String, Arc<dyn arsenal_backend::storage::StorageBackend>> =
+            HashMap::new();
         // A backend that was configured but could not be initialized is
         // recorded here as well as logged, so a repository on it answers a
         // 503 naming the backend instead of a bare 500 STORAGE_ERROR (#4530).
@@ -544,9 +536,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         if config.storage_backend != "azure" {
             match arsenal_backend::storage::azure::AzureConfig::from_env() {
                 Ok(azure_cfg) => {
-                    match arsenal_backend::storage::azure::AzureBackend::new(azure_cfg)
-                        .await
-                    {
+                    match arsenal_backend::storage::azure::AzureBackend::new(azure_cfg).await {
                         Ok(azure) => {
                             tracing::info!("Additional Azure storage backend registered");
                             backends.insert("azure".to_string(), Arc::new(azure));
@@ -636,12 +626,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // logged but do not block startup. On a fresh database or after the
     // first successful run, the candidate query returns zero rows and
     // this is a near-instant no-op.
-    let _refs_backfill_stats =
-        arsenal_backend::services::oci_manifest_refs_backfill::run_backfill(
-            &db_pool,
-            storage_registry.clone(),
-        )
-        .await;
+    let _refs_backfill_stats = arsenal_backend::services::oci_manifest_refs_backfill::run_backfill(
+        &db_pool,
+        storage_registry.clone(),
+    )
+    .await;
 
     // One-shot backfill of manifest_blob_refs for image manifests that
     // pre-date migration 120 (artifact-keeper#1635). GC prerequisite for
@@ -706,11 +695,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let db_pool = db_pool.clone();
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
-            arsenal_backend::services::oci_manifests::run_maintenance(
-                db_pool,
-                storage_registry,
-            )
-            .await;
+            arsenal_backend::services::oci_manifests::run_maintenance(db_pool, storage_registry)
+                .await;
         });
     }
 
@@ -726,12 +712,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let db_pool = db_pool.clone();
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
-            let repair_stats =
-                arsenal_backend::services::oci_migration_reindex::run_repair(
-                    &db_pool,
-                    storage_registry,
-                )
-                .await;
+            let repair_stats = arsenal_backend::services::oci_migration_reindex::run_repair(
+                &db_pool,
+                storage_registry,
+            )
+            .await;
             if repair_stats.candidates_failed > 0 || repair_stats.hollow_tags_flagged > 0 {
                 tracing::warn!(
                     candidates_scanned = repair_stats.candidates_scanned,
@@ -798,10 +783,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let db_pool = db_pool.clone();
         tokio::spawn(async move {
-            arsenal_backend::services::lifecycle_service::warn_invalid_lifecycle_regexes(
-                &db_pool,
-            )
-            .await;
+            arsenal_backend::services::lifecycle_service::warn_invalid_lifecycle_regexes(&db_pool)
+                .await;
         });
     }
 
@@ -960,10 +943,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Initialize quality check service for health scoring and quality gates
     let quality_check_service = Arc::new(
-        arsenal_backend::services::quality_check_service::QualityCheckService::new(
-            db_pool.clone(),
-        )
-        .with_storage_registry(storage_registry.clone()),
+        arsenal_backend::services::quality_check_service::QualityCheckService::new(db_pool.clone())
+            .with_storage_registry(storage_registry.clone()),
     );
     app_state.set_quality_check_service(quality_check_service);
     if let Some(search) = search_service {
@@ -990,11 +971,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // rewritten when unrelated config (`PEER_INSTANCE_NAME`, endpoints) changes.
     let proxy_cache_scope =
         arsenal_backend::services::proxy_cache_scope::ProxyCacheScope::from_env_and_identity(
-            std::env::var(
-                arsenal_backend::services::proxy_cache_scope::PROXY_CACHE_SCOPE_ENV,
-            )
-            .ok()
-            .as_deref(),
+            std::env::var(arsenal_backend::services::proxy_cache_scope::PROXY_CACHE_SCOPE_ENV)
+                .ok()
+                .as_deref(),
             peer_id,
         )?;
     tracing::info!(
@@ -1010,11 +989,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // repository creation rejects remote repositories the facade cannot serve
     // (`remote_repository_backend_error`), so a single create can no longer
     // turn the next restart into an outage.
-    let proxy_cache_backend =
-        arsenal_backend::services::storage_service::proxy_cache_backend_for(
-            &config.storage_backend,
-        )
-        .to_string();
+    let proxy_cache_backend = arsenal_backend::services::storage_service::proxy_cache_backend_for(
+        &config.storage_backend,
+    )
+    .to_string();
     match StorageService::proxy_cache_from_config(&config).await {
         Ok(storage_svc) => {
             let proxy_service = Arc::new(
@@ -1071,10 +1049,16 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     {
         let pool = db_pool.clone();
         tokio::spawn(async move {
-            match arsenal_backend::services::age_gate_service::rekey_all_legacy_fingerprints(&pool).await {
+            match arsenal_backend::services::age_gate_service::rekey_all_legacy_fingerprints(&pool)
+                .await
+            {
                 Ok(0) => {}
-                Ok(moved) => tracing::info!(moved, "age gate: re-keyed legacy upstream fingerprints"),
-                Err(e) => tracing::warn!(error = %e, "age gate: legacy upstream fingerprint re-key failed; retried on next start"),
+                Ok(moved) => {
+                    tracing::info!(moved, "age gate: re-keyed legacy upstream fingerprints")
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "age gate: legacy upstream fingerprint re-key failed; retried on next start")
+                }
             }
         });
     }
@@ -1250,14 +1234,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Opt-in (NPM_UPSTREAM_FEED_ENABLED); one replica consumes cluster-wide
     // via an advisory lock. Detached deliberately: lifecycle is governed by
     // the shutdown token.
-    let _upstream_feed_task =
-        arsenal_backend::services::upstream_feed::spawn_npm_feed_consumer(
-            &config,
-            db_pool.clone(),
-            state.npm_packument_cache.clone(),
-            runtime_shutdown_token.clone(),
-            state.upstream_feed_status.clone(),
-        );
+    let _upstream_feed_task = arsenal_backend::services::upstream_feed::spawn_npm_feed_consumer(
+        &config,
+        db_pool.clone(),
+        state.npm_packument_cache.clone(),
+        runtime_shutdown_token.clone(),
+        state.upstream_feed_status.clone(),
+    );
 
     // #4173: fill the stored CEP-16 shards of conda channels that held
     // packages before the shard tables existed, in bounded, resumable
@@ -1306,18 +1289,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #5253: hourly upstream sync of Remote MCP registries. Every replica
     // ticks; a scheduler lease picks one per tick and a per-repository
     // cluster lock keeps a manual trigger from overlapping a run.
-    arsenal_backend::services::mcp_remote::spawn(
-        state.clone(),
-        runtime_shutdown_token.clone(),
-    );
+    arsenal_backend::services::mcp_remote::spawn(state.clone(), runtime_shutdown_token.clone());
 
     // #5253: the MCP registry's async package resolver (fills Remote backing
     // repositories for versions published `resolving`). Every replica ticks;
     // jobs are row-claimed.
-    arsenal_backend::services::mcp_resolver::spawn(
-        state.clone(),
-        runtime_shutdown_token.clone(),
-    );
+    arsenal_backend::services::mcp_resolver::spawn(state.clone(), runtime_shutdown_token.clone());
 
     // Spawn background schedulers (metrics snapshots, health monitor, lifecycle)
     scheduler_service::spawn_all(
@@ -1337,9 +1314,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     arsenal_backend::services::scan_worker::spawn_scan_worker(
         match worker_scanner_service {
             Some(scanner) => {
-                arsenal_backend::services::scan_worker::state_with_worker_scanner(
-                    &state, scanner,
-                )
+                arsenal_backend::services::scan_worker::state_with_worker_scanner(&state, scanner)
             }
             None => state.clone(),
         },
@@ -1351,11 +1326,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let migration_db_pool = db_pool.clone();
 
     // Spawn background sync worker for peer replication
-    arsenal_backend::services::sync_worker::spawn_sync_worker(
-        db_pool,
-        storage_registry.clone(),
-    )
-    .await;
+    arsenal_backend::services::sync_worker::spawn_sync_worker(db_pool, storage_registry.clone())
+        .await;
     tracing::info!("Sync worker started");
 
     // Conditionally clone state for the metrics listener before the router takes
@@ -1399,77 +1371,48 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             arsenal_backend::api::middleware::metrics::metrics_middleware,
         ))
         // Nexus `pathEnabled` docker repositories at `/v2/<repo>/` (compat hook).
-        .layer(axum::middleware::from_fn(arsenal_backend::compat::nexus::docker::path_form::intercept))
+        .layer(axum::middleware::from_fn(
+            arsenal_backend::compat::nexus::docker::path_form::intercept,
+        ))
         // Nexus URL space runs without the instance CORS layer (compat hook).
         // Elsewhere a plain OPTIONS (no Access-Control-Request-Method) skips
         // CORS and reaches the routers, which answer it with `Allow`
         // (compat/PLAN-access 0.6).
         .layer(arsenal_backend::compat::nexus::cors::bypass(
             arsenal_backend::compat::platform::options::PreflightOnly({
-            // In production the frontend is served from the same origin, so
-            // credentials + same-origin work without an explicit allow-origin.
-            // In development the Next.js dev server runs on a different port,
-            // so we must whitelist that origin and enable credentials.
-            // Private-network origins (192.168.x.x, 10.x.x.x, 172.16-31.x.x,
-            // 127.x.x.x) are always allowed in development mode.
-            if std::env::var("ENVIRONMENT").unwrap_or_default() == "development" {
-                let explicit_origins: Vec<String> = std::env::var("CORS_ORIGINS")
-                    .unwrap_or_else(|_| "http://localhost:3000".into())
-                    .split(',')
-                    .map(|s| s.trim().to_owned())
-                    .collect();
-                CorsLayer::new()
-                    .allow_origin(AllowOrigin::predicate(
-                        move |origin: &axum::http::HeaderValue, _req| {
-                            let origin_str = origin.to_str().unwrap_or("");
-                            if explicit_origins.iter().any(|o| o == origin_str) {
-                                return true;
-                            }
-                            // Allow any private-network / loopback origin
-                            if let Some(host) = origin_str
-                                .strip_prefix("http://")
-                                .or_else(|| origin_str.strip_prefix("https://"))
-                            {
-                                let host = host.split(':').next().unwrap_or("");
-                                if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                                    return ip.is_private() || ip.is_loopback();
-                                }
-                                return host == "localhost";
-                            }
-                            false
-                        },
-                    ))
-                    .allow_methods([
-                        Method::GET,
-                        Method::POST,
-                        Method::PUT,
-                        Method::PATCH,
-                        Method::DELETE,
-                        Method::OPTIONS,
-                    ])
-                    .allow_headers([
-                        header::CONTENT_TYPE,
-                        header::AUTHORIZATION,
-                        header::ACCEPT,
-                        header::COOKIE,
-                        X_MARKET_CLIENT_ID,
-                        X_MARKET_USER_ID,
-                        VSCODE_SESSION_ID,
-                        X_MARKET_SEARCH_ACTIVITY_ID,
-                    ])
-                    .allow_credentials(true)
-            } else {
-                // Production: use CORS_ORIGINS env var if set, otherwise same-origin only
-                let origins_str = std::env::var("CORS_ORIGINS").unwrap_or_default();
-                if origins_str.is_empty() {
-                    CorsLayer::new()
-                } else {
-                    let origins: Vec<_> = origins_str
+                // In production the frontend is served from the same origin, so
+                // credentials + same-origin work without an explicit allow-origin.
+                // In development the Next.js dev server runs on a different port,
+                // so we must whitelist that origin and enable credentials.
+                // Private-network origins (192.168.x.x, 10.x.x.x, 172.16-31.x.x,
+                // 127.x.x.x) are always allowed in development mode.
+                if std::env::var("ENVIRONMENT").unwrap_or_default() == "development" {
+                    let explicit_origins: Vec<String> = std::env::var("CORS_ORIGINS")
+                        .unwrap_or_else(|_| "http://localhost:3000".into())
                         .split(',')
-                        .map(|s| s.trim().parse().expect("invalid CORS origin"))
+                        .map(|s| s.trim().to_owned())
                         .collect();
                     CorsLayer::new()
-                        .allow_origin(AllowOrigin::list(origins))
+                        .allow_origin(AllowOrigin::predicate(
+                            move |origin: &axum::http::HeaderValue, _req| {
+                                let origin_str = origin.to_str().unwrap_or("");
+                                if explicit_origins.iter().any(|o| o == origin_str) {
+                                    return true;
+                                }
+                                // Allow any private-network / loopback origin
+                                if let Some(host) = origin_str
+                                    .strip_prefix("http://")
+                                    .or_else(|| origin_str.strip_prefix("https://"))
+                                {
+                                    let host = host.split(':').next().unwrap_or("");
+                                    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                                        return ip.is_private() || ip.is_loopback();
+                                    }
+                                    return host == "localhost";
+                                }
+                                false
+                            },
+                        ))
                         .allow_methods([
                             Method::GET,
                             Method::POST,
@@ -1482,14 +1425,46 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                             header::CONTENT_TYPE,
                             header::AUTHORIZATION,
                             header::ACCEPT,
+                            header::COOKIE,
                             X_MARKET_CLIENT_ID,
                             X_MARKET_USER_ID,
                             VSCODE_SESSION_ID,
                             X_MARKET_SEARCH_ACTIVITY_ID,
                         ])
+                        .allow_credentials(true)
+                } else {
+                    // Production: use CORS_ORIGINS env var if set, otherwise same-origin only
+                    let origins_str = std::env::var("CORS_ORIGINS").unwrap_or_default();
+                    if origins_str.is_empty() {
+                        CorsLayer::new()
+                    } else {
+                        let origins: Vec<_> = origins_str
+                            .split(',')
+                            .map(|s| s.trim().parse().expect("invalid CORS origin"))
+                            .collect();
+                        CorsLayer::new()
+                            .allow_origin(AllowOrigin::list(origins))
+                            .allow_methods([
+                                Method::GET,
+                                Method::POST,
+                                Method::PUT,
+                                Method::PATCH,
+                                Method::DELETE,
+                                Method::OPTIONS,
+                            ])
+                            .allow_headers([
+                                header::CONTENT_TYPE,
+                                header::AUTHORIZATION,
+                                header::ACCEPT,
+                                X_MARKET_CLIENT_ID,
+                                X_MARKET_USER_ID,
+                                VSCODE_SESSION_ID,
+                                X_MARKET_SEARCH_ACTIVITY_ID,
+                            ])
+                    }
                 }
-            }
-        })))
+            }),
+        ))
         // #5253: a refusal the shared middleware gives on an `/mcp/` path is
         // re-rendered as problem+json with `no-store` (and the read routes'
         // CORS headers); every other path passes through untouched.
@@ -1507,21 +1482,22 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         ))
         // #5623 / #5701: a deliberate 5xx (a member outage's 503, a quota
         // 507) is not logged again as an ERROR `response failed` line.
-        .layer(arsenal_backend::api::middleware::request_span::http_trace_layer().make_span_with(
-            move |request: &axum::http::Request<axum::body::Body>| {
-                // Inbound W3C trace context is adopted only from trusted
-                // proxies once RATE_LIMIT_TRUSTED_PROXY_CIDRS is set (#4195).
-                arsenal_backend::api::middleware::tracing::make_http_request_span(
-                    request,
-                    &trace_context_trusted_proxies,
-                )
-            },
-        )
-        // Status, body size and 5xx error status onto the same span (#4455),
-        // then the default DEBUG "finished processing request" event.
-        .on_response(
-            arsenal_backend::api::middleware::request_span::RecordResponseOnSpan::default(),
-        ));
+        .layer(
+            arsenal_backend::api::middleware::request_span::http_trace_layer()
+                .make_span_with(move |request: &axum::http::Request<axum::body::Body>| {
+                    // Inbound W3C trace context is adopted only from trusted
+                    // proxies once RATE_LIMIT_TRUSTED_PROXY_CIDRS is set (#4195).
+                    arsenal_backend::api::middleware::tracing::make_http_request_span(
+                        request,
+                        &trace_context_trusted_proxies,
+                    )
+                })
+                // Status, body size and 5xx error status onto the same span (#4455),
+                // then the default DEBUG "finished processing request" event.
+                .on_response(
+                    arsenal_backend::api::middleware::request_span::RecordResponseOnSpan::default(),
+                ),
+        );
 
     // #5253: optional host-level MCP registry (`/v0.1/...`, `/v0/...`).
     let app = arsenal_backend::api::handlers::mcp_edges::mount_default_repo(
@@ -1531,10 +1507,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         ),
     );
     // F0.5b: remotes whose upstream is this server are served in process.
-    arsenal_backend::compat::formats::selfupstream::install(
-        app.clone(),
-        &config.bind_address,
-    );
+    arsenal_backend::compat::formats::selfupstream::install(app.clone(), &config.bind_address);
 
     // The concrete shutdown token used by all servers and background tasks
     // is resolved earlier in run_server (see `runtime_shutdown_token`) so
@@ -2045,9 +2018,7 @@ async fn init_peer_identity(db: &sqlx::PgPool, config: &Config) -> Result<uuid::
             .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
 
     let peer_instances =
-        arsenal_backend::services::peer_instance_service::PeerInstanceService::new(
-            db.clone(),
-        );
+        arsenal_backend::services::peer_instance_service::PeerInstanceService::new(db.clone());
 
     let id = match existing {
         Some(id) => {
@@ -2248,7 +2219,7 @@ fn env_secret_or_log(name: &str, on_error: &str) -> Option<String> {
 }
 
 /// Build a CreateOidcConfigRequest from OIDC_* environment variables.
-/// Returns None if any of the three required env vars are missing or empty.
+/// An explicit PKCE client can omit its secret. Configuration errors still stop bootstrap.
 ///
 /// Reading the process environment is all this does; the assembly and every
 /// reconcile decision live in `services::oidc_env_bootstrap` so they are
@@ -2264,7 +2235,9 @@ fn build_oidc_bootstrap_request(
         name: std::env::var("OIDC_NAME").ok(),
         issuer: std::env::var("OIDC_ISSUER").ok(),
         client_id: std::env::var("OIDC_CLIENT_ID").ok(),
-        client_secret: env_secret_or_log("OIDC_CLIENT_SECRET", "not bootstrapping OIDC"),
+        client_secret: arsenal_backend::config::secret_or_env("OIDC_CLIENT_SECRET")
+            .map_err(|e| tracing::error!(error = %e, "not bootstrapping OIDC"))
+            .ok()?,
         scopes: std::env::var("OIDC_SCOPES").ok(),
         groups_claim: std::env::var("OIDC_GROUPS_CLAIM").ok(),
         admin_group: std::env::var("OIDC_ADMIN_GROUP").ok(),
@@ -2564,12 +2537,10 @@ async fn provision_admin_user(
                     )
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| {
-                        arsenal_backend::error::AppError::Database(e.to_string())
-                    })?;
-                    tx.commit().await.map_err(|e| {
-                        arsenal_backend::error::AppError::Database(e.to_string())
-                    })?;
+                    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
                     return Ok(true);
                 }
             }
@@ -2588,9 +2559,9 @@ async fn provision_admin_user(
                      because nobody could complete the password change. Set \
                      SKIP_ADMIN_PROVISIONING=true for SSO-only deployments."
                 );
-                tx.commit().await.map_err(|e| {
-                    arsenal_backend::error::AppError::Database(e.to_string())
-                })?;
+                tx.commit()
+                    .await
+                    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
                 return Ok(false);
             }
             tracing::warn!(
@@ -2648,9 +2619,7 @@ async fn provision_admin_user(
                     .bind(&password_hash)
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(|e| {
-                        arsenal_backend::error::AppError::Database(e.to_string())
-                    })?;
+                    .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
                     // R42: the compat encrypted password is derived from the
                     // hash just replaced; revoke it in the same transaction.
                     if let Some(admin_id) = rotated {
@@ -2666,9 +2635,7 @@ async fn provision_admin_user(
             tx.commit()
                 .await
                 .map_err(|e| arsenal_backend::error::AppError::Database(e.to_string()))?;
-            arsenal_backend::compat::system::mark_encrypted_passwords_revoked(
-                &revoked_encrypted,
-            );
+            arsenal_backend::compat::system::mark_encrypted_passwords_revoked(&revoked_encrypted);
             return Ok(true);
         }
         tx.commit()
@@ -2777,8 +2744,7 @@ async fn provision_admin_user(
     // an encrypted password derived from the old hash must not outlive it. A
     // freshly inserted row has none, so this is a no-op there.
     let revoked_encrypted =
-        arsenal_backend::compat::system::revoke_encrypted_passwords(&mut tx, admin_id)
-            .await?;
+        arsenal_backend::compat::system::revoke_encrypted_passwords(&mut tx, admin_id).await?;
 
     tx.commit()
         .await

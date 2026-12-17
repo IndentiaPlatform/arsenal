@@ -218,7 +218,13 @@ async fn put_handler(
     let current = stored(&state, &name).await?;
     let v2 = to_v2(&name, &v1, current.as_ref())?;
     let body = Bytes::from(serde_json::to_vec(&v2).unwrap_or_default());
-    permissions::create_or_replace(State(state), admin, Path(name), body).await?;
+    permissions::create_or_replace(
+        State(state),
+        crate::compat::auth::CompatUser(admin.0),
+        Path(name),
+        body,
+    )
+    .await?;
     Ok(StatusCode::CREATED.into_response())
 }
 

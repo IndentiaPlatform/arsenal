@@ -9,6 +9,10 @@ import type { ReactNode } from "react";
 import { SYSTEM_CONFIG, type Call } from "../api/served";
 import { NotServed, Served } from "../components/State";
 import { LoginPage } from "../pages/LoginPage";
+import { AuthCallbackPage } from "../pages/AuthCallbackPage";
+import { GovernancePage } from "../governance/GovernancePage";
+import { DistributionPage } from "../distribution/DistributionPage";
+import { RuntimeSecurityPage } from "../runtime/RuntimeSecurityPage";
 import { LogoutPage } from "../pages/LogoutPage";
 import { OverviewPage } from "../pages/OverviewPage";
 import { PlannedPage } from "../pages/PlannedPage";
@@ -75,7 +79,7 @@ function needs(calls: Call[], page: ReactNode): ReactNode {
   );
 }
 
-const BUILT = new Set(["/", "/artifacts", "/packages", "/search", "/builds", "/release-bundles"]);
+const BUILT = new Set(["/", "/artifacts", "/packages", "/search", "/builds", "/release-bundles", "/governance", "/distribution", "/runtime"]);
 
 /** Navigation targets whose page comes in a later PLAN.md task. */
 const planned: RouteObject[] = NAV_SECTIONS.flatMap((s) =>
@@ -134,6 +138,7 @@ function AppLayout() {
 
 export const routes: RouteObject[] = [
   { path: "/login", element: <LoginPage /> },
+  { path: "/auth/callback", element: <AuthCallbackPage /> },
   { path: "/logout", element: <LogoutPage /> },
   {
     element: <AppLayout />,
@@ -157,6 +162,9 @@ export const routes: RouteObject[] = [
       { path: "release-bundles/new", element: <CreateBundlePage /> },
       { path: "release-bundles/:name", element: <BundleRoute /> },
       { path: "release-bundles/:name/:version", element: <VersionRoute /> },
+      { path: "governance", element: <AdminRoute><GovernancePage /></AdminRoute> },
+      { path: "distribution", element: <AdminRoute><DistributionPage /></AdminRoute> },
+      { path: "runtime", element: <AdminRoute><RuntimeSecurityPage /></AdminRoute> },
       { path: "release-lifecycle/*", element: <ToReleaseBundles /> },
       {
         path: "admin/repositories",

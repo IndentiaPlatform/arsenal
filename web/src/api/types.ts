@@ -310,7 +310,22 @@ export type LoginResponse = {
   token_type: string;
   must_change_password: boolean;
   totp_required?: boolean;
+  totp_enrollment_required?: boolean;
   totp_token?: string;
+  backup_codes?: string[];
+};
+export type SsoProviderInfo = {
+  id: string;
+  name: string;
+  provider_type: "oidc" | "saml" | "ldap" | string;
+  login_url: string;
+};
+export type TotpSetupResponse = {
+  secret: string;
+  qr_code_url: string;
+};
+export type TotpEnableResponse = {
+  backup_codes: string[];
 };
 export type CurrentUser = {
   id: string;
