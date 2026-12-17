@@ -173,30 +173,25 @@ pub(crate) fn normalize_sha256_digest(raw: &str) -> Option<String> {
 async fn runtime_overview(State(state): State<SharedState>) -> Result<Json<RuntimeOverview>> {
     let total_clusters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_clusters")
         .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
+        .await?;
     let connected_clusters: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM runtime_clusters WHERE status = 'connected'")
             .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
+            .await?;
     let total_workloads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_workloads")
         .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
+        .await?;
     let verified_workloads: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM runtime_workloads WHERE is_verified = TRUE")
             .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
+            .await?;
     let vulnerable_workloads: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runtime_workloads
          WHERE COALESCE((vuln_summary->>'critical')::int, 0) > 0
             OR COALESCE((vuln_summary->>'high')::int, 0) > 0",
     )
     .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
+    .await?;
 
     Ok(Json(RuntimeOverview {
         total_clusters,
@@ -345,11 +340,13 @@ async fn ingest_snapshot(
             let counts: Option<(i32, i32, i32, i32)> = sqlx::query_as(
                 "SELECT COALESCE(critical_count,0), COALESCE(high_count,0), COALESCE(medium_count,0), COALESCE(low_count,0)
                  FROM scan_results
-                 WHERE artifact_id = $1 AND status = 'completed' AND legacy_unverified = false
+                 WHERE artifact_id = $1 AND status = 'completed' AND origin = 'local_scan'
+                   AND scan_completeness = 'complete' AND checksum_sha256 = $2
                  ORDER BY completed_at DESC NULLS LAST, created_at DESC
                  LIMIT 1",
             )
             .bind(aid)
+            .bind(&bare_sha)
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((c, h, m, l)) = counts {
