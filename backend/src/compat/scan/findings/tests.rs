@@ -171,6 +171,19 @@ fn fixed_versions_take_the_xray_form() {
     );
     assert!(fixed_versions(Some("")).is_empty());
     assert!(fixed_versions(None).is_empty());
+    assert_eq!(
+        fixed_versions(Some("[4.17.19] | >= v4.17.21")),
+        vec!["[4.17.19]", "[4.17.21]"]
+    );
+    for range in [
+        ">4.17.19",
+        "<=5.0.0",
+        "~4.17.19",
+        "^4.17.19",
+        "[4.17.19,5.0.0)",
+    ] {
+        assert!(fixed_versions(Some(range)).is_empty(), "{range}");
+    }
 }
 
 fn raw(cve: &str, sev: &str, fixed: Option<&str>, url: Option<&str>) -> Raw {

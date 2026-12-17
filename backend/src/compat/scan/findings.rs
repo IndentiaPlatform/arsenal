@@ -250,13 +250,21 @@ pub fn issue_key(cve_id: Option<&str>, source_url: Option<&str>, title: &str) ->
 /// `4.17.21, 4.17.20`): each version in brackets, `[4.17.19]`.
 pub fn fixed_versions(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw else { return Vec::new() };
+    // Do not turn an exclusive bound or the endpoint of a range into a
+    // concrete fixed release. SPDX VEX consumes these same stored versions.
     raw.split([',', '|'])
+        .map(str::trim)
         .map(|v| {
-            v.trim()
-                .trim_start_matches(['>', '=', '<', '~', '^', ' ', 'v'])
+            let version = v
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .or_else(|| v.strip_prefix(">="))
+                .or_else(|| v.strip_prefix('='))
+                .unwrap_or(v)
+                .trim();
+            version.strip_prefix('v').unwrap_or(version)
         })
-        .map(|v| v.trim_matches(['[', ']', '(', ')']).trim())
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && !v.contains(['[', ']', '(', ')', '<', '>', '~', '^', '=']))
         .map(|v| format!("[{v}]"))
         .collect()
 }

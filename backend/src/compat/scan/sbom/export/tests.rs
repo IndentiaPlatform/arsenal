@@ -400,6 +400,11 @@ fn an_archive_depends_on_the_packages_inside_it() {
 fn no_fixed_claim_for_a_range_an_older_version_or_ambiguous_evidence() {
     let mut i = input();
     i.issues[0].fixed_versions = vec!["[4.17.15]".into(), "4.17.14".into(), ">=4.18".into()];
+    i.issues[0]
+        .fixed_versions
+        .extend(crate::compat::scan::findings::fixed_versions(Some(
+            ">4.17.19, <5.0.0",
+        )));
     i.issues[1].components.push("npm://other:1.0.0".into());
     let doc = spdx3_json(&i, true);
     assert!(!doc["@graph"]
