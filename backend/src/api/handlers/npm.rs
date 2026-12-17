@@ -9066,15 +9066,15 @@ mod tests {
 
     /// #2726 core regression: a genuine DB error while loading the npm scope
     /// policies must fail CLOSED (503 ServiceUnavailable), NOT be swallowed
-    /// into an empty allow-all map. Needs no live database: a lazily-connected
-    /// pool pointed at an unreachable server errors on first query. Before the
+    /// into an empty allow-all map. A closed pool returns a genuine SQLx
+    /// error immediately, without a network connection or retries. Before the
     /// fix, `unwrap_or_default()` turned this exact failure into "every repo
     /// unrestricted", silently lifting the operator's allowlist at all proxy
     /// gates (tarball, metadata, packument, meta/audit).
     #[tokio::test]
     async fn test_fetch_npm_scope_policies_db_error_fails_closed() {
-        let pool = sqlx::PgPool::connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
-            .expect("connect_lazy");
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1/test").expect("connect_lazy");
+        pool.close().await;
         let repo_id = uuid::Uuid::new_v4();
 
         let err = fetch_npm_scope_policies(&pool, &[repo_id])

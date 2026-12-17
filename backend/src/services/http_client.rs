@@ -298,7 +298,7 @@ pub fn webhook_client() -> reqwest::Client {
 /// stay hard-blocked at connect time and across redirects regardless of
 /// any toggle.
 ///
-/// Requests carry `User-Agent: artifact-keeper/<version>`
+/// Requests carry `User-Agent: arsenal/<version>`
 /// ([`SSO_USER_AGENT`]): web application firewalls in front of identity
 /// providers commonly refuse requests without one (#5036).
 ///
@@ -2544,12 +2544,12 @@ mod tests {
         server
     }
 
-    /// The SSO client sends `User-Agent: artifact-keeper/<version>`.
+    /// The SSO client sends `User-Agent: arsenal/<version>`.
     #[tokio::test]
     async fn test_sso_client_sends_a_user_agent_5036() {
         assert_eq!(
             super::SSO_USER_AGENT,
-            format!("artifact-keeper/{}", env!("CARGO_PKG_VERSION"))
+            format!("arsenal/{}", env!("CARGO_PKG_VERSION"))
         );
         let server = waf_fronted_idp_5036().await;
         let resp = loopback_client_from(super::sso_client_builder())
@@ -2579,13 +2579,13 @@ mod tests {
     // #5110: a default User-Agent on every outbound client
     // -------------------------------------------------------------------
 
-    /// Every builder in this module sends `artifact-keeper/<version>`, and a
+    /// Every builder in this module sends `arsenal/<version>`, and a
     /// per-request header (a repository's custom User-Agent) still wins.
     #[tokio::test]
     async fn test_every_client_builder_sends_the_default_user_agent_5110() {
         use wiremock::matchers::method;
 
-        let expected = format!("artifact-keeper/{}", env!("CARGO_PKG_VERSION"));
+        let expected = format!("arsenal/{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(super::DEFAULT_USER_AGENT, expected);
 
         let builders = [
