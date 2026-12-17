@@ -409,6 +409,18 @@ async fn dispatch(
                 let response = forward_plan(native, request, plan).await;
                 return super::oci::finish_catalog(response, &key, page).await;
             }
+            if format != rewrite::FormatApi::Docker {
+                let repo = decode(key);
+                let blocked = crate::compat::scan::blocking::refuse_api(
+                    &state,
+                    request.method(),
+                    &repo,
+                    rest,
+                );
+                if let Some(r) = blocked.await {
+                    return r;
+                }
+            } // H6
             if format == rewrite::FormatApi::Npm {
                 if let Some(extra) = super::formats_ext::npm::classify(request.method(), key, rest)
                 {
@@ -759,6 +771,9 @@ pub(crate) async fn content(
         Ok(g) => g.unwrap_or_default(),
         Err(refusal) => return refusal,
     };
+    if let Some(r) = crate::compat::scan::blocking::refuse(state, &method, &target, &path).await {
+        return r;
+    } // H5
     if let (Some(gated), Some(kind)) = (virtual_gates.as_deref(), repo.as_ref()) {
         // R22: the generic route a compat npm/pypi read goes through applies
         // no curation of its own, so the virtual's is decided here too.

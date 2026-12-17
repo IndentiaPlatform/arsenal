@@ -153,6 +153,8 @@ pub fn document(i: &Inputs) -> Value {
                 "lowercase": count(p.require_lowercase),
                 "digit": count(p.require_digit),
                 "special_char": count(p.require_special),
+                // The native policy never compares the password with the name.
+                "cannot_match_username": false,
             },
             // The minimum length is always enforced.
             "password_policy_enabled": { "enabled": true },

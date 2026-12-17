@@ -203,6 +203,12 @@ pub fn lock_policy_doc(threshold: u32, duration_minutes: i64, expiry_days: u32) 
         "loginAttempts": threshold,
         "secondsToUnlock": duration_minutes.max(0) * 60,
         "passwordExpiryDays": expiry_days,
+        // Expiry applies to every local user; the fork has no login delay.
+        "adminPasswordExpirable": true,
+        "maxLoginDelayMillis": 0,
+        "baseLoginDelayMillis": 0,
+        "maxLoginDelayIncorrectAttempts": 0,
+        "clientLoginSuspensionEnabled": false,
     })
 }
 

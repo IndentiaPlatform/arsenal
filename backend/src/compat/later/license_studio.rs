@@ -127,8 +127,28 @@ pub fn answer(route: Write, raw: &[u8]) -> XrayError {
     }
 }
 
+/// A store for writes that pass validation (the Xray component index of
+/// wave scan, set by `compat::xray::licenses`); without one, every such write
+/// ends in the unknown-component `404`.
+pub type Resolver = std::sync::Arc<
+    dyn Fn(Write, Bytes) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>>
+        + Send
+        + Sync,
+>;
+
+static RESOLVER: OnceLock<Resolver> = OnceLock::new();
+
+/// Installs the [`Resolver`] (first caller wins).
+pub fn set_resolver(r: Resolver) {
+    let _ = RESOLVER.set(r);
+}
+
 async fn write(route: Write, body: Bytes) -> Response {
-    answer(route, &body).into_response()
+    let e = answer(route, &body);
+    match RESOLVER.get() {
+        Some(r) if e.status == StatusCode::NOT_FOUND => r(route, body).await,
+        _ => e.into_response(),
+    }
 }
 
 async fn assign(_: CompatUser, body: Bytes) -> Response {

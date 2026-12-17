@@ -272,6 +272,7 @@ pub async fn create(
         Some(c) => RClass::parse(c)
             .ok_or_else(|| bad_request(format!("Unsupported repository type '{c}'")))?,
     };
+    crate::compat::scan::index::normalize(rclass, &mut body); // H4 (wave scan)
     let pkg = parse_package_type(&body)?
         .unwrap_or_else(|| PackageType::parse("generic").expect("generic is a package type"));
     crate::compat::later::repo_rules::check(&state, &key, rclass, &pkg, &body, None, false).await?; // H6
@@ -378,7 +379,8 @@ pub async fn create(
         set_members(&service, repo.id, &members).await?;
     }
     store::save(&state.db, repo.id, rclass, &pkg, &config).await?;
-    // H7: primaryKeyPairRef becomes the native metadata key (formats finding 4).
+    crate::compat::scan::index::on_repo_saved(&state, repo.id, rclass, None, &config).await?; // H3 (wave scan)
+                                                                                              // H7: primaryKeyPairRef becomes the native metadata key (formats finding 4).
     crate::compat::formats::keypairs::sync_repo(&state, repo.id, None, &config).await?;
     crate::compat::access::project_repos::assign_on_create(&state, repo.id, &key, project).await?;
     cache_policy::apply(
@@ -448,6 +450,7 @@ pub async fn update(
     }
     let rclass = view.rclass;
     let pkg = view.package_type.clone();
+    crate::compat::scan::index::normalize(rclass, &mut body); // H4 (wave scan)
     crate::compat::later::repo_rules::check(
         &state,
         &key,
@@ -602,7 +605,9 @@ pub async fn update(
             crate::compat::access::project_repos::resync(&state, [repo.project_id]).await?;
         }
     }
-    // H7: a changed primaryKeyPairRef moves the native metadata key (formats finding 4).
+    crate::compat::scan::index::on_repo_saved(&state, repo.id, rclass, Some(&before), &config)
+        .await?; // H3 (wave scan)
+                 // H7: a changed primaryKeyPairRef moves the native metadata key (formats finding 4).
     crate::compat::formats::keypairs::sync_repo(&state, repo.id, Some(&before), &config).await?;
     cache_policy::apply(
         &state,

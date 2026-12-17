@@ -1,0 +1,580 @@
+{
+ "supported_package_types": [
+  {
+   "type": "alpine",
+   "extensions": [
+    {
+     "extension": ".apk"
+    }
+   ]
+  },
+  {
+   "type": "bower",
+   "extensions": [
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".zip"
+    }
+   ]
+  },
+  {
+   "type": "cargo",
+   "extensions": [
+    {
+     "extension": ".crate"
+    }
+   ]
+  },
+  {
+   "type": "cocoapods",
+   "extensions": [
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    }
+   ]
+  },
+  {
+   "type": "composer",
+   "extensions": [
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    }
+   ]
+  },
+  {
+   "type": "conan",
+   "extensions": [
+    {
+     "extension": "conanmanifest.txt"
+    },
+    {
+     "extension": "conaninfo.txt"
+    },
+    {
+     "extension": "conanfile.py"
+    },
+    {
+     "extension": "conanfile.txt"
+    }
+   ]
+  },
+  {
+   "type": "conda",
+   "extensions": [
+    {
+     "extension": ".conda"
+    },
+    {
+     "extension": ".tar.bz2"
+    }
+   ]
+  },
+  {
+   "type": "cran",
+   "extensions": [
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".zip"
+    }
+   ]
+  },
+  {
+   "type": "debian",
+   "extensions": [
+    {
+     "extension": ".deb"
+    }
+   ]
+  },
+  {
+   "type": "docker",
+   "extensions": [
+    {
+     "extension": "manifest.json"
+    },
+    {
+     "extension": "list.manifest.json"
+    }
+   ]
+  },
+  {
+   "type": "gems",
+   "extensions": [
+    {
+     "extension": ".gem"
+    }
+   ]
+  },
+  {
+   "type": "generic",
+   "extensions": [
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar"
+    },
+    {
+     "extension": ".7z"
+    },
+    {
+     "extension": ".rar"
+    },
+    {
+     "extension": ".aar"
+    },
+    {
+     "extension": ".cpio"
+    },
+    {
+     "extension": ".iso"
+    },
+    {
+     "extension": ".img"
+    },
+    {
+     "extension": ".ova"
+    },
+    {
+     "extension": ".vmdk"
+    },
+    {
+     "extension": ".squashfs"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".tar.bz2"
+    },
+    {
+     "extension": ".tar.xz"
+    },
+    {
+     "extension": ".tar.lzma"
+    },
+    {
+     "extension": ".tar.zst"
+    },
+    {
+     "extension": ".jar"
+    },
+    {
+     "extension": ".war"
+    },
+    {
+     "extension": ".ear"
+    },
+    {
+     "extension": ".gem"
+    },
+    {
+     "extension": ".rpm"
+    },
+    {
+     "extension": ".deb"
+    },
+    {
+     "extension": ".whl"
+    },
+    {
+     "extension": ".egg"
+    },
+    {
+     "extension": ".nupkg"
+    },
+    {
+     "extension": ".crate"
+    },
+    {
+     "extension": ".apk"
+    },
+    {
+     "extension": ".ckpt"
+    },
+    {
+     "extension": ".dill"
+    },
+    {
+     "extension": ".flax"
+    },
+    {
+     "extension": ".ggml"
+    },
+    {
+     "extension": ".gguf"
+    },
+    {
+     "extension": ".h5"
+    },
+    {
+     "extension": ".hdf5"
+    },
+    {
+     "extension": ".joblib"
+    },
+    {
+     "extension": ".keras"
+    },
+    {
+     "extension": ".mpk"
+    },
+    {
+     "extension": ".msgpack"
+    },
+    {
+     "extension": ".nemo"
+    },
+    {
+     "extension": ".npy"
+    },
+    {
+     "extension": ".npz"
+    },
+    {
+     "extension": ".onnx"
+    },
+    {
+     "extension": ".pb"
+    },
+    {
+     "extension": ".pdparams"
+    },
+    {
+     "extension": ".pkl"
+    },
+    {
+     "extension": ".pt"
+    },
+    {
+     "extension": ".pth"
+    },
+    {
+     "extension": ".safetensors"
+    },
+    {
+     "extension": ".tflite"
+    },
+    {
+     "extension": ".cdx.json"
+    },
+    {
+     "extension": ".cdx.xml"
+    },
+    {
+     "extension": ".spdx.json"
+    }
+   ]
+  },
+  {
+   "type": "go",
+   "extensions": [
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".mod"
+    }
+   ]
+  },
+  {
+   "type": "gradle",
+   "extensions": [
+    {
+     "extension": ".jar"
+    },
+    {
+     "extension": ".war"
+    },
+    {
+     "extension": ".ear"
+    },
+    {
+     "extension": ".aar"
+    },
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".7z"
+    },
+    {
+     "extension": ".rar"
+    },
+    {
+     "extension": ".tar.bz2"
+    },
+    {
+     "extension": ".tar.xz"
+    }
+   ]
+  },
+  {
+   "type": "hex",
+   "extensions": [
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tar"
+    }
+   ]
+  },
+  {
+   "type": "huggingfaceml",
+   "extensions": [
+    {
+     "extension": ".jfrog_huggingface_model_info.json"
+    }
+   ]
+  },
+  {
+   "type": "ivy",
+   "extensions": [
+    {
+     "extension": ".jar"
+    },
+    {
+     "extension": ".war"
+    },
+    {
+     "extension": ".ear"
+    },
+    {
+     "extension": ".aar"
+    },
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".7z"
+    },
+    {
+     "extension": ".rar"
+    },
+    {
+     "extension": ".tar.bz2"
+    },
+    {
+     "extension": ".tar.xz"
+    }
+   ]
+  },
+  {
+   "type": "maven",
+   "extensions": [
+    {
+     "extension": ".jar"
+    },
+    {
+     "extension": ".war"
+    },
+    {
+     "extension": ".ear"
+    },
+    {
+     "extension": ".aar"
+    },
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".7z"
+    },
+    {
+     "extension": ".rar"
+    },
+    {
+     "extension": ".tar.bz2"
+    },
+    {
+     "extension": ".tar.xz"
+    },
+    {
+     "extension": ".module"
+    },
+    {
+     "extension": ".pom"
+    }
+   ]
+  },
+  {
+   "type": "npm",
+   "extensions": [
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".tar.gz"
+    }
+   ]
+  },
+  {
+   "type": "nuget",
+   "extensions": [
+    {
+     "extension": ".nupkg"
+    }
+   ]
+  },
+  {
+   "type": "oci",
+   "extensions": [
+    {
+     "extension": "manifest.json"
+    },
+    {
+     "extension": "list.manifest.json"
+    }
+   ]
+  },
+  {
+   "type": "pub",
+   "extensions": [
+    {
+     "extension": ".tar.gz"
+    }
+   ]
+  },
+  {
+   "type": "pypi",
+   "extensions": [
+    {
+     "extension": ".whl"
+    },
+    {
+     "extension": ".egg"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar.bz2"
+    }
+   ]
+  },
+  {
+   "type": "rpm",
+   "extensions": [
+    {
+     "extension": ".rpm"
+    }
+   ]
+  },
+  {
+   "type": "sbt",
+   "extensions": [
+    {
+     "extension": ".jar"
+    },
+    {
+     "extension": ".war"
+    },
+    {
+     "extension": ".ear"
+    },
+    {
+     "extension": ".aar"
+    },
+    {
+     "extension": ".zip"
+    },
+    {
+     "extension": ".tar"
+    },
+    {
+     "extension": ".tar.gz"
+    },
+    {
+     "extension": ".tgz"
+    },
+    {
+     "extension": ".7z"
+    },
+    {
+     "extension": ".rar"
+    },
+    {
+     "extension": ".tar.bz2"
+    },
+    {
+     "extension": ".tar.xz"
+    }
+   ]
+  },
+  {
+   "type": "terraformbackend",
+   "extensions": [
+    {
+     "extension": "state.latest.json"
+    }
+   ]
+  },
+  {
+   "type": "yum",
+   "extensions": [
+    {
+     "extension": ".rpm"
+    }
+   ]
+  }
+ ]
+}

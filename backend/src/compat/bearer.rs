@@ -1,12 +1,14 @@
 //! Bearer-only URL spaces (REQ-INTEGRATIONS-019, 026).
 //!
-//! The Event service (`/event`), OneModel GraphQL (`/onemodel`) and Access
-//! log shipping (`/access/api/v1/logshipping`) accept access tokens only: a
+//! The Event service (`/event`), OneModel GraphQL (`/onemodel`), Access
+//! log shipping (`/access/api/v1/logshipping`) and the Access security
+//! configuration (`/access/api/v1/config/security`, REQ-XRAY-POLICIES-073)
+//! accept access tokens only: a
 //! Basic credential answers `401` even when the user and password are valid,
 //! in the envelope of the service:
 //!
 //! - Access: `{"errors":[..,"message":"Unsupported authentication method
-//!   Basic"]}` (the path's own envelope, [`error_for_path`]);
+//!   Basic"]}` ([`access_plain`]: the Access envelope without `detail`);
 //! - Event: `{"code":"AUTHENTICATION_REQUIRED",..}`, as for an anonymous
 //!   call (REQ-PLATFORM-011, 043);
 //! - OneModel: the flat `{"code":"Unauthorized","message":"Bearer
@@ -24,7 +26,6 @@ use axum::{
 };
 use serde_json::json;
 
-use super::error::error_for_path;
 use super::platform::auth::Refusal;
 
 /// Message of the Access / Event refusal of a Basic credential (observed).
@@ -58,11 +59,30 @@ pub fn bearer_realm(path: &str) -> Option<BearerRealm> {
         Some(BearerRealm::Event)
     } else if under(path, "/onemodel") {
         Some(BearerRealm::OneModel)
-    } else if under(path, "/access/api/v1/logshipping") {
+    } else if under(path, "/access/api/v1/logshipping")
+        || under(path, "/access/api/v1/config/security")
+    {
         Some(BearerRealm::Access)
     } else {
         None
     }
+}
+
+/// An Access error envelope without the optional `detail` key, as the
+/// original answers a Basic refusal (REQ-XRAY-POLICIES-073):
+/// `{"errors":[{"code":"UNAUTHORIZED","message":".."}]}`.
+pub fn access_plain(status: StatusCode, message: &str) -> Response {
+    let code = super::error::AccessError::new(status, "").body()["errors"][0]["code"].clone();
+    let mut resp = (
+        status,
+        Json(json!({ "errors": [{ "code": code, "message": message }] })),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(super::error::ACCESS_CONTENT_TYPE),
+    );
+    resp
 }
 
 /// Whether the request authenticates with the Basic scheme.
@@ -75,7 +95,7 @@ pub fn is_basic(headers: &HeaderMap) -> bool {
 }
 
 /// The `401` a Basic credential gets in `realm`.
-pub fn basic_refused(realm: BearerRealm, path: &str) -> Response {
+pub fn basic_refused(realm: BearerRealm, _path: &str) -> Response {
     let mut resp = match realm {
         BearerRealm::OneModel => (
             StatusCode::UNAUTHORIZED,
@@ -85,7 +105,7 @@ pub fn basic_refused(realm: BearerRealm, path: &str) -> Response {
         // The event service answers Basic like an anonymous call
         // (REQ-PLATFORM-011, 043; `platform::auth::AuthRequired`).
         BearerRealm::Event => super::platform::auth::AuthRequired::response(),
-        BearerRealm::Access => error_for_path(path, StatusCode::UNAUTHORIZED, UNSUPPORTED_BASIC),
+        BearerRealm::Access => access_plain(StatusCode::UNAUTHORIZED, UNSUPPORTED_BASIC),
     };
     resp.headers_mut().insert(
         header::WWW_AUTHENTICATE,
@@ -176,8 +196,13 @@ mod tests {
             bearer_realm("/access/api/v1/logshipping/config"),
             Some(BearerRealm::Access)
         );
+        assert_eq!(
+            bearer_realm("/access/api/v1/config/security/password_policy"),
+            Some(BearerRealm::Access)
+        );
         for other in [
             "/access/api/v1/tokens",
+            "/access/api/v1/config",
             "/access/api/v1/logshippingx",
             "/artifactory/api/repositories",
             "/eventual",

@@ -133,7 +133,10 @@ fn db_err(e: sqlx::Error) -> AccessError {
 pub fn validate_actions(actions: &[String]) -> AccessResult<Vec<String>> {
     let mut out: Vec<String> = Vec::with_capacity(actions.len());
     for action in actions {
-        if !ROLE_ACTIONS.contains(&action.as_str()) && !pipeline_actions::is_action(action) {
+        if !ROLE_ACTIONS.contains(&action.as_str())
+            && !pipeline_actions::is_action(action)
+            && !crate::compat::xray::projects::is_role_action(action)
+        {
             return Err(bad_request(pipeline_actions::UNKNOWN_ACTION));
         }
         if !out.contains(action) {

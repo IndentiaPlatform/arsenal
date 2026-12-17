@@ -61,6 +61,7 @@ pub mod platform;
 pub mod pypi;
 pub mod replication;
 pub mod repos;
+pub mod scan;
 pub mod search;
 pub mod security;
 pub mod self_upstream;
@@ -72,6 +73,7 @@ pub mod tasks;
 pub mod tokens;
 pub mod ui;
 pub mod workers;
+pub mod xray;
 pub mod yielded;
 
 /// The URL prefixes owned by the compatibility layer itself. The platform
@@ -118,6 +120,7 @@ pub fn router(state: &SharedState, native: content::Native) -> Router<SharedStat
         .merge(lifecycle::routes(state))
         .merge(cleanup::routes())
         .merge(later::routes(state))
+        .merge(xray::routes(state))
         .merge(workers::routes(state))
         .merge(tasks::routes())
         .merge(federation::attribute::routes())
@@ -125,8 +128,11 @@ pub fn router(state: &SharedState, native: content::Native) -> Router<SharedStat
         .merge(platform::routes())
         .merge(federation::routes())
         .merge(ui::routes())
-        // `/access/*rest` is the tools wave's Access extension (below).
-        .merge(placeholders(|prefix| prefix != "/access"))
+        // `/access/*rest` is the tools wave's Access extension (below);
+        // `/xray/*rest` is `xray`'s router 404.
+        .merge(placeholders(|prefix| {
+            prefix != "/access" && prefix != "/xray"
+        }))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             later::auditor::middleware,
@@ -251,18 +257,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn access_and_xray_answer_in_their_own_envelope() {
+    async fn access_answers_in_its_own_envelope() {
         let (status, body) = call("POST", "/access/api/v1/tokens").await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(body["errors"][0]["code"], "NOT_IMPLEMENTED");
         assert!(body["errors"][0]["detail"].is_null());
-
-        let (status, body) = call("GET", "/xray/api/v1/system/version").await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(
-            body["error"],
-            "Not implemented: /xray/api/v1/system/version"
-        );
     }
 
     #[tokio::test]

@@ -276,11 +276,15 @@ pub fn token_allows(user: &AuthExtension, scope: &str, repo: Option<uuid::Uuid>)
     user.has_scope(scope) && repo.is_none_or(|id| user.can_access_repo(id))
 }
 
-/// Endpoints any caller may reach without credentials (REQ-SECURITY-001).
-const ANONYMOUS_ENDPOINTS: [&str; 3] = [
+/// Endpoints any caller may reach without credentials (REQ-SECURITY-001;
+/// the Xray probes: REQ-SCAN-001, 002).
+const ANONYMOUS_ENDPOINTS: [&str; 6] = [
     "/artifactory/api/system/ping",
     "/access/api/v1/system/ping",
     "/xray/api/v1/system/ping",
+    "/xray/api/v1/system/version",
+    "/xray/api/v1/system/liveness",
+    "/xray/api/v1/system/readiness",
 ];
 
 /// `/artifactory/api/<format>/...` prefixes whose reads are package-client
@@ -666,6 +670,9 @@ mod tests {
             (Method::GET, "/artifactory/api/system/ping/"),
             (Method::POST, "/access/api/v1/system/ping"),
             (Method::GET, "/xray/api/v1/system/ping"),
+            (Method::GET, "/xray/api/v1/system/version"),
+            (Method::GET, "/xray/api/v1/system/liveness"),
+            (Method::GET, "/xray/api/v1/system/readiness"),
             (Method::GET, "/artifactory/libs-release/org/a/1/a-1.jar"),
             (Method::HEAD, "/artifactory/libs-release/org/a/1/a-1.jar"),
             (Method::GET, "/artifactory/api/npm/npm-local/lodash"),
