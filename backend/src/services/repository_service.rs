@@ -14,7 +14,7 @@ use crate::models::repository::{
     is_deleting_key, ReplicationPriority, Repository, RepositoryFormat, RepositoryType,
     RepositoryVisibility,
 };
-use crate::services::opensearch_service::{OpenSearchService, RepositoryDocument};
+use crate::services::indentia_search_service::{IndentiaSearchService, RepositoryDocument};
 
 /// What a [`RepositoryService::user_can_access_repo`] call is actually asking
 /// (#3331).
@@ -1214,7 +1214,7 @@ impl DisplayStorageUsage {
 /// Repository service
 pub struct RepositoryService {
     db: PgPool,
-    search_service: Option<Arc<OpenSearchService>>,
+    search_service: Option<Arc<IndentiaSearchService>>,
 }
 
 impl RepositoryService {
@@ -1227,7 +1227,7 @@ impl RepositoryService {
     }
 
     /// Create a new repository service with search indexing support.
-    pub fn new_with_search(db: PgPool, search_service: Option<Arc<OpenSearchService>>) -> Self {
+    pub fn new_with_search(db: PgPool, search_service: Option<Arc<IndentiaSearchService>>) -> Self {
         Self { db, search_service }
     }
 
@@ -1247,7 +1247,7 @@ impl RepositoryService {
     }
 
     /// Set the search service for search indexing.
-    pub fn set_search_service(&mut self, search_service: Arc<OpenSearchService>) {
+    pub fn set_search_service(&mut self, search_service: Arc<IndentiaSearchService>) {
         self.search_service = Some(search_service);
     }
 

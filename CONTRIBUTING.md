@@ -131,7 +131,7 @@ fragment.
 
 ```bash
 # Start dependencies
-docker compose up -d postgres opensearch
+docker compose up -d postgres
 
 # Run the backend
 cargo run

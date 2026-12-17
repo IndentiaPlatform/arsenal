@@ -2,7 +2,7 @@
 //!
 //! Provides quick search, advanced search, checksum lookup, suggestions,
 //! trending, and recent artifact endpoints. All of them resolve against
-//! PostgreSQL except `/search/quick`, which prefers OpenSearch when one is
+//! PostgreSQL except `/search/quick`, which prefers IndentiaDB when one is
 //! configured and falls back to PostgreSQL otherwise (#3670). PostgreSQL stays
 //! the authority on that path too: it resolves the caller's scope before the
 //! cluster is queried and vets every hit afterwards.
@@ -31,7 +31,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
-use crate::services::opensearch_service::ArtifactDocument;
+use crate::services::indentia_search_service::ArtifactDocument;
 use crate::services::search_service::{
     McpServedOnly, SearchFacets, SearchQuery, SearchResult, SearchService,
 };
@@ -130,25 +130,20 @@ pub(crate) fn clamp_positive_limit(limit: Option<i64>, default: i64, min: i64, m
 /// different, `trending`, `recent`). Centralising the field mapping here
 /// guarantees the five endpoints stay in lockstep when a new SearchResult
 /// field is added.
-/// Map an OpenSearch [`ArtifactDocument`] onto the same API-facing
+/// Map an IndentiaDB [`ArtifactDocument`] onto the same API-facing
 /// `SearchResultItem` the PostgreSQL path produces, so a caller cannot tell
 /// which backend served the request (#3670).
 ///
 /// `size_bytes` and `created_at` come from the indexed document. `created_at`
 /// is stored as a Unix timestamp, so a value that cannot be represented as a
 /// `DateTime<Utc>` falls back to the epoch rather than dropping the hit.
-/// Upper bound on how long `/search/quick` waits for OpenSearch before it
+/// Upper bound on how long `/search/quick` waits for IndentiaDB before it
 /// answers from PostgreSQL instead.
 ///
-/// The OpenSearch transport is built without a request timeout, so a cluster
-/// that accepts the connection but never answers — a stop-the-world GC pause, a
-/// saturated search thread pool, a blackholed route that keeps the socket open
-/// — would hold this handler and its worker open indefinitely. Falling back
-/// only on a fast failure would leave the worst kind of outage uncovered, so
-/// "unreachable" has to include "reachable but not answering" (#3670).
-const OPENSEARCH_QUICK_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound interactive requests more tightly than bulk index operations.
+const INDENTIADB_SEARCH_QUICK_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Drop OpenSearch hits that PostgreSQL does not vouch for, preserving the
+/// Drop IndentiaDB hits that PostgreSQL does not vouch for, preserving the
 /// cluster's ranking order.
 ///
 /// The index is eventually consistent with PostgreSQL and drifts in both
@@ -770,20 +765,20 @@ pub async fn quick_search(
     let scope = resolve_accessible_repos(&state.db, &auth).await?;
     let hidden = mcp_served_only(&state, auth.as_ref(), scope.as_allowed_repo_ids()).await?;
 
-    // Prefer OpenSearch when configured: it gives typo tolerance and relevance
+    // Prefer IndentiaDB when configured: it gives typo tolerance and relevance
     // ranking the PostgreSQL tsquery path cannot (#3670). The caller's scope is
     // passed through so the index is filtered by the same authoritative
     // repository allowlist PostgreSQL would apply.
     //
-    // Any OpenSearch failure falls through to PostgreSQL rather than surfacing
+    // Any IndentiaDB failure falls through to PostgreSQL rather than surfacing
     // an error: a degraded or unreachable search cluster must not take search
     // down, matching the graceful degradation the startup path already applies
-    // when OpenSearch is absent entirely.
+    // when IndentiaDB is absent entirely.
     if let Some(ref search) = state.search_service {
         // `limit` is clamped to 1..=50 by `clamp_positive_limit` above, so the
         // cast cannot lose information or change sign.
         let queried = tokio::time::timeout(
-            OPENSEARCH_QUICK_SEARCH_TIMEOUT,
+            INDENTIADB_SEARCH_QUICK_SEARCH_TIMEOUT,
             search.search_artifacts(&query_text, None, None, limit as usize, 0, &scope),
         )
         .await;
@@ -804,14 +799,14 @@ pub async fn quick_search(
                 tracing::warn!(
                     target: "search",
                     error = %e,
-                    "OpenSearch quick search failed; falling back to PostgreSQL"
+                    "IndentiaDB quick search failed; falling back to PostgreSQL"
                 );
             }
             Err(_elapsed) => {
                 tracing::warn!(
                     target: "search",
-                    timeout_secs = OPENSEARCH_QUICK_SEARCH_TIMEOUT.as_secs(),
-                    "OpenSearch quick search timed out; falling back to PostgreSQL"
+                    timeout_secs = INDENTIADB_SEARCH_QUICK_SEARCH_TIMEOUT.as_secs(),
+                    "IndentiaDB quick search timed out; falling back to PostgreSQL"
                 );
             }
         }
@@ -1308,7 +1303,7 @@ pub struct SearchReindexResponse {
     pub message: String,
 }
 
-/// Trigger a full reindex of all artifacts and repositories in OpenSearch.
+/// Trigger a full reindex of all artifacts and repositories in IndentiaDB.
 ///
 /// The reindex runs asynchronously in the background. The endpoint returns
 /// immediately with a confirmation that the task was started.
@@ -2294,13 +2289,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     // -----------------------------------------------------------------------
-    // build_search_result_item_from_doc -- OpenSearch document -> API item
+    // build_search_result_item_from_doc -- IndentiaDB document -> API item
     // (#3670). The mapping must be indistinguishable from the PostgreSQL
     // path's output so a caller cannot tell which backend served the request.
     // -----------------------------------------------------------------------
 
-    fn mk_artifact_doc() -> crate::services::opensearch_service::ArtifactDocument {
-        crate::services::opensearch_service::ArtifactDocument {
+    fn mk_artifact_doc() -> crate::services::indentia_search_service::ArtifactDocument {
+        crate::services::indentia_search_service::ArtifactDocument {
             id: "8f14e45f-ceea-467a-9575-1b1cf3f1e111".to_string(),
             name: "lodash".to_string(),
             path: "lodash/-/lodash-4.17.21.tgz".to_string(),
@@ -3362,16 +3357,16 @@ mod grant_visibility_db_tests {
 }
 
 // ---------------------------------------------------------------------------
-// #3670: /search/quick served from OpenSearch must answer exactly what the
+// #3670: /search/quick served from IndentiaDB must answer exactly what the
 // PostgreSQL path would have answered about visibility and liveness
 // ---------------------------------------------------------------------------
 
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
-mod opensearch_quick_search_db_tests {
+mod indentiadb_search_quick_search_db_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
-    use crate::services::opensearch_service::OpenSearchService;
+    use crate::services::indentia_search_service::IndentiaSearchService;
     use std::sync::Arc;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3391,7 +3386,7 @@ mod opensearch_quick_search_db_tests {
         server: MockServer,
     }
 
-    /// An OpenSearch `_search` response carrying one artifact hit, shaped like
+    /// An IndentiaDB `_search` response carrying one artifact hit, shaped like
     /// the real cluster's. Standing in for an index that returns a document the
     /// caller must not see — which is not hypothetical: `RepositoryService`
     /// leaves artifact documents behind on repository update and delete, and
@@ -3450,8 +3445,8 @@ mod opensearch_quick_search_db_tests {
 
             let server = MockServer::start().await;
             let svc = Arc::new(
-                OpenSearchService::new(&server.uri(), None, None, false)
-                    .expect("opensearch client"),
+                IndentiaSearchService::new(&server.uri(), None, None, false)
+                    .expect("indentiadb_search client"),
             );
             Arc::get_mut(&mut state)
                 .expect("state is not shared yet")
@@ -3559,7 +3554,7 @@ mod opensearch_quick_search_db_tests {
     /// Answering from the index without re-checking PostgreSQL would hand them
     /// to anyone.
     #[tokio::test]
-    async fn opensearch_quick_search_hides_repo_the_caller_cannot_read_db() {
+    async fn indentiadb_search_quick_search_hides_repo_the_caller_cannot_read_db() {
         let Some(fx) = Fixture::setup().await else {
             return;
         };
@@ -3588,9 +3583,9 @@ mod opensearch_quick_search_db_tests {
 
     /// Control for the test above: with a `read` grant the same hit *is*
     /// served, so the assertion there is about the permission filter and not
-    /// about the OpenSearch path being dead.
+    /// about the IndentiaDB path being dead.
     #[tokio::test]
-    async fn opensearch_quick_search_serves_granted_repo_db() {
+    async fn indentiadb_search_quick_search_serves_granted_repo_db() {
         let Some(fx) = Fixture::setup().await else {
             return;
         };
@@ -3618,10 +3613,10 @@ mod opensearch_quick_search_db_tests {
     /// version deletes set `artifacts.is_deleted` with a direct `UPDATE`
     /// instead of going through `ArtifactService::delete_artifact`, so the
     /// document is never removed from the index. The PostgreSQL path filters
-    /// `a.is_deleted = false` on every query and the OpenSearch path must not
+    /// `a.is_deleted = false` on every query and the IndentiaDB path must not
     /// be the one place a deleted artifact reappears.
     #[tokio::test]
-    async fn opensearch_quick_search_hides_soft_deleted_artifact_db() {
+    async fn indentiadb_search_quick_search_hides_soft_deleted_artifact_db() {
         let Some(fx) = Fixture::setup().await else {
             return;
         };
@@ -3653,7 +3648,7 @@ mod opensearch_quick_search_db_tests {
     /// caller holds a read grant, so the PostgreSQL path finds the artifact and
     /// the fallback is observable in the response rather than only in a log.
     #[tokio::test]
-    async fn opensearch_quick_search_falls_back_to_postgres_on_cluster_error_db() {
+    async fn indentiadb_search_quick_search_falls_back_to_postgres_on_cluster_error_db() {
         let Some(fx) = Fixture::setup().await else {
             return;
         };
@@ -3672,12 +3667,12 @@ mod opensearch_quick_search_db_tests {
         assert_eq!(
             names,
             vec![needle],
-            "the PostgreSQL path must answer when OpenSearch fails"
+            "the PostgreSQL path must answer when IndentiaDB fails"
         );
     }
 
     /// #3066: a quarantined artifact surfaces its status and hold expiry on
-    /// both search backends, hydrated from PostgreSQL on the OpenSearch path
+    /// both search backends, hydrated from PostgreSQL on the IndentiaDB path
     /// (the indexed document carries no quarantine state), and never the
     /// reason.
     #[tokio::test]
@@ -3711,7 +3706,7 @@ mod opensearch_quick_search_db_tests {
         fx.teardown().await;
 
         for (backend, status, results) in [
-            ("opensearch", os_status, os_results),
+            ("indentiadb_search", os_status, os_results),
             ("postgres", pg_status, pg_results),
         ] {
             assert_eq!(status, axum::http::StatusCode::OK, "{backend}");

@@ -1049,6 +1049,10 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Check standalone IndentiaDB registry and runtime archive
+        if: matrix.shard == 'handlers-1'
+        run: node --test registry/*.test.mjs
+
       - name: Install npm regression client
         if: matrix.shard == 'handlers-1'
         run: npm install --global npm@10.9.9
@@ -2276,8 +2280,7 @@ jobs:
       - name: Check duplicate-migration gate catches what it must
         run: bash scripts/ci/test-check-duplicate-migrations.sh
 
-      # Stock compose exposure (#4480): Postgres (fixed login), OpenSearch
-      # (no security plugin), Trivy and OpenSCAP were published on 0.0.0.0.
+      # Stock compose exposure (#4480): Postgres (fixed login), Trivy and OpenSCAP were published on 0.0.0.0.
       # Only Caddy may publish beyond loopback in the default stack. Pure
       # YAML inspection, ~1s.
       - name: Check the stock compose publishes only the proxy beyond loopback

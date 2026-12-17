@@ -21,7 +21,7 @@ JWT_SECRET_FILE=...         # path to a file holding the value
 | Migration | `MIGRATION_ENCRYPTION_KEY` |
 | Webhooks | `AK_WEBHOOK_SECRET_KEY` |
 | SMTP notifications | `SMTP_PASSWORD` |
-| Search | `OPENSEARCH_PASSWORD` |
+| Search | `INDENTIADB_SEARCH_PASSWORD` |
 | Advisory feed | `GITHUB_TOKEN` |
 | S3-compatible storage | `S3_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `S3_PRESIGN_SECRET_ACCESS_KEY` |
 | Azure storage | `AZURE_STORAGE_ACCESS_KEY`, `AZURE_CLIENT_SECRET` |

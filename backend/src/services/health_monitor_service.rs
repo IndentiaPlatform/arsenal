@@ -104,7 +104,7 @@ pub(crate) fn dependency_track_probe_url(config: &Config) -> Option<&str> {
 }
 
 /// Resolve optional HTTP Basic credentials for a probe, matching
-/// `OpenSearchService::new`: auth is applied only when **both** username
+/// `IndentiaSearchService::new`: auth is applied only when **both** username
 /// and password are present. A single-sided credential must not partially
 /// authenticate (issue #2944).
 pub(crate) fn optional_basic_auth<'a>(
@@ -117,20 +117,20 @@ pub(crate) fn optional_basic_auth<'a>(
     }
 }
 
-/// OpenSearch monitor credentials from app config (same Basic rule as
+/// IndentiaDB monitor credentials from app config (same Basic rule as
 /// the search client). Free function so unit tests can pin the matrix
 /// without a database or live cluster.
-pub(crate) fn opensearch_probe_basic_auth(config: &Config) -> Option<(&str, &str)> {
+pub(crate) fn indentiadb_search_probe_basic_auth(config: &Config) -> Option<(&str, &str)> {
     optional_basic_auth(
-        config.opensearch_username.as_deref(),
-        config.opensearch_password.as_deref(),
+        config.indentiadb_search_username.as_deref(),
+        config.indentiadb_search_password.as_deref(),
     )
 }
 
 /// Issue a GET probe and map the outcome to monitor status strings.
 ///
 /// When `basic` is `Some((user, pass))`, send HTTP Basic auth — required
-/// for secured OpenSearch (e.g. AWS managed + FGAC) so monitoring does
+/// for secured IndentiaDB (e.g. AWS managed + FGAC) so monitoring does
 /// not false-red with HTTP 401 while search still works (issue #2944).
 pub(crate) async fn probe_http_endpoint(
     client: &Client,
@@ -171,8 +171,8 @@ impl HealthMonitorService {
 
     /// Check a single service's health and record the result.
     ///
-    /// `basic_auth` is optional HTTP Basic credentials. OpenSearch probes
-    /// pass `OPENSEARCH_USERNAME`/`OPENSEARCH_PASSWORD` when both are set
+    /// `basic_auth` is optional HTTP Basic credentials. IndentiaDB probes
+    /// pass `INDENTIADB_SEARCH_USERNAME`/`INDENTIADB_SEARCH_PASSWORD` when both are set
     /// so secured clusters are not false-red (issue #2944). Other services
     /// pass `None`.
     pub async fn check_service(
@@ -295,16 +295,16 @@ impl HealthMonitorService {
             results.push(self.check_service("trivy", url, "/healthz", None).await?);
         }
 
-        // OpenSearch — apply Basic when both username and password are set
-        // (same rule as OpenSearchService). Without credentials the probe
+        // IndentiaDB — apply Basic when both username and password are set
+        // (same rule as IndentiaSearchService). Without credentials the probe
         // stays anonymous for DISABLE_SECURITY_PLUGIN / local compose.
-        if let Some(url) = &app_config.opensearch_url {
+        if let Some(url) = &app_config.indentiadb_search_url {
             results.push(
                 self.check_service(
-                    "opensearch",
+                    "indentiadb_search",
                     url,
                     "/_cluster/health",
-                    opensearch_probe_basic_auth(app_config),
+                    indentiadb_search_probe_basic_auth(app_config),
                 )
                 .await?,
             );
@@ -609,7 +609,7 @@ mod tests {
     fn test_alert_state_serialization() {
         let now = Utc::now();
         let state = AlertState {
-            service_name: "opensearch".to_string(),
+            service_name: "indentiadb_search".to_string(),
             current_status: "unhealthy".to_string(),
             consecutive_failures: 5,
             last_alert_sent_at: Some(now),
@@ -618,7 +618,7 @@ mod tests {
         };
 
         let json = serde_json::to_string(&state).unwrap();
-        assert!(json.contains("\"service_name\":\"opensearch\""));
+        assert!(json.contains("\"service_name\":\"indentiadb_search\""));
         assert!(json.contains("\"consecutive_failures\":5"));
     }
 
@@ -666,14 +666,14 @@ mod tests {
     fn test_health_event_service_recovered_serialization() {
         let now = Utc::now();
         let event = HealthEvent::ServiceRecovered {
-            service_name: "opensearch".to_string(),
+            service_name: "indentiadb_search".to_string(),
             downtime_started: Some(now),
             timestamp: now,
         };
 
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("\"event_type\":\"ServiceRecovered\""));
-        assert!(json.contains("\"service_name\":\"opensearch\""));
+        assert!(json.contains("\"service_name\":\"indentiadb_search\""));
     }
 
     #[test]
@@ -914,9 +914,9 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // OpenSearch Basic auth for HealthMonitor probes (issue #2944)
+    // IndentiaDB Basic auth for HealthMonitor probes (issue #2944)
     //
-    // Must match OpenSearchService::new: Basic only when both username and
+    // Must match IndentiaSearchService::new: Basic only when both username and
     // password are present. Single-sided credentials must not partially
     // authenticate. probe_http_endpoint must attach Authorization when
     // credentials are provided so secured clusters are not false-red.
@@ -946,26 +946,26 @@ mod tests {
     }
 
     #[test]
-    fn test_opensearch_probe_basic_auth_from_config() {
+    fn test_indentiadb_search_probe_basic_auth_from_config() {
         let with_both = Config {
-            opensearch_username: Some("os-user".into()),
-            opensearch_password: Some("os-pass".into()),
+            indentiadb_search_username: Some("os-user".into()),
+            indentiadb_search_password: Some("os-pass".into()),
             ..Config::default()
         };
         assert_eq!(
-            opensearch_probe_basic_auth(&with_both),
+            indentiadb_search_probe_basic_auth(&with_both),
             Some(("os-user", "os-pass"))
         );
 
         let username_only = Config {
-            opensearch_username: Some("os-user".into()),
-            opensearch_password: None,
+            indentiadb_search_username: Some("os-user".into()),
+            indentiadb_search_password: None,
             ..Config::default()
         };
-        assert!(opensearch_probe_basic_auth(&username_only).is_none());
+        assert!(indentiadb_search_probe_basic_auth(&username_only).is_none());
 
         let neither = Config::default();
-        assert!(opensearch_probe_basic_auth(&neither).is_none());
+        assert!(indentiadb_search_probe_basic_auth(&neither).is_none());
     }
 
     /// Regression for #2944: without Basic, a secured endpoint returns 401

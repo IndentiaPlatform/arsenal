@@ -1,22 +1,7 @@
-//! OpenSearch integration service for full-text search indexing.
-//!
-//! Replaces the previous Meilisearch integration with OpenSearch 2.x,
-//! providing the same public API surface (document types, search results,
-//! reindex helpers) while taking advantage of OpenSearch features like
-//! custom analyzers, multi-field mappings, and the `_bulk` API.
+//! IndentiaDB search via its Elasticsearch-compatible HTTP listener.
 
 use chrono::{DateTime, Utc};
-use opensearch::{
-    auth::Credentials,
-    cert::CertificateValidation,
-    cluster::ClusterHealthParts,
-    http::{
-        request::JsonBody,
-        transport::{SingleNodeConnectionPool, TransportBuilder},
-    },
-    indices::{IndicesCreateParts, IndicesExistsParts, IndicesRefreshParts},
-    BulkParts, CountParts, DeleteParts, IndexParts, OpenSearch, SearchParts,
-};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -29,10 +14,10 @@ use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 
 /// Base name of the artifacts index, before any configured prefix is applied.
-/// The effective name lives on [`OpenSearchService::artifacts_index`].
+/// The effective name lives on [`IndentiaSearchService::artifacts_index`].
 const ARTIFACTS_INDEX: &str = "artifacts";
 /// Base name of the repositories index, before any configured prefix is
-/// applied. See [`OpenSearchService::repositories_index`].
+/// applied. See [`IndentiaSearchService::repositories_index`].
 const REPOSITORIES_INDEX: &str = "repositories";
 const BATCH_SIZE: usize = 1000;
 
@@ -96,15 +81,15 @@ pub struct SearchResults<T> {
 }
 
 // ---------------------------------------------------------------------------
-// OpenSearch service
+// IndentiaDB service
 // ---------------------------------------------------------------------------
 
-/// Characters OpenSearch forbids anywhere in an index name.
+/// Characters IndentiaDB forbids anywhere in an index name.
 const FORBIDDEN_INDEX_CHARS: [char; 9] = ['\\', '/', '*', '?', '"', '<', '>', '|', ','];
 
 /// Validate a configured index-name prefix.
 ///
-/// OpenSearch index names must be lowercase, must not contain whitespace or
+/// IndentiaDB index names must be lowercase, must not contain whitespace or
 /// any of [`FORBIDDEN_INDEX_CHARS`] (plus `#`), and must not begin with `-`,
 /// `_` or `+`. Because the prefix is prepended to a fixed base name, the
 /// leading-character rule applies to the prefix and every other rule applies
@@ -119,14 +104,14 @@ pub(crate) fn validate_index_prefix(prefix: &str) -> Result<()> {
 
     if prefix.chars().any(|c| c.is_whitespace()) {
         return Err(AppError::Config(format!(
-            "OpenSearch index prefix '{}' must not contain whitespace",
+            "IndentiaDB index prefix '{}' must not contain whitespace",
             prefix
         )));
     }
 
     if prefix.chars().any(|c| c.is_uppercase()) {
         return Err(AppError::Config(format!(
-            "OpenSearch index prefix '{}' must be lowercase",
+            "IndentiaDB index prefix '{}' must be lowercase",
             prefix
         )));
     }
@@ -136,14 +121,14 @@ pub(crate) fn validate_index_prefix(prefix: &str) -> Result<()> {
         .find(|c| FORBIDDEN_INDEX_CHARS.contains(c) || *c == '#')
     {
         return Err(AppError::Config(format!(
-            "OpenSearch index prefix '{}' must not contain '{}'",
+            "IndentiaDB index prefix '{}' must not contain '{}'",
             prefix, bad
         )));
     }
 
     if prefix.starts_with('-') || prefix.starts_with('_') || prefix.starts_with('+') {
         return Err(AppError::Config(format!(
-            "OpenSearch index prefix '{}' must not start with '-', '_' or '+'",
+            "IndentiaDB index prefix '{}' must not start with '-', '_' or '+'",
             prefix
         )));
     }
@@ -151,7 +136,7 @@ pub(crate) fn validate_index_prefix(prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// Translate a caller's [`AccessScope`] into an OpenSearch `filter` clause
+/// Translate a caller's [`AccessScope`] into an IndentiaDB `filter` clause
 /// restricting results to repositories that caller may read.
 ///
 /// Returns `None` for [`AccessScope::Admin`] — no restriction — and
@@ -176,9 +161,11 @@ pub(crate) fn visibility_filter_clause(scope: &AccessScope) -> Option<Value> {
     }
 }
 
-/// OpenSearch service for indexing and searching artifacts and repositories.
-pub struct OpenSearchService {
-    client: OpenSearch,
+/// IndentiaDB service for indexing and searching artifacts and repositories.
+pub struct IndentiaSearchService {
+    client: reqwest::Client,
+    origin: Url,
+    credentials: Option<(String, String)>,
     /// Effective artifacts index name: the configured prefix followed by
     /// [`ARTIFACTS_INDEX`]. Resolved once at construction so every operation
     /// targets the same index.
@@ -188,18 +175,18 @@ pub struct OpenSearchService {
     repositories_index: String,
 }
 
-impl std::fmt::Debug for OpenSearchService {
+impl std::fmt::Debug for IndentiaSearchService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenSearchService")
-            .field("client", &"<OpenSearch>")
+        f.debug_struct("IndentiaSearchService")
+            .field("client", &"<IndentiaDB>")
             .field("artifacts_index", &self.artifacts_index)
             .field("repositories_index", &self.repositories_index)
             .finish()
     }
 }
 
-impl OpenSearchService {
-    /// Create a new OpenSearchService with unprefixed index names.
+impl IndentiaSearchService {
+    /// Create a new IndentiaSearchService with unprefixed index names.
     ///
     /// Equivalent to [`Self::new_with_prefix`] with an empty prefix, i.e. the
     /// indexes are exactly `artifacts` and `repositories`.
@@ -212,7 +199,7 @@ impl OpenSearchService {
         Self::new_with_prefix(url, username, password, allow_invalid_certs, "")
     }
 
-    /// Create a new OpenSearchService connected to the given OpenSearch cluster,
+    /// Create a new IndentiaSearchService connected to the given IndentiaDB cluster,
     /// namespacing both indexes with `prefix`.
     ///
     /// When `username` and `password` are provided the client authenticates
@@ -223,7 +210,7 @@ impl OpenSearchService {
     /// yields `ak-prod-artifacts` and `ak-prod-repositories`. An empty prefix
     /// preserves the historical unprefixed names. The prefix is validated here
     /// rather than at first use, so a typo surfaces as a startup configuration
-    /// error instead of an opaque OpenSearch rejection on the first write.
+    /// error instead of an opaque IndentiaDB rejection on the first write.
     pub fn new_with_prefix(
         url: &str,
         username: Option<&str>,
@@ -232,28 +219,47 @@ impl OpenSearchService {
         prefix: &str,
     ) -> Result<Self> {
         validate_index_prefix(prefix)?;
-        let parsed = Url::parse(url)
-            .map_err(|e| AppError::Config(format!("Invalid OpenSearch URL '{}': {}", url, e)))?;
-
-        let conn_pool = SingleNodeConnectionPool::new(parsed);
-        let mut builder = TransportBuilder::new(conn_pool);
-
-        if let (Some(u), Some(p)) = (username, password) {
-            builder = builder.auth(Credentials::Basic(u.to_string(), p.to_string()));
+        let origin =
+            Url::parse(url).map_err(|_| AppError::Config("Invalid IndentiaDB URL".into()))?;
+        if !matches!(origin.scheme(), "http" | "https")
+            || !origin.has_host()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return Err(AppError::Config("Invalid IndentiaDB URL".into()));
         }
-
-        if allow_invalid_certs {
-            builder = builder.cert_validation(CertificateValidation::None);
-        }
-
-        let transport = builder.build().map_err(|e| {
-            AppError::Config(format!("Failed to build OpenSearch transport: {}", e))
-        })?;
-
+        let client = crate::services::http_client::internal_service_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .tls_danger_accept_invalid_certs(allow_invalid_certs)
+            .build()
+            .map_err(|e| AppError::Config(format!("Failed to build IndentiaDB transport: {e}")))?;
         Ok(Self {
-            client: OpenSearch::new(transport),
+            client,
+            origin,
+            credentials: username
+                .zip(password)
+                .map(|(u, p)| (u.to_owned(), p.to_owned())),
             artifacts_index: format!("{}{}", prefix, ARTIFACTS_INDEX),
             repositories_index: format!("{}{}", prefix, REPOSITORIES_INDEX),
+        })
+    }
+
+    fn request(&self, method: Method, segments: &[&str]) -> Result<reqwest::RequestBuilder> {
+        if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
+            return Err(AppError::Config("Invalid IndentiaDB path segment".into()));
+        }
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .map_err(|_| AppError::Config("Invalid IndentiaDB base URL".into()))?
+            .pop_if_empty()
+            .extend(segments);
+        let request = self.client.request(method, url);
+        Ok(match &self.credentials {
+            Some((user, password)) => request.basic_auth(user, Some(password)),
+            None => request,
         })
     }
 
@@ -280,24 +286,47 @@ impl OpenSearchService {
         self.ensure_index(&self.repositories_index, Self::repositories_index_body())
             .await?;
 
-        tracing::info!("OpenSearch indexes configured successfully");
+        tracing::info!("IndentiaDB indexes configured successfully");
         Ok(())
+    }
+
+    // IndentiaDB assigns acl:public to documents without an explicit ACL.
+    // Only the service account may read this projection. Arsenal decides
+    // repository visibility on every request, including after a revocation.
+    fn document<T: Serialize>(&self, doc: &T) -> Result<Value> {
+        let mut body = serde_json::to_value(doc)
+            .map_err(|e| AppError::Internal(format!("Failed to serialize search document: {e}")))?;
+        let user = self
+            .credentials
+            .as_ref()
+            .map_or("arsenal", |(u, _)| u.as_str());
+        body["allowed_principals"] = json!([format!("user:{user}")]);
+        // The compatible listener accepts edge_ngram settings but its text
+        // engine may tokenize only whole words. Materialise the bounded
+        // prefixes for both incremental writes and bulk reindex.
+        let name = body["name"].as_str().unwrap_or_default().to_lowercase();
+        let mut prefixes = Vec::new();
+        for token in name.split(|c: char| !c.is_alphanumeric()) {
+            for (end, c) in token.char_indices().skip(1).take(19) {
+                prefixes.push(&token[..end + c.len_utf8()]);
+            }
+        }
+        body["name_prefix"] = json!(prefixes.join(" "));
+        Ok(body)
     }
 
     /// Index a single artifact document.
     pub async fn index_artifact(&self, doc: &ArtifactDocument) -> Result<()> {
-        let body = serde_json::to_value(doc)
-            .map_err(|e| AppError::Internal(format!("Failed to serialize artifact doc: {}", e)))?;
+        let body = self.document(doc)?;
 
         let response = self
-            .client
-            .index(IndexParts::IndexId(&self.artifacts_index, &doc.id))
-            .body(body)
+            .request(Method::PUT, &[&self.artifacts_index, "_doc", &doc.id])?
+            .json(&body)
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Failed to index artifact: {}", e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -310,19 +339,16 @@ impl OpenSearchService {
 
     /// Index a single repository document.
     pub async fn index_repository(&self, doc: &RepositoryDocument) -> Result<()> {
-        let body = serde_json::to_value(doc).map_err(|e| {
-            AppError::Internal(format!("Failed to serialize repository doc: {}", e))
-        })?;
+        let body = self.document(doc)?;
 
         let response = self
-            .client
-            .index(IndexParts::IndexId(&self.repositories_index, &doc.id))
-            .body(body)
+            .request(Method::PUT, &[&self.repositories_index, "_doc", &doc.id])?
+            .json(&body)
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Failed to index repository: {}", e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -338,15 +364,17 @@ impl OpenSearchService {
     /// A 404 response is treated as success (the document was already gone).
     pub async fn remove_artifact(&self, artifact_id: &str) -> Result<()> {
         let response = self
-            .client
-            .delete(DeleteParts::IndexId(&self.artifacts_index, artifact_id))
+            .request(
+                Method::DELETE,
+                &[&self.artifacts_index, "_doc", artifact_id],
+            )?
             .send()
             .await
             .map_err(|e| {
                 AppError::Internal(format!("Failed to remove artifact from index: {}", e))
             })?;
 
-        let status = response.status_code().as_u16();
+        let status = response.status().as_u16();
         if status != 200 && status != 404 {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -362,15 +390,14 @@ impl OpenSearchService {
     /// A 404 response is treated as success (the document was already gone).
     pub async fn remove_repository(&self, repo_id: &str) -> Result<()> {
         let response = self
-            .client
-            .delete(DeleteParts::IndexId(&self.repositories_index, repo_id))
+            .request(Method::DELETE, &[&self.repositories_index, "_doc", repo_id])?
             .send()
             .await
             .map_err(|e| {
                 AppError::Internal(format!("Failed to remove repository from index: {}", e))
             })?;
 
-        let status = response.status_code().as_u16();
+        let status = response.status().as_u16();
         if status != 200 && status != 404 {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -385,11 +412,11 @@ impl OpenSearchService {
     ///
     /// The `filter` parameter accepts Meilisearch-style filter expressions
     /// (e.g. `format = maven AND repository_key = libs-release`) which are
-    /// translated into OpenSearch bool/filter clauses via [`translate_filter`].
+    /// translated into IndentiaDB bool/filter clauses via [`translate_filter`].
     ///
     /// The `sort` parameter accepts Meilisearch-style sort strings
     /// (e.g. `["created_at:desc", "name:asc"]`) which are translated into
-    /// OpenSearch sort clauses via [`translate_sort`].
+    /// IndentiaDB sort clauses via [`translate_sort`].
     /// Search the artifacts index, restricted to what `scope` permits.
     ///
     /// `scope` is authoritative and comes from PostgreSQL for the current
@@ -397,7 +424,7 @@ impl OpenSearchService {
     /// be stale (see [`visibility_filter_clause`]). An
     /// [`AccessScope::Restricted`] allowlist that is **empty** returns no
     /// results without querying the cluster at all — deny-by-default, and it
-    /// avoids depending on how OpenSearch treats an empty `terms` array.
+    /// avoids depending on how IndentiaDB treats an empty `terms` array.
     pub async fn search_artifacts(
         &self,
         query: &str,
@@ -419,7 +446,7 @@ impl OpenSearchService {
         let mut must_clause = json!({
             "multi_match": {
                 "query": query,
-                "fields": ["name^3", "path^2", "version", "repository_key", "repository_name", "content_type"],
+                "fields": ["name^3", "name_prefix", "path^2", "version", "repository_key", "repository_name", "content_type"],
                 "type": "best_fields",
                 "fuzziness": "AUTO"
             }
@@ -455,14 +482,13 @@ impl OpenSearchService {
         }
 
         let response = self
-            .client
-            .search(SearchParts::Index(&[self.artifacts_index.as_str()]))
-            .body(body)
+            .request(Method::POST, &[&self.artifacts_index, "_search"])?
+            .json(&body)
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Artifact search failed: {}", e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -489,7 +515,7 @@ impl OpenSearchService {
         let mut must_clause = json!({
             "multi_match": {
                 "query": query,
-                "fields": ["name^3", "key^2", "description", "format"],
+                "fields": ["name^3", "name_prefix", "key^2", "description", "format"],
                 "type": "best_fields",
                 "fuzziness": "AUTO"
             }
@@ -514,14 +540,13 @@ impl OpenSearchService {
         });
 
         let response = self
-            .client
-            .search(SearchParts::Index(&[self.repositories_index.as_str()]))
-            .body(body)
+            .request(Method::POST, &[&self.repositories_index, "_search"])?
+            .json(&body)
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Repository search failed: {}", e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -543,18 +568,17 @@ impl OpenSearchService {
     /// been populated yet).
     pub async fn is_index_empty(&self) -> Result<bool> {
         let response = self
-            .client
-            .count(CountParts::Index(&[self.artifacts_index.as_str()]))
+            .request(Method::GET, &[&self.artifacts_index, "_count"])?
             .send()
             .await;
 
         match response {
             Ok(resp) => {
-                let status = resp.status_code().as_u16();
+                let status = resp.status().as_u16();
                 if status == 404 {
                     return Ok(true);
                 }
-                if !resp.status_code().is_success() {
+                if !resp.status().is_success() {
                     let text = resp.text().await.unwrap_or_default();
                     return Err(AppError::Internal(format!(
                         "Failed to get index count (HTTP {}): {}",
@@ -574,7 +598,7 @@ impl OpenSearchService {
         }
     }
 
-    /// Reindex all artifacts from the database into OpenSearch.
+    /// Reindex all artifacts from the database into IndentiaDB.
     ///
     /// Uses cursor-based pagination to avoid loading all rows into memory.
     /// Artifacts inserted concurrently during a reindex may be skipped;
@@ -604,7 +628,8 @@ impl OpenSearchService {
             // running its own full reindex. Stop issuing bulk writes, restore
             // the refresh interval, and surface the abort to the caller.
             if abort.is_some_and(|lost| lost.is_cancelled()) {
-                self.set_refresh_interval(ARTIFACTS_INDEX, "1s").await?;
+                self.set_refresh_interval(&self.artifacts_index, "1s")
+                    .await?;
                 return Err(AppError::Internal(format!(
                     "full artifact reindex aborted after {} documents: \
                      singleton lease lost (another replica may own the job)",
@@ -702,7 +727,7 @@ impl OpenSearchService {
         Ok(total)
     }
 
-    /// Reindex all repositories from the database into OpenSearch.
+    /// Reindex all repositories from the database into IndentiaDB.
     ///
     /// Uses cursor-based pagination to avoid loading all rows into memory.
     /// Repositories inserted concurrently during a reindex may be skipped;
@@ -728,7 +753,8 @@ impl OpenSearchService {
             // Lease lost mid-reindex (#3502): stop issuing bulk writes,
             // restore the refresh interval, and surface the abort.
             if abort.is_some_and(|lost| lost.is_cancelled()) {
-                self.set_refresh_interval(REPOSITORIES_INDEX, "1s").await?;
+                self.set_refresh_interval(&self.repositories_index, "1s")
+                    .await?;
                 return Err(AppError::Internal(format!(
                     "full repository reindex aborted after {} documents: \
                      singleton lease lost (another replica may own the job)",
@@ -801,7 +827,7 @@ impl OpenSearchService {
     ///
     /// Returns the count of (artifacts, repositories) indexed.
     ///
-    /// `abort` is the `opensearch_bootstrap_reindex` scheduler-lease loss
+    /// `abort` is the `indentiadb_search_bootstrap_reindex` scheduler-lease loss
     /// token (#3502): the bootstrap caller heartbeats the singleton lease
     /// while the reindex runs, and the token fires when a renewal reports
     /// the lease lost — another replica may already be running its own full
@@ -824,14 +850,12 @@ impl OpenSearchService {
     /// Return the cluster health status: `"green"`, `"yellow"`, or `"red"`.
     pub async fn cluster_health(&self) -> Result<String> {
         let response = self
-            .client
-            .cluster()
-            .health(ClusterHealthParts::None)
+            .request(Method::GET, &["_cluster", "health"])?
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Failed to get cluster health: {}", e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -857,30 +881,26 @@ impl OpenSearchService {
     /// Create an index if it does not already exist.
     async fn ensure_index(&self, name: &str, body: Value) -> Result<()> {
         let exists = self
-            .client
-            .indices()
-            .exists(IndicesExistsParts::Index(&[name]))
+            .request(Method::HEAD, &[name])?
             .send()
             .await
             .map_err(|e| {
                 AppError::Internal(format!("Failed to check if index '{}' exists: {}", name, e))
             })?;
 
-        if exists.status_code().is_success() {
+        if exists.status().is_success() {
             tracing::debug!("Index '{}' already exists, skipping creation", name);
             return Ok(());
         }
 
         let response = self
-            .client
-            .indices()
-            .create(IndicesCreateParts::Index(name))
-            .body(body)
+            .request(Method::PUT, &[name])?
+            .json(&body)
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Failed to create index '{}': {}", name, e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -889,7 +909,7 @@ impl OpenSearchService {
             )));
         }
 
-        tracing::info!("Created OpenSearch index '{}'", name);
+        tracing::info!("Created IndentiaDB index '{}'", name);
         Ok(())
     }
 
@@ -903,24 +923,25 @@ impl OpenSearchService {
             return Ok(());
         }
 
-        let mut ndjson_body: Vec<JsonBody<Value>> = Vec::with_capacity(docs.len() * 2);
+        let mut payload = Vec::new();
         for doc in docs {
-            ndjson_body.push(json!({ "index": { "_index": index, "_id": doc.doc_id() } }).into());
-            let source = serde_json::to_value(doc).map_err(|e| {
-                AppError::Internal(format!("Failed to serialize document for bulk: {}", e))
-            })?;
-            ndjson_body.push(source.into());
+            let action = json!({"index": {"_index":index, "_id":doc.doc_id()}});
+            serde_json::to_writer(&mut payload, &action)
+                .map_err(|e| AppError::Internal(format!("Bulk action: {e}")))?;
+            payload.push(b'\n');
+            serde_json::to_writer(&mut payload, &self.document(doc)?)
+                .map_err(|e| AppError::Internal(format!("Bulk document: {e}")))?;
+            payload.push(b'\n');
         }
-
         let response = self
-            .client
-            .bulk(BulkParts::Index(index))
-            .body(ndjson_body)
+            .request(Method::POST, &[index, "_bulk"])?
+            .header("Content-Type", "application/x-ndjson")
+            .body(payload)
             .send()
             .await
             .map_err(|e| AppError::Internal(format!("Bulk index request failed: {}", e)))?;
 
-        let status = response.status_code();
+        let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(AppError::Internal(format!(
@@ -960,7 +981,7 @@ impl OpenSearchService {
     /// Change the refresh interval for an index.
     ///
     /// Set to `"-1"` to disable automatic refreshing during bulk ingestion,
-    /// then restore to `"1s"` (the OpenSearch default) afterward.
+    /// then restore to `"1s"` (the IndentiaDB default) afterward.
     async fn set_refresh_interval(&self, index: &str, interval: &str) -> Result<()> {
         let body = json!({
             "index": {
@@ -969,12 +990,8 @@ impl OpenSearchService {
         });
 
         let response = self
-            .client
-            .indices()
-            .put_settings(opensearch::indices::IndicesPutSettingsParts::Index(&[
-                index,
-            ]))
-            .body(body)
+            .request(Method::PUT, &[index, "_settings"])?
+            .json(&body)
             .send()
             .await
             .map_err(|e| {
@@ -984,7 +1001,7 @@ impl OpenSearchService {
                 ))
             })?;
 
-        if !response.status_code().is_success() {
+        if !response.status().is_success() {
             let text = response.text().await.unwrap_or_default();
             tracing::warn!(
                 "Failed to set refresh_interval='{}' on index '{}': {}",
@@ -1000,16 +1017,14 @@ impl OpenSearchService {
     /// Force a refresh of the index so all indexed documents become searchable.
     async fn force_refresh(&self, index: &str) -> Result<()> {
         let response = self
-            .client
-            .indices()
-            .refresh(IndicesRefreshParts::Index(&[index]))
+            .request(Method::POST, &[index, "_refresh"])?
             .send()
             .await
             .map_err(|e| {
                 AppError::Internal(format!("Failed to refresh index '{}': {}", index, e))
             })?;
 
-        if !response.status_code().is_success() {
+        if !response.status().is_success() {
             let text = response.text().await.unwrap_or_default();
             tracing::warn!("Failed to refresh index '{}': {}", index, text);
         }
@@ -1055,6 +1070,8 @@ impl OpenSearchService {
             },
             "mappings": {
                 "properties": {
+                    "name_prefix": {"type":"text"},
+                    "allowed_principals": {"type":"keyword"},
                     "id":              { "type": "keyword" },
                     "name": {
                         "type": "text",
@@ -1120,6 +1137,8 @@ impl OpenSearchService {
             },
             "mappings": {
                 "properties": {
+                    "name_prefix": {"type":"text"},
+                    "allowed_principals": {"type":"keyword"},
                     "id":          { "type": "keyword" },
                     "name": {
                         "type": "text",
@@ -1267,7 +1286,7 @@ fn repository_document_from_row(row: RepositoryRow) -> RepositoryDocument {
 // Filter and sort translation
 // ---------------------------------------------------------------------------
 
-/// Translate a Meilisearch-style filter string into a vec of OpenSearch
+/// Translate a Meilisearch-style filter string into a vec of IndentiaDB
 /// bool filter clauses.
 ///
 /// Supported operators: `=`, `!=`, `>`, `>=`, `<`, `<=`, `AND`.
@@ -1368,7 +1387,7 @@ fn parse_filter_value(s: &str) -> Value {
     }
 }
 
-/// Translate Meilisearch-style sort specs into OpenSearch sort clauses.
+/// Translate Meilisearch-style sort specs into IndentiaDB sort clauses.
 ///
 /// Input format: `["field:asc", "field:desc"]`
 /// Output: `[{"field": {"order": "asc"}}, ...]`
@@ -1399,7 +1418,7 @@ fn translate_sort(specs: &[&str]) -> Vec<Value> {
         .collect()
 }
 
-/// Parse an OpenSearch search response body into [`SearchResults`].
+/// Parse an IndentiaDB search response body into [`SearchResults`].
 fn parse_search_response<T: for<'de> Deserialize<'de>>(
     query: &str,
     body: &Value,
@@ -1435,10 +1454,10 @@ mod tests {
     #[allow(unused_imports)]
     use serde_json::json;
 
-    fn opensearch_service_source() -> &'static str {
+    fn indentia_search_service_source() -> &'static str {
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/services/opensearch_service.rs"
+            "/src/services/indentia_search_service.rs"
         ))
     }
 
@@ -1463,7 +1482,7 @@ mod tests {
 
     #[test]
     fn test_function_source_extracts_correct_boundary_for_last_method() {
-        let source = function_source(opensearch_service_source(), "full_reindex");
+        let source = function_source(indentia_search_service_source(), "full_reindex");
         assert!(
             source.contains("full_reindex_artifacts"),
             "full_reindex body should reference full_reindex_artifacts"
@@ -1479,21 +1498,94 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn document_is_service_scoped_and_contains_unicode_prefixes() {
+        let service = IndentiaSearchService::new(
+            "https://search.example.org",
+            Some("registry"),
+            Some("test"),
+            false,
+        )
+        .unwrap();
+        let body = service.document(&json!({"name":"Log4j-Ång"})).unwrap();
+        assert_eq!(body["name_prefix"], "lo log log4 log4j ån ång");
+        assert_eq!(body["allowed_principals"], json!(["user:registry"]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable IndentiaDB search listener on loopback"]
+    async fn live_indentiadb_search_contract() {
+        let port = std::env::var("ARSENAL_TEST_SEARCH_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let service = IndentiaSearchService::new_with_prefix(
+            &format!("http://127.0.0.1:{port}"),
+            None,
+            None,
+            false,
+            &format!("test-{}-", Uuid::new_v4()),
+        )
+        .unwrap();
+        service.configure_indexes().await.unwrap();
+        assert!(service.is_index_empty().await.unwrap());
+        let id = Uuid::new_v4();
+        let mut doc: ArtifactDocument = serde_json::from_value(
+            one_hit_response(&id.to_string())["hits"]["hits"][0]["_source"].clone(),
+        )
+        .unwrap();
+        doc.name = "log4j-core".into();
+        doc.path = "com/example/log4j-core.jar".into();
+        service.index_artifact(&doc).await.unwrap();
+        let mut private = doc.clone();
+        private.id = Uuid::new_v4().to_string();
+        private.repository_id = Uuid::new_v4().to_string();
+        service
+            .bulk_index(service.artifacts_index(), &[private])
+            .await
+            .unwrap();
+        service
+            .force_refresh(service.artifacts_index())
+            .await
+            .unwrap();
+        assert!(!service.is_index_empty().await.unwrap());
+        let scope = AccessScope::Restricted(vec![id]);
+        for q in ["log", "log4k", "com/example", "log4j-core"] {
+            let result = service
+                .search_artifacts(q, None, None, 10, 0, &scope)
+                .await
+                .unwrap();
+            assert_eq!(result.hits.len(), 1, "{q}");
+            assert_eq!(result.hits[0].id, doc.id);
+        }
+        service.remove_artifact(&doc.id).await.unwrap();
+        service
+            .force_refresh(service.artifacts_index())
+            .await
+            .unwrap();
+        assert!(service
+            .search_artifacts("log4j", None, None, 10, 0, &scope)
+            .await
+            .unwrap()
+            .hits
+            .is_empty());
+    }
+
+    #[test]
     fn test_new_returns_result() {
-        let source = function_source(opensearch_service_source(), "new");
+        let source = function_source(indentia_search_service_source(), "new");
         assert!(
             source.contains("-> Result<Self>"),
-            "OpenSearchService::new should return Result<Self>"
+            "IndentiaSearchService::new should return Result<Self>"
         );
     }
 
     #[test]
     fn test_new_with_invalid_url() {
-        let result = OpenSearchService::new("not a url", None, None, false);
+        let result = IndentiaSearchService::new("not a url", None, None, false);
         assert!(result.is_err(), "Invalid URL should produce an error");
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
-            err_msg.contains("Invalid OpenSearch URL"),
+            err_msg.contains("Invalid IndentiaDB URL"),
             "Error should mention invalid URL: {}",
             err_msg
         );
@@ -1501,14 +1593,14 @@ mod tests {
 
     #[test]
     fn test_new_with_valid_url() {
-        let result = OpenSearchService::new("http://localhost:9200", None, None, false);
+        let result = IndentiaSearchService::new("http://localhost:9200", None, None, false);
         assert!(result.is_ok(), "Valid URL should create a service");
     }
 
     #[test]
     fn test_new_with_credentials() {
-        let result = OpenSearchService::new(
-            "https://opensearch.example.com:9200",
+        let result = IndentiaSearchService::new(
+            "https://search.example.com:9200",
             Some("admin"),
             Some("admin"),
             true,
@@ -1531,7 +1623,7 @@ mod tests {
     /// an existing deployment sees no change on upgrade.
     #[test]
     fn test_new_without_prefix_keeps_historical_index_names() {
-        let svc = OpenSearchService::new("http://localhost:9200", None, None, false)
+        let svc = IndentiaSearchService::new("http://localhost:9200", None, None, false)
             .expect("construction should succeed");
         assert_eq!(svc.artifacts_index(), "artifacts");
         assert_eq!(svc.repositories_index(), "repositories");
@@ -1541,7 +1633,7 @@ mod tests {
     #[test]
     fn test_empty_prefix_matches_default() {
         let svc =
-            OpenSearchService::new_with_prefix("http://localhost:9200", None, None, false, "")
+            IndentiaSearchService::new_with_prefix("http://localhost:9200", None, None, false, "")
                 .expect("empty prefix is valid");
         assert_eq!(svc.artifacts_index(), "artifacts");
         assert_eq!(svc.repositories_index(), "repositories");
@@ -1550,7 +1642,7 @@ mod tests {
     /// A configured prefix namespaces both indexes.
     #[test]
     fn test_prefix_namespaces_both_indexes() {
-        let svc = OpenSearchService::new_with_prefix(
+        let svc = IndentiaSearchService::new_with_prefix(
             "http://localhost:9200",
             None,
             None,
@@ -1566,10 +1658,15 @@ mod tests {
     /// whole point of #3669.
     #[test]
     fn test_distinct_prefixes_do_not_collide() {
-        let a =
-            OpenSearchService::new_with_prefix("http://localhost:9200", None, None, false, "prod-")
-                .unwrap();
-        let b = OpenSearchService::new_with_prefix(
+        let a = IndentiaSearchService::new_with_prefix(
+            "http://localhost:9200",
+            None,
+            None,
+            false,
+            "prod-",
+        )
+        .unwrap();
+        let b = IndentiaSearchService::new_with_prefix(
             "http://localhost:9200",
             None,
             None,
@@ -1632,8 +1729,13 @@ mod tests {
     /// An invalid prefix must fail at construction, not silently at first use.
     #[test]
     fn test_new_with_invalid_prefix_fails_construction() {
-        let result =
-            OpenSearchService::new_with_prefix("http://localhost:9200", None, None, false, "BAD-");
+        let result = IndentiaSearchService::new_with_prefix(
+            "http://localhost:9200",
+            None,
+            None,
+            false,
+            "BAD-",
+        );
         assert!(result.is_err(), "invalid prefix must fail fast");
     }
 
@@ -1681,7 +1783,7 @@ mod tests {
 
     /// An empty allowlist must return nothing. `search_artifacts`
     /// short-circuits before querying, so this pins the deny-by-default shape
-    /// rather than relying on OpenSearch's handling of an empty `terms` array.
+    /// rather than relying on IndentiaDB's handling of an empty `terms` array.
     #[test]
     fn test_empty_restricted_scope_is_deny_by_default() {
         let scope = AccessScope::Restricted(vec![]);
@@ -1693,7 +1795,7 @@ mod tests {
         assert!(!scope.grants(Uuid::new_v4()));
     }
 
-    /// Canned OpenSearch `_search` response carrying one artifact hit.
+    /// Canned IndentiaDB `_search` response carrying one artifact hit.
     fn one_hit_response(repo_id: &str) -> serde_json::Value {
         json!({
             "took": 5,
@@ -1721,7 +1823,7 @@ mod tests {
     }
 
     /// An empty allowlist must return no results **without querying the
-    /// cluster** — deny-by-default that does not depend on how OpenSearch
+    /// cluster** — deny-by-default that does not depend on how IndentiaDB
     /// treats an empty `terms` array. Asserted by pointing the service at a
     /// mock server and requiring it received zero requests.
     #[tokio::test]
@@ -1729,7 +1831,7 @@ mod tests {
         use wiremock::MockServer;
 
         let server = MockServer::start().await;
-        let svc = OpenSearchService::new(&server.uri(), None, None, false).expect("service");
+        let svc = IndentiaSearchService::new(&server.uri(), None, None, false).expect("service");
 
         let results = svc
             .search_artifacts(
@@ -1757,7 +1859,7 @@ mod tests {
     }
 
     /// A restricted scope must put a `terms` filter on `repository_id` into the
-    /// request actually sent to OpenSearch. Asserted against the wire body
+    /// request actually sent to IndentiaDB. Asserted against the wire body
     /// rather than the function's source text.
     #[tokio::test]
     async fn test_search_artifacts_sends_repository_id_filter_on_the_wire() {
@@ -1773,7 +1875,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let svc = OpenSearchService::new(&server.uri(), None, None, false).expect("service");
+        let svc = IndentiaSearchService::new(&server.uri(), None, None, false).expect("service");
         let results = svc
             .search_artifacts(
                 "lodash",
@@ -1825,7 +1927,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let svc = OpenSearchService::new(&server.uri(), None, None, false).expect("service");
+        let svc = IndentiaSearchService::new(&server.uri(), None, None, false).expect("service");
         svc.search_artifacts("lodash", None, None, 10, 0, &AccessScope::Admin)
             .await
             .expect("search should succeed");
@@ -1854,7 +1956,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let svc = OpenSearchService::new(&server.uri(), None, None, false).expect("service");
+        let svc = IndentiaSearchService::new(&server.uri(), None, None, false).expect("service");
         let err = svc
             .search_artifacts("lodash", None, None, 10, 0, &AccessScope::Admin)
             .await
@@ -1882,7 +1984,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_artifacts_uses_cursor_pagination_without_offset() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
 
         assert!(
             source.contains("a.id > $1"),
@@ -1896,7 +1998,10 @@ mod tests {
 
     #[test]
     fn test_full_reindex_repositories_uses_cursor_pagination_without_offset() {
-        let source = function_source(opensearch_service_source(), "full_reindex_repositories");
+        let source = function_source(
+            indentia_search_service_source(),
+            "full_reindex_repositories",
+        );
 
         assert!(
             source.contains("id > $1"),
@@ -1910,7 +2015,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_artifacts_scopes_download_count_aggregation_to_batch() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
 
         assert!(
             source.contains("WHERE artifact_id = ANY($1)"),
@@ -1946,7 +2051,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_artifacts_errors_include_progress_context() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
         assert!(
             source.contains("after {} documents"),
             "artifact reindex errors should include the count of documents indexed so far"
@@ -1955,7 +2060,10 @@ mod tests {
 
     #[test]
     fn test_full_reindex_repositories_errors_include_progress_context() {
-        let source = function_source(opensearch_service_source(), "full_reindex_repositories");
+        let source = function_source(
+            indentia_search_service_source(),
+            "full_reindex_repositories",
+        );
         assert!(
             source.contains("after {} documents"),
             "repository reindex errors should include the count of documents indexed so far"
@@ -1964,7 +2072,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_artifacts_logs_batch_progress() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
         assert!(
             source.contains("Indexed artifact batch"),
             "artifact reindex should log progress after each batch"
@@ -1973,7 +2081,10 @@ mod tests {
 
     #[test]
     fn test_full_reindex_repositories_logs_batch_progress() {
-        let source = function_source(opensearch_service_source(), "full_reindex_repositories");
+        let source = function_source(
+            indentia_search_service_source(),
+            "full_reindex_repositories",
+        );
         assert!(
             source.contains("Indexed repository batch"),
             "repository reindex should log progress after each batch"
@@ -1982,7 +2093,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_artifacts_returns_count() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
         assert!(
             source.contains("Result<usize>"),
             "full_reindex_artifacts should return Result<usize>"
@@ -1991,7 +2102,10 @@ mod tests {
 
     #[test]
     fn test_full_reindex_repositories_returns_count() {
-        let source = function_source(opensearch_service_source(), "full_reindex_repositories");
+        let source = function_source(
+            indentia_search_service_source(),
+            "full_reindex_repositories",
+        );
         assert!(
             source.contains("Result<usize>"),
             "full_reindex_repositories should return Result<usize>"
@@ -2000,7 +2114,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_logs_phase_completion() {
-        let source = function_source(opensearch_service_source(), "full_reindex");
+        let source = function_source(indentia_search_service_source(), "full_reindex");
         assert!(
             source.contains("Artifact reindex phase complete"),
             "full_reindex should log when the artifact phase completes before starting repositories"
@@ -2713,7 +2827,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_has_path_hierarchy_tokenizer() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let tokenizer_type = body["settings"]["analysis"]["tokenizer"]["path_tokenizer"]["type"]
             .as_str()
             .unwrap();
@@ -2722,7 +2836,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_has_edge_ngram_filter() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let filter_type = body["settings"]["analysis"]["filter"]["edge_ngram_filter"]["type"]
             .as_str()
             .unwrap();
@@ -2731,7 +2845,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_has_is_public_mapping() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let is_public_type = body["mappings"]["properties"]["is_public"]["type"]
             .as_str()
             .unwrap();
@@ -2740,7 +2854,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_has_name_ngram_analyzer() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         let analyzer = &body["settings"]["analysis"]["analyzer"]["name_ngram_analyzer"];
         assert_eq!(analyzer["tokenizer"].as_str().unwrap(), "standard");
         let filters = analyzer["filter"].as_array().unwrap();
@@ -3526,19 +3640,19 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_shard_count() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(body["settings"]["number_of_shards"], json!(1));
     }
 
     #[test]
     fn test_artifacts_index_body_replica_count() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(body["settings"]["number_of_replicas"], json!(0));
     }
 
     #[test]
     fn test_artifacts_index_body_name_ngram_analyzer_config() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let analyzer = &body["settings"]["analysis"]["analyzer"]["name_ngram_analyzer"];
         assert_eq!(analyzer["tokenizer"], json!("standard"));
         let filters = analyzer["filter"].as_array().unwrap();
@@ -3548,7 +3662,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_edge_ngram_min_max() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let filter = &body["settings"]["analysis"]["filter"]["edge_ngram_filter"];
         assert_eq!(filter["min_gram"], json!(2));
         assert_eq!(filter["max_gram"], json!(20));
@@ -3556,14 +3670,14 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_path_analyzer_config() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let analyzer = &body["settings"]["analysis"]["analyzer"]["path_analyzer"];
         assert_eq!(analyzer["tokenizer"], json!("path_tokenizer"));
     }
 
     #[test]
     fn test_artifacts_index_body_id_is_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["id"]["type"],
             json!("keyword")
@@ -3572,7 +3686,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_name_is_text_with_keyword_subfield() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let name = &body["mappings"]["properties"]["name"];
         assert_eq!(name["type"], json!("text"));
         assert_eq!(name["fields"]["keyword"]["type"], json!("keyword"));
@@ -3580,7 +3694,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_name_uses_ngram_analyzer() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let name = &body["mappings"]["properties"]["name"];
         assert_eq!(name["analyzer"], json!("name_ngram_analyzer"));
         assert_eq!(name["search_analyzer"], json!("standard"));
@@ -3588,7 +3702,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_path_uses_path_analyzer() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let path = &body["mappings"]["properties"]["path"];
         assert_eq!(path["analyzer"], json!("path_analyzer"));
         assert_eq!(path["fields"]["keyword"]["type"], json!("keyword"));
@@ -3596,7 +3710,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_format_is_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["format"]["type"],
             json!("keyword")
@@ -3605,7 +3719,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_size_bytes_is_long() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["size_bytes"]["type"],
             json!("long")
@@ -3614,7 +3728,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_download_count_is_long() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["download_count"]["type"],
             json!("long")
@@ -3623,7 +3737,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_created_at_is_long() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["created_at"]["type"],
             json!("long")
@@ -3632,7 +3746,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_content_type_is_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["content_type"]["type"],
             json!("keyword")
@@ -3641,7 +3755,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_repository_id_is_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["repository_id"]["type"],
             json!("keyword")
@@ -3650,7 +3764,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_repository_key_is_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         assert_eq!(
             body["mappings"]["properties"]["repository_key"]["type"],
             json!("keyword")
@@ -3659,7 +3773,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_version_is_text_with_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let version = &body["mappings"]["properties"]["version"];
         assert_eq!(version["type"], json!("text"));
         assert_eq!(version["fields"]["keyword"]["type"], json!("keyword"));
@@ -3667,7 +3781,7 @@ mod tests {
 
     #[test]
     fn test_artifacts_index_body_repository_name_is_text_with_keyword() {
-        let body = OpenSearchService::artifacts_index_body();
+        let body = IndentiaSearchService::artifacts_index_body();
         let rn = &body["mappings"]["properties"]["repository_name"];
         assert_eq!(rn["type"], json!("text"));
         assert_eq!(rn["fields"]["keyword"]["type"], json!("keyword"));
@@ -3675,19 +3789,19 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_shard_count() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(body["settings"]["number_of_shards"], json!(1));
     }
 
     #[test]
     fn test_repositories_index_body_replica_count() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(body["settings"]["number_of_replicas"], json!(0));
     }
 
     #[test]
     fn test_repositories_index_body_edge_ngram_min_max() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         let filter = &body["settings"]["analysis"]["filter"]["edge_ngram_filter"];
         assert_eq!(filter["min_gram"], json!(2));
         assert_eq!(filter["max_gram"], json!(20));
@@ -3695,7 +3809,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_id_is_keyword() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(
             body["mappings"]["properties"]["id"]["type"],
             json!("keyword")
@@ -3704,7 +3818,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_name_uses_ngram_analyzer() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         let name = &body["mappings"]["properties"]["name"];
         assert_eq!(name["analyzer"], json!("name_ngram_analyzer"));
         assert_eq!(name["search_analyzer"], json!("standard"));
@@ -3712,7 +3826,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_key_is_text_with_keyword() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         let key = &body["mappings"]["properties"]["key"];
         assert_eq!(key["type"], json!("text"));
         assert_eq!(key["fields"]["keyword"]["type"], json!("keyword"));
@@ -3720,7 +3834,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_description_is_text() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(
             body["mappings"]["properties"]["description"]["type"],
             json!("text")
@@ -3729,7 +3843,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_format_is_keyword() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(
             body["mappings"]["properties"]["format"]["type"],
             json!("keyword")
@@ -3738,7 +3852,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_repo_type_is_keyword() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(
             body["mappings"]["properties"]["repo_type"]["type"],
             json!("keyword")
@@ -3747,7 +3861,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_is_public_is_boolean() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(
             body["mappings"]["properties"]["is_public"]["type"],
             json!("boolean")
@@ -3756,7 +3870,7 @@ mod tests {
 
     #[test]
     fn test_repositories_index_body_created_at_is_long() {
-        let body = OpenSearchService::repositories_index_body();
+        let body = IndentiaSearchService::repositories_index_body();
         assert_eq!(
             body["mappings"]["properties"]["created_at"]["type"],
             json!("long")
@@ -3770,37 +3884,40 @@ mod tests {
     #[test]
     fn test_new_with_only_username_no_password() {
         // Only username but no password: should still construct (auth not applied)
-        let result = OpenSearchService::new("http://localhost:9200", Some("admin"), None, false);
+        let result =
+            IndentiaSearchService::new("http://localhost:9200", Some("admin"), None, false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_new_with_only_password_no_username() {
-        let result = OpenSearchService::new("http://localhost:9200", None, Some("secret"), false);
+        let result =
+            IndentiaSearchService::new("http://localhost:9200", None, Some("secret"), false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_new_with_https_url() {
-        let result = OpenSearchService::new("https://search.example.com:9200", None, None, false);
+        let result =
+            IndentiaSearchService::new("https://search.example.com:9200", None, None, false);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_new_with_allow_invalid_certs_no_auth() {
-        let result = OpenSearchService::new("https://localhost:9200", None, None, true);
+        let result = IndentiaSearchService::new("https://localhost:9200", None, None, true);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_new_empty_url() {
-        let result = OpenSearchService::new("", None, None, false);
+        let result = IndentiaSearchService::new("", None, None, false);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_new_url_with_path() {
-        let result = OpenSearchService::new("http://localhost:9200/prefix", None, None, false);
+        let result = IndentiaSearchService::new("http://localhost:9200/prefix", None, None, false);
         assert!(result.is_ok());
     }
 
@@ -3809,8 +3926,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_opensearch_service_debug_does_not_leak_credentials() {
-        let service = OpenSearchService::new(
+    fn test_indentia_search_service_debug_does_not_leak_credentials() {
+        let service = IndentiaSearchService::new(
             "http://localhost:9200",
             Some("admin"),
             Some("supersecret"),
@@ -3818,8 +3935,8 @@ mod tests {
         )
         .unwrap();
         let debug_str = format!("{:?}", service);
-        assert!(debug_str.contains("OpenSearchService"));
-        assert!(debug_str.contains("<OpenSearch>"));
+        assert!(debug_str.contains("IndentiaSearchService"));
+        assert!(debug_str.contains("<IndentiaDB>"));
         assert!(!debug_str.contains("supersecret"));
         assert!(!debug_str.contains("admin"));
     }
@@ -3830,7 +3947,7 @@ mod tests {
 
     #[test]
     fn test_search_artifacts_uses_multi_match() {
-        let source = function_source(opensearch_service_source(), "search_artifacts");
+        let source = function_source(indentia_search_service_source(), "search_artifacts");
         assert!(
             source.contains("multi_match"),
             "search_artifacts should use multi_match query"
@@ -3839,7 +3956,7 @@ mod tests {
 
     #[test]
     fn test_search_artifacts_uses_fuzziness() {
-        let source = function_source(opensearch_service_source(), "search_artifacts");
+        let source = function_source(indentia_search_service_source(), "search_artifacts");
         assert!(
             source.contains("fuzziness"),
             "search_artifacts should enable fuzziness for typo tolerance"
@@ -3848,7 +3965,7 @@ mod tests {
 
     #[test]
     fn test_search_artifacts_uses_match_all_for_empty_query() {
-        let source = function_source(opensearch_service_source(), "search_artifacts");
+        let source = function_source(indentia_search_service_source(), "search_artifacts");
         assert!(
             source.contains("match_all"),
             "search_artifacts should use match_all for empty queries"
@@ -3857,7 +3974,7 @@ mod tests {
 
     #[test]
     fn test_search_artifacts_tracks_total_hits() {
-        let source = function_source(opensearch_service_source(), "search_artifacts");
+        let source = function_source(indentia_search_service_source(), "search_artifacts");
         assert!(
             source.contains("track_total_hits"),
             "search_artifacts should set track_total_hits for accurate totals"
@@ -3866,7 +3983,7 @@ mod tests {
 
     #[test]
     fn test_search_artifacts_boosts_name_field() {
-        let source = function_source(opensearch_service_source(), "search_artifacts");
+        let source = function_source(indentia_search_service_source(), "search_artifacts");
         assert!(
             source.contains("name^3"),
             "search_artifacts should boost the name field"
@@ -3875,7 +3992,7 @@ mod tests {
 
     #[test]
     fn test_search_artifacts_boosts_path_field() {
-        let source = function_source(opensearch_service_source(), "search_artifacts");
+        let source = function_source(indentia_search_service_source(), "search_artifacts");
         assert!(
             source.contains("path^2"),
             "search_artifacts should boost the path field"
@@ -3884,7 +4001,7 @@ mod tests {
 
     #[test]
     fn test_search_repositories_uses_multi_match() {
-        let source = function_source(opensearch_service_source(), "search_repositories");
+        let source = function_source(indentia_search_service_source(), "search_repositories");
         assert!(
             source.contains("multi_match"),
             "search_repositories should use multi_match query"
@@ -3893,7 +4010,7 @@ mod tests {
 
     #[test]
     fn test_search_repositories_uses_fuzziness() {
-        let source = function_source(opensearch_service_source(), "search_repositories");
+        let source = function_source(indentia_search_service_source(), "search_repositories");
         assert!(
             source.contains("fuzziness"),
             "search_repositories should enable fuzziness"
@@ -3902,7 +4019,7 @@ mod tests {
 
     #[test]
     fn test_search_repositories_boosts_name_field() {
-        let source = function_source(opensearch_service_source(), "search_repositories");
+        let source = function_source(indentia_search_service_source(), "search_repositories");
         assert!(
             source.contains("name^3"),
             "search_repositories should boost the name field"
@@ -3911,7 +4028,7 @@ mod tests {
 
     #[test]
     fn test_search_repositories_boosts_key_field() {
-        let source = function_source(opensearch_service_source(), "search_repositories");
+        let source = function_source(indentia_search_service_source(), "search_repositories");
         assert!(
             source.contains("key^2"),
             "search_repositories should boost the key field"
@@ -3920,7 +4037,7 @@ mod tests {
 
     #[test]
     fn test_search_repositories_uses_match_all_for_empty_query() {
-        let source = function_source(opensearch_service_source(), "search_repositories");
+        let source = function_source(indentia_search_service_source(), "search_repositories");
         assert!(
             source.contains("match_all"),
             "search_repositories should use match_all for empty queries"
@@ -3929,16 +4046,16 @@ mod tests {
 
     #[test]
     fn test_bulk_index_uses_bulk_api() {
-        let source = opensearch_service_source();
+        let source = indentia_search_service_source();
         assert!(
-            source.contains("BulkParts"),
+            source.contains("_bulk"),
             "bulk_index should use the _bulk endpoint"
         );
     }
 
     #[test]
     fn test_bulk_index_returns_early_for_empty() {
-        let source = opensearch_service_source();
+        let source = indentia_search_service_source();
         assert!(
             source.contains("if docs.is_empty()"),
             "bulk_index should short-circuit on empty input"
@@ -3947,7 +4064,7 @@ mod tests {
 
     #[test]
     fn test_bulk_index_checks_per_item_errors() {
-        let source = opensearch_service_source();
+        let source = indentia_search_service_source();
         // The bulk_index method checks the "errors" field in the response
         assert!(
             source.contains("errors\"].as_bool()"),
@@ -3957,7 +4074,7 @@ mod tests {
 
     #[test]
     fn test_remove_artifact_treats_404_as_success() {
-        let source = function_source(opensearch_service_source(), "remove_artifact");
+        let source = function_source(indentia_search_service_source(), "remove_artifact");
         assert!(
             source.contains("404"),
             "remove_artifact should treat 404 as success (document already deleted)"
@@ -3966,7 +4083,7 @@ mod tests {
 
     #[test]
     fn test_remove_repository_treats_404_as_success() {
-        let source = function_source(opensearch_service_source(), "remove_repository");
+        let source = function_source(indentia_search_service_source(), "remove_repository");
         assert!(
             source.contains("404"),
             "remove_repository should treat 404 as success (document already deleted)"
@@ -3975,43 +4092,43 @@ mod tests {
 
     #[test]
     fn test_index_artifact_uses_index_parts() {
-        let source = function_source(opensearch_service_source(), "index_artifact");
+        let source = function_source(indentia_search_service_source(), "index_artifact");
         assert!(
-            source.contains("IndexParts::IndexId"),
-            "index_artifact should use IndexParts::IndexId to upsert by ID"
+            source.contains("_doc"),
+            "index_artifact should use _doc to upsert by ID"
         );
     }
 
     #[test]
     fn test_index_repository_uses_index_parts() {
-        let source = function_source(opensearch_service_source(), "index_repository");
+        let source = function_source(indentia_search_service_source(), "index_repository");
         assert!(
-            source.contains("IndexParts::IndexId"),
-            "index_repository should use IndexParts::IndexId to upsert by ID"
+            source.contains("_doc"),
+            "index_repository should use _doc to upsert by ID"
         );
     }
 
     #[test]
-    fn test_set_refresh_interval_uses_put_settings() {
-        let source = function_source(opensearch_service_source(), "set_refresh_interval");
+    fn test_set_refresh_interval_uses_settings() {
+        let source = function_source(indentia_search_service_source(), "set_refresh_interval");
         assert!(
-            source.contains("put_settings"),
-            "set_refresh_interval should use the put_settings API"
+            source.contains("_settings"),
+            "set_refresh_interval should use the _settings API"
         );
     }
 
     #[test]
     fn test_force_refresh_uses_refresh_api() {
-        let source = function_source(opensearch_service_source(), "force_refresh");
+        let source = function_source(indentia_search_service_source(), "force_refresh");
         assert!(
-            source.contains("IndicesRefreshParts"),
-            "force_refresh should use IndicesRefreshParts"
+            source.contains("_refresh"),
+            "force_refresh should use _refresh"
         );
     }
 
     #[test]
     fn test_full_reindex_artifacts_disables_refresh_during_bulk() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
         assert!(
             source.contains("set_refresh_interval"),
             "full_reindex_artifacts should disable/restore refresh interval"
@@ -4028,7 +4145,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_artifacts_forces_refresh_at_end() {
-        let source = function_source(opensearch_service_source(), "full_reindex_artifacts");
+        let source = function_source(indentia_search_service_source(), "full_reindex_artifacts");
         assert!(
             source.contains("force_refresh"),
             "full_reindex_artifacts should force a refresh after bulk indexing"
@@ -4037,7 +4154,10 @@ mod tests {
 
     #[test]
     fn test_full_reindex_repositories_disables_refresh_during_bulk() {
-        let source = function_source(opensearch_service_source(), "full_reindex_repositories");
+        let source = function_source(
+            indentia_search_service_source(),
+            "full_reindex_repositories",
+        );
         assert!(
             source.contains("set_refresh_interval"),
             "full_reindex_repositories should disable/restore refresh interval"
@@ -4046,7 +4166,10 @@ mod tests {
 
     #[test]
     fn test_full_reindex_repositories_forces_refresh_at_end() {
-        let source = function_source(opensearch_service_source(), "full_reindex_repositories");
+        let source = function_source(
+            indentia_search_service_source(),
+            "full_reindex_repositories",
+        );
         assert!(
             source.contains("force_refresh"),
             "full_reindex_repositories should force a refresh after bulk indexing"
@@ -4055,29 +4178,29 @@ mod tests {
 
     #[test]
     fn test_ensure_index_checks_existence_before_creating() {
-        let source = function_source(opensearch_service_source(), "ensure_index");
+        let source = function_source(indentia_search_service_source(), "ensure_index");
         assert!(
-            source.contains("IndicesExistsParts"),
+            source.contains("Method::HEAD"),
             "ensure_index should check for index existence before creating"
         );
         assert!(
-            source.contains("IndicesCreateParts"),
+            source.contains("Method::PUT"),
             "ensure_index should create the index if it does not exist"
         );
     }
 
     #[test]
     fn test_is_index_empty_uses_count_api() {
-        let source = function_source(opensearch_service_source(), "is_index_empty");
+        let source = function_source(indentia_search_service_source(), "is_index_empty");
         assert!(
-            source.contains("CountParts"),
+            source.contains("_count"),
             "is_index_empty should use the count API"
         );
     }
 
     #[test]
     fn test_is_index_empty_treats_404_as_empty() {
-        let source = function_source(opensearch_service_source(), "is_index_empty");
+        let source = function_source(indentia_search_service_source(), "is_index_empty");
         assert!(
             source.contains("404"),
             "is_index_empty should treat 404 as an empty (nonexistent) index"
@@ -4086,16 +4209,16 @@ mod tests {
 
     #[test]
     fn test_cluster_health_uses_cluster_health_api() {
-        let source = function_source(opensearch_service_source(), "cluster_health");
+        let source = function_source(indentia_search_service_source(), "cluster_health");
         assert!(
-            source.contains("ClusterHealthParts"),
+            source.contains("_cluster"),
             "cluster_health should use the cluster health endpoint"
         );
     }
 
     #[test]
     fn test_cluster_health_defaults_to_red_on_missing_status() {
-        let source = function_source(opensearch_service_source(), "cluster_health");
+        let source = function_source(indentia_search_service_source(), "cluster_health");
         assert!(
             source.contains("unwrap_or(\"red\")"),
             "cluster_health should default to red if status field is missing"
@@ -4262,7 +4385,7 @@ mod tests {
 
     #[test]
     fn test_configure_indexes_creates_both_indexes() {
-        let source = function_source(opensearch_service_source(), "configure_indexes");
+        let source = function_source(indentia_search_service_source(), "configure_indexes");
         // Since #3669 the effective names are the resolved per-instance fields
         // (configured prefix + base constant), not the bare constants.
         assert!(
@@ -4277,7 +4400,7 @@ mod tests {
 
     #[test]
     fn test_configure_indexes_logs_success() {
-        let source = function_source(opensearch_service_source(), "configure_indexes");
+        let source = function_source(indentia_search_service_source(), "configure_indexes");
         assert!(
             source.contains("indexes configured successfully"),
             "configure_indexes should log success"
@@ -4329,7 +4452,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // #3502 — bootstrap reindex observes the scheduler-lease loss token
     // -----------------------------------------------------------------------
-    // OpenSearch is not available to unit tests, so these are wiring pins in
+    // IndentiaDB is not available to unit tests, so these are wiring pins in
     // this module's source-inspection style; the behavioural coverage for the
     // "stop between items on lease loss" mechanism lives in the DB-backed
     // lifecycle/curation twins (lifecycle_service.rs / scheduler_service.rs)
@@ -4337,7 +4460,7 @@ mod tests {
 
     #[test]
     fn test_full_reindex_threads_the_lease_loss_token_to_both_phases() {
-        let source = function_source(opensearch_service_source(), "full_reindex");
+        let source = function_source(indentia_search_service_source(), "full_reindex");
         assert!(
             source.contains("full_reindex_artifacts(db, abort)"),
             "full_reindex must pass the lease-loss token to the artifact phase (#3502)"
@@ -4351,7 +4474,7 @@ mod tests {
     #[test]
     fn test_reindex_page_loops_abort_on_lease_loss() {
         for fn_name in ["full_reindex_artifacts", "full_reindex_repositories"] {
-            let source = function_source(opensearch_service_source(), fn_name);
+            let source = function_source(indentia_search_service_source(), fn_name);
             assert!(
                 source.contains("abort.is_some_and(|lost| lost.is_cancelled())"),
                 "{fn_name} must observe the lease-loss token between batches (#3502)"

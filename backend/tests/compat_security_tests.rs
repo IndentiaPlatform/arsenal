@@ -4140,14 +4140,15 @@ async fn instance_operations_require_an_unrestricted_admin() {
         "/api/v1/governance/applications",
         "/api/v1/distribution/edges",
         "/api/v1/runtime/overview",
+        "/api/v1/supply-chain/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/applications",
         "/api/v1/dragonfly/preheat/1",
     ] {
         for bearer in [&user, &restricted] {
             let r = fx.get(uri, bearer).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.body);
         }
-        // Never contact a real Manager from this test.
-        if !uri.contains("/dragonfly/") {
+        // Never contact external services from this access-control test.
+        if !uri.contains("/dragonfly/") && !uri.contains("/supply-chain/") {
             let r = fx.get(uri, &fx.admin_bearer).await;
             assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.body);
         }

@@ -1,0 +1,132 @@
+{
+  "capturedAt": "2026-12-17T12:00:00Z",
+  "forbiddenLicenses": [
+    "GPL-3.0-only"
+  ],
+  "images": [
+    {
+      "status": "rejected",
+      "findings": [],
+      "bases": [
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "direct": [
+        "web",
+        "api"
+      ],
+      "components": [
+        {
+          "ref": "web",
+          "purl": "pkg:maven/example/web@1",
+          "supplier": "Web",
+          "licenses": [
+            "MIT"
+          ],
+          "findings": [],
+          "dependsOn": [
+            "log",
+            "codec"
+          ]
+        },
+        {
+          "ref": "api",
+          "purl": "pkg:maven/example/api@1",
+          "supplier": "Web",
+          "licenses": [
+            "MIT"
+          ],
+          "findings": [],
+          "dependsOn": [
+            "log"
+          ]
+        },
+        {
+          "ref": "log",
+          "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+          "supplier": "Apache",
+          "licenses": [
+            "Apache-2.0"
+          ],
+          "findings": [
+            "CVE-2021-44228"
+          ],
+          "dependsOn": []
+        },
+        {
+          "ref": "codec",
+          "purl": "pkg:generic/example/codec@1.2",
+          "supplier": "Example",
+          "licenses": [
+            "GPL-3.0-only"
+          ],
+          "findings": [
+            "DEMO-1",
+            "DEMO-2"
+          ],
+          "dependsOn": []
+        }
+      ],
+      "name": "checkout:1.0",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "status": "approved",
+      "findings": [],
+      "bases": [
+        "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      "direct": [],
+      "components": [],
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "runtime:3"
+    },
+    {
+      "status": "approved",
+      "findings": [
+        "DEMO-BASE"
+      ],
+      "bases": [],
+      "direct": [],
+      "components": [],
+      "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "name": "base:4"
+    }
+  ],
+  "workloads": [
+    {
+      "id": "eu/shop/deploy/checkout/app",
+      "application": "Checkout",
+      "environment": "production",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "running": true
+    },
+    {
+      "id": "eu/test/deploy/checkout/app",
+      "application": "Checkout QA",
+      "environment": "test",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "running": true
+    },
+    {
+      "id": "eu/shop/deploy/stopped/app",
+      "application": "Old checkout",
+      "environment": "production",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "running": false
+    }
+  ],
+  "builds": [
+    {
+      "id": "checkout/42",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "id": "runtime/8",
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "id": "base/5",
+      "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

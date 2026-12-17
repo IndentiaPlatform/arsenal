@@ -162,9 +162,8 @@ pub(crate) fn upstream_client_builder(guard: Option<EnvProxyGuard>) -> ClientBui
     let builder = builder
         // This crate's own `Cargo.toml` requests only `["json", "stream",
         // "form"]`, but Cargo unifies features for a single resolved
-        // `reqwest` version across the whole build: the `opensearch` crate
-        // (full-text search) pulls in `reqwest` with its `gzip` feature
-        // enabled, which silently switches EVERY `reqwest::Client` in this
+        // `reqwest` version across the whole build: a dependency can
+        // enable gzip on the shared client, which switches EVERY `reqwest::Client` in this
         // binary — including this one — into auto content-negotiation mode.
         // That makes the client add `Accept-Encoding: gzip` to outbound
         // upstream requests and, on any response upstream compresses,

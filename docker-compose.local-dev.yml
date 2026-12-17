@@ -17,7 +17,6 @@
 #   Backend gRPC:   9090
 #   Web UI:         3000
 #   Postgres:       30432
-#   OpenSearch:     9200
 #   Trivy:          8090
 #   OpenSCAP:       8091
 #   Dependency-Track: 8092
@@ -42,26 +41,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    restart: unless-stopped
-
-  opensearch:
-    image: opensearchproject/opensearch:2.19.6
-    container_name: arsenal-dev-opensearch
-    environment:
-      discovery.type: single-node
-      OPENSEARCH_JAVA_OPTS: "-Xms256m -Xmx256m"
-      DISABLE_SECURITY_PLUGIN: "true"
-      DISABLE_INSTALL_DEMO_CONFIG: "true"
-    volumes:
-      - dev_opensearch_data:/usr/share/opensearch/data
-    ports:
-      - "9200:9200"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
-      interval: 10s
-      timeout: 10s
-      retries: 12
-      start_period: 30s
     restart: unless-stopped
 
   trivy:
@@ -187,8 +166,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      opensearch:
-        condition: service_healthy
       scan-workspace-init:
         condition: service_completed_successfully
       dtrack-init:
@@ -221,7 +198,15 @@ services:
       TRIVY_URL: http://trivy:8090
       OPENSCAP_URL: http://openscap:8091
       SCAN_WORKSPACE_PATH: /scan-workspace
-      OPENSEARCH_URL: http://opensearch:9200
+      # Connect to the IndentiaDB search listener managed by the operator.
+      ARSENAL_TENANT:
+      INDENTIADB_URL:
+      INDENTIADB_TOKEN:
+      INDENTIADB_SEARCH_URL:
+      INDENTIADB_SEARCH_USERNAME:
+      INDENTIADB_SEARCH_PASSWORD:
+      INDENTIADB_SEARCH_INDEX_PREFIX:
+      READYZ_REQUIRE_SEARCH:
       DEPENDENCY_TRACK_URL: http://dependency-track-apiserver:8080
       DEPENDENCY_TRACK_API_KEY_FILE: /shared/dtrack-api-key
       DEPENDENCY_TRACK_ENABLED: "true"
@@ -246,7 +231,7 @@ services:
       ALL_PROXY: ${ALL_PROXY:-}
       # Prevent host proxy settings from intercepting container-to-container
       # traffic on the compose network. See docker-compose.yml for details.
-      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,db,postgres,opensearch,trivy,openscap,dependency-track-apiserver"
+      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,db,postgres,trivy,openscap,dependency-track-apiserver"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       OTEL_SERVICE_NAME: artifact-keeper
       HOST: 0.0.0.0
@@ -312,7 +297,6 @@ services:
 
 volumes:
   dev_postgres_data:
-  dev_opensearch_data:
   dev_trivy_cache:
   dev_dtrack_data:
   dev_shared_config:

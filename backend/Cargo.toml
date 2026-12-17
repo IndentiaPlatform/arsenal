@@ -191,7 +191,6 @@ totp-rs = { version = "5", features = ["qr", "gen_secret"] }
 ed25519-dalek = "2"
 
 # Search engine
-opensearch = { workspace = true }
 
 # Temp files
 tempfile = "3.27"

@@ -713,6 +713,7 @@ pub mod sso_admin;
 pub mod sso_binding;
 pub mod storage_gc;
 pub mod storage_integrity;
+pub mod supply_chain;
 pub mod swift;
 pub mod sync_policies;
 pub mod system_config;

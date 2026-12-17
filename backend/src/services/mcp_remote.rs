@@ -1201,7 +1201,7 @@ async fn after_insert(
         )
         .await;
     if let Some(search) = &state.search_service {
-        let doc = crate::services::opensearch_service::ArtifactDocument {
+        let doc = crate::services::indentia_search_service::ArtifactDocument {
             id: id.to_string(),
             name: name.clone(),
             path: fmt::storage_path(name, version),

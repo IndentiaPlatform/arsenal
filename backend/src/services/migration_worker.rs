@@ -9,10 +9,10 @@
 use crate::models::migration::{MigrationItemType, MigrationJobStatus};
 use crate::services::artifact_service::ArtifactService;
 use crate::services::artifactory_client::ArtifactoryClient;
+use crate::services::indentia_search_service::{ArtifactDocument, IndentiaSearchService};
 use crate::services::migration_service::{
     ConflictType, MigrationError, MigrationService, RepositoryType, SourceView,
 };
-use crate::services::opensearch_service::{ArtifactDocument, OpenSearchService};
 use crate::services::source_registry::SourceRegistry;
 use crate::storage::{StorageBackend, StorageLocation, StorageRegistry};
 use sha1::Sha1;
@@ -213,11 +213,11 @@ pub struct MigrationWorker {
     /// that is no longer this worker's.
     claim_lost: CancellationToken,
     /// Optional search backend. When present, every imported artifact is
-    /// indexed into OpenSearch as it commits so migrated content is
+    /// indexed into IndentiaDB as it commits so migrated content is
     /// searchable/visible without waiting for a manual or startup reindex
     /// (#2784). Best-effort by contract: indexing failures are logged and
     /// never fail a migration item.
-    search_service: Option<Arc<OpenSearchService>>,
+    search_service: Option<Arc<IndentiaSearchService>>,
 }
 
 impl MigrationWorker {
@@ -265,18 +265,21 @@ impl MigrationWorker {
         self
     }
 
-    /// Attach an OpenSearch service so imported artifacts are indexed for
+    /// Attach an IndentiaDB service so imported artifacts are indexed for
     /// full-text search as they are migrated (#2784). Returns `self` for
     /// builder-style chaining at the call site; passing `None` is a no-op and
     /// leaves migration behaving exactly as before (e.g. when the deployment
-    /// has no OpenSearch configured).
-    pub fn with_search_service(mut self, search_service: Option<Arc<OpenSearchService>>) -> Self {
+    /// has no IndentiaDB configured).
+    pub fn with_search_service(
+        mut self,
+        search_service: Option<Arc<IndentiaSearchService>>,
+    ) -> Self {
         self.search_service = search_service;
         self
     }
 
     /// Best-effort index of a just-committed migrated artifact into
-    /// OpenSearch (#2784).
+    /// IndentiaDB (#2784).
     ///
     /// No-op when no search backend is attached. Loads the artifact's live
     /// row joined with its repository (matching the fields the live index
@@ -323,7 +326,7 @@ impl MigrationWorker {
                     repository_id = %repository_id,
                     path = %path,
                     error = %e,
-                    "Failed to load migrated artifact for OpenSearch indexing"
+                    "Failed to load migrated artifact for IndentiaDB indexing"
                 );
                 return;
             }
@@ -348,7 +351,7 @@ impl MigrationWorker {
         if let Err(e) = search.index_artifact(&doc).await {
             tracing::warn!(
                 artifact_id = %doc.id,
-                "Failed to index migrated artifact in OpenSearch: {e}"
+                "Failed to index migrated artifact in IndentiaDB: {e}"
             );
         }
     }
@@ -3009,7 +3012,7 @@ impl MigrationWorker {
                         .await;
                 }
 
-                // #2784: index the freshly-imported artifact into OpenSearch
+                // #2784: index the freshly-imported artifact into IndentiaDB
                 // so migrated content is searchable/visible immediately. The
                 // live upload paths index via `artifact_service`, but the
                 // importer writes `artifacts` directly, so without this a
@@ -4123,7 +4126,7 @@ pub(crate) fn migration_artifact_size_bytes(
 }
 
 /// Row shape for loading a just-committed migrated artifact (joined with its
-/// repository) to build an OpenSearch [`ArtifactDocument`] (#2784).
+/// repository) to build an IndentiaDB [`ArtifactDocument`] (#2784).
 #[derive(Debug, sqlx::FromRow)]
 struct MigratedArtifactIndexRow {
     id: Uuid,

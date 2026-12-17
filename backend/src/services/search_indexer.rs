@@ -1,4 +1,4 @@
-//! Keeps the OpenSearch artifacts index in step with native publishes (#5772)
+//! Keeps the IndentiaDB artifacts index in step with native publishes (#5772)
 //!
 //! Format handlers write their `artifacts` rows themselves and announce them
 //! on the event bus as `artifact.uploaded`, they never call the search service.
@@ -12,10 +12,14 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::services::event_bus::{DomainEvent, EventBus};
-use crate::services::opensearch_service::{ArtifactDocument, OpenSearchService};
+use crate::services::indentia_search_service::{ArtifactDocument, IndentiaSearchService};
 
 /// Subscribe to the event bus and upsert the search document of every uploaded artifact
-pub fn start_search_indexer(event_bus: Arc<EventBus>, db: PgPool, search: Arc<OpenSearchService>) {
+pub fn start_search_indexer(
+    event_bus: Arc<EventBus>,
+    db: PgPool,
+    search: Arc<IndentiaSearchService>,
+) {
     let mut rx = event_bus.subscribe();
     tokio::spawn(async move {
         loop {
@@ -33,7 +37,7 @@ pub fn start_search_indexer(event_bus: Arc<EventBus>, db: PgPool, search: Arc<Op
     });
 }
 
-async fn index_uploaded_artifact(db: &PgPool, search: &OpenSearchService, event: &DomainEvent) {
+async fn index_uploaded_artifact(db: &PgPool, search: &IndentiaSearchService, event: &DomainEvent) {
     if event.event_type != "artifact.uploaded" {
         return;
     }
@@ -44,12 +48,12 @@ async fn index_uploaded_artifact(db: &PgPool, search: &OpenSearchService, event:
     match artifact_document_for(db, artifact_id).await {
         Ok(Some(doc)) => {
             if let Err(e) = search.index_artifact(&doc).await {
-                tracing::warn!(artifact_id = %artifact_id, "Failed to index uploaded artifact in OpenSearch: {e}");
+                tracing::warn!(artifact_id = %artifact_id, "Failed to index uploaded artifact in IndentiaDB: {e}");
             }
         }
         Ok(None) => {}
         Err(e) => {
-            tracing::warn!(artifact_id = %artifact_id, "Failed to load uploaded artifact for OpenSearch indexing: {e}");
+            tracing::warn!(artifact_id = %artifact_id, "Failed to load uploaded artifact for IndentiaDB indexing: {e}");
         }
     }
 }
@@ -151,13 +155,13 @@ mod tests {
         let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
             return;
         };
-        let opensearch = MockServer::start().await;
+        let indentiadb_search = MockServer::start().await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
-            .mount(&opensearch)
+            .mount(&indentiadb_search)
             .await;
-        let search =
-            OpenSearchService::new(&opensearch.uri(), None, None, false).expect("search service");
+        let search = IndentiaSearchService::new(&indentiadb_search.uri(), None, None, false)
+            .expect("search service");
         start_search_indexer(
             fx.state.event_bus.clone(),
             fx.pool.clone(),
@@ -183,7 +187,10 @@ mod tests {
 
         let mut indexed = None;
         for _ in 0..100 {
-            let requests = opensearch.received_requests().await.unwrap_or_default();
+            let requests = indentiadb_search
+                .received_requests()
+                .await
+                .unwrap_or_default();
             if let Some(req) = requests.iter().find(|r| r.url.path() == doc_path) {
                 indexed = Some(serde_json::from_slice::<serde_json::Value>(&req.body).unwrap());
                 break;

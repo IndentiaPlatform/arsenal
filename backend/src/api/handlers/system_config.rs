@@ -232,7 +232,7 @@ pub struct SystemConfigResponse {
     /// Scanner availability. Admin-only (security posture).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scanners: Option<ScannersConfig>,
-    /// Search engine type: "opensearch" when configured, "database" otherwise.
+    /// Search engine type: "indentiadb_search" when configured, "database" otherwise.
     /// Admin-only (security posture).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_engine: Option<String>,
@@ -351,8 +351,8 @@ pub async fn get_system_config(
         dependency_track_enabled: state.dependency_track.is_some(),
     };
 
-    let search_engine = if config.opensearch_url.is_some() {
-        "opensearch".to_string()
+    let search_engine = if config.indentiadb_search_url.is_some() {
+        "indentiadb_search".to_string()
     } else {
         "database".to_string()
     };
@@ -502,7 +502,7 @@ mod tests {
                 openscap_enabled: true,
                 dependency_track_enabled: true,
             }),
-            search_engine: Some("opensearch".to_string()),
+            search_engine: Some("indentiadb_search".to_string()),
             storage_backend: Some("s3".to_string()),
             auth: AuthConfig {
                 oidc_enabled: true,
@@ -529,7 +529,7 @@ mod tests {
 
         assert!(json.contains("\"max_upload_size_bytes\":21474836480"));
         assert!(json.contains("\"demo_mode\":true"));
-        assert!(json.contains("\"search_engine\":\"opensearch\""));
+        assert!(json.contains("\"search_engine\":\"indentiadb_search\""));
         assert!(json.contains("\"storage_backend\":\"s3\""));
         assert!(json.contains("\"trivy_enabled\":true"));
         assert!(json.contains("\"openscap_enabled\":true"));
@@ -554,8 +554,8 @@ mod tests {
         assert!(!json.contains("peer_api_key"));
         assert!(!json.contains("oidc_client_secret"));
         assert!(!json.contains("oidc_client_id"));
-        assert!(!json.contains("opensearch_password"));
-        assert!(!json.contains("opensearch_url"));
+        assert!(!json.contains("indentiadb_search_password"));
+        assert!(!json.contains("indentiadb_search_url"));
         assert!(!json.contains("s3_bucket"));
         assert!(!json.contains("s3_region"));
         assert!(!json.contains("s3_endpoint"));
@@ -1094,7 +1094,7 @@ mod tests {
             "plugin_signing missing for admin"
         );
 
-        // The test config wires no scanners / opensearch, so the admin view
+        // The test config wires no scanners / indentiadb_search, so the admin view
         // should reflect the default disabled posture (admin branch values).
         assert_eq!(obj["search_engine"], "database");
         assert_eq!(obj["scanners"]["trivy_enabled"], false);

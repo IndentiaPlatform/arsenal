@@ -16,7 +16,7 @@ use crate::api::middleware::download_telemetry::DownloadContext;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata, ArtifactVersion};
 use crate::models::repository::{Repository, RepositoryFormat};
-use crate::services::opensearch_service::{ArtifactDocument, OpenSearchService};
+use crate::services::indentia_search_service::{ArtifactDocument, IndentiaSearchService};
 use crate::services::quality_check_service::QualityCheckService;
 use crate::services::repository_service::RepositoryService;
 use crate::services::scanner_service::ScannerService;
@@ -805,7 +805,7 @@ pub struct ArtifactService {
     repo_service: RepositoryService,
     scanner_service: Option<Arc<ScannerService>>,
     quality_check_service: Option<Arc<QualityCheckService>>,
-    search_service: Option<Arc<OpenSearchService>>,
+    search_service: Option<Arc<IndentiaSearchService>>,
     /// Domain-event sink for the artifact lifecycle (#3411).
     ///
     /// `None` outside the HTTP server (tests, one-off tooling), in which case
@@ -832,7 +832,7 @@ impl ArtifactService {
     pub fn new_with_search(
         db: PgPool,
         storage: Arc<dyn StorageBackend>,
-        search_service: Option<Arc<OpenSearchService>>,
+        search_service: Option<Arc<IndentiaSearchService>>,
     ) -> Self {
         let repo_service = RepositoryService::new(db.clone());
         Self {
@@ -857,7 +857,7 @@ impl ArtifactService {
     }
 
     /// Set the search service for search indexing.
-    pub fn set_search_service(&mut self, search_service: Arc<OpenSearchService>) {
+    pub fn set_search_service(&mut self, search_service: Arc<IndentiaSearchService>) {
         self.search_service = Some(search_service);
     }
 
@@ -1425,7 +1425,7 @@ impl ArtifactService {
     /// the buffered and streaming upload paths: `ON CONFLICT` insert/resurrect,
     /// quarantine hold, quota-warning telemetry, packages-table population, the
     /// `AfterUpload` hook, peer sync fan-out, scan-on-upload, quality checks, and
-    /// OpenSearch indexing. The content bytes are already in storage under
+    /// IndentiaDB indexing. The content bytes are already in storage under
     /// `storage_key`; the three checksums are supplied by the caller.
     #[allow(clippy::too_many_arguments)]
     async fn finalize_upload(
@@ -1825,7 +1825,7 @@ impl ArtifactService {
             });
         }
 
-        // Index artifact in OpenSearch (non-blocking)
+        // Index artifact in IndentiaDB (non-blocking)
         if let Some(ref search) = self.search_service {
             let search = search.clone();
             let db = self.db.clone();
@@ -1865,7 +1865,7 @@ impl ArtifactService {
                         };
                         if let Err(e) = search.index_artifact(&doc).await {
                             tracing::warn!(
-                                "Failed to index artifact {} in OpenSearch: {}",
+                                "Failed to index artifact {} in IndentiaDB: {}",
                                 artifact_id,
                                 e
                             );

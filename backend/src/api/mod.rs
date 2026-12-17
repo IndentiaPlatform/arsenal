@@ -14,9 +14,9 @@ use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
 use crate::services::dependency_track_service::DependencyTrackService;
 use crate::services::event_bus::EventBus;
+use crate::services::indentia_search_service::IndentiaSearchService;
 use crate::services::npm_attestation_cache::NpmAttestationCache;
 use crate::services::npm_packument_cache::NpmPackumentCache;
-use crate::services::opensearch_service::OpenSearchService;
 use crate::services::permission_service::PermissionService;
 use crate::services::plugin_registry::PluginRegistry;
 use crate::services::proxy_service::ProxyService;
@@ -192,7 +192,7 @@ pub struct AppState {
     pub plugin_registry: Option<Arc<PluginRegistry>>,
     pub wasm_plugin_service: Option<Arc<WasmPluginService>>,
     pub scanner_service: Option<Arc<ScannerService>>,
-    pub search_service: Option<Arc<OpenSearchService>>,
+    pub search_service: Option<Arc<IndentiaSearchService>>,
     pub dependency_track: Option<Arc<DependencyTrackService>>,
     pub quality_check_service: Option<Arc<QualityCheckService>>,
     pub permission_service: Arc<PermissionService>,
@@ -523,8 +523,8 @@ impl AppState {
         self.quality_check_service = Some(qc_service);
     }
 
-    /// Set the OpenSearch service for search indexing.
-    pub fn set_search_service(&mut self, search_service: Arc<OpenSearchService>) {
+    /// Set the IndentiaDB service for search indexing.
+    pub fn set_search_service(&mut self, search_service: Arc<IndentiaSearchService>) {
         self.search_service = Some(search_service);
     }
 

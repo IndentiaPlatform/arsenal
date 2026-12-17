@@ -1760,6 +1760,7 @@ fn api_v1_routes(
                 .nest("/distribution", handlers::distribution::router())
                 .nest("/dragonfly", handlers::dragonfly::router())
                 .nest("/runtime", handlers::runtime_security::router())
+                .nest("/supply-chain", handlers::supply_chain::router())
                 .layer(middleware::from_fn(require_instance_admin))
                 .layer(middleware::from_fn_with_state(
                     auth_service.clone(),

@@ -981,24 +981,24 @@ pub struct Config {
     /// that exist; it is never silently replaced.
     pub openscap_profile: String,
 
-    /// OpenSearch URL for search indexing (optional)
-    pub opensearch_url: Option<String>,
+    /// IndentiaDB URL for search indexing (optional)
+    pub indentiadb_search_url: Option<String>,
 
-    /// OpenSearch username for authentication (optional)
-    pub opensearch_username: Option<String>,
+    /// IndentiaDB username for authentication (optional)
+    pub indentiadb_search_username: Option<String>,
 
-    /// OpenSearch password for authentication (optional)
-    pub opensearch_password: Option<String>,
+    /// IndentiaDB password for authentication (optional)
+    pub indentiadb_search_password: Option<String>,
 
-    /// Allow invalid TLS certificates when connecting to OpenSearch (default: false)
-    pub opensearch_allow_invalid_certs: bool,
+    /// Allow invalid TLS certificates when connecting to IndentiaDB (default: false)
+    pub indentiadb_search_allow_invalid_certs: bool,
 
-    /// Prefix prepended to both OpenSearch index names (`artifacts`,
+    /// Prefix prepended to both IndentiaDB index names (`artifacts`,
     /// `repositories`). Empty by default, which preserves the historical
     /// unprefixed names. Set this when more than one Artifact Keeper instance
-    /// shares an OpenSearch cluster, so the instances do not read and write
-    /// each other's documents (#3669). Env var: `OPENSEARCH_INDEX_PREFIX`.
-    pub opensearch_index_prefix: String,
+    /// shares an IndentiaDB cluster, so the instances do not read and write
+    /// each other's documents (#3669). Env var: `INDENTIADB_SEARCH_INDEX_PREFIX`.
+    pub indentiadb_search_index_prefix: String,
 
     /// Path for scan workspace shared with Trivy
     pub scan_workspace_path: String,
@@ -1041,7 +1041,7 @@ pub struct Config {
     /// endpoints regardless of this flag.
     pub expose_detailed_health: bool,
 
-    /// When true, `/readyz` answers 503 while OpenSearch is unhealthy (or not
+    /// When true, `/readyz` answers 503 while IndentiaDB is unhealthy (or not
     /// configured), naming it under `failing`. Default false: ready means
     /// "can serve artifacts" (database + migrations), and search status is
     /// only reported under `dependencies` (#4610). Set it where search is part
@@ -1974,11 +1974,11 @@ redacted_debug!(Config {
     show scan_token_ttl_seconds,
     show openscap_url,
     show openscap_profile,
-    show opensearch_url,
-    show opensearch_username,
-    redact_option opensearch_password,
-    show opensearch_allow_invalid_certs,
-    show opensearch_index_prefix,
+    show indentiadb_search_url,
+    show indentiadb_search_username,
+    redact_option indentiadb_search_password,
+    show indentiadb_search_allow_invalid_certs,
+    show indentiadb_search_index_prefix,
     show scan_workspace_path,
     show demo_mode,
     show guest_access_enabled,
@@ -2145,11 +2145,11 @@ impl Default for Config {
             scan_token_ttl_seconds: 300,
             openscap_url: None,
             openscap_profile: crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into(),
-            opensearch_url: None,
-            opensearch_username: None,
-            opensearch_password: None,
-            opensearch_allow_invalid_certs: false,
-            opensearch_index_prefix: String::new(),
+            indentiadb_search_url: None,
+            indentiadb_search_username: None,
+            indentiadb_search_password: None,
+            indentiadb_search_allow_invalid_certs: false,
+            indentiadb_search_index_prefix: String::new(),
             scan_workspace_path: "/tmp/scan-workspace".into(),
             demo_mode: false,
             guest_access_enabled: true,
@@ -2391,15 +2391,17 @@ impl Config {
                 .unwrap_or_else(|| {
                     crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into()
                 }),
-            opensearch_url: env::var("OPENSEARCH_URL").ok(),
-            opensearch_username: env::var("OPENSEARCH_USERNAME").ok(),
-            opensearch_password: secret_or_env("OPENSEARCH_PASSWORD").map_err(AppError::Config)?,
+            indentiadb_search_url: env::var("INDENTIADB_SEARCH_URL").ok(),
+            indentiadb_search_username: env::var("INDENTIADB_SEARCH_USERNAME").ok(),
+            indentiadb_search_password: secret_or_env("INDENTIADB_SEARCH_PASSWORD")
+                .map_err(AppError::Config)?,
 
-            opensearch_allow_invalid_certs: matches!(
-                env::var("OPENSEARCH_ALLOW_INVALID_CERTS").as_deref(),
+            indentiadb_search_allow_invalid_certs: matches!(
+                env::var("INDENTIADB_SEARCH_ALLOW_INVALID_CERTS").as_deref(),
                 Ok("true" | "1")
             ),
-            opensearch_index_prefix: env::var("OPENSEARCH_INDEX_PREFIX").unwrap_or_default(),
+            indentiadb_search_index_prefix: env::var("INDENTIADB_SEARCH_INDEX_PREFIX")
+                .unwrap_or_default(),
             scan_workspace_path: env::var("SCAN_WORKSPACE_PATH").unwrap_or_else(|_| {
                 if cfg!(windows) {
                     r"C:\ProgramData\ArtifactKeeper\scan-workspace".into()
@@ -2423,7 +2425,7 @@ impl Config {
             expose_detailed_health: parse_opt_in_flag(
                 env::var("EXPOSE_DETAILED_HEALTH").ok().as_deref(),
             ),
-            // #4610: OpenSearch gates /readyz only when an operator opts in.
+            // #4610: IndentiaDB gates /readyz only when an operator opts in.
             readyz_require_search: parse_opt_in_flag(
                 env::var("READYZ_REQUIRE_SEARCH").ok().as_deref(),
             ),

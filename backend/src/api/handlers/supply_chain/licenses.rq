@@ -1,0 +1,12 @@
+SELECT DISTINCT ?image ?digest ?package ?license WHERE {
+  GRAPH $graph {
+    ?img a:image ?image ; a:digest ?digest .
+    ?img a:dependsOn ?direct .
+    ?direct a:dependsOn+ ?component .
+    ?component a:package ?package .
+    FILTER NOT EXISTS { ?img a:dependsOn ?component }
+    ?component a:license ?license .
+    ?policy a:forbids ?license .
+    $filter
+  }
+}

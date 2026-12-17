@@ -20,7 +20,7 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 
 > **Indentia Arsenal web UI:** the web front-end lives in [`web/`](web/README.md) (Vite + React + `@indentia/ui`); `bash web/CHECK.sh` runs its checks.
 
-## Highlights
+## Rust distribution highlights
 
 - **45+ Package Formats** - Native protocol support for Maven, PyPI, NPM, Docker/OCI, Cargo, Go, Helm, and 38 more
 - **WASM Plugin System** - Extend with custom format handlers via WebAssembly (WIT-based, Wasmtime runtime)
@@ -28,20 +28,96 @@ An enterprise-grade, open-source artifact registry supporting **45+ package form
 - **[Registry operations](docs/registry-operations.md)** - Dragonfly image preheat, Xray-compatible reports, governance and runtime inventory. See [third-party data notices](THIRD_PARTY_NOTICES).
 - **Hardened Containers** - All images built on [DISA STIG](https://www.cyber.mil/stigs/)-approved Red Hat UBI 9 base images, non-root execution, no shell or package manager in runtime
 - **Borg Replication** - Peer-to-peer replication between full Arsenal instances, so a site keeps serving when the origin is unreachable. Tiered per repository, from immediate to on-demand
-- **Full-Text Search** - OpenSearch-powered search across all repositories and artifacts
+- **Full-Text Search** - Quick search with an external IndentiaDB index
 - **Multi-Auth** - JWT, OpenID Connect, LDAP, SAML 2.0, and API token support
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
 - **Artifact Signing** - GPG and RSA signing integrated into Debian, RPM, Alpine, Pacman, and Conda handlers
 
-## System Architecture
+## Run Arsenal on IndentiaDB
+
+The standalone registry stores accounts, repository permissions, artifact
+metadata, release decisions, background jobs and the software supply
+chain knowledge graph in **IndentiaDB**. It uses a private directory for
+artifact bytes. The API and workers run without an SQL server or a separate
+search service.
+
+Use Node.js 22+ and a dedicated IndentiaDB tenant. Set `ARSENAL_TENANT`,
+`INDENTIADB_URL` and an absolute `ARSENAL_BLOB_ROOT`. Supply the tenant token
+via BWS. For the one-time administrator setup, also supply
+`ARSENAL_ACCOUNT_KEY`, a unique random 32-byte key encoded as unpadded
+base64url. Keep this key out of the API and worker environments.
+
+```sh
+bws run -- node registry/cli.mjs account admin operator
+bws run -- node registry/cli.mjs serve
+# In another terminal, with the same tenant and database
+bws run -- node registry/cli.mjs worker
+```
+
+The API listens on `127.0.0.1:8080`. Use `Authorization: Bearer operator:<key>`
+for administrator calls. Give other accounts explicit repository grants.
+[Operations and migration](docs/indentiadb.md) covers account import, key
+rotation, uploads, quarantine, permission changes and background processing.
+
+**Scope of the migration.** This runtime serves generic files. Its workers
+verify artifact integrity, publish released inventories and run the five
+reports below. The existing Rust distribution and its Compose deployment
+still use PostgreSQL for package protocols, identity providers, authorization,
+scanners, replication and other queues. Its accounts and jobs are independent.
+Keep that installation available for the workflows you still use. See the
+[standalone package](registry/package.sh) to build the IndentiaDB runtime alone.
+
+## Software supply chain knowledge graph
+
+Arsenal connects an application to its running containers, their immutable image
+digests, builds, base images, versioned packages, suppliers, licenses and scan
+findings in IndentiaDB. Every answer identifies the inventory revision and
+capture time. A tag alone cannot identify the contents of a running container.
+
+| Question | Report | Evidence in the [example inventory](registry/example.json) |
+| --- | --- | --- |
+| Which production applications are affected by a Log4j vulnerability? | `applications?issue=CVE-2021-44228` | Checkout runs an image containing `log4j-core@2.14.1`. The QA and stopped workloads are excluded. |
+| Which container images indirectly contain a component with a forbidden license? | `licenses` | `checkout:1.0` depends on a library that brings in `codec@1.2`, listed under `GPL-3.0-only` in this example policy. |
+| Which running workloads use an image that has since been rejected? | `rejected` | The production and QA containers still use the rejected digest. |
+| Which builds need to run again after a vulnerability in a base image? | `rebuilds?issue=DEMO-BASE` | Both `runtime/8` and its downstream build `checkout/42` use the affected base, directly or indirectly. |
+| Which suppliers introduce the most transitive risks? | `suppliers` | Example has two distinct exposures, Apache one. Two dependency paths to the same Log4j finding count once. |
+
+These are synthetic examples. Reports use the submitted inventory, policy and
+findings. A finding under investigation is a potential exposure. The graph
+does not determine exploitability or run builds.
+
+### Run the reports
+
+Use Node.js 22+ and a dedicated IndentiaDB instance. Set `ARSENAL_TENANT`
+to the installation slug and `INDENTIADB_URL` to the SPARQL origin. Inject
+`INDENTIADB_TOKEN` through the secret manager. Give the publisher write access
+only to its tenant graphs and use a separate read-only identity for reports.
+Run the example in a disposable tenant.
+
+```sh
+revision=$(bws run -- node registry/cli.mjs publish registry/example.json | jq -er .revision)
+bws run -- node registry/cli.mjs report "$revision" applications CVE-2021-44228
+bws run -- node registry/cli.mjs report "$revision" licenses
+bws run -- node registry/cli.mjs report "$revision" rejected
+bws run -- node registry/cli.mjs report "$revision" rebuilds DEMO-BASE
+bws run -- node registry/cli.mjs report "$revision" suppliers
+```
+
+Instance administrators can also call
+`GET /api/v1/supply-chain/{revision}/{report}` with the report name and optional
+issue filter shown above. The server selects the tenant. Repository-scoped
+tokens cannot read these cross-repository reports.
+
+## Rust distribution architecture
 
 ```mermaid
 graph LR
     Client["CLI / Package Manager / Frontend"]
     Backend["Backend<br/>Rust · Axum<br/>45+ format handlers"]
-    DB[(PostgreSQL 16)]
+    DB[(PostgreSQL 18)]
     Storage["Storage<br/>Filesystem / S3"]
-    Meili["OpenSearch<br/>Full-text search"]
+    IG["IndentiaDB<br/>Search and supply chain graph"]
+    Publisher["Inventory and CycloneDX import"]
     Trivy["Trivy<br/>Container & FS scanning"]
     Grype["Grype<br/>Dependency scanning"]
     OpenSCAP["OpenSCAP<br/>Compliance scanning"]
@@ -51,7 +127,8 @@ graph LR
     Client --> Backend
     Backend --> DB
     Backend --> Storage
-    Backend --> Meili
+    Publisher --> IG
+    Backend --> IG
     Backend --> Trivy
     Backend --> Grype
     Backend --> OpenSCAP
@@ -101,7 +178,7 @@ flowchart TD
         direction LR
         PG[(PostgreSQL)]
         FS["Storage<br/>FS / S3"]
-        MS["OpenSearch"]
+        MS["IndentiaDB"]
         SC["Trivy / Grype / OpenSCAP"]
     end
 
@@ -370,7 +447,9 @@ Extend Arsenal with custom format handlers compiled to WebAssembly.
 - **Hot reload** - Install, enable, disable, and reload plugins without restart
 - **Sources** - Load from Git repositories or ZIP uploads
 
-## Quick Start
+## Rust distribution quick start
+
+For the standalone service, see [Run Arsenal on IndentiaDB](#run-arsenal-on-indentiadb).
 
 ```bash
 git clone https://github.com/IndentiaPlatform/arsenal
@@ -379,7 +458,7 @@ docker compose up -d
 ```
 
 [`docker-compose.yml`](docker-compose.yml) brings up PostgreSQL, the backend,
-the search index, the scanners and the web UI, and documents every service and
+the scanners and the web UI, and documents every service and
 the environment it reads. Set `ARTIFACT_KEEPER_VERSION` to pin a release.
 
 ## Documentation
@@ -411,7 +490,7 @@ arsenal/
 │   │   ├── services/ # Business logic (68 services)
 │   │   ├── models/   # Data models (21 types)
 │   │   └── storage/  # FS and S3 backends
-│   └── migrations/   # 69 PostgreSQL migrations
+│   └── migrations/   # Transactional schema migrations
 ├── edge/             # Peer replication service (Rust)
 ├── scripts/          # Test runners, native client tests, stress tests
 └── .github/          # CI/CD workflows
@@ -423,8 +502,8 @@ arsenal/
 |-------|--------|-----|
 | Backend language | **Rust** | Memory safety, performance, strong type system |
 | Web framework | **Axum** | Tower middleware ecosystem, async-first |
-| Database | **PostgreSQL 16** | JSONB for metadata, mature ecosystem |
-| Search | **OpenSearch** | Fast full-text search, easy to operate |
+| Database | **PostgreSQL** | JSONB for metadata, mature ecosystem |
+| Search | **IndentiaDB** | Quick search and SPARQL reports |
 | Security scanning | **Trivy + Grype + OpenSCAP** | Complementary coverage, industry standard |
 | Plugin runtime | **Wasmtime** | Sandboxed, portable, WIT contract system |
 | Storage | **Filesystem / S3** | Simple default, cloud-ready upgrade path |

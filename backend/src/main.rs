@@ -55,8 +55,8 @@ use arsenal_backend::{
         auth_service::AuthService,
         cache_invalidation,
         dependency_track_service::DependencyTrackService,
+        indentia_search_service::IndentiaSearchService,
         metrics_service,
-        opensearch_service::OpenSearchService,
         password_policy::{validate_password, PasswordPolicyConfig},
         plugin_registry::PluginRegistry,
         proxy_service::ProxyService,
@@ -304,22 +304,22 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     let plugin_services =
         initialize_wasm_plugins_if_enabled(&config, db_pool.clone(), plugins_dir).await?;
 
-    // Initialize OpenSearch (optional, graceful fallback)
-    let search_service = match &config.opensearch_url {
+    // Initialize IndentiaDB (optional, graceful fallback)
+    let search_service = match &config.indentiadb_search_url {
         Some(url) => {
-            tracing::info!("Initializing OpenSearch at {}", url);
-            match OpenSearchService::new_with_prefix(
+            tracing::info!("Initializing IndentiaDB at {}", url);
+            match IndentiaSearchService::new_with_prefix(
                 url,
-                config.opensearch_username.as_deref(),
-                config.opensearch_password.as_deref(),
-                config.opensearch_allow_invalid_certs,
-                &config.opensearch_index_prefix,
+                config.indentiadb_search_username.as_deref(),
+                config.indentiadb_search_password.as_deref(),
+                config.indentiadb_search_allow_invalid_certs,
+                &config.indentiadb_search_index_prefix,
             ) {
                 Ok(s) => {
                     let service = Arc::new(s);
                     match service.configure_indexes().await {
                         Ok(()) => {
-                            tracing::info!("OpenSearch indexes configured");
+                            tracing::info!("IndentiaDB indexes configured");
                             let svc = service.clone();
                             let pool = db_pool.clone();
                             tokio::spawn(async move {
@@ -340,18 +340,18 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                                         let Some(lease) =
                                             arsenal_backend::services::cluster_work::try_acquire_scheduler_lease_quiet(
                                                 &pool,
-                                                "opensearch_bootstrap_reindex",
+                                                "indentiadb_search_bootstrap_reindex",
                                                 reindex_lease_ttl_secs,
                                             )
                                             .await
                                         else {
                                             tracing::info!(
-                                                "OpenSearch index is empty but another replica owns the bootstrap reindex; skipping"
+                                                "IndentiaDB index is empty but another replica owns the bootstrap reindex; skipping"
                                             );
                                             return;
                                         };
                                         tracing::info!(
-                                            "OpenSearch index is empty, starting background reindex"
+                                            "IndentiaDB index is empty, starting background reindex"
                                         );
                                         // The lease-loss token stops the
                                         // reindex between batches if another
@@ -371,12 +371,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                                     }
                                     Ok(false) => {
                                         tracing::info!(
-                                            "OpenSearch index already populated, skipping reindex"
+                                            "IndentiaDB index already populated, skipping reindex"
                                         );
                                     }
                                     Err(e) => {
                                         tracing::warn!(
-                                            "Failed to check OpenSearch index status: {}",
+                                            "Failed to check IndentiaDB index status: {}",
                                             e
                                         );
                                     }
@@ -386,7 +386,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                         }
                         Err(e) => {
                             tracing::warn!(
-                                "Failed to configure OpenSearch indexes, continuing without search: {}",
+                                "Failed to configure IndentiaDB indexes, continuing without search: {}",
                                 e
                             );
                             None
@@ -395,7 +395,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "Failed to initialize OpenSearch client, continuing without search: {}",
+                        "Failed to initialize IndentiaDB client, continuing without search: {}",
                         e
                     );
                     None
@@ -403,7 +403,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             }
         }
         _ => {
-            tracing::info!("OpenSearch not configured, search indexing disabled");
+            tracing::info!("IndentiaDB not configured, search indexing disabled");
             None
         }
     };

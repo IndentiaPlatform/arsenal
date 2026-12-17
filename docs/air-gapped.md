@@ -159,7 +159,6 @@ registry you already have inside the enclave.
 | `openscap` | `ghcr.io/indentiaplatform/arsenal-openscap` |
 | `trivy` | `ghcr.io/aquasecurity/trivy:0.76.0` |
 | `postgres` | `docker.io/library/postgres:18-alpine` |
-| `opensearch` | `docker.io/opensearchproject/opensearch:2.19.6` |
 | `caddy` | `docker.io/library/caddy:2-alpine` |
 | `pg-certs`, `scan-workspace-init`, `dtrack-init` | `docker.io/library/alpine:3.24` |
 | `scanner-adapter` (optional) | `ghcr.io/indentiaplatform/arsenal-scanner-adapter:1` |

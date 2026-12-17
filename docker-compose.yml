@@ -99,7 +99,7 @@ services:
     # Loopback only (#4480). The backend reaches Postgres as postgres:5432 on
     # the compose network and needs no published port; this one exists for
     # running the backend from a host checkout (CONTRIBUTING.md: `docker
-    # compose up -d postgres opensearch` then `cargo run`). The credentials
+    # compose up -d postgres` then `cargo run`). The credentials
     # above are fixed, so never publish it on all interfaces. To reach it
     # from another machine, replace the line with "30432:5432" knowingly.
     ports:
@@ -213,8 +213,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      opensearch:
-        condition: service_healthy
       scan-workspace-init:
         condition: service_completed_successfully
       dtrack-init:
@@ -318,7 +316,15 @@ services:
       # TRIVY_ADAPTER_REGISTRY_URL: http://backend:8080
       OPENSCAP_URL: http://openscap:8091
       SCAN_WORKSPACE_PATH: /scan-workspace
-      OPENSEARCH_URL: http://opensearch:9200
+      # Connect to the IndentiaDB search listener managed by the operator.
+      ARSENAL_TENANT:
+      INDENTIADB_URL:
+      INDENTIADB_TOKEN:
+      INDENTIADB_SEARCH_URL:
+      INDENTIADB_SEARCH_USERNAME:
+      INDENTIADB_SEARCH_PASSWORD:
+      INDENTIADB_SEARCH_INDEX_PREFIX:
+      READYZ_REQUIRE_SEARCH:
       # Dependency-Track integration (API key auto-provisioned by dtrack-init)
       DEPENDENCY_TRACK_URL: http://dependency-track-apiserver:8080
       # The dtrack-init container writes the provisioned API key to this shared
@@ -357,7 +363,7 @@ services:
       # corporate proxies instead of the compose network. We append internal
       # service names so they always resolve directly.
       # ref: https://github.com/IndentiaPlatform/arsenal/issues/395
-      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,db,postgres,opensearch,trivy,openscap,dependency-track-apiserver"
+      no_proxy: "${NO_PROXY:-},localhost,127.0.0.1,db,postgres,trivy,openscap,dependency-track-apiserver"
       HOST: 0.0.0.0
       PORT: 8080
     volumes:
@@ -372,34 +378,6 @@ services:
       timeout: 10s
       start_period: 10s
       retries: 3
-    restart: unless-stopped
-
-  # ---------------------------------------------------------------------------
-  # OpenSearch (full-text search engine)
-  # ---------------------------------------------------------------------------
-  # Powers artifact and package search in the UI and API.
-  opensearch:
-    image: docker.io/opensearchproject/opensearch:2.19.6
-    container_name: artifact-keeper-opensearch
-    environment:
-      discovery.type: single-node
-      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
-      DISABLE_SECURITY_PLUGIN: "true"
-      DISABLE_INSTALL_DEMO_CONFIG: "true"
-    volumes:
-      - opensearch_data:/usr/share/opensearch/data
-    # Loopback only (#4480): the security plugin is disabled, so anyone who
-    # can reach this port can read and change the index. The backend uses
-    # opensearch:9200 on the compose network; the published port is only for
-    # host-side development (see the postgres service above).
-    ports:
-      - "127.0.0.1:9200:9200"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
-      interval: 10s
-      timeout: 10s
-      retries: 12
-      start_period: 30s
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
@@ -651,8 +629,6 @@ volumes:
   # kept separate from the root-owned `trivy_cache`, see #3169):
   # scanner_adapter_cache:
   #   driver: local
-  opensearch_data:
-    driver: local
   scan_workspace:
     driver: local
   caddy_data:
@@ -671,7 +647,7 @@ volumes:
 # =============================================================================
 # A single bridge network for all services. All inter-container communication
 # stays on this network. Only Caddy is published on all host interfaces;
-# Postgres and OpenSearch are published on 127.0.0.1 for host-side
+# Postgres is published on 127.0.0.1 for host-side
 # development, and Trivy/OpenSCAP are not published at all (#4480).
 #
 # The subnet is PINNED so it is deterministic: the backend's

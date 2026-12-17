@@ -3343,9 +3343,8 @@ mod tests {
     /// a Content-Length.")`. Root cause, confirmed by `cargo tree -i
     /// reqwest@0.13.4 -e features`: this crate's `Cargo.toml` requests only
     /// `["json", "stream", "form"]`, but Cargo unifies features for a single
-    /// resolved `reqwest` version across the whole build, and the
-    /// `opensearch` dependency (full-text search) pulls in `reqwest` with
-    /// its `gzip` feature — silently switching EVERY `reqwest::Client` in
+    /// resolved `reqwest` version across the whole build, and enabling gzip in any
+    /// dependency can switch EVERY `reqwest::Client` in
     /// this binary, including the shared upstream client from
     /// `http_client::base_client_builder()`, into auto content-negotiation
     /// mode. That makes the client add `Accept-Encoding: gzip` to outbound

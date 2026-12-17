@@ -1,0 +1,10 @@
+SELECT DISTINCT ?application ?workload ?image ?digest ?package ?issue WHERE {
+  GRAPH $graph {
+    ?w a:state "running" ; a:workload ?workload ; a:uses ?img .
+    ?img a:image ?image ; a:digest ?digest .
+    ?w a:application ?application ; a:environment "production" .
+    ?img a:dependsOn+ ?component .
+    ?component a:package ?package ; a:affectedBy ?issue .
+    $filter
+  }
+}

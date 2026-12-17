@@ -27,11 +27,6 @@ services:
     ports: !override
       - "41432:5432"
 
-  opensearch:
-    container_name: akconda-opensearch
-    ports: !override
-      - "41200:9200"
-
   trivy:
     container_name: akconda-trivy
     ports: !override
