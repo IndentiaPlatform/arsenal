@@ -534,13 +534,6 @@ flowchart TD
 | **site.yml** | Push to `site/**` | Build and deploy docs to GitHub Pages |
 | **ami-build.yml** | On release published | Bake AWS AMI with Packer |
 
-## Upstream sponsors
-
-The sponsors of the upstream **Artifact Keeper** project fund that project, not Arsenal. They are
-not Arsenal sponsors and we do not solicit on their behalf. If you want to support the code
-Arsenal builds on, support them directly in the
-[upstream README](https://github.com/artifact-keeper/artifact-keeper#sponsors).
-
 ## Contributing
 
 We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
