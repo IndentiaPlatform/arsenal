@@ -316,3 +316,23 @@ fn v2_groups_by_issue_and_policy_set() {
     assert_eq!(v2[1]["license_key"], "MIT");
     assert!(violation_v2(&[]).is_empty());
 }
+
+#[test]
+fn research_is_separate_from_cvss_in_both_report_versions() {
+    let issues = [issue("XRAY-1", "CVE-2099-1234", None, Some(7.4))];
+    let ctx = ViolationCtx {
+        artifact: &ctx(),
+        sha256: "",
+        issues: &issues,
+        comps: &comps(),
+        oprisk: &HashMap::new(),
+    };
+    let f = fact("security", "XRAY-1", "p", Uuid::new_v4(), None);
+    let catalog = crate::compat::scan::research::fixture();
+    let row = Value::Object(kind_fields(&catalog, &ctx, &f, "npm://lodash:4.17.15"));
+    for view in [violation_v1(&row), violation_v2(&[row])[0].clone()] {
+        assert_eq!(view["jfrog_severity"], "Critical");
+        assert_eq!(view["cvss3_max_score"], 7.4);
+    }
+    assert!(!kind_fields(&Default::default(), &ctx, &f, "").contains_key("jfrog_severity"));
+}

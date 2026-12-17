@@ -641,7 +641,18 @@ fn issue_fields(r: &Rendering<'_>, issue: &IssueView) -> Map<String, Value> {
 
 /// One `vulnerabilities[]` entry.
 pub fn vulnerability_doc(r: &Rendering<'_>, issue: &IssueView) -> Value {
+    vulnerability_with_research(r, issue, &super::research::CATALOG)
+}
+
+fn vulnerability_with_research(
+    r: &Rendering<'_>,
+    issue: &IssueView,
+    catalog: &super::research::Catalog,
+) -> Value {
     let mut m = issue_fields(r, issue);
+    if let Some(entry) = catalog.get(issue) {
+        m.insert("extended_information".into(), json!(entry));
+    }
     m.insert(
         "components".into(),
         Value::Object(issue_components(r, issue, &[])),

@@ -59,6 +59,7 @@ use crate::compat::later::edge::router_404;
 /// The Xray routes, merged into the auth-layered compat chain by
 /// [`crate::compat::router`].
 pub fn routes(state: &SharedState) -> Router<SharedState> {
+    std::sync::LazyLock::force(&crate::compat::scan::research::CATALOG);
     // The scan worker that watches native scan results (plan 0.3).
     crate::compat::scan::worker::start(state);
     // Licence overrides behind the License Studio write routes (plan 3.4).

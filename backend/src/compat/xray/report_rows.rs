@@ -234,7 +234,12 @@ fn violation_cves(issue: &IssueView) -> Vec<Value> {
 }
 
 /// The kind-specific fields of a violation row.
-fn kind_fields(ctx: &ViolationCtx<'_>, f: &ViolationFact, component: &str) -> Map<String, Value> {
+fn kind_fields(
+    catalog: &crate::compat::scan::research::Catalog,
+    ctx: &ViolationCtx<'_>,
+    f: &ViolationFact,
+    component: &str,
+) -> Map<String, Value> {
     let mut m = Map::new();
     let mut put = |k: &str, v: Value| {
         m.insert(k.to_string(), v);
@@ -253,6 +258,9 @@ fn kind_fields(ctx: &ViolationCtx<'_>, f: &ViolationFact, component: &str) -> Ma
     match f.kind.as_str() {
         "security" => {
             if let Some(i) = ctx.issues.iter().find(|i| i.issue_id == f.issue_id) {
+                if let Some(entry) = catalog.get(i) {
+                    put("jfrog_severity", json!(entry.jfrog_research_severity));
+                }
                 let cves = i.cves();
                 put("cves", json!(violation_cves(i)));
                 put("cve_ids", json!(cves));
@@ -390,7 +398,12 @@ pub fn violation_rows(ctx: &ViolationCtx<'_>, facts: &[ViolationFact]) -> Vec<Va
             );
             m.insert("applicability".into(), Value::Null);
             m.insert("applicability_result".into(), Value::Null);
-            m.extend(kind_fields(ctx, f, &component));
+            m.extend(kind_fields(
+                &crate::compat::scan::research::CATALOG,
+                ctx,
+                f,
+                &component,
+            ));
             Value::Object(m)
         })
         .collect()

@@ -21,6 +21,7 @@ pub mod inventory;
 pub mod license_text;
 pub mod oprisk;
 pub mod report;
+pub(crate) mod research;
 pub mod sbom;
 pub mod state;
 pub mod view;

@@ -597,3 +597,31 @@ fn unknown_severities_follow_the_cvss_band() {
     r.cvss_v3_score = Some(2.0);
     assert_eq!(severity_of("", &r), "Low");
 }
+
+#[test]
+fn graph_enriches_only_unambiguous_scanner_issues() {
+    let o = outcome();
+    let rows = vec![row("XRAY-1", "CVE-2099-1234")];
+    let mut issues = issue_views(&o, &rows);
+    let extra = extras(&rows);
+    let catalog = crate::compat::scan::research::fixture();
+    let render_issue = |i: &IssueView| {
+        vulnerability_with_research(&rendering(&o, std::slice::from_ref(i), &extra), i, &catalog)
+    };
+    let issue = &mut issues[0];
+    let doc = render_issue(issue);
+    assert_eq!(doc["severity"], "High");
+    assert_eq!(
+        doc["extended_information"]["jfrog_research_severity"],
+        "Critical"
+    );
+    assert_eq!(
+        doc["extended_information"]["remediation"],
+        "Upgrade the test package"
+    );
+    issue.provider = "Custom".into();
+    assert!(render_issue(issue).get("extended_information").is_none());
+    issue.provider = "OSV".into();
+    issue.aliases.push("CVE-2099-2345".into());
+    assert!(render_issue(issue).get("extended_information").is_none());
+}

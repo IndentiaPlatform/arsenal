@@ -643,6 +643,38 @@ fn spdx3_id(serial: &Uuid, kind: &str, s: &str) -> String {
     format!("https://github.com/IndentiaPlatform/arsenal/spdx/{serial}#SPDXRef-{kind}-{body}")
 }
 
+/// A VEX fixedIn target must be an actual fixed version, never the deployed
+/// vulnerable package. IssueView folds fixes across components, so only use
+/// exact, newer npm releases when attribution to one component is unambiguous.
+fn fixed_npm_releases(issue: &IssueView) -> std::collections::BTreeSet<String> {
+    let mut releases = std::collections::BTreeSet::new();
+    let [component] = issue.components.as_slice() else {
+        return releases;
+    };
+    if issue.provider != crate::compat::scan::findings::PROVIDER || !component.starts_with("npm://")
+    {
+        return releases;
+    }
+    let Some((package, installed)) = component.rsplit_once(':') else {
+        return releases;
+    };
+    let Ok(installed) = semver::Version::parse(installed) else {
+        return releases;
+    };
+    for fix in &issue.fixed_versions {
+        let version = fix
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(fix);
+        if let Ok(v) = semver::Version::parse(version) {
+            if v.cmp_precedence(&installed).is_gt() {
+                releases.insert(format!("{package}:{version}"));
+            }
+        }
+    }
+    releases
+}
+
 /// The SPDX 3.0 JSON-LD document. With `vex`, one `security_Vulnerability`
 /// per issue (named by the issue id), a `hasAssociatedVulnerability`
 /// relationship from each hit package, and the CVSS assessments.
@@ -701,6 +733,7 @@ pub fn spdx3_json(input: &Input, vex: bool) -> Value {
     if !others.is_empty() {
         rels.push(rel(&pkg_id(&root), "contains", others));
     }
+    let mut fixes = std::collections::BTreeMap::new();
     if vex {
         for i in &input.issues {
             let vid = spdx3_id(&input.serial, "Vulnerability", &i.issue_id);
@@ -730,6 +763,25 @@ pub fn spdx3_json(input: &Input, vex: bool) -> Value {
             {
                 let p = pkg_id(c);
                 rels.push(rel(&p, "hasAssociatedVulnerability", vec![vid.clone()]));
+                for fixed in fixed_npm_releases(i) {
+                    let Some(url) = purl(&fixed) else {
+                        continue;
+                    };
+                    let next = fixes.len() + 1;
+                    let target = fixes.entry(url.clone()).or_insert_with(|| {
+                        let id = spdx3_id(&input.serial, "Remediation", &next.to_string());
+                        let (name, version) = component_name_version(&fixed);
+                        // Referenced only by fixedIn. It is not a member of the deployed SBOM.
+                        graph.push(json!({"type":"software_Package", "spdxId":id, "creationInfo":ci,
+                            "name":name, "software_packageVersion":version, "software_packageUrl":url}));
+                        id
+                    });
+                    let mut fixed_in = rel(&vid, "fixedIn", vec![target.clone()]);
+                    fixed_in["type"] = json!("security_VexFixedVulnAssessmentRelationship");
+                    fixed_in["security_assessedElement"] = json!(target);
+                    fixed_in["security_vexVersion"] = json!("1");
+                    rels.push(fixed_in);
+                }
                 let mut assess = |ty: &str, score: f64, vector: String, sev: Option<&str>| {
                     let mut a = rel(&vid, "hasAssessmentFor", vec![p.clone()]);
                     a["type"] = json!(ty);

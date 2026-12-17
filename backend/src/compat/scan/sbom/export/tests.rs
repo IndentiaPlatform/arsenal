@@ -187,8 +187,27 @@ fn spdx3_vex_links_package_vulnerabilities_and_assessments() {
     let g = d["@graph"].as_array().unwrap();
     let of = |t: &str| g.iter().filter(|e| e["type"] == t).collect::<Vec<_>>();
     let pkgs = of("software_Package");
-    assert_eq!(pkgs.len(), 1);
-    let p = pkgs[0]["spdxId"].as_str().unwrap();
+    assert_eq!(pkgs.len(), 2);
+    let p = pkgs
+        .iter()
+        .find(|p| p["software_packageVersion"] == "4.17.15")
+        .unwrap()["spdxId"]
+        .as_str()
+        .unwrap();
+    let fixed = &pkgs
+        .iter()
+        .find(|p| p["software_packageVersion"] == "4.17.19")
+        .unwrap()["spdxId"];
+    let deployed = of("software_Sbom")[0]["element"].as_array().unwrap();
+    assert!(deployed.contains(&json!(p)) && !deployed.contains(fixed));
+    let fixes = of("security_VexFixedVulnAssessmentRelationship");
+    assert_eq!(fixes.len(), 2);
+    for fix in fixes {
+        assert_eq!(fix["relationshipType"], "fixedIn");
+        assert_eq!(fix["to"], json!([fixed]));
+        assert_eq!(fix["security_assessedElement"], *fixed);
+        assert!(fix["security_vexVersion"].is_string());
+    }
     let vulns = of("security_Vulnerability");
     assert_eq!(vulns.len(), 2);
     assert_eq!(vulns[0]["name"], "XRAY-1");
@@ -375,4 +394,17 @@ fn an_archive_depends_on_the_packages_inside_it() {
         Some(("x.tar.xz", "ab"))
     );
     assert_eq!(generic_parts("npm://a:1"), None);
+}
+
+#[test]
+fn no_fixed_claim_for_a_range_an_older_version_or_ambiguous_evidence() {
+    let mut i = input();
+    i.issues[0].fixed_versions = vec!["[4.17.15]".into(), "4.17.14".into(), ">=4.18".into()];
+    i.issues[1].components.push("npm://other:1.0.0".into());
+    let doc = spdx3_json(&i, true);
+    assert!(!doc["@graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["relationshipType"] == "fixedIn"));
 }
