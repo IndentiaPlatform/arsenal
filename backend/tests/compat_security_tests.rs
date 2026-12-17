@@ -715,12 +715,26 @@ async fn build_info_is_hidden_from_users_without_read_on_the_build() {
         r.status,
         r.body
     );
-    for uri in [
-        format!("/artifactory/api/build/{build}"),
-        format!("/artifactory/api/build/{build}/1"),
+    // The list hides the build. Reading a specific run has a distinct
+    // permission-denied contract (REQ-LATER-MISC-051).
+    for (uri, status) in [
+        (
+            format!("/artifactory/api/build/{build}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/artifactory/api/build/{build}/1"),
+            StatusCode::FORBIDDEN,
+        ),
     ] {
         let r = fx.get(&uri, &other_bearer).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.body);
+        assert_eq!(r.status, status, "{uri}: {}", r.body);
+        if status == StatusCode::FORBIDDEN {
+            assert!(r.body["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not authorized to read build info"));
+        }
         assert!(
             !r.body.to_string().contains("hunter2"),
             "no leak: {}",
@@ -809,6 +823,91 @@ async fn restricted_and_read_only_tokens_are_refused_instance_wide_and_write_api
         .await;
     assert_eq!(r.status, StatusCode::OK, "the build survives: {}", r.body);
 
+    fx.teardown().await;
+}
+
+// ===========================================================================
+// Delegated changes stay inside the original permission target.
+// ===========================================================================
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+async fn delegated_permission_updates_preserve_the_target_and_token_scope() {
+    let mut fx = fixture!();
+    let (repo, repo_id) = fx.repo("delegate").await;
+    let (manager, bearer) = fx.user("manager").await;
+    let (reader, _) = fx.user("reader").await;
+    let group = fx.name("managers");
+    let group_id: Uuid = sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
+        .bind(&group)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        .bind(manager.id)
+        .bind(group_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let name = fx.name("delegated");
+    let uri = format!("/artifactory/api/v2/security/permissions/{name}");
+    let target = json!({
+        "name": name,
+        "repo": {
+            "repositories": [repo], "include-patterns": ["public/**"], "exclude-patterns": ["public/private/**"],
+            "actions": { "groups": { group.clone(): ["manage", "read"] } }
+        },
+        "build": { "repositories": ["ANY"], "actions": { "groups": { group.clone(): ["manage"] } } }
+    });
+    let r = fx.json("PUT", &uri, &bearer, target.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = fx.json("PUT", &uri, &fx.admin_bearer, target.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    fx.perms.push(name);
+    let mut allowed = target.clone();
+    allowed["repo"]["actions"]["users"] = json!({reader.username.clone(): ["read"]});
+    for limited in [
+        fx.token(&manager, Some(&["read:artifacts"]), None),
+        fx.token(&manager, None, Some(vec![repo_id])),
+    ] {
+        let r = fx.json("PUT", &uri, &limited, allowed.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let mut missing_section = allowed.clone();
+    missing_section.as_object_mut().unwrap().remove("build");
+    let r = fx.json("PUT", &uri, &bearer, missing_section).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    for (field, value) in [
+        ("repositories", json!(["ANY"])),
+        ("include-patterns", json!(["**"])),
+        ("exclude-patterns", json!([])),
+    ] {
+        let mut wider = allowed.clone();
+        wider["repo"][field] = value;
+        let r = fx.json("PUT", &uri, &bearer, wider).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{field}");
+    }
+    for action in ["manage", "write"] {
+        let mut wider = allowed.clone();
+        wider["repo"]["actions"]["users"][&reader.username] = json!([action]);
+        let r = fx.json("PUT", &uri, &bearer, wider).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{action}");
+    }
+    let stored = fx.get(&uri, &fx.admin_bearer).await;
+    assert_eq!(stored.status, StatusCode::OK);
+    assert_eq!(stored.body["repo"], target["repo"]);
+    assert!(stored.body.get("build").is_some());
+    let r = fx.json("PUT", &uri, &bearer, allowed.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        fx.get(&uri, &fx.admin_bearer).await.body["repo"],
+        allowed["repo"]
+    );
+    sqlx::query("DELETE FROM groups WHERE id = $1")
+        .bind(group_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     fx.teardown().await;
 }
 
@@ -1003,6 +1102,17 @@ async fn year_long_compat_token(fx: &Fixture, username: &str) -> (Uuid, String, 
     )
 }
 
+async fn exchange_compat_refresh(fx: &Fixture, secret: &str) -> Reply {
+    fx.send(
+        "POST",
+        "/access/api/v1/tokens",
+        &fx.admin_bearer,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        format!("grant_type=refresh_token&refresh_token={secret}").into_bytes(),
+    )
+    .await
+}
+
 /// The family's revocation row outlives the token's year, survives the
 /// janitor, and the compat row is marked revoked.
 async fn assert_revoked_until_exp(fx: &Fixture, id: Uuid, path: &str) {
@@ -1053,28 +1163,39 @@ async fn logout_and_refresh_replay_revoke_a_compat_token_until_its_exp() {
         r.body
     );
 
-    // Refresh-token replay detection revokes the family the same way.
-    let (id2, _, refresh_a) = year_long_compat_token(&fx, &user.username).await;
+    // REQ-ACCESS-036 rotates opaque compat secrets into distinct families.
+    // The consumed family stays revoked and replay cannot mint again.
+    let (id2, previous, refresh_a) = year_long_compat_token(&fx, &user.username).await;
     let auth = AuthService::new(
         fx.pool.clone(),
         std::sync::Arc::new(fx.state.config.clone()),
     );
-    let (_, b) = auth.refresh_tokens(&refresh_a).await.expect("a -> b");
-    let (_, c) = auth.refresh_tokens(&b.refresh_token).await.expect("b -> c");
-    assert!(
-        auth.refresh_tokens(&refresh_a).await.is_err(),
-        "replay accepted"
-    );
+    assert!(auth.refresh_tokens(&refresh_a).await.is_err());
+    let b = exchange_compat_refresh(&fx, &refresh_a).await;
+    assert_eq!(b.status, StatusCode::OK);
+    let id_b: Uuid = b.body["token_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(id2, id_b);
+    assert_revoked_until_exp(&fx, id2, "rotation").await;
+    let c = exchange_compat_refresh(&fx, b.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(c.status, StatusCode::OK);
+    let id_c: Uuid = c.body["token_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(id_b, id_c);
+    let replay = exchange_compat_refresh(&fx, &refresh_a).await;
+    assert_eq!(replay.status, StatusCode::BAD_REQUEST);
     assert_revoked_until_exp(&fx, id2, "replay").await;
-    let r = fx.get("/access/api/v1/tokens", &c.access_token).await;
+    for old in [previous.as_str(), b.body["access_token"].as_str().unwrap()] {
+        assert_eq!(
+            fx.get("/access/api/v1/tokens", old).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let current = c.body["access_token"].as_str().unwrap();
     assert_eq!(
-        r.status,
-        StatusCode::UNAUTHORIZED,
-        "after replay: {}",
-        r.body
+        fx.get("/access/api/v1/tokens", current).await.status,
+        StatusCode::OK
     );
 
-    for family in [id, id2] {
+    for family in [id, id2, id_b, id_c] {
         let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
             .bind(family)
             .execute(&fx.pool)
@@ -2087,36 +2208,46 @@ async fn property_writes_need_write_scope_and_restricted_admins_see_own_tokens()
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL (DATABASE_URL)"]
-async fn a_token_caller_cannot_mint_a_refreshable_token_for_itself() {
+async fn a_self_minted_refresh_chain_cannot_outlive_the_callers_token() {
     let mut fx = fixture!();
     let (user, bearer) = fx.user("r24-u").await;
     let form = [("content-type", "application/x-www-form-urlencoded")];
-    let stored = |pool: PgPool, id: Uuid| async move {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM compat_access_tokens WHERE user_id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-    };
-
-    // The user's own access JWT asks for a refreshable token: refused, and
-    // nothing is stored.
-    let r = fx
+    let auth = AuthService::new(
+        fx.pool.clone(),
+        std::sync::Arc::new(fx.state.config.clone()),
+    );
+    let exp = auth.validate_access_token(&bearer).unwrap().exp;
+    let minted = fx
         .send(
             "POST",
             "/access/api/v1/tokens",
             &bearer,
             &form,
-            b"scope=applied-permissions/user&refreshable=true&expires_in=600".to_vec(),
+            b"scope=applied-permissions/user&refreshable=true&expires_in=86400".to_vec(),
         )
         .await;
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "token self-mint: {}",
-        r.body
-    );
-    assert_eq!(stored(fx.pool.clone(), user.id).await, 0);
+    assert_eq!(minted.status, StatusCode::OK);
+    let rotated =
+        exchange_compat_refresh(&fx, minted.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(rotated.status, StatusCode::OK);
+    for reply in [&minted, &rotated] {
+        let id: Uuid = reply.body["token_id"].as_str().unwrap().parse().unwrap();
+        let limit: i64 = sqlx::query_scalar("SELECT extract(epoch FROM cap_at)::bigint FROM compat_access_tokens WHERE token_id = $1 AND user_id = $2")
+            .bind(id).bind(user.id).fetch_one(&fx.pool).await.unwrap();
+        assert_eq!(limit, exp);
+        let token = reply.body["access_token"].as_str().unwrap();
+        assert!(auth.validate_access_token(token).unwrap().exp <= exp);
+    }
+    sqlx::query(
+        "UPDATE compat_access_tokens SET cap_at = now() - interval '1 second' WHERE user_id = $1",
+    )
+    .bind(user.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let expired =
+        exchange_compat_refresh(&fx, rotated.body["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(expired.status, StatusCode::BAD_REQUEST);
 
     // Without `refreshable` the same caller still mints (capped at its own exp).
     let r = fx
@@ -2722,6 +2853,7 @@ async fn oci_properties_skip_a_config_blob_recorded_over_the_cap() {
 async fn config_reads_hide_upstream_user_and_unreadable_members_and_failed_deletes_keep_memberships(
 ) {
     let mut fx = fixture!();
+    common::sso_support::ensure_sso_encryption_key();
     let (open, _) = fx.repo("r28-open").await;
     let (hidden, hidden_id) = fx.repo("r28-hidden").await;
     sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
