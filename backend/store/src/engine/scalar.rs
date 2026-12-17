@@ -1,0 +1,414 @@
+use super::*;
+use chrono::{DateTime, Utc};
+use serde_json::{Value as Json, json};
+pub(super) fn raw(v: &Cell) -> Json {
+    match v {
+        Cell::Null => Json::Null,
+        Cell::Integer(v) => json!(v),
+        Cell::Real(v) => json!(v),
+        Cell::Text(s) => json!(s),
+        Cell::Blob(data) => json!(format!("\\x{}", hex::encode(data))),
+    }
+}
+pub(super) fn json_cell(v: &Json) -> Cell {
+    match v {
+        Json::Null => Cell::Null,
+        Json::Bool(b) => b.encode(),
+        Json::Number(n) => n
+            .as_i64()
+            .map(|n| n.encode())
+            .unwrap_or_else(|| n.as_f64().encode()),
+        Json::String(s) => s.encode(),
+        _ => v.to_string().encode(),
+    }
+}
+pub(super) fn json_value(v: &Cell) -> Result<Json> {
+    match v {
+        Cell::Text(s) => serde_json::from_str(s).map_err(|_| invalid("malformed JSON")),
+        _ => Ok(raw(v)),
+    }
+}
+pub(super) fn arg(v: &Cell, e: &Expr) -> Result<Json> {
+    if matches!(e,Expr::Function(f) if matches!(name(&f.name).as_str(),"json"|"json_object"|"json_array"|"json_patch"|"json_set"|"json_quote"|"json_group_array"|"json_group_object"))
+        || matches!(
+            e,
+            Expr::BinaryOp {
+                op: BinaryOperator::Arrow,
+                ..
+            }
+        )
+    {
+        json_value(v)
+    } else {
+        Ok(raw(v))
+    }
+}
+pub(super) fn project(b: &Binding) -> Result<Json> {
+    let t = CAT
+        .tables
+        .iter()
+        .find(|(_, t)| Arc::ptr_eq(&t.fields, &b.names))
+        .ok_or_else(|| invalid("archive table"))?;
+    let fields = &crate::archive::SCHEMA[t.0];
+    let mut obj = serde_json::Map::new();
+    for (k, v) in b.names.iter().zip(b.row.iter()) {
+        let ty = fields
+            .get(k)
+            .ok_or_else(|| invalid("unknown archive field"))?;
+        let value = if v.null() {
+            Json::Null
+        } else if ty == "bool" {
+            Json::Bool(v.truth())
+        } else if ty.starts_with('_') || ty.starts_with("json") {
+            json_value(v)?
+        } else {
+            raw(v)
+        };
+        obj.insert(k.clone(), value);
+    }
+    Ok(Json::Object(obj))
+}
+fn path<'a>(mut v: &'a Json, key: &Cell) -> Result<Option<&'a Json>> {
+    let k = key.text()?;
+    if k == "$" {
+        return Ok(Some(v));
+    }
+    if !k.starts_with("$.") && !k.starts_with("$[") {
+        return Ok(if v.is_array() {
+            k.parse::<usize>().ok().and_then(|i| v.get(i))
+        } else {
+            v.get(&k)
+        });
+    }
+    for part in k[1..].split(['.', '[', ']']).filter(|p| !p.is_empty()) {
+        let next = if v.is_array() {
+            part.parse::<usize>().ok().and_then(|i| v.get(i))
+        } else {
+            v.get(part.trim_matches('"'))
+        };
+        let Some(x) = next else { return Ok(None) };
+        v = x;
+    }
+    Ok(Some(v))
+}
+pub(super) fn extract(x: &Cell, key: &Cell, json: bool) -> Result<Cell> {
+    if x.null() || key.null() {
+        return Ok(Cell::Null);
+    }
+    let v = json_value(x)?;
+    Ok(match path(&v, key)? {
+        Some(v) if json => v.to_string().encode(),
+        Some(v) => json_cell(v),
+        None => Cell::Null,
+    })
+}
+fn patch(v: &mut Json, update: Json) {
+    if let Json::Object(map) = update {
+        if !v.is_object() {
+            *v = json!({})
+        }
+        for (k, x) in map {
+            if x.is_null() {
+                v.as_object_mut().unwrap().remove(&k);
+            } else {
+                patch(&mut v[k], x)
+            }
+        }
+    } else {
+        *v = update
+    }
+}
+pub(super) fn substr(v: &[Cell]) -> Result<Cell> {
+    if v.iter().any(Cell::null) {
+        return Ok(Cell::Null);
+    }
+    let s = v[0].text()?;
+    let start = i64::decode(&v[1])?;
+    let start = if start < 0 {
+        (s.chars().count() as i64 + start).max(0)
+    } else {
+        (start - 1).max(0)
+    };
+    let len = v
+        .get(2)
+        .map(i64::decode)
+        .transpose()?
+        .unwrap_or(i64::MAX)
+        .max(0);
+    Ok(s.chars()
+        .skip(start as usize)
+        .take(len as usize)
+        .collect::<String>()
+        .encode())
+}
+fn time(s: &str) -> Result<DateTime<Utc>> {
+    if s == "now" {
+        return Ok(Utc::now());
+    }
+    if s.len() == 10 {
+        return format!("{s}T00:00:00Z").parse().map_err(invalid);
+    }
+    s.parse().map_err(invalid)
+}
+fn shift(t: DateTime<Utc>, s: &str) -> Result<DateTime<Utc>> {
+    let mut parts = s.split_whitespace();
+    let n = parts
+        .next()
+        .ok_or_else(|| invalid("time amount"))?
+        .parse::<f64>()
+        .map_err(invalid)?;
+    let scale = match parts.next().unwrap_or("").trim_end_matches('s') {
+        "second" => 1.,
+        "minute" => 60.,
+        "hour" => 3600.,
+        "day" => 86400.,
+        "week" => 604800.,
+        _ => return Err(invalid("unknown time unit")),
+    };
+    t.checked_add_signed(chrono::Duration::microseconds((n * scale * 1e6) as i64))
+        .ok_or_else(|| invalid("time overflow"))
+}
+pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
+    let get = |i: usize| {
+        vs.get(i)
+            .ok_or_else(|| invalid(format!("argument {i} to {key}")))
+    };
+    if key == "current_date" {
+        return Ok(Utc::now().date_naive().to_string().encode());
+    }
+    if key == "json_array" {
+        return Ok(Json::Array(
+            vs.iter()
+                .zip(exprs)
+                .map(|(v, e)| arg(v, e))
+                .collect::<Result<_>>()?,
+        )
+        .to_string()
+        .encode());
+    }
+    if key == "json_object" {
+        let mut obj = serde_json::Map::new();
+        for i in (0..vs.len()).step_by(2) {
+            obj.insert(get(i)?.text()?, arg(get(i + 1)?, exprs[i + 1])?);
+        }
+        return Ok(Json::Object(obj).to_string().encode());
+    }
+    let v = get(0)?;
+    if key == "json_quote" {
+        return Ok(raw(v).to_string().encode());
+    }
+    if key == "nullif" {
+        return Ok(if v.same(get(1)?) {
+            Cell::Null
+        } else {
+            v.clone()
+        });
+    }
+    if v.null() || key != "json_set" && vs.iter().any(Cell::null) {
+        return Ok(Cell::Null);
+    }
+    Ok(match key {
+        "lower" => v.text()?.to_lowercase().encode(),
+        "upper" => v.text()?.to_uppercase().encode(),
+        "octet_length" => match v {
+            Cell::Blob(b) => b.len().encode(),
+            _ => v.text()?.len().encode(),
+        },
+        "length" => match v {
+            Cell::Blob(b) => b.len().encode(),
+            _ => v.text()?.chars().count().encode(),
+        },
+        "trim" | "rtrim" | "ltrim" => {
+            let chars = vs
+                .get(1)
+                .map(Cell::text)
+                .transpose()?
+                .unwrap_or_else(|| " ".into());
+            let remove = |c: char| chars.contains(c);
+            let text = v.text()?;
+            match key {
+                "ltrim" => text.trim_start_matches(remove),
+                "rtrim" => text.trim_end_matches(remove),
+                _ => text.trim_matches(remove),
+            }
+            .encode()
+        }
+        "replace" => v
+            .text()?
+            .replace(&get(1)?.text()?, &get(2)?.text()?)
+            .encode(),
+        "substr" | "substring" => {
+            get(1)?;
+            substr(vs)?
+        }
+        "instr" => {
+            let s = v.text()?;
+            s.find(&get(1)?.text()?)
+                .map_or(0, |i| s[..i].chars().count() + 1)
+                .encode()
+        }
+        "repeat" => {
+            let text = v.text()?;
+            let count = usize::decode(get(1)?)?;
+            if count > 65536 || text.len().saturating_mul(count) > 65536 {
+                return Err(invalid("repeat limit"));
+            }
+            text.repeat(count).encode()
+        }
+        "min" => vs.iter().min_by(|x, y| x.cmp_value(y)).unwrap().clone(),
+        "max" => vs.iter().max_by(|x, y| x.cmp_value(y)).unwrap().clone(),
+        "hex" => match v {
+            Cell::Blob(b) => hex::encode_upper(b).encode(),
+            _ => hex::encode_upper(v.text()?).encode(),
+        },
+        "unhex" => Cell::Blob(hex::decode(v.text()?).map_err(invalid)?),
+        "unixepoch" => time(&v.text()?)?.timestamp().encode(),
+        "julianday" => (time(&v.text()?)?.timestamp_micros() as f64 / 86400e6 + 2440587.5).encode(),
+        "strftime" => {
+            let mut t = time(&get(1)?.text()?)?;
+            for a in &vs[2..] {
+                t = shift(t, &a.text()?)?
+            }
+            t.encode()
+        }
+        "json_valid" => json_value(v).is_ok().encode(),
+        "json" => json_value(v)?.to_string().encode(),
+        "json_extract" => extract(v, get(1)?, false)?,
+        "json_type" | "json_array_length" => {
+            let j = json_value(v)?;
+            let value = if let Some(k) = vs.get(1) {
+                let Some(item) = path(&j, k)? else {
+                    return Ok(Cell::Null);
+                };
+                item
+            } else {
+                &j
+            };
+            if key == "json_array_length" {
+                value.as_array().map_or(0, Vec::len).encode()
+            } else {
+                match value {
+                    Json::Number(x) if x.is_f64() => "real",
+                    Json::Number(_) => "integer",
+                    Json::Null => "null",
+                    Json::Array(_) => "array",
+                    Json::Object(_) => "object",
+                    Json::Bool(true) => "true",
+                    Json::Bool(false) => "false",
+                    Json::String(_) => "text",
+                }
+                .encode()
+            }
+        }
+        "json_patch" => {
+            let mut j = json_value(v)?;
+            patch(&mut j, json_value(get(1)?)?);
+            j.to_string().encode()
+        }
+        "json_remove" | "json_set" => {
+            let mut j = json_value(v)?;
+            let remove = key == "json_remove";
+            for i in (1..vs.len()).step_by(if remove { 1 } else { 2 }) {
+                let key = get(i)?.text()?;
+                let mut parts = key.trim_start_matches("$.").split('.').peekable();
+                let mut node = &mut j;
+                while let Some(k) = parts.next() {
+                    if node.is_null() && !remove {
+                        *node = json!({})
+                    }
+                    let Some(map) = node.as_object_mut() else {
+                        break;
+                    };
+                    if parts.peek().is_none() {
+                        if remove {
+                            map.remove(k);
+                        } else {
+                            map.insert(k.into(), arg(get(i + 1)?, exprs[i + 1])?);
+                        }
+                        break;
+                    }
+                    if remove && !map.contains_key(k) {
+                        break;
+                    }
+                    node = map.entry(k).or_insert(json!({}));
+                }
+            }
+            j.to_string().encode()
+        }
+        "registry_raise" => return Err(Error::fault("23514", &v.text()?)),
+        _ => return Err(invalid(format!("unsupported function {key}"))),
+    })
+}
+
+// Decide from the schema and expression, never from a string that happens
+// to look like JSON. In particular concatenating two path strings must stay text.
+pub(super) fn document(c: &Context, e: &Expr) -> bool {
+    let (alias, field) = match e {
+        Expr::Nested(inner) => return document(c, inner),
+        Expr::BinaryOp {
+            op: BinaryOperator::Arrow,
+            ..
+        } => return true,
+        Expr::BinaryOp {
+            op: BinaryOperator::Minus | BinaryOperator::StringConcat,
+            left,
+            ..
+        } => return document(c, left),
+        Expr::Function(f) => {
+            return match name(&f.name).as_str() {
+                "json" | "json_object" | "json_array" | "json_set" | "json_patch"
+                | "json_quote" => true,
+                "coalesce" => eval::args(f).is_ok_and(|args| args.iter().any(|e| document(c, e))),
+                _ => false,
+            };
+        }
+        Expr::Identifier(id) => (None, id.value.as_str()),
+        Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
+            (Some(ids[0].value.as_str()), ids[1].value.as_str())
+        }
+        _ => return false,
+    };
+    let Some(b) = c.bindings.iter().rev().find(|b| {
+        alias.is_none_or(|a| b.alias.eq_ignore_ascii_case(a))
+            && b.names.iter().any(|n| n.eq_ignore_ascii_case(field))
+    }) else {
+        return false;
+    };
+    CAT.tables
+        .iter()
+        .find(|(_, t)| Arc::ptr_eq(&t.fields, &b.names))
+        .and_then(|(table, _)| crate::archive::SCHEMA[table].get(field))
+        .is_some_and(|ty| ty.starts_with("json") || ty.starts_with('_'))
+}
+
+pub(super) fn modify(base: &Cell, operand: &Cell, remove: bool) -> Result<Cell> {
+    if base.null() || operand.null() {
+        return Ok(Cell::Null);
+    }
+    let mut left = json_value(base)?;
+    if remove {
+        let key = operand.text()?;
+        match &mut left {
+            Json::Object(map) => {
+                map.remove(&key);
+            }
+            Json::Array(values) => values.retain(|v| v.as_str() != Some(&key)),
+            _ => return Err(invalid("document key removal requires an array or object")),
+        }
+    } else {
+        let right = json_value(operand)?;
+        // Object concatenation replaces keys at one level and preserves JSON null.
+        // A merge patch would remove those keys and recursively merge children.
+        match (&mut left, right) {
+            (Json::Object(map), Json::Object(add)) => map.extend(add),
+            (Json::Array(values), Json::Array(add)) => values.extend(add),
+            (Json::Array(values), v) => values.push(v),
+            (v, Json::Array(mut values)) => {
+                values.insert(0, v.take());
+                *v = Json::Array(values);
+            }
+            (v, other) => *v = Json::Array(vec![v.take(), other]),
+        }
+    }
+    Ok(left.to_string().encode())
+}

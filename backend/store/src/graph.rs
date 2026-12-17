@@ -3,7 +3,7 @@
 //! Late readers reconstruct the same state by following the verified chain.
 use crate::{Error, Result};
 use reqwest::{Client, Url};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,7 +184,9 @@ impl Remote {
             let rem = format!("GRAPH <{g}> {{ {pattern} {} }}", json!(before));
             format!("DELETE {{ {rem} }} INSERT {{ {add} }} WHERE {{ {rem} }}")
         } else {
-            format!("INSERT {{ {add} }} WHERE {{ FILTER NOT EXISTS {{ GRAPH <{g}> {{ {pattern} ?prev }} }} }}")
+            format!(
+                "INSERT {{ {add} }} WHERE {{ FILTER NOT EXISTS {{ GRAPH <{g}> {{ {pattern} ?prev }} }} }}"
+            )
         };
         let res = self.post("update", q).await?;
         if res["success"] != true {
@@ -283,15 +285,14 @@ impl Remote {
         let key = format!("locks/{}", hash(key));
         let now = chrono::Utc::now().timestamp_millis();
         let old = self.read(&key, "lease").await?;
-        if let Some(v) = &old {
-            if v.split(':')
+        if let Some(v) = &old
+            && v.split(':')
                 .next()
                 .and_then(|n| n.parse::<i64>().ok())
                 .ok_or_else(|| Error::invalid("lease time"))?
                 > now
-            {
-                return Ok(None);
-            }
+        {
+            return Ok(None);
         }
         let owner = Uuid::new_v4();
         let lease = format!("{}:{owner}", now + 60_000);

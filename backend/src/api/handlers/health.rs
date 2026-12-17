@@ -622,7 +622,7 @@ pub async fn readiness_check(State(state): State<SharedState>) -> impl IntoRespo
     };
 
     let migrations_check = match arsenal_store::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='users')",
+        "SELECT EXISTS(SELECT 1 FROM registry_catalog WHERE type='table' AND name='users')",
     )
     .fetch_one(&state.db)
     .await

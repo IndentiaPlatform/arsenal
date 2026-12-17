@@ -444,7 +444,7 @@ CREATE TABLE "ci_oidc_providers" (
 );
 
 CREATE TABLE "ci_oidc_service_account_rekey_log" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "user_id" TEXT NOT NULL,
     "username" TEXT NOT NULL CHECK (length("username") <= 255),
     "previous_external_id" TEXT CHECK (length("previous_external_id") <= 512),
@@ -671,7 +671,7 @@ CREATE TABLE "compat_cu_policies" (
 );
 
 CREATE TABLE "compat_cu_runs" (
-    "trigger_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "trigger_id" INTEGER PRIMARY KEY,
     "policy_key" TEXT NOT NULL,
     "item_type" TEXT NOT NULL,
     "dry_run" INTEGER NOT NULL DEFAULT (false) CHECK ("dry_run" IN (0,1)),
@@ -703,7 +703,7 @@ CREATE TABLE "compat_download_stats" (
 );
 
 CREATE TABLE "compat_event_deliveries" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "subscription_key" TEXT NOT NULL,
     "domain" TEXT NOT NULL,
     "event_type" TEXT NOT NULL,
@@ -781,7 +781,7 @@ CREATE TABLE "compat_fmt_keypair_names" (
 );
 
 CREATE TABLE "compat_fmt_luarocks_uploads" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "repository_id" TEXT NOT NULL,
     "name" TEXT NOT NULL,
     "version" TEXT NOT NULL,
@@ -1331,7 +1331,7 @@ CREATE TABLE "compat_xr_policies" (
 );
 
 CREATE TABLE "compat_xr_reports" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "kind" TEXT NOT NULL,
     "name" TEXT NOT NULL,
     "request" TEXT NOT NULL CHECK (("request" IS NULL OR json_valid("request"))),
@@ -2598,7 +2598,7 @@ CREATE TABLE "nexus_realm_tokens" (
 );
 
 CREATE TABLE "nexus_repair_plan_details" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "plan_id" INTEGER NOT NULL,
     "blob_id" TEXT NOT NULL,
     "repository" TEXT,
@@ -2612,7 +2612,7 @@ CREATE TABLE "nexus_repair_plan_details" (
 );
 
 CREATE TABLE "nexus_repair_plans" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "task_id" TEXT NOT NULL,
     "repository" TEXT,
     "blob_store" TEXT NOT NULL,
@@ -2760,7 +2760,7 @@ CREATE TABLE "oci_blobs" (
 );
 
 CREATE TABLE "oci_gc_candidates" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "storage_key" TEXT NOT NULL,
     "storage_backend" TEXT NOT NULL,
     "storage_path" TEXT NOT NULL DEFAULT (''),
@@ -2845,7 +2845,7 @@ CREATE TABLE "oci_tags" (
 );
 
 CREATE TABLE "oci_upload_cleanup_keys" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "repository_id" TEXT NOT NULL,
     "upload_session_id" TEXT,
     "storage_key" TEXT NOT NULL,
@@ -2861,7 +2861,7 @@ CREATE TABLE "oci_upload_cleanup_keys" (
 );
 
 CREATE TABLE "oci_upload_parts" (
-    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "id" INTEGER PRIMARY KEY,
     "upload_session_id" TEXT NOT NULL,
     "part_index" INTEGER NOT NULL,
     "storage_key" TEXT NOT NULL,
@@ -5532,8 +5532,9 @@ CREATE VIEW scan_findings_effective AS  SELECT sf.id,
           ) WHERE position = 1) ack ON (((ack.artifact_id = sf.artifact_id) AND (ack.finding_class = sf.finding_class) AND (ack.advisory_key = finding_advisory_key((sf.cve_id), sf.title)) AND (ack.component_key = finding_component_key(sf.affected_component)) AND (ack.component_version_key = finding_component_key(sf.affected_version)) AND (finding_severity_rank((sf.severity)) <= ack.max_severity_rank))));
 
 CREATE TABLE migration_sync_history(
- source_connection_id TEXT NOT NULL REFERENCES source_connections(id) ON DELETE CASCADE,
+ source_connection_id TEXT NOT NULL,
  repository_key TEXT NOT NULL,
  synced_at TEXT NOT NULL,
+ FOREIGN KEY (source_connection_id) REFERENCES source_connections(id) ON DELETE CASCADE,
  PRIMARY KEY(source_connection_id,repository_key)
 );

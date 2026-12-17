@@ -46,34 +46,10 @@ pub(crate) fn accepts(ty: &str, value: &Value) -> bool {
     }
 }
 pub fn project(table: &str) -> Result<String> {
-    let fields = SCHEMA
-        .get(table)
-        .ok_or_else(|| Error::invalid("archive table"))?;
-    let parts = fields
-        .iter()
-        .map(|(name, ty)| {
-            let raw = format!("t.\"{name}\"");
-            let exp = match ty.as_str() {
-                "bool" => format!("json(CASE {raw} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END)"),
-                "bytea" => format!("CASE WHEN {raw} IS NOT NULL THEN '\\x'||lower(hex({raw})) END"),
-                ty if nested(ty) => format!("json({raw})"),
-                _ => raw,
-            };
-            format!("'{name}',{exp}")
-        })
-        .collect::<Vec<_>>();
-    Ok(format!("json_object({})", parts.join(",")))
-}
-pub(crate) fn expand(sql: &str) -> String {
-    if !sql.contains("row_to_json(t)") {
-        return sql.to_string();
+    if !SCHEMA.contains_key(table) {
+        return Err(Error::invalid("archive table"));
     }
-    static TABLE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)\bFROM\s+([a-z_]\w*)\s+t\b").unwrap());
-    if let Some(fields) = TABLE.captures(sql).and_then(|c| project(&c[1]).ok()) {
-        return sql.replace("row_to_json(t)", &fields);
-    }
-    sql.to_string()
+    Ok("row_to_json(t)".into())
 }
 pub fn insert(table: &str, row: &Value, skip_conflicts: bool) -> Result<String> {
     let fields = SCHEMA
@@ -133,7 +109,9 @@ pub async fn import<R: std::io::BufRead>(url: &str, tenant: &str, reader: R) -> 
     crate::view::restore(&remote, reader).await
 }
 pub fn source_query() -> String {
-    let mut sql=String::from("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL TIME ZONE 'UTC';\nSET LOCAL bytea_output = 'hex';\nSET LOCAL row_security = off;\nSELECT '{\"arsenal\":1}';\n");
+    let mut sql = String::from(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL TIME ZONE 'UTC';\nSET LOCAL bytea_output = 'hex';\nSET LOCAL row_security = off;\nSELECT '{\"arsenal\":1}';\n",
+    );
     for table in tables().filter(|t| *t != "migration_sync_history") {
         sql.push_str(&format!("SELECT json_build_object('table','{table}','row',row_to_json(t)) FROM public.\"{table}\" t;\nSELECT json_build_object('table','{table}','count',count(*)) FROM public.\"{table}\";\n"));
     }

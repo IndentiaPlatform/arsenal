@@ -1,22 +1,54 @@
 //! Translate the registry's parameterized statements to the transient evaluator.
 //! Literal contents are protected before applying any syntax rewrites.
 use crate::{Cell, Error, Result};
+use crate::{Decode, Encode};
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
-use rusqlite::{functions::FunctionFlags, Connection};
+
+pub struct Args<'a>(pub &'a [Cell]);
+impl Args<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn get<T: Decode>(&self, i: usize) -> Result<T> {
+        T::decode(self.0.get(i).ok_or_else(|| Error::invalid("argument"))?)
+    }
+}
+type Scalar = Box<dyn Fn(&Args) -> Result<Cell> + Send + Sync>;
+#[derive(Default)]
+pub struct Functions(std::collections::HashMap<String, (i32, Scalar)>);
+impl Functions {
+    fn add<T: Encode>(
+        &mut self,
+        name: &str,
+        n: i32,
+        f: impl Fn(&Args) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.0
+            .insert(name.into(), (n, Box::new(move |a| Ok(f(a)?.encode()))));
+        Ok(())
+    }
+    pub fn call(&self, name: &str, args: &[Cell]) -> Option<Result<Cell>> {
+        let (n, f) = self.0.get(name)?;
+        Some(if *n >= 0 && *n as usize != args.len() {
+            Err(Error::invalid("function arity"))
+        } else {
+            f(&Args(args))
+        })
+    }
+}
+
 use std::sync::{Arc, LazyLock, Mutex};
 type Events = Arc<Mutex<Vec<(String, String)>>>;
 fn timestamp(t: chrono::DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
-pub fn register(c: &Connection, events: Events) -> Result<()> {
-    let raw = FunctionFlags::SQLITE_UTF8;
-    let fixed = raw | FunctionFlags::SQLITE_DETERMINISTIC;
+pub fn register(c: &mut Functions, events: Events) -> Result<()> {
     for (name, normalize) in [
         ("ak_strip_url_userinfo", false),
         ("ak_normalize_upstream_url", true),
     ] {
-        c.create_scalar_function(name, 1, fixed, move |ctx| {
+        c.add(name, 1, move |ctx| {
             Ok(ctx.get::<Option<String>>(0)?.map(|s| {
                 if normalize {
                     crate::url::normalize_upstream_url(&s)
@@ -26,12 +58,12 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             }))
         })?;
     }
-    c.create_scalar_function("registry_rpm_root", 2, fixed, |ctx| {
+    c.add("registry_rpm_root", 2, |ctx| {
         let path = ctx.get::<String>(0)?;
         let depth = ctx.get::<u32>(1)? as usize;
         Ok(path.split('/').take(depth).collect::<Vec<_>>().join("/"))
     })?;
-    c.create_scalar_function("registry_rpm_valid", 2, fixed, |ctx| {
+    c.add("registry_rpm_valid", 2, |ctx| {
         let path = ctx.get::<String>(0)?;
         let depth = ctx.get::<u32>(1)? as usize;
         let mut parts = path.split('/');
@@ -50,7 +82,7 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
                 .split('/')
                 .all(|s| !matches!(s, "" | "." | ".." | "repodata") && s.trim() == s))
     })?;
-    c.create_scalar_function("registry_cidr_contains", 2, fixed, |ctx| {
+    c.add("registry_cidr_contains", 2, |ctx| {
         use std::net::IpAddr;
         let network = ctx.get::<Option<String>>(0)?.and_then(|s| {
             s.parse::<ipnet::IpNet>()
@@ -64,11 +96,11 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             .zip(client)
             .is_some_and(|(net, addr)| net.contains(&addr)))
     })?;
-    c.create_scalar_function("clock_time", 0, raw, |_| Ok(timestamp(Utc::now())))?;
-    c.create_scalar_function("gen_random_uuid", 0, raw, |_| {
+    c.add("clock_time", 0, |_| Ok(timestamp(Utc::now())))?;
+    c.add("gen_random_uuid", 0, |_| {
         Ok(uuid::Uuid::new_v4().to_string())
     })?;
-    c.create_scalar_function("regexp", 2, fixed, |ctx| {
+    c.add("regexp", 2, |ctx| {
         let Some(s) = ctx.get::<Option<String>>(1)? else {
             return Ok(None);
         };
@@ -77,33 +109,36 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         };
         crate::registry_pattern(&pattern)
             .map(|p| Some(p.is_match(&s)))
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+            .map_err(|e| Error::Protocol(e.to_string()))
     })?;
-    c.create_scalar_function("registry_event", 2, raw, move |ctx| {
+    c.add("registry_event", 2, move |ctx| {
         events.lock().unwrap().push((ctx.get(0)?, ctx.get(1)?));
         Ok(1)
     })?;
-    c.create_scalar_function("datetime_utc", 1, raw, |ctx| {
+    c.add("datetime_utc", 1, |ctx| {
         let s = ctx.get::<String>(0)?;
+        if s == "+24:00:00" {
+            return Ok(timestamp(Utc::now() + chrono::Duration::days(1)));
+        }
         let t = chrono::NaiveTime::parse_from_str(s.trim_start_matches('+'), "%H:%M:%S")
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         Ok(timestamp(
             Utc::now() + t.signed_duration_since(chrono::NaiveTime::MIN),
         ))
     })?;
-    c.create_scalar_function("finding_advisory_key", 2, fixed, |c| {
+    c.add("finding_advisory_key", 2, |c| {
         Ok(c.get::<Option<String>>(0)?
             .map(|s| s.trim().to_uppercase())
             .filter(|s| !s.is_empty())
             .or(c.get(1)?))
     })?;
-    c.create_scalar_function("finding_component_key", 1, fixed, |c| {
+    c.add("finding_component_key", 1, |c| {
         Ok(c.get::<Option<String>>(0)?
             .unwrap_or_default()
             .trim()
             .to_owned())
     })?;
-    c.create_scalar_function("finding_severity_rank", 1, fixed, |c| {
+    c.add("finding_severity_rank", 1, |c| {
         Ok(
             match c
                 .get::<Option<String>>(0)?
@@ -119,7 +154,7 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             },
         )
     })?;
-    c.create_scalar_function("split_part", 3, fixed, |ctx| {
+    c.add("split_part", 3, |ctx| {
         let v: String = ctx.get(0)?;
         let sep: String = ctx.get(1)?;
         let n: i64 = ctx.get(2)?;
@@ -132,14 +167,14 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         .unwrap_or(&"")
         .to_string())
     })?;
-    c.create_scalar_function("reverse", 1, fixed, |c| {
+    c.add("reverse", 1, |c| {
         Ok(c.get::<Option<String>>(0)?
             .map(|s| s.chars().rev().collect::<String>()))
     })?;
-    c.create_scalar_function("greatest", -1, fixed, |c| {
+    c.add("greatest", -1, |c| {
         let mut vals = (0..c.len())
             .map(|i| c.get::<Cell>(i))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         vals.retain(|v| v != &Cell::Null);
         Ok(vals
             .into_iter()
@@ -150,25 +185,24 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             })
             .unwrap_or(Cell::Null))
     })?;
-    c.create_scalar_function("strpos", 2, fixed, |c| {
+    c.add("strpos", 2, |c| {
         let v: String = c.get(0)?;
         let part: String = c.get(1)?;
         Ok(v.find(&part)
             .map(|p| v[..p].chars().count() + 1)
             .unwrap_or(0) as i64)
     })?;
-    c.create_scalar_function("registry_match", 2, fixed, |c| {
+    c.add("registry_match", 2, |c| {
         let v: String = c.get(0)?;
-        let re = Regex::new(&c.get::<String>(1)?)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let re = Regex::new(&c.get::<String>(1)?).map_err(|e| Error::Protocol(e.to_string()))?;
         Ok(re.find(&v).map(|m| m.as_str().to_string()))
     })?;
-    c.create_scalar_function("starts_with", 2, fixed, |c| {
+    c.add("starts_with", 2, |c| {
         Ok(c.get::<Option<String>>(0)?
             .zip(c.get::<Option<String>>(1)?)
             .map(|(s, p)| s.starts_with(&p)))
     })?;
-    c.create_scalar_function("array_position", 2, fixed, |c| {
+    c.add("array_position", 2, |c| {
         let values = serde_json::from_str::<Vec<serde_json::Value>>(
             &c.get::<Option<String>>(0)?.unwrap_or_default(),
         )
@@ -181,12 +215,12 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             .position(|s| s == &target)
             .map(|i| (i + 1) as i64))
     })?;
-    c.create_scalar_function("array_remove", 2, fixed, |c| {
+    c.add("array_remove", 2, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
         let mut values = serde_json::from_str::<Vec<serde_json::Value>>(&input)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         let target = c
             .get::<Option<String>>(1)?
             .map_or(serde_json::Value::Null, serde_json::Value::String);
@@ -195,14 +229,13 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
     })?;
     // Keep SQL NULL distinct from JSON null. Conda uses "string" for
     // metadata overrides and RPM distinguishes an object from a scalar.
-    c.create_scalar_function("registry_json_type", 1, fixed, |c| {
-        use rusqlite::types::ValueRef;
+    c.add("registry_json_type", 1, |c| {
         use serde_json::Value;
-        let kind = match c.get_raw(0) {
-            ValueRef::Null => return Ok(None),
-            ValueRef::Integer(_) | ValueRef::Real(_) => "number",
-            ValueRef::Text(s) | ValueRef::Blob(s) => match serde_json::from_slice::<Value>(s)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?
+        let kind = match &c.0[0] {
+            Cell::Null => return Ok(None),
+            Cell::Integer(_) | Cell::Real(_) => "number",
+            v => match serde_json::from_str::<Value>(&String::decode(v)?)
+                .map_err(|e| Error::Protocol(e.to_string()))?
             {
                 Value::Null => "null",
                 Value::Bool(_) => "boolean",
@@ -214,13 +247,13 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         };
         Ok(Some(kind))
     })?;
-    c.create_scalar_function("json_has", 2, fixed, |c| {
+    c.add("json_has", 2, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
         let field = c.get::<String>(1)?;
         let value = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         Ok(Some(
             value.get(&field).is_some()
                 || value
@@ -228,7 +261,7 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
                     .is_some_and(|a| a.iter().any(|e| e.as_str() == Some(field.as_str()))),
         ))
     })?;
-    c.create_scalar_function("regexp_replace", -1, fixed, |c| {
+    c.add("regexp_replace", -1, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
@@ -242,7 +275,7 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         let re = regex::RegexBuilder::new(&pattern)
             .case_insensitive(flags.contains('i'))
             .build()
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         let repl = repl.replace('\\', "$");
         Ok(Some(
             re.replacen(
@@ -253,7 +286,7 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             .into_owned(),
         ))
     })?;
-    c.create_scalar_function("registry_matches", 4, fixed, |c| {
+    c.add("registry_matches", 4, |c| {
         let Some(terms) = c.get::<Option<String>>(3)? else {
             return Ok(true);
         };
@@ -279,13 +312,13 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
                         .any(|(i, _)| fields[i..].starts_with(t))
             }))
     })?;
-    c.create_scalar_function("registry_take", 2, fixed, |c| {
+    c.add("registry_take", 2, |c| {
         let mut items = serde_json::from_str::<Vec<serde_json::Value>>(&c.get::<String>(0)?)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         items.truncate(c.get::<i64>(1)?.max(0) as usize);
         Ok(serde_json::json!(items).to_string())
     })?;
-    c.create_scalar_function("registry_shift", 3, fixed, |c| {
+    c.add("registry_shift", 3, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
@@ -297,7 +330,7 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         };
         let t = t
             .parse::<chrono::DateTime<Utc>>()
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         let Some(amount) = c.get::<Option<f64>>(1)? else {
             return Ok(None);
         };
@@ -307,33 +340,31 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             "hours" => 3600.,
             "days" => 86400.,
             "weeks" => 604800.,
-            _ => return Err(rusqlite::Error::InvalidQuery),
+            _ => return Err(Error::invalid("interval")),
         };
         let t = t
             .checked_add_signed(chrono::Duration::microseconds(
                 (amount * scale * 1e6) as i64,
             ))
-            .ok_or(rusqlite::Error::InvalidQuery)?;
+            .ok_or(Error::invalid("interval"))?;
         Ok(Some(if day {
             t.date_naive().to_string()
         } else {
             timestamp(t)
         }))
     })?;
-    c.create_scalar_function("md5", 1, fixed, |c| {
+    c.add("md5", 1, |c| {
         use md5::{Digest, Md5};
         Ok(c.get::<Option<String>>(0)?
             .map(|s| hex::encode(Md5::digest(s))))
     })?;
-    c.create_scalar_function("power", 2, fixed, |c| {
-        Ok(c.get::<f64>(0)?.powf(c.get::<f64>(1)?))
-    })?;
-    c.create_scalar_function("to_timestamp", 1, fixed, |c| {
+    c.add("power", 2, |c| Ok(c.get::<f64>(0)?.powf(c.get::<f64>(1)?)))?;
+    c.add("to_timestamp", 1, |c| {
         Ok(c.get::<Option<f64>>(0)?
             .and_then(|v| chrono::DateTime::from_timestamp_micros((v * 1e6) as i64))
             .map(timestamp))
     })?;
-    c.create_scalar_function("to_char", 2, fixed, |c| {
+    c.add("to_char", 2, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
@@ -349,15 +380,15 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
             .replace('"', "");
         let t = input
             .parse::<chrono::DateTime<Utc>>()
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         Ok(Some(t.format(&pattern).to_string()))
     })?;
-    c.create_scalar_function("array_replace", 3, fixed, |c| {
+    c.add("array_replace", 3, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
         let mut values = serde_json::from_str::<Vec<String>>(&input)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            .map_err(|e| Error::Protocol(e.to_string()))?;
         let old = c.get::<String>(1)?;
         let new = c.get::<String>(2)?;
         for value in &mut values {
@@ -367,17 +398,16 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         }
         Ok(Some(serde_json::json!(values).to_string()))
     })?;
-    c.create_scalar_function("json_contains", 2, fixed, |c| {
+    c.add("json_contains", 2, |c| {
         let Some((a, b)) = c.get::<Option<String>>(0)?.zip(c.get::<Option<String>>(1)?) else {
             return Ok(None);
         };
         let parse = |s: &str| {
-            serde_json::from_str::<serde_json::Value>(s)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+            serde_json::from_str::<serde_json::Value>(s).map_err(|e| Error::Protocol(e.to_string()))
         };
         Ok(Some(contains(&parse(&a)?, &parse(&b)?)))
     })?;
-    c.create_scalar_function("registry_json_path", 2, fixed, |c| {
+    c.add("registry_json_path", 2, |c| {
         let Some(input) = c.get::<Option<String>>(0)? else {
             return Ok(None);
         };
@@ -385,8 +415,8 @@ pub fn register(c: &Connection, events: Events) -> Result<()> {
         if path == "{}" {
             return Ok(Some(input));
         }
-        let value: serde_json::Value = serde_json::from_str(&input)
-            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&input).map_err(|e| Error::Protocol(e.to_string()))?;
         Ok(path
             .trim_matches(['{', '}'])
             .split(',')
@@ -438,8 +468,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)<>\s*ALL\s*\((\?\d+)\)"," NOT IN (SELECT value FROM json_each($1))"),
  (r"(?i)=\s*ANY\s*\((\?\d+|json_array\([^)]*\))\)"," IN (SELECT value FROM json_each($1))"),
  (r"(?i)\bEXTRACT\s*\(\s*EPOCH\s+FROM\s+([\w.]+|clock_time\(\))\s*\)","unixepoch($1)"),
- (r"(?i)\bIS NOT DISTINCT FROM\b","IS"),
- (r"(?i)\bIS DISTINCT FROM\b","IS NOT"),
  (r"(?i)\bpublic\.",""),
  (r"(?i)\bOFFSET (\?\d+) LIMIT (\?\d+)","LIMIT $2 OFFSET $1"),
  (r"(?i)\bLEFT\(([^,]+),","substr($1,1,"),
@@ -468,7 +496,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bRIGHT\(([\w.]+),\s*(length\([^)]+\)|-\d+)\)","substr($1,-($2))"),
 
  (r"(?i)(\(\s*[\w.]+(?:\s*->\s*@\d+@)+\s*\)|\b[\w.]+(?:\s*->\s*@\d+@)+)\s+\?\s*(@\d+@|\?\d+)","json_has($1,$2)"),
- (r"(?i)SELECT\s+(?:1\s+)?FROM\s+information_schema.tables\s+WHERE\s+table_name\s*=","SELECT 1 FROM sqlite_schema WHERE type='table' AND name="),
+ (r"(?i)SELECT\s+(?:1\s+)?FROM\s+information_schema.tables\s+WHERE\s+table_name\s*=","SELECT 1 FROM registry_catalog WHERE type='table' AND name="),
  (r"(?i)=\s*ANY\s*\(\s*SELECT\b"," IN (SELECT"),
  (r"(?i)\bEXTRACT\s*\(\s*EPOCH\s+FROM\s+clock_time\(\)\s*-\s*(MIN\(\w+\)|[\w.]+)\s*\)","(unixepoch('now')-unixepoch($1))"),
  (r"(?i)\b(UPDATE|DELETE FROM)\s+([a-z_]\w*)\s+([a-z]\w*)\s+(SET|WHERE|USING)\b","$1 $2 AS $3 $4"),
@@ -488,7 +516,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)jsonb_array_elements\(staged_parts\)->>(@\d+@)\s+FROM incus_upload_sessions WHERE id", "parts.value->>$1 FROM incus_upload_sessions i, json_each(i.staged_parts) AS parts WHERE i.id"),
  (r"(?i)(@\d+@|\?\d+)\s+~\s+","$1 REGEXP "),
  (r"(?i)\bSELECT\s+scan_result_id\s+FROM\s+artifact_current_scan_ids\(([\w.?]+)\)", "SELECT scan_result_id FROM registry_scan_ids WHERE artifact_id=$1"),
- (r"(?i)\bFROM information_schema.tables\b","FROM (SELECT name AS table_name, 'public' AS table_schema, 'BASE TABLE' AS table_type FROM sqlite_schema WHERE type='table')"),
+ (r"(?i)\bFROM information_schema.tables\b","FROM (SELECT name AS table_name, 'public' AS table_schema, 'BASE TABLE' AS table_type FROM registry_catalog WHERE type='table')"),
  (r"(?i)\bAT TIME ZONE @\d+@",""),
  (r"(?i)\bFROM unnest\(([\w.]+)\) (?:AS )?(\w+)","FROM (SELECT value AS $2 FROM json_each($1))"),
  (r"(?i)\bjson_set\(([\w.]+),\s*(@\d+@),","json_set($1,'$.'||replace(trim($2,'{}'),',','.'),"),
@@ -509,8 +537,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
 ].into_iter().map(|(r,s)|(Regex::new(r).unwrap(),s)).collect()
 });
 pub fn lower(sql: &str) -> String {
-    let original = crate::archive::expand(sql);
-    let sql = original.as_str();
     let mut literals = vec![];
     let mut q = TOKENS
         .replace_all(sql, |c: &regex::Captures<'_>| {
@@ -559,12 +585,40 @@ pub fn lower(sql: &str) -> String {
         }
     }
     let q = mutation(distinct(unnest(q)));
+    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)\bON\s+CONFLICT\s*\((.+?)\)\s*(?:WHERE\s+(.+?)\s+)?DO\b").unwrap()
+    });
+    // Retain expression and partial-index conflict targets in one quoted identifier.
+    let q = TARGET.replace_all(&q, |c: &regex::Captures<'_>| {
+        format!("ON CONFLICT (\"{}\") DO", c[1].trim().replace('"', "\"\""))
+    });
+    let q = q
+        .replace("AS MATERIALIZED (", "AS (")
+        .replace("AS MATERIALIZED(", "AS (");
+    static INSERT_AS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bINSERT\s+INTO\s+(\w+)\s+AS\s+(\w+)\s*\(").unwrap());
+    let q = if let Some(c) = INSERT_AS.captures(&q) {
+        let alias = Regex::new(&format!(r"(?i)\b{}\.", regex::escape(&c[2]))).unwrap();
+        alias
+            .replace_all(
+                &INSERT_AS.replace(&q, "INSERT INTO $1 ("),
+                format!("{}.", &c[1]),
+            )
+            .into_owned()
+    } else {
+        q
+    };
+    // An ON after a scalar subquery can otherwise be parsed as a join condition.
+    static SELECT_CONFLICT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\bFROM\s+\w+\s*\))\s+ON CONFLICT\b").unwrap());
+    let q = SELECT_CONFLICT.replace_all(&q, "$1 WHERE true ON CONFLICT");
+
     static SLOT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(\bESCAPE\s+)?@([0-9]+)@").unwrap());
     SLOT.replace_all(&q, |c: &regex::Captures<'_>| {
         let literal = &literals[c[2].parse::<usize>().unwrap()];
         match c.get(1) {
-            // SQLite already treats backslashes literally in LIKE. An
+            // The matcher treats backslashes literally in LIKE. An
             // explicit escape must be exactly one character there.
             Some(_) if literal == "''" => String::new(),
             Some(prefix) => format!("{}{literal}", prefix.as_str()),
@@ -677,7 +731,10 @@ fn distinct(mut q: String) -> String {
         let tail = &source[from.len()..];
         let order = &tail[..boundary(tail, &["LIMIT", "OFFSET"])];
         let order = order.replace("repo_priority", "array_position(?1, a.repository_id)");
-        let replacement=format!("SELECT * FROM (SELECT {fields},row_number() OVER(PARTITION BY {} {order}) AS _registry_rank {from}) WHERE _registry_rank=1 ",&part[..stop]);
+        let replacement = format!(
+            "SELECT * FROM (SELECT {fields},row_number() OVER(PARTITION BY {} {order}) AS _registry_rank {from}) WHERE _registry_rank=1 ",
+            &part[..stop]
+        );
         let end = q.len() - tail.len() + tail[..boundary(tail, &["LIMIT", "OFFSET"])].len();
         q.replace_range(m.start()..end, &replacement)
     }
@@ -716,41 +773,4 @@ fn mutation(mut q: String) -> String {
         }
     }
     q
-}
-
-// A modifying CTE returns a relation. Evaluate the modification once inside
-// the enclosing transaction and expose its RETURNING rows to the next step.
-pub struct Step {
-    pub first: String,
-    pub name: String,
-    pub rest: String,
-}
-pub fn modifying_cte(q: &str) -> Option<Step> {
-    if !q.trim_start().to_ascii_uppercase().starts_with("WITH ") {
-        return None;
-    }
-    static CTE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\bWITH|,)\s+([a-z_]\w*)\s+AS\s*\(\s*(DELETE|UPDATE|INSERT)\b").unwrap()
-    });
-    let blank = TOKENS.replace_all(q, |c: &regex::Captures<'_>| " ".repeat(c[0].len()));
-    let parts = CTE.captures(&blank)?;
-    let start = parts.get(2)?.start();
-    let before = &q[..parts.get(0)?.start()];
-    let prefix = if before.trim().is_empty() { "" } else { before };
-    let end = start + boundary(&blank[start..], &[]);
-    let tail = q.get(end + 1..)?.trim_start();
-    let rest = if let Some(extra) = tail.strip_prefix(',') {
-        if prefix.is_empty() {
-            format!("WITH {extra}")
-        } else {
-            format!("{prefix},{extra}")
-        }
-    } else {
-        format!("{prefix} {tail}")
-    };
-    Some(Step {
-        first: format!("{prefix} {}", &q[start..end]),
-        name: parts[1].to_owned(),
-        rest,
-    })
 }

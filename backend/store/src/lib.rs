@@ -13,13 +13,31 @@ pub use graph::Lease;
 mod graph;
 mod pattern;
 mod plan;
-pub use arsenal_store_derive::{query, query_as, query_scalar, FromRow, Type};
+pub use arsenal_store_derive::{FromRow, Type, query, query_as, query_scalar};
 pub use error::{Error, Result};
 pub use pattern::registry_pattern;
 pub use pool::*;
 pub use query::*;
 pub use row::*;
-pub use rusqlite::types::Value as Cell;
+mod engine;
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub enum Cell {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+impl Encode for Cell {
+    fn encode(&self) -> Cell {
+        self.clone()
+    }
+}
+impl Decode for Cell {
+    fn decode(v: &Cell) -> Result<Self> {
+        Ok(v.clone())
+    }
+}
 pub struct Graph;
 pub mod driver {
     pub use crate::{Arguments, Listener, PoolOptions, Record, StorePool};
@@ -31,7 +49,12 @@ mod tests {
     #[test]
     fn schema_integrity_and_parameter_order() {
         let mut view = view::View::new().unwrap();
-        let result=view.run("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",vec![]).unwrap();
+        let result = view
+            .run(
+                "SELECT count(*) FROM registry_catalog WHERE type='table'",
+                vec![],
+            )
+            .unwrap();
         assert_eq!(result.rows[0].get::<i64, _>(0), 317);
         let result = view
             .run(
@@ -116,23 +139,58 @@ mod tests {
 #[test]
 #[ignore = "supply a captured inventory of literal query plans"]
 fn prepare_inventory() {
-    let view = view::View::new().unwrap();
+    // Parse every statement and exercise its paths on the synthetic full
+    // snapshot. A null argument can legitimately fail a required field. Count
+    // those separately from completed statements and unexpected failures.
+    let mut view = view::View::new().unwrap();
+    view.db.replay = true;
+    for rows in view.db.state.tables.values_mut() {
+        *rows = Default::default();
+    }
+    for line in include_str!("../tests/fixtures/registry-v1.ndjson").lines() {
+        let item: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(row) = item.get("row") {
+            view.db
+                .import_row(item["table"].as_str().unwrap(), row)
+                .unwrap();
+        }
+    }
+    view.db.replay = false;
+    view.db.state.dirty.clear();
+    let mut leases = 0;
+    let mut executed = 0;
+    let mut required = 0;
     let input = std::env::var("ARSENAL_QUERY_INVENTORY").unwrap();
     let statements: Vec<(String, String)> =
         serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
     let mut failed = vec![];
     for (file, sql) in &statements {
         if plan::is_lease(sql.trim_start()) {
+            leases += 1;
             plan::lock_key(sql, Vec::new()).unwrap();
             continue;
         }
         let plan = plan::lower(sql);
-        if let Err(e) = view.validate(&plan) {
-            let msg = e.to_string();
-            failed.push((file, msg, sql, plan));
+        let result = engine::Engine::parameter_count(&plan).and_then(|n| {
+            view.db.begin();
+            let result = view.db.run(&plan, vec![Cell::Null; n]);
+            view.db.rollback();
+            view.invalidations.lock().unwrap().clear();
+            result
+        });
+        match result {
+            Ok(_) => executed += 1,
+            Err(Error::Database(f)) if f.state == "23502" => required += 1,
+            Err(Error::Protocol(reason)) if reason == "invalid or missing string" => required += 1,
+            Err(e) => failed.push((file, e.to_string(), sql, plan)),
         }
     }
-    eprintln!("{} statements, {} rejected", statements.len(), failed.len());
+    eprintln!(
+        "{} statements, {leases} leases, {executed} executed, {required} null inputs rejected, {} unexpected failures",
+        statements.len(),
+        failed.len()
+    );
+
     std::fs::write(
         std::env::var("ARSENAL_QUERY_REPORT").unwrap(),
         serde_json::to_string(&failed).unwrap(),
@@ -226,10 +284,12 @@ mod contract {
         }
         let mut read = pool.begin().await.unwrap();
         read.read_only();
-        assert!(query("DELETE FROM scan_queue")
-            .execute(&mut *read)
-            .await
-            .is_err());
+        assert!(
+            query("DELETE FROM scan_queue")
+                .execute(&mut *read)
+                .await
+                .is_err()
+        );
         read.rollback().await.unwrap();
         let jobs = claim("alpha").fetch_all(&pool).await.unwrap();
         assert_eq!(jobs.len(), 2);
@@ -244,11 +304,13 @@ mod contract {
         let jobs = claim("beta").fetch_all(&reopened).await.unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].get::<String, _>("cache_path"), "low");
-        assert!(claim("gamma")
-            .fetch_all(&reopened)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            claim("gamma")
+                .fetch_all(&reopened)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let other = PoolOptions::new()
             .isolated(&format!("{scope}-other"))
             .connect(&url)

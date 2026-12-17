@@ -83,10 +83,10 @@ impl IdentityRemap {
         // Single-column foreign keys only; every user, role and group
         // reference in the schema is one.
         let fks: Vec<(String, String, String)> = arsenal_store::query_as(
-            r#"SELECT t.name, fk."from", fk."table" FROM sqlite_schema t
-               JOIN pragma_foreign_key_list(t.name) fk
+            r#"SELECT t.name, fk."from", fk."table" FROM registry_catalog t
+               JOIN registry_references(t.name) fk
                WHERE t.type='table' AND fk.seq=0 AND fk."table" IN (SELECT value FROM json_each($1))
-                 AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(t.name) other
+                 AND NOT EXISTS (SELECT 1 FROM registry_references(t.name) other
                    WHERE other.id=fk.id AND other.seq>0)"#,
         )
         .bind(&referenced)

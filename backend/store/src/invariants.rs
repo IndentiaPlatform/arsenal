@@ -74,7 +74,7 @@ fn repository_cleanup_journals_and_returns_the_deleted_batch_atomically() {
         )
     };
     assert_eq!(counts(&mut view), (2, 0));
-    view.db.execute_batch("BEGIN").unwrap();
+    view.db.begin();
     let result = view
         .run(sql, vec![repo.encode(), "filesystem".encode()])
         .unwrap();
@@ -102,7 +102,7 @@ fn repository_visibility_is_normalized_before_notification() {
     ] {
         v.run(&format!("UPDATE repositories SET {change}"), vec![])
             .unwrap();
-        v.verify_visibility().unwrap();
+        v.db.verify_visibility().unwrap();
         let row = v
             .run("SELECT visibility FROM repositories", vec![])
             .unwrap();
@@ -280,18 +280,20 @@ fn rpm_dirty_roots_and_layout_guards() {
         .unwrap();
     assert_eq!(dirty.rows.len(), 1);
     assert_eq!(dirty.rows[0].get::<String, _>(0), "linux");
-    assert!(v
-        .run(
+    assert!(
+        v.run(
             "UPDATE repository_config SET value='0' WHERE repository_id=$1",
             vec![repo.encode()]
         )
-        .is_err());
-    assert!(v
-        .run(
+        .is_err()
+    );
+    assert!(
+        v.run(
             "DELETE FROM repository_config WHERE repository_id=$1",
             vec![repo.encode()]
         )
-        .is_err());
+        .is_err()
+    );
     let source = include_str!("../../src/services/rpm_repodata_builder.rs");
     let moved = source
         .split_once("const MOVED_SQL: &str = \"")
@@ -323,12 +325,13 @@ fn origin_is_normalized_and_immutable_and_usage_tracks_deletion() {
     let origin: serde_json::Value = r.rows[0].get(0);
     assert_eq!(origin["kind"], "proxy");
     assert_eq!(origin["upstream_url"], "https://example.invalid/Path");
-    assert!(v
-        .run(
+    assert!(
+        v.run(
             "UPDATE artifacts SET origin='{}' WHERE id=$1",
             vec![id.encode()]
         )
-        .is_err());
+        .is_err()
+    );
     let usage = "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id=$1";
     assert_eq!(
         v.run(usage, vec![repo.encode()]).unwrap().rows[0].get::<i64, _>(0),
@@ -343,14 +346,15 @@ fn origin_is_normalized_and_immutable_and_usage_tracks_deletion() {
         v.run(usage, vec![repo.encode()]).unwrap().rows[0].get::<i64, _>(0),
         0
     );
-    assert!(v
-        .run(
+    assert!(
+        v.run(
             "SELECT deleted_at IS NOT NULL FROM artifacts WHERE id=$1",
             vec![id.encode()]
         )
         .unwrap()
         .rows[0]
-        .get::<bool, _>(0));
+            .get::<bool, _>(0)
+    );
 }
 
 #[test]
@@ -370,7 +374,7 @@ fn conda_shard_marks_follow_metadata_and_removal() {
 /// Produce an archive entirely in memory. All source rows here are fixtures.
 /// The export format deliberately contains no executable statements.
 fn snapshot(v: &mut View) -> (String, usize) {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::fmt::Write;
     let mut output = String::from("{\"arsenal\":1}\n");
     let mut total = 0;
@@ -535,11 +539,13 @@ async fn durable_registry_import_preserves_accounts_permissions_and_pending_jobs
     let token = claim.get::<uuid::Uuid, _>("claim_token");
     drop((db, other));
     let restarted = reopen().connect(&url).await.unwrap();
-    assert!(contract::claim("late")
-        .fetch_all(&restarted)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        contract::claim("late")
+            .fetch_all(&restarted)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let finish = |claim_token: uuid::Uuid| {
         query("DELETE FROM scan_queue WHERE id = $1 AND state = 'running' AND claim_token = $2 AND NOT requeue")
             .bind(id).bind(claim_token)
@@ -592,4 +598,168 @@ fn lifecycle_selectors_and_exclusions_protect_the_same_versions() {
     ] {
         assert!(registry_pattern(rejected).is_err());
     }
+}
+
+#[test]
+fn task_windows_and_tuple_filters_preserve_the_filtered_count() {
+    let mut v = View::new().unwrap();
+    let result=v.run("WITH sample(k,v) AS (VALUES ('a',1),('a',2),('b',3)) SELECT s.*,COUNT(*) OVER () AS total FROM sample s WHERE (s.k,s.v) IN (SELECT k,v FROM sample WHERE v>1) ORDER BY s.v DESC LIMIT 1",vec![]).unwrap();
+    assert_eq!(result.rows.len(), 1);
+    let r = &result.rows[0];
+    assert_eq!(r.get::<String, _>("k"), "b");
+    assert_eq!(r.get::<i64, _>("v"), 3);
+    assert_eq!(r.get::<i64, _>("total"), 2);
+}
+
+#[test]
+fn recursive_path_expansion_evaluates_non_recursive_union_once() {
+    let mut view = View::new().unwrap();
+    let rows=view.run("WITH RECURSIVE roots AS (SELECT 1 AS depth UNION ALL SELECT 2), paths(n) AS (SELECT depth FROM roots UNION ALL SELECT n+1 FROM paths WHERE n<3) SELECT n, count(*) AS hits FROM paths GROUP BY n ORDER BY n",vec![]).unwrap().rows;
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.get::<i64, _>("hits"))
+            .collect::<Vec<_>>(),
+        [1, 2, 2]
+    );
+}
+
+#[test]
+fn failed_batch_and_nested_rollback_leave_no_rows_or_side_effects() {
+    let mut view = View::new().unwrap();
+    view.db.begin();
+    view.run("INSERT INTO groups(name) VALUES ('keep')", vec![])
+        .unwrap();
+    let failure = view
+        .run("INSERT INTO groups(name) VALUES ('other'),('keep')", vec![])
+        .err()
+        .unwrap();
+    assert!(failure.as_database_error().unwrap().is_unique_violation());
+    view.db.begin();
+    view.run("DELETE FROM groups", vec![]).unwrap();
+    view.db.rollback();
+    let rows = view.run("SELECT g.* FROM groups g", vec![]).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<String, _>("name"), "keep");
+    view.abort();
+    assert!(view.invalidations.lock().unwrap().is_empty());
+    assert!(
+        view.run("SELECT * FROM groups", vec![])
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn read_only_projection_rejects_writes_in_a_cte() {
+    let mut v = View::new().unwrap();
+    v.db.readonly = true;
+    let err = v
+        .run(
+            "WITH changed AS (DELETE FROM users RETURNING id) SELECT * FROM changed",
+            vec![],
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.as_database_error().unwrap().state, "25006");
+}
+
+/// Synthetic snapshot produced with source constraints and triggers enabled.
+/// It has one row per table and a second peer for the peer connection.
+/// No live accounts, tokens or customer records are used.
+#[tokio::test]
+#[ignore = "requires a running IndentiaDB tenant"]
+async fn durable_registry_every_source_field_survives_reopen() {
+    use crate::graph::Remote;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    let input = include_str!("../tests/fixtures/registry-v1.ndjson");
+    let url = std::env::var("INDENTIADB_URL").unwrap();
+    let tenant = std::env::var("ARSENAL_TENANT").unwrap();
+    let scope = uuid::Uuid::new_v4().to_string();
+    let remote = Remote::new(&url, &tenant, Some(&scope)).unwrap();
+    let mut expected = BTreeMap::<String, Vec<Value>>::new();
+    let mut cells = 0;
+    for line in input.lines() {
+        let mut item: Value = serde_json::from_str(line).unwrap();
+        let table = item["table"].as_str().unwrap_or_default().to_owned();
+        let Some(row) = item.get_mut("row") else {
+            continue;
+        };
+        let schema = &archive::SCHEMA[&table];
+        for (k, v) in row.as_object_mut().unwrap() {
+            cells += 1;
+            if schema[k] == "timestamptz" && !v.is_null() {
+                let ts = v
+                    .as_str()
+                    .unwrap()
+                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .unwrap();
+                *v = Value::String(ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+            }
+        }
+        expected.entry(table).or_default().push(row.take());
+    }
+    assert_eq!((expected.len(), cells), (316, 2892));
+    assert_eq!(view::restore(&remote, input.as_bytes()).await.unwrap(), 317);
+    drop(remote);
+    let pool = PoolOptions::new()
+        .isolated(&scope)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    for table in archive::tables() {
+        let rows: Vec<Value> = query_scalar(format!("SELECT row_to_json(t) FROM {table} t"))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let mut wanted = expected.remove(table).unwrap_or_default();
+        assert_eq!(rows.len(), wanted.len(), "row count in {table}");
+        for actual in rows {
+            let i = wanted
+                .iter()
+                .position(|row| {
+                    row.as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(k, v)| actual.get(k) == Some(v))
+                })
+                .unwrap_or_else(|| panic!("different values in {table}"));
+            wanted.swap_remove(i);
+        }
+    }
+    assert!(expected.is_empty());
+    tx.commit().await.unwrap();
+}
+
+#[test]
+fn replacing_and_removing_a_tag_does_not_corrupt_other_metadata() {
+    let mut view = View::new().unwrap();
+    let repo = repository(&mut view, "npm");
+    let upsert = "INSERT INTO npm_dist_tags(repository_id,name,tags) VALUES ($1,'demo',$2) ON CONFLICT(repository_id,name) DO UPDATE SET tags=npm_dist_tags.tags || EXCLUDED.tags";
+    for tags in [
+        serde_json::json!({"next":"1.0","latest":"0.9","other":null}),
+        serde_json::json!({"latest":"1.1"}),
+    ] {
+        view.run(upsert, vec![repo.encode(), tags.encode()])
+            .unwrap();
+    }
+    view.run(
+        "UPDATE npm_dist_tags SET tags=tags - $1 WHERE repository_id=$2 AND tags ? $1",
+        vec!["next".encode(), repo.encode()],
+    )
+    .unwrap();
+    let row = &view
+        .run(
+            "SELECT tags,'{}' || '{}' AS literal FROM npm_dist_tags",
+            vec![],
+        )
+        .unwrap()
+        .rows[0];
+    assert_eq!(
+        row.get::<serde_json::Value, _>("tags"),
+        serde_json::json!({"latest":"1.1","other":null})
+    );
+    assert_eq!(row.get::<String, _>("literal"), "{}{}");
 }

@@ -1,11 +1,7 @@
 //! Faults, timing and observations scoped to a single test pool. These never
 //! enter a graph revision and do not require administrative privileges.
-use crate::Result;
-use rusqlite::{functions::FunctionFlags, Connection};
-use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc,
-};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Waiting<'a>(&'a AtomicUsize);
 impl<'a> Waiting<'a> {
@@ -20,37 +16,9 @@ impl Drop for Waiting<'_> {
     }
 }
 
-pub fn counter(db: &Connection, name: &str) -> Result<Arc<AtomicUsize>> {
-    let count = Arc::new(AtomicUsize::new(0));
-    let calls = count.clone();
-    db.create_scalar_function(name, 0, FunctionFlags::SQLITE_UTF8, move |_| {
-        Ok((calls.fetch_add(1, Ordering::SeqCst) + 1) as i64)
-    })?;
-    Ok(count)
-}
-
-pub fn install(db: &Connection) -> Result<Arc<AtomicU64>> {
-    let pause = Arc::new(AtomicU64::new(0));
-    let requested = pause.clone();
-    db.create_scalar_function("fixture_pause", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
-        requested.store(u64::from(ctx.get::<u32>(0)?), Ordering::SeqCst);
-        Ok(0)
-    })?;
-    // Test builders use a repeated character for predictable SHA-256 values.
-    db.create_scalar_function("repeat", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
-        let text = ctx.get::<String>(0)?;
-        let count = ctx.get::<u32>(1)? as usize;
-        if count > 65536 || text.len().saturating_mul(count) > 65536 {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        Ok(text.repeat(count))
-    })?;
-    Ok(pause)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::{query, query_scalar, PoolOptions};
+    use crate::{PoolOptions, query, query_scalar};
     use std::{sync::atomic::Ordering, time::Duration};
 
     #[tokio::test]
@@ -117,11 +85,16 @@ mod tests {
 
     #[test]
     fn conda_mark_observer_ignores_non_package_writes() {
-        use crate::{view::View, Encode, Row};
+        use crate::{Encode, Row, view::View};
         let mut view = View::new().unwrap();
-        let calls = super::counter(&view.db, "observe_conda_mark").unwrap();
+        let calls = view
+            .db
+            .counters
+            .entry("observe_conda_mark".into())
+            .or_default()
+            .clone();
         view.db
-            .execute_batch(
+            .fixture(
                 "CREATE TRIGGER observe_conda INSTEAD OF INSERT ON registry_conda_mark
                 BEGIN SELECT observe_conda_mark(); END;",
             )

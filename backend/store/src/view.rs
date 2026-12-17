@@ -1,18 +1,12 @@
 //! Rebuildable in-process query evaluator. No file, network endpoint, or
 //! fallback persistence. Only IndentiaDB can acknowledge a write.
-use crate::{graph::Remote, plan, Cell, Error, Record, Response, Result};
-use rusqlite::{
-    config::DbConfig,
-    hooks::{AuthAction, AuthContext, Authorization},
-    params_from_iter, Connection, OptionalExtension,
-};
+use crate::engine::Engine;
+use crate::{Cell, Error, Response, Result, graph::Remote, plan};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use serde_json::{Value, json};
+
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
-const SCHEMA: &str = include_str!("schema.sql");
-const BOOTSTRAP: &str = include_str!("seed.sql");
 #[derive(Serialize, Deserialize)]
 struct Change {
     table: String,
@@ -53,150 +47,49 @@ fn decode(v: Value) -> Result<Cell> {
         ),
     })
 }
-type Dirty = Arc<Mutex<BTreeSet<(String, i64)>>>;
 pub(crate) struct View {
-    pub db: Connection,
-    #[cfg(feature = "test-support")]
-    pause: Arc<std::sync::atomic::AtomicU64>,
-    dirty: Dirty,
+    pub db: Engine,
     head: String,
     pub invalidations: Arc<Mutex<Vec<(String, String)>>>,
 }
 impl View {
     pub fn new() -> Result<Self> {
-        let mut db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF;",
-        )?;
-        let invalidations = Arc::new(Mutex::new(Vec::new()));
-        plan::register(&db, invalidations.clone())?;
-        #[cfg(feature = "test-support")]
-        let pause = crate::fixtures::install(&db)?;
-        db.execute_batch(SCHEMA)?;
-        db.execute_batch("BEGIN; PRAGMA defer_foreign_keys=ON;")?;
-        db.execute_batch(BOOTSTRAP)?;
-        db.execute_batch("COMMIT;")?;
-        db.execute_batch(include_str!("rules.sql"))?;
-        db.execute_batch(include_str!("rpm.sql"))?;
-        let dirty = Dirty::default();
-        let inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let marker = inserted.clone();
-        db.create_scalar_function(
-            "registry_inserted",
-            0,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-            move |_| Ok(marker.load(std::sync::atomic::Ordering::Relaxed)),
-        )?;
-        let sink = dirty.clone();
-        // SQLite's fast path for DELETE without a predicate skips update_hook.
-        // SQLITE_IGNORE for SQLITE_DELETE still permits the delete, but makes
-        // SQLite visit each row so the revision includes every removal.
-        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Delete { .. } if ctx.database_name == Some("main") => Authorization::Ignore,
-            _ => Authorization::Allow,
-        }))?;
-        db.update_hook(Some(
-            move |action: rusqlite::hooks::Action, db: &str, table: &str, id: i64| {
-                if db != "main" {
-                    return;
-                }
-                if table == "scan_queue" {
-                    inserted.store(
-                        matches!(action, rusqlite::hooks::Action::SQLITE_INSERT),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-                if !table.starts_with("sqlite_") {
-                    sink.lock().unwrap().insert((table.to_owned(), id));
-                }
-            },
-        ))?;
+        let invalidations = Arc::default();
+        let db = Engine::new(Arc::clone(&invalidations))?;
         Ok(Self {
             db,
-            #[cfg(feature = "test-support")]
-            pause,
-            dirty,
             head: String::new(),
             invalidations,
         })
     }
-    fn clear(&self) {
-        self.dirty.lock().unwrap().clear();
-        self.invalidations.lock().unwrap().clear()
-    }
     pub fn abort(&mut self) {
-        if !self.db.is_autocommit() {
-            let _ = self.db.execute_batch("ROLLBACK");
-        }
-        self.clear();
+        self.db.abort()
     }
-    // The visibility mirror is maintained by AFTER triggers, so a column
-    // CHECK would reject legacy writes before normalization. Replay and
-    // import bypass triggers and must validate the final pair explicitly.
-    pub(crate) fn verify_visibility(&self) -> Result<()> {
-        if self.db.prepare("SELECT 1 FROM repositories WHERE visibility IS NULL OR is_public IS NOT (visibility='public') LIMIT 1")?.exists([])? {
-            return Err(Error::invalid("repository visibility"));
-        }
-        Ok(())
-    }
-
-    fn apply(&mut self, mut items: Vec<Revision>) -> Result<()> {
-        self.db
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
-        let applied = (|| -> Result<()> {
-            self.db.execute_batch("PRAGMA foreign_keys=OFF;BEGIN;")?;
-            while let Some(commit) = items.pop() {
-                for c in &commit.changes {
-                    if !c
-                        .table
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        || c.table.starts_with("sqlite_")
-                    {
-                        return Err(Error::invalid("table"));
-                    }
-                    self.db.execute(
-                        &format!("DELETE FROM \"{}\" WHERE rowid=?1", c.table),
-                        [c.id],
-                    )?;
-                }
-                for c in commit.changes {
-                    if let Some(fields) = c.fields {
-                        let mut params = vec![Cell::Integer(c.id)];
-                        for field in fields {
-                            params.push(decode(field)?)
-                        }
-                        let mut columns = self
-                            .db
-                            .prepare(&format!("SELECT * FROM \"{}\" LIMIT 0", c.table))?
-                            .column_names()
-                            .map(|n| format!("\"{n}\""))
-                            .collect::<Vec<_>>();
-                        if columns.len() + 1 != params.len() {
-                            return Err(Error::invalid("incompatible revision schema"));
-                        }
-                        columns.insert(0, "rowid".to_string());
-                        let sql = format!(
-                            "INSERT INTO \"{}\" ({}) VALUES ({})",
-                            c.table,
-                            columns.join(","),
-                            vec!["?"; params.len()].join(",")
-                        );
-                        self.db.execute(&sql, params_from_iter(params))?;
-                    }
+    fn apply(&mut self, items: Vec<Revision>) -> Result<()> {
+        self.db.begin();
+        let applied = (|| {
+            for revision in items.into_iter().rev() {
+                for c in revision.changes {
+                    let fields = c
+                        .fields
+                        .map(|v| {
+                            v.into_iter()
+                                .map(decode)
+                                .collect::<Result<Vec<_>>>()
+                                .map(Arc::new)
+                        })
+                        .transpose()?;
+                    self.db.state.put(&c.table, c.id, fields)?;
                 }
             }
-            self.verify_visibility()?;
-            if self.db.prepare("PRAGMA foreign_key_check")?.exists([])? {
-                return Err(Error::invalid("reference in revision"));
-            }
-            self.db.execute_batch("COMMIT")?;
-            Ok(())
+            self.db.verify(true)
         })();
-        self.abort();
-        self.db.execute_batch("PRAGMA foreign_keys=ON;")?;
-        self.db
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, true)?;
+        if applied.is_ok() {
+            self.db.release()?;
+            self.db.state.dirty.clear();
+        } else {
+            self.db.rollback();
+        }
         applied
     }
     pub async fn refresh(&mut self, remote: &Remote) -> Result<Vec<(String, String)>> {
@@ -228,53 +121,29 @@ impl View {
         self.head = head;
         Ok(events)
     }
-    fn delta(&self) -> Result<Option<String>> {
+    fn delta(&mut self) -> Result<Option<String>> {
         #[cfg(feature = "test-support")]
-        if self
-            .db
-            .prepare_cached(
-                "SELECT 1 FROM sqlite_schema WHERE name='fixture_veto' AND type='table'",
-            )?
-            .exists([])?
-            && self
-                .db
-                .prepare_cached("SELECT 1 FROM fixture_veto LIMIT 1")?
-                .exists([])?
-        {
+        if self.db.state.veto {
             return Err(Error::fault("23514", "injected deferred commit failure"));
         }
-        let keys = self.dirty.lock().unwrap().clone();
         let events = self.invalidations.lock().unwrap().clone();
-        if keys.is_empty() && events.is_empty() {
+        if self.db.state.dirty.is_empty() && events.is_empty() {
             return Ok(None);
         }
-        if self
-            .db
-            .query_row("PRAGMA defer_foreign_keys", [], |row| row.get::<_, bool>(0))?
-            && self.db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        {
-            return Err(Error::fault("23503", "invalid reference"));
-        }
-        let mut changes = Vec::with_capacity(keys.len());
-        for (table, id) in keys {
-            if table == "repositories" && self.db.prepare_cached(
-                "SELECT 1 FROM repositories WHERE rowid=?1 AND (visibility IS NULL OR is_public IS NOT (visibility='public'))"
-            )?.exists([id])? {
-                return Err(Error::invalid("repository visibility"));
-            }
+        self.db.verify(false)?;
+        let mut changes = Vec::new();
+        for (table, id) in &self.db.state.dirty {
             let fields = self
                 .db
-                .query_row(
-                    &format!("SELECT * FROM \"{table}\" WHERE rowid=?1"),
-                    [id],
-                    |row| {
-                        (0..row.as_ref().column_count())
-                            .map(|i| row.get::<_, Cell>(i).map(encode))
-                            .collect::<rusqlite::Result<Vec<_>>>()
-                    },
-                )
-                .optional()?;
-            changes.push(Change { table, id, fields });
+                .state
+                .rows(table)?
+                .get(id)
+                .map(|row| row.iter().cloned().map(encode).collect());
+            changes.push(Change {
+                table: table.clone(),
+                id: *id,
+                fields,
+            });
         }
         Ok(Some(
             serde_json::to_string(&Revision {
@@ -292,11 +161,13 @@ impl View {
         } else {
             None
         };
-        self.db.execute_batch("COMMIT")?;
+        self.db.release()?;
+        self.db.readonly = false;
+        self.db.state.deferred = false;
         if let Some(next) = next {
             self.head = next;
         }
-        self.dirty.lock().unwrap().clear();
+        self.db.state.dirty.clear();
         let events = std::mem::take(&mut *self.invalidations.lock().unwrap());
         Ok(events)
     }
@@ -305,7 +176,7 @@ impl View {
         #[cfg(feature = "test-support")]
         {
             // Hold the transaction open without blocking the Tokio runtime.
-            let ms = self.pause.swap(0, std::sync::atomic::Ordering::SeqCst);
+            let ms = std::mem::take(&mut self.db.pause);
             if ms != 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
@@ -315,110 +186,21 @@ impl View {
 
     pub fn run(&mut self, sql: &str, params: Vec<Cell>) -> Result<Response> {
         let query = plan::lower(sql);
-        let result = self.execute(&query, params, false);
-        if let Err(e) = &result {
-            if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("HY000") {
-                tracing::warn!(statement=%&crate::graph::hash(sql)[..12],error=%e,"unsupported registry query");
-                #[cfg(debug_assertions)]
-                if std::env::var_os("ARSENAL_TEST_QUERY_TRACE").is_some() {
-                    eprintln!("PLAN {query} => {e}");
-                }
+        let result = self.db.run(&query, params);
+        if let Err(e) = &result
+            && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("HY000")
+        {
+            tracing::warn!(statement=%&crate::graph::hash(sql)[..12],error=%e,"unsupported registry query");
+            #[cfg(debug_assertions)]
+            if std::env::var_os("ARSENAL_TEST_QUERY_TRACE").is_some() {
+                eprintln!("PLAN {query} => {e}");
             }
         }
-        result
-    }
-    fn step<T>(
-        &self,
-        step: plan::Step,
-        params: Option<&[Cell]>,
-        finish: impl FnOnce(&str) -> Result<T>,
-    ) -> Result<T> {
-        let stmt = self.db.prepare(&step.first)?;
-        let count = stmt.parameter_count();
-        let columns = stmt
-            .column_names()
-            .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
-            .collect::<Vec<_>>();
-        drop(stmt);
-        let temp = format!("temp.\"{}\"", step.name);
-        let output = if let Some(all) = params {
-            let values = all
-                .get(..count)
-                .ok_or_else(|| Error::invalid("CTE parameters"))?;
-            Some(self.execute(&step.first, values.to_vec(), false)?)
-        } else {
-            None
-        };
-        if columns.is_empty() {
-            return finish(&step.rest);
-        }
-        self.db
-            .execute_batch(&format!("CREATE TEMP TABLE {temp} ({})", columns.join(",")))?;
-        let result = (|| -> Result<T> {
-            if let Some(res) = output {
-                let mut insert = self.db.prepare(&format!(
-                    "INSERT INTO {temp} VALUES ({})",
-                    vec!["?"; columns.len()].join(",")
-                ))?;
-                for row in res.rows {
-                    insert.execute(params_from_iter(row.data))?;
-                }
-            }
-            finish(&step.rest)
-        })();
-        self.db.execute_batch(&format!("DROP TABLE {temp}"))?;
         result
     }
     #[cfg(test)]
     pub fn validate(&self, sql: &str) -> Result<()> {
-        if let Some(step) = plan::modifying_cte(sql) {
-            return self.step(step, None, |q| self.validate(q));
-        }
-        self.db.prepare(sql)?;
-        Ok(())
-    }
-
-    fn execute(&self, sql: &str, mut params: Vec<Cell>, cte_tail: bool) -> Result<Response> {
-        if let Some(step) = plan::modifying_cte(sql) {
-            // A journal write can be followed by a second write returning
-            // rows. Lower each step before asking SQLite to prepare the tail.
-            return self.step(step, Some(&params), |q| {
-                self.execute(q, params.clone(), true)
-            });
-        }
-        let mut stmt = self.db.prepare_cached(sql)?;
-        if cte_tail {
-            // Some numbered parameters were consumed only by earlier steps.
-            params.truncate(stmt.parameter_count());
-        }
-        let n = stmt.column_count();
-        let names = Arc::new(
-            stmt.column_names()
-                .map(|k| {
-                    k.split(':')
-                        .next()
-                        .unwrap()
-                        .trim_end_matches(['!', '?'])
-                        .to_string()
-                })
-                .collect::<Vec<_>>(),
-        );
-        let readonly = stmt.readonly();
-        let mut cursor = stmt.query(params_from_iter(params))?;
-        let mut rows = vec![];
-        while let Some(r) = cursor.next()? {
-            let data = (0..n)
-                .map(|i| r.get(i))
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.push(Record {
-                names: names.clone(),
-                data,
-            })
-        }
-        Ok(Response {
-            rows,
-            changes: if readonly { 0 } else { self.db.changes() },
-        })
+        Engine::validate(sql)
     }
 }
 
@@ -431,15 +213,12 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
     if !remote.head().await?.is_empty() {
         return Err(Error::invalid("destination tenant is not empty"));
     }
-    let view = View::new()?;
-    view.db
-        .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
-    view.db.execute_batch("PRAGMA foreign_keys=OFF;BEGIN")?;
-    for table in archive::tables() {
-        view.db.execute(
-            &format!("DELETE FROM \"{table}\" WHERE rowid IS NOT NULL"),
-            [],
-        )?;
+    let mut view = View::new()?;
+    view.db.replay = true;
+    view.db.state.high_water.clear();
+    view.db.begin();
+    for table in view.db.state.tables.values_mut() {
+        *table = Arc::default();
     }
     let mut counts: BTreeMap<&str, usize> = archive::tables()
         .filter(|t| *t != "migration_sync_history")
@@ -447,7 +226,7 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
         .collect();
     let mut total = 0usize;
     let mut complete = false;
-    let mut readback = BTreeMap::new();
+
     for (line_no, line) in reader.lines().enumerate() {
         let line = line?;
         let problem = || Error::invalid(&format!("snapshot data on line {}", line_no + 1));
@@ -506,26 +285,10 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
                 return Err(problem());
             }
         }
-        let sql = archive::insert(table, &row, false)?;
-        view.db
-            .prepare_cached(&sql)?
-            .execute([row.to_string()])
-            .map_err(|_| problem())?;
-        // Check the source against the typed view before staging anything.
-        // The later fingerprint compares that view to the remote replay.
-        if !readback.contains_key(table) {
-            let projection = archive::project(table)?;
-            readback.insert(
-                table.to_owned(),
-                format!("SELECT {projection} FROM \"{table}\" t WHERE t.rowid=last_insert_rowid()"),
-            );
-        }
-        let text: String = view
+        let projected = view
             .db
-            .prepare_cached(&readback[table])?
-            .query_row([], |r| r.get(0))
-            .map_err(|_| problem())?;
-        let projected: Value = serde_json::from_str(&text).map_err(|_| problem())?;
+            .import_row(table, &row)
+            .map_err(|e| Error::Protocol(format!("{}: {e}", problem())))?;
         if row
             .as_object()
             .unwrap()
@@ -540,10 +303,7 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
     if !complete || total == 0 {
         return Err(Error::invalid("truncated or empty snapshot"));
     }
-    view.verify_visibility()?;
-    if view.db.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err(Error::invalid("dangling snapshot reference"));
-    }
+    view.db.verify(true)?;
     // Persist the seed deletions as a separate first revision. A source may
     // assign its built-in roles different IDs, or insert them in a different order.
     let expected = fingerprint(&view.db)?;
@@ -551,15 +311,8 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
     let mut chunk = vec![];
     let mut bytes = 0;
     for table in archive::tables() {
-        let mut stmt = view
-            .db
-            .prepare(&format!("SELECT rowid,* FROM \"{table}\" ORDER BY rowid"))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let fields = (1..row.as_ref().column_count())
-                .map(|i| row.get::<_, Cell>(i).map(encode))
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (&id, row) in view.db.state.rows(table)? {
+            let fields = row.iter().cloned().map(encode).collect();
             let change = Change {
                 table: table.to_string(),
                 id,
@@ -582,15 +335,13 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
     if !chunk.is_empty() {
         chunks.push(chunk)
     }
-    view.db.execute_batch("ROLLBACK")?;
+    view.db.rollback();
     let mut initial = vec![];
     for table in archive::tables() {
-        let mut stmt = view.db.prepare(&format!("SELECT rowid FROM \"{table}\""))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
+        for &id in view.db.state.rows(table)?.keys() {
             initial.push(Change {
                 table: table.into(),
-                id: row.get(0)?,
+                id,
                 fields: None,
             });
         }
@@ -619,16 +370,15 @@ pub(crate) async fn restore<R: std::io::BufRead>(remote: &Remote, reader: R) -> 
     Ok(total)
 }
 
-fn fingerprint(db: &Connection) -> Result<[u8; 32]> {
+fn fingerprint(db: &Engine) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     for table in crate::archive::tables() {
-        let mut stmt = db.prepare(&format!("SELECT rowid,* FROM \"{table}\" ORDER BY rowid"))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let data = (0..row.as_ref().column_count())
-                .map(|i| row.get::<_, Cell>(i).map(encode))
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (&id, row) in db.state.rows(table)? {
+            let data = std::iter::once(Cell::Integer(id))
+                .chain(row.iter().cloned())
+                .map(encode)
+                .collect::<Vec<_>>();
             let encoded = serde_json::to_vec(&(table, data))
                 .map_err(|_| Error::invalid("registry fingerprint"))?;
             digest.update((encoded.len() as u64).to_le_bytes());
@@ -636,4 +386,49 @@ fn fingerprint(db: &Connection) -> Result<[u8; 32]> {
         }
     }
     Ok(digest.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Encode, Row};
+
+    #[test]
+    fn v1_revision_replay_preserves_ids_and_rejects_partial_updates() {
+        let mut v = View::new().unwrap();
+        let change = json!({"table":"advisory_deltas","id":43,"fields":[43,"maven","sample","[]",0,"2026-03-01T10:00:00.000000Z",null]});
+        let revision = |changes: Value| {
+            serde_json::from_value::<Revision>(
+                json!({"parent":"","nonce":Uuid::nil(),"changes":changes}),
+            )
+            .unwrap()
+        };
+        v.apply(vec![revision(json!([change]))]).unwrap();
+        let result = v
+            .run("SELECT id,name FROM advisory_deltas", vec![])
+            .unwrap();
+        assert_eq!(result.rows[0].get::<i64, _>("id"), 43);
+        assert_eq!(result.rows[0].get::<String, _>("name"), "sample");
+        let deletion = json!({"table":"advisory_deltas","id":43,"fields":null});
+        let malformed = json!({"table":"advisory_deltas","id":44,"fields":[44]});
+        assert!(
+            v.apply(vec![revision(json!([deletion, malformed]))])
+                .is_err()
+        );
+        assert_eq!(
+            v.run("SELECT * FROM advisory_deltas", vec![])
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        v.apply(vec![revision(json!([deletion]))]).unwrap();
+        let created = v
+            .run(
+                "INSERT INTO advisory_deltas(ecosystem,name) VALUES ('maven',$1) RETURNING id",
+                vec!["next".encode()],
+            )
+            .unwrap();
+        assert_eq!(created.rows[0].get::<i64, _>(0), 44);
+    }
 }

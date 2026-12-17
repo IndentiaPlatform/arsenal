@@ -6396,7 +6396,7 @@ mod tests {
                 return;
             };
             let defs: Vec<(String, String)> = arsenal_store::query_as(
-                "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'scan_results' \
+                "SELECT name, sql FROM registry_catalog WHERE type = 'index' AND tbl_name = 'scan_results' \
                  AND name IN ('idx_scan_results_dedup', 'idx_scan_results_dedup_local')",
             )
             .fetch_all(&pool)

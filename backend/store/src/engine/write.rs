@@ -1,0 +1,631 @@
+use super::*;
+use serde_json::Value as Json;
+fn position(fields: &[String], key: &str) -> Result<usize> {
+    fields
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(key))
+        .ok_or_else(|| invalid(format!("unknown column {key}")))
+}
+fn record(table: &str, id: i64, row: Data) -> Binding {
+    Binding {
+        alias: table.into(),
+        names: CAT.tables[table].fields.clone(),
+        row,
+        id: Some(id),
+    }
+}
+fn scope(b: &Binding) -> Context {
+    Context {
+        bindings: vec![b.clone()],
+        ..Default::default()
+    }
+}
+fn fields(b: &Binding, keys: &[Ident]) -> Result<Vec<Cell>> {
+    keys.iter()
+        .map(|k| Ok(b.row[position(&b.names, &k.value)?].clone()))
+        .collect()
+}
+fn target(f: &TableFactor) -> Result<(String, String)> {
+    let TableFactor::Table { name: n, alias, .. } = f else {
+        return Err(invalid("mutation target"));
+    };
+    Ok((
+        name(n),
+        alias
+            .as_ref()
+            .map(|x| name(&x.name))
+            .unwrap_or_else(|| name(n)),
+    ))
+}
+fn index_key(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"')
+        .collect()
+}
+fn applies(key: &Key, conflict: &OnConflict) -> bool {
+    match &conflict.conflict_target {
+        None => true,
+        Some(ConflictTarget::OnConstraint(n)) => key.name == name(n),
+        Some(ConflictTarget::Columns(cols)) => {
+            let input = cols
+                .iter()
+                .map(|k| k.value.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let stored = key
+                .columns
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            index_key(&input) == index_key(&stored)
+        }
+    }
+}
+fn violation(key: &Key, table: &str) -> Error {
+    let cols = key
+        .columns
+        .iter()
+        .map(|k| format!("{table}.{}", name(k)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::constraint(
+        "23505",
+        &key.name,
+        &format!("UNIQUE constraint failed: {cols}"),
+    )
+}
+impl Engine {
+    fn check_row(&mut self, table: &str, b: &Binding) -> Result<()> {
+        let t = &CAT.tables[table];
+        if b.row.len() != t.fields.len() {
+            return Err(invalid("wrong number of revision fields"));
+        }
+        for &i in &t.required {
+            if b.row[i].null() {
+                return Err(Error::fault(
+                    "23502",
+                    &format!("NOT NULL constraint failed: {table}.{}", t.fields[i]),
+                ));
+            }
+        }
+        for (key, expr) in &t.checks {
+            let check = self.eval(&scope(b), expr)?;
+            if !check.null() && !check.truth() {
+                return Err(Error::constraint(
+                    "23514",
+                    key,
+                    &format!("CHECK constraint failed: {key}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn key(&mut self, b: &Binding, k: &Key) -> Result<Option<Vec<Cell>>> {
+        let ctx = scope(b);
+        if !self.condition(&ctx, k.filter.as_ref())? {
+            return Ok(None);
+        }
+        let vs = self.values(&ctx, &k.columns)?;
+        if vs.iter().any(Cell::null) {
+            if k.primary {
+                return Err(Error::fault("23502", "null primary key"));
+            }
+            return Ok(None);
+        }
+        Ok(Some(vs))
+    }
+    fn conflict(
+        &mut self,
+        table: &str,
+        b: &Binding,
+        skip: Option<i64>,
+    ) -> Result<Option<(&'static Key, i64)>> {
+        let rows = self.state.tables[table].clone();
+        for k in &CAT.tables[table].keys {
+            let Some(values) = self.key(b, k)? else {
+                continue;
+            };
+            for (&id, row) in rows.iter() {
+                if Some(id) != skip
+                    && self.key(&record(table, id, row.clone()), k)?.as_ref() == Some(&values)
+                {
+                    return Ok(Some((k, id)));
+                }
+            }
+        }
+        Ok(None)
+    }
+    fn references(&self, table: &str, b: &Binding) -> Result<()> {
+        for fk in &CAT.tables[table].refs {
+            let keys = fields(b, &fk.columns)?;
+            if keys.iter().any(Cell::null) {
+                continue;
+            }
+            let parent = name(&fk.foreign_table);
+            if !self.state.rows(&parent)?.iter().any(|(&id, v)| {
+                fields(&record(&parent, id, v.clone()), &fk.referred_columns)
+                    .is_ok_and(|vs| vs == keys)
+            }) {
+                return Err(Error::constraint(
+                    "23503",
+                    &fk.name.as_ref().map(name).unwrap_or_default(),
+                    &format!("FOREIGN KEY constraint failed: {table}.{parent}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn verify_visibility(&self) -> Result<()> {
+        let fields = &CAT.tables["repositories"].fields;
+        let v = position(fields, "visibility")?;
+        let p = position(fields, "is_public")?;
+        for r in self.state.rows("repositories")?.values() {
+            if r[v].null() || r[p].null() || r[p].truth() != (r[v] == "public".encode()) {
+                return Err(Error::invalid("repository visibility"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn verify(&mut self, full: bool) -> Result<()> {
+        for (table, t) in &CAT.tables {
+            let rows = self.state.tables[table].clone();
+            let mut sets = vec![BTreeSet::new(); t.keys.len()];
+            for (&id, row) in rows.iter() {
+                let b = record(table, id, row.clone());
+                if full {
+                    self.check_row(table, &b)?;
+                    for (i, key) in t.keys.iter().enumerate() {
+                        if let Some(v) = self.key(&b, key)?
+                            && !sets[i].insert(read::tuple_key(&v)?)
+                        {
+                            return Err(violation(key, table));
+                        }
+                    }
+                }
+                if full || self.state.deferred || self.state.dirty.contains(&(table.clone(), id)) {
+                    self.references(table, &b)?
+                }
+            }
+        }
+        self.verify_visibility()
+    }
+    fn fresh(&mut self, table: &str) -> Result<Binding> {
+        let t = CAT
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid(format!("unknown table {table}")))?;
+        let id = self
+            .state
+            .high_water
+            .get(table)
+            .copied()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or_else(|| invalid("row identifier overflow"))?;
+        let mut values = vec![Cell::Null; t.fields.len()];
+        for (i, e) in &t.defaults {
+            values[*i] = self.eval(&Context::default(), e)?
+        }
+        Ok(record(table, id, Arc::new(values)))
+    }
+    fn prepare_id(&self, table: &str, b: &mut Binding) -> Result<i64> {
+        let mut id = b.id.ok_or_else(|| invalid("missing row identifier"))?;
+        if let Some(i) = CAT.tables[table].serial {
+            if b.row[i].null() {
+                Arc::make_mut(&mut b.row)[i] = id.encode()
+            } else {
+                id = i64::decode(&b.row[i])?;
+                b.id = Some(id)
+            }
+        }
+        Ok(id)
+    }
+    pub(crate) fn import_row(&mut self, table: &str, data: &Json) -> Result<Json> {
+        let mut b = self.fresh(table)?;
+        let types = &crate::archive::SCHEMA[table];
+        for (i, field) in b.names.iter().enumerate() {
+            let Some(value) = data.get(field) else {
+                continue;
+            };
+            let ty = &types[field];
+            Arc::make_mut(&mut b.row)[i] = if value.is_null() {
+                Cell::Null
+            } else if ty == "bytea" {
+                Cell::Blob(
+                    hex::decode(
+                        value
+                            .as_str()
+                            .and_then(|v| v.strip_prefix("\\x"))
+                            .ok_or_else(|| invalid("archive bytes"))?,
+                    )
+                    .map_err(invalid)?,
+                )
+            } else if ty.starts_with('_') || ty.starts_with("json") {
+                value.to_string().encode()
+            } else {
+                scalar::json_cell(value)
+            };
+        }
+        let id = self.prepare_id(table, &mut b)?;
+        if self.state.rows(table)?.contains_key(&id) {
+            return Err(invalid("duplicate row identifier"));
+        }
+        self.state.put(table, id, Some(b.row.clone()))?;
+        scalar::project(&b)
+    }
+    #[cfg(feature = "test-support")]
+    pub fn fixture(&mut self, sql: &str) -> Result<()> {
+        let boundary =
+            regex::Regex::new(r"(?i)\b(?:CREATE\s+(?:TEMP\s+)?TRIGGER|DROP\s+TRIGGER)\s+").unwrap();
+        let mut starts = boundary
+            .find_iter(sql)
+            .map(|m| m.start())
+            .collect::<Vec<_>>();
+        starts.push(sql.len());
+        if starts.len() < 2 {
+            return Err(invalid("expected test rule"));
+        }
+        let raise = regex::Regex::new(r"(?i)RAISE\(\s*(?:ABORT|FAIL|ROLLBACK)\s*,").unwrap();
+        for pair in starts.windows(2) {
+            let fragment = sql[pair[0]..pair[1]].trim();
+            if fragment.to_uppercase().starts_with("DROP") {
+                let id = fragment
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .last()
+                    .unwrap();
+                self.fixtures.retain(|r| r.name != id);
+            } else {
+                self.fixtures
+                    .push(rule(&raise.replace_all(fragment, "registry_raise("))?)
+            }
+        }
+        Ok(())
+    }
+    fn fire(
+        &mut self,
+        table: &str,
+        timing: &str,
+        event: &str,
+        old: Option<&Binding>,
+        new: Option<&Binding>,
+        changed: &[String],
+    ) -> Result<()> {
+        if self.replay {
+            return Ok(());
+        }
+        let mut ctx = Context::default();
+        for (alias, row) in [("old", old), ("new", new)] {
+            if let Some(b) = row {
+                let mut b = b.clone();
+                b.alias = alias.into();
+                ctx.bindings.push(b)
+            }
+        }
+        let rules = CAT.rules.iter();
+        #[cfg(feature = "test-support")]
+        let rules = rules.chain(self.fixtures.iter());
+        let rules = rules
+            .rev()
+            .filter(|r| {
+                r.table == table
+                    && r.timing == timing
+                    && r.event == event
+                    && !self.active.contains(&r.name)
+                    && (r.columns.is_empty() || r.columns.iter().any(|k| changed.contains(k)))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for rule in rules {
+            if self.condition(&ctx, rule.when.as_ref())? {
+                self.active.push(rule.name.clone());
+                let flag = self.inserted;
+                for stmt in &rule.body {
+                    self.statement(stmt, &ctx)?;
+                }
+                self.inserted = flag;
+                self.active.pop();
+            }
+        }
+        Ok(())
+    }
+    fn returning(
+        &mut self,
+        result: &mut Relation,
+        items: Option<&[SelectItem]>,
+        row: &Binding,
+    ) -> Result<()> {
+        result.changes += 1;
+        if let Some(p) = items {
+            let c = scope(row);
+            result.names = read::headings(&c, p)?;
+            result.rows.push(self.project(&c, p)?)
+        }
+        Ok(())
+    }
+    pub(super) fn insert(&mut self, i: &Insert, outer: &Context) -> Result<Relation> {
+        let TableObject::TableName(n) = &i.table else {
+            return Err(invalid("insert target"));
+        };
+        let table = name(n);
+        let t = table.as_str();
+        #[cfg(feature = "test-support")]
+        if t == "fixture_veto" {
+            self.state.veto = true;
+            return Ok(Relation::default());
+        }
+        let source = if let Some(q) = &i.source {
+            self.query(q, outer)?.rows
+        } else {
+            vec![Arc::default()]
+        };
+        let mut result = Relation::default();
+        let view = CAT.views.get(t);
+        let names = if let Some(v) = view {
+            self.query(v, &Context::default())?.names
+        } else {
+            CAT.tables
+                .get(t)
+                .ok_or_else(|| invalid(format!("unknown table {table}")))?
+                .fields
+                .clone()
+        };
+        let cols = if i.columns.is_empty() {
+            (0..names.len()).collect::<Vec<_>>()
+        } else {
+            i.columns
+                .iter()
+                .map(|o| position(&names, &name(o)))
+                .collect::<Result<_>>()?
+        };
+        if let Some(p) = &i.returning {
+            result.names = read::headings(&scope(&Binding::null(t, names.clone())), p)?
+        }
+        for data in source {
+            if i.source.is_some() && cols.len() != data.len() {
+                return Err(invalid(format!(
+                    "{t} insert has {} fields for {} columns",
+                    data.len(),
+                    cols.len()
+                )));
+            }
+            let mut b = if view.is_some() {
+                Binding::null(t, names.clone())
+            } else {
+                self.fresh(t)?
+            };
+            for (&pos, v) in cols.iter().zip(data.iter()) {
+                Arc::make_mut(&mut b.row)[pos] = v.clone()
+            }
+            if view.is_some() {
+                self.fire(t, "INSTEAD OF", "INSERT", None, Some(&b), &[])?;
+                continue;
+            }
+            let id = self.prepare_id(t, &mut b)?;
+            self.fire(t, "BEFORE", "INSERT", None, Some(&b), &[])?;
+            self.check_row(t, &b)?;
+            if let Some((key, existing)) = self.conflict(t, &b, None)? {
+                let Some(OnInsert::OnConflict(on)) = &i.on else {
+                    return Err(violation(key, t));
+                };
+                if !applies(key, on) {
+                    return Err(violation(key, t));
+                }
+                let OnConflictAction::DoUpdate(change) = &on.action else {
+                    continue;
+                };
+                let old = record(t, existing, self.state.rows(t)?[&existing].clone());
+                b.alias = "excluded".into();
+                let mut c = outer.child();
+                c.bindings.push(b);
+                c.bindings.push(old.clone());
+                if !self.condition(&c, change.selection.as_ref())? {
+                    continue;
+                }
+                let updated = self.assign(t, &old, &c, &change.assignments)?;
+                self.inserted = false;
+                self.returning(&mut result, i.returning.as_deref(), &updated)?;
+            } else {
+                self.state.put(t, id, Some(b.row.clone()))?;
+                if !self.replay && !self.state.deferred {
+                    self.references(t, &b)?
+                }
+                self.inserted = true;
+                self.returning(&mut result, i.returning.as_deref(), &b)?;
+                self.fire(t, "AFTER", "INSERT", None, Some(&b), &[])?;
+            }
+        }
+        Ok(result)
+    }
+    fn assign(
+        &mut self,
+        t: &str,
+        old: &Binding,
+        c: &Context,
+        assignments: &[Assignment],
+    ) -> Result<Binding> {
+        let mut next = old.clone();
+        let mut changed = vec![];
+        for a in assignments {
+            let AssignmentTarget::ColumnName(k) = &a.target else {
+                return Err(invalid("tuple assignment"));
+            };
+            let k = name(k);
+            let field = k.rsplit('.').next().unwrap();
+            let i = position(&old.names, field)?;
+            Arc::make_mut(&mut next.row)[i] = self.eval(c, &a.value)?;
+            changed.push(field.to_string());
+        }
+        self.replace(t, old, &next, &changed)?;
+        Ok(next)
+    }
+    fn replace(
+        &mut self,
+        t: &str,
+        old: &Binding,
+        next: &Binding,
+        changed: &[String],
+    ) -> Result<()> {
+        self.fire(t, "BEFORE", "UPDATE", Some(old), Some(next), changed)?;
+        self.check_row(t, next)?;
+        if let Some((key, _)) = self.conflict(t, next, old.id)? {
+            return Err(violation(key, t));
+        }
+        self.state.put(t, old.id.unwrap(), Some(next.row.clone()))?;
+        if !self.state.deferred {
+            self.references(t, next)?
+        }
+        self.cascade(t, old, Some(next))?;
+        self.fire(t, "AFTER", "UPDATE", Some(old), Some(next), changed)
+    }
+    fn cascade(&mut self, table: &str, old: &Binding, new: Option<&Binding>) -> Result<()> {
+        for (child, t) in &CAT.tables {
+            for fk in &t.refs {
+                if name(&fk.foreign_table) != table {
+                    continue;
+                }
+                let keys = fields(old, &fk.referred_columns)?;
+                if keys.iter().any(Cell::null) {
+                    continue;
+                }
+                if let Some(new) = new
+                    && fields(new, &fk.referred_columns)? == keys
+                {
+                    continue;
+                }
+                let rows = self.state.tables[child].clone();
+                for (&id, row) in rows.iter() {
+                    let b = record(child, id, row.clone());
+                    if fields(&b, &fk.columns)? != keys {
+                        continue;
+                    }
+                    match if new.is_some() {
+                        fk.on_update
+                    } else {
+                        fk.on_delete
+                    } {
+                        Some(ReferentialAction::Cascade) if new.is_none() => {
+                            self.remove(child, &b)?
+                        }
+                        Some(ReferentialAction::SetNull | ReferentialAction::Cascade) => {
+                            let mut next = b.clone();
+                            let mut changed = vec![];
+                            for (i, k) in fk.columns.iter().enumerate() {
+                                let pos = position(&next.names, &k.value)?;
+                                Arc::make_mut(&mut next.row)[pos] = if fk.on_update
+                                    == Some(ReferentialAction::Cascade)
+                                    && let Some(new) = new
+                                {
+                                    fields(new, &fk.referred_columns)?[i].clone()
+                                } else {
+                                    Cell::Null
+                                };
+                                changed.push(k.value.clone())
+                            }
+                            self.replace(child, &b, &next, &changed)?;
+                        }
+                        _ if self.state.deferred => {}
+                        _ => {
+                            return Err(Error::fault(
+                                "23503",
+                                &format!("FOREIGN KEY constraint failed: {child}.{table}"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn remove(&mut self, t: &str, b: &Binding) -> Result<()> {
+        let id = b.id.unwrap();
+        if !self.state.rows(t)?.contains_key(&id) {
+            return Ok(());
+        }
+        self.fire(t, "BEFORE", "DELETE", Some(b), None, &[])?;
+        self.state.put(t, id, None)?;
+        self.cascade(t, b, None)?;
+        self.fire(t, "AFTER", "DELETE", Some(b), None, &[])
+    }
+    pub(super) fn update(&mut self, u: &Update, outer: &Context) -> Result<Relation> {
+        let (t, alias) = target(&u.table.relation)?;
+        let from = match &u.from {
+            Some(UpdateTableFromKind::AfterSet(t) | UpdateTableFromKind::BeforeSet(t)) => {
+                t.as_slice()
+            }
+            None => &[],
+        };
+        let mut result = Relation::default();
+        let rows = self
+            .state
+            .tables
+            .get(&t)
+            .ok_or_else(|| invalid(format!("unknown table {t}")))?
+            .clone();
+        if let Some(p) = &u.returning {
+            result.names = read::headings(
+                &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
+                p,
+            )?
+        }
+        for (&id, row) in rows.iter() {
+            let mut old = record(&t, id, row.clone());
+            old.alias = alias.clone();
+            let mut c = outer.child();
+            c.bindings.push(old.clone());
+            for ctx in self.join_tables(&c, from)?.1 {
+                if self.condition(&ctx, u.selection.as_ref())? {
+                    let next = self.assign(&t, &old, &ctx, &u.assignments)?;
+                    self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    break;
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn delete(&mut self, d: &Delete, outer: &Context) -> Result<Relation> {
+        let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) = &d.from;
+        let (t, alias) = target(
+            &tables
+                .first()
+                .ok_or_else(|| invalid("delete source"))?
+                .relation,
+        )?;
+        let mut result = Relation::default();
+        let rows = self
+            .state
+            .tables
+            .get(&t)
+            .ok_or_else(|| invalid(format!("unknown table {t}")))?
+            .clone();
+        if let Some(p) = &d.returning {
+            result.names = read::headings(
+                &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
+                p,
+            )?
+        }
+        let mut selected = vec![];
+        for (&id, row) in rows.iter() {
+            let mut old = record(&t, id, row.clone());
+            old.alias = alias.clone();
+            let mut c = outer.child();
+            c.bindings.push(old.clone());
+            for ctx in self
+                .join_tables(&c, d.using.as_deref().unwrap_or_default())?
+                .1
+            {
+                if self.condition(&ctx, d.selection.as_ref())? {
+                    selected.push(old);
+                    break;
+                }
+            }
+        }
+        for old in selected {
+            self.remove(&t, &old)?;
+            self.returning(&mut result, d.returning.as_deref(), &old)?;
+        }
+        Ok(result)
+    }
+}

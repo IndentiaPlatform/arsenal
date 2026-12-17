@@ -199,9 +199,9 @@ in `storage/path_format.rs`:
 ## Database
 
 The default server reads the current revision of its tenant's registry graph
-from IndentiaDB. Each replica reconstructs a private, in-memory SQLite view
-for joins, filtering and constraint checks. The view refreshes at transaction
-entry. A write succeeds only after a conditional SPARQL update publishes its
+from IndentiaDB. Each replica reconstructs typed rows from the verified revision
+chain. Rust evaluates joins, filters and constraints on those rows. Transactions
+refresh the revision on entry and share unchanged rows across savepoints. A write succeeds only after a conditional SPARQL update publishes its
 changes against the expected head. A conflict requires a retry against the
 latest revision. The registry uses expiring leases for coordinated workers.
 

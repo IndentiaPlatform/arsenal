@@ -873,7 +873,7 @@ mod tests {
             .await
             .expect("evidence row");
             let check: Option<String> = arsenal_store::query_scalar(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='scan_results' \
+                "SELECT sql FROM registry_catalog WHERE type='table' AND name='scan_results' \
                  AND instr(sql, 'scan_results_origin_check') > 0",
             )
             .fetch_optional(&pool)

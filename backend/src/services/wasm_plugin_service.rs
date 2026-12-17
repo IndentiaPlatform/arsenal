@@ -3059,7 +3059,7 @@ timeout_secs = 30
         // The working schema constrains repository formats with a CHECK.
         // Compare its actual labels with the independently maintained Rust enum.
         let schema: String = arsenal_store::query_scalar(
-            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='repositories'",
+            "SELECT sql FROM registry_catalog WHERE type='table' AND name='repositories'",
         )
         .fetch_one(&pool)
         .await

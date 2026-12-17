@@ -17479,7 +17479,7 @@ mod tests {
         // The table the old code wrote to must not exist — writing there was
         // pure data loss, never a fallback.
         let legacy: bool = arsenal_store::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = $1)",
+            "SELECT EXISTS(SELECT 1 FROM registry_catalog WHERE type = 'table' AND name = $1)",
         )
         .bind(concat!("download_", "events"))
         .fetch_one(&pool)

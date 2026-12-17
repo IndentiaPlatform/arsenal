@@ -258,7 +258,7 @@ async fn test_partial_index_for_latest_scan_exists() {
 
     let exists: (bool,) = arsenal_store::query_as(
         "SELECT EXISTS (
-             SELECT 1 FROM sqlite_schema WHERE type = 'index'
+             SELECT 1 FROM registry_catalog WHERE type = 'index'
                AND tbl_name = 'scan_results' AND name = 'idx_scan_results_latest_per_artifact_type'
          )",
     )

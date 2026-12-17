@@ -24,7 +24,7 @@ pub fn registry_pattern(pattern: &str) -> Result<regex::Regex, regex::Error> {
             'M' => translated.push_str(r"\b{end}"),
             'Z' => translated.push_str(r"\z"),
             'z' | 'p' | 'P' => {
-                return Err(regex::Error::Syntax("unsupported registry escape".into()))
+                return Err(regex::Error::Syntax("unsupported registry escape".into()));
             }
             _ => {
                 translated.push('\\');

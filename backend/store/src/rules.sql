@@ -33,13 +33,13 @@ END;
 -- activity updates updated_at but does not change repository cache entries.
 CREATE TRIGGER repository_changed AFTER UPDATE ON repositories
 WHEN NEW.is_public=(NEW.visibility='public') AND (
-  OLD.key IS NOT NEW.key OR OLD.format IS NOT NEW.format OR OLD.repo_type IS NOT NEW.repo_type
-  OR OLD.upstream_url IS NOT NEW.upstream_url OR OLD.storage_backend IS NOT NEW.storage_backend
-  OR OLD.storage_path IS NOT NEW.storage_path OR OLD.is_public IS NOT NEW.is_public
-  OR OLD.promotion_only IS NOT NEW.promotion_only OR OLD.age_gate_enabled IS NOT NEW.age_gate_enabled
-  OR OLD.age_gate_min_age_days IS NOT NEW.age_gate_min_age_days OR OLD.age_gate_mode IS NOT NEW.age_gate_mode
-  OR OLD.curation_enabled IS NOT NEW.curation_enabled OR OLD.curation_default_action IS NOT NEW.curation_default_action
-  OR OLD.visibility IS NOT NEW.visibility
+  (OLD.key IS DISTINCT FROM NEW.key) OR (OLD.format IS DISTINCT FROM NEW.format) OR (OLD.repo_type IS DISTINCT FROM NEW.repo_type)
+  OR (OLD.upstream_url IS DISTINCT FROM NEW.upstream_url) OR (OLD.storage_backend IS DISTINCT FROM NEW.storage_backend)
+  OR (OLD.storage_path IS DISTINCT FROM NEW.storage_path) OR (OLD.is_public IS DISTINCT FROM NEW.is_public)
+  OR (OLD.promotion_only IS DISTINCT FROM NEW.promotion_only) OR (OLD.age_gate_enabled IS DISTINCT FROM NEW.age_gate_enabled)
+  OR (OLD.age_gate_min_age_days IS DISTINCT FROM NEW.age_gate_min_age_days) OR (OLD.age_gate_mode IS DISTINCT FROM NEW.age_gate_mode)
+  OR (OLD.curation_enabled IS DISTINCT FROM NEW.curation_enabled) OR (OLD.curation_default_action IS DISTINCT FROM NEW.curation_default_action)
+  OR (OLD.visibility IS DISTINCT FROM NEW.visibility)
 ) BEGIN
   SELECT registry_event('ak_cache_invalidation_v1',json_object('v',1,'kind','repository_changed','old_key',OLD.key,'new_key',NEW.key));
 END;
@@ -47,17 +47,17 @@ CREATE TRIGGER repository_removed AFTER DELETE ON repositories BEGIN
   SELECT registry_event('ak_cache_invalidation_v1',json_object('v',1,'kind','repository_deleted','key',OLD.key));
 END;
 CREATE TRIGGER visibility_insert AFTER INSERT ON repositories
-WHEN NEW.is_public IS NOT (NEW.visibility='public') BEGIN
-  SELECT CASE WHEN NEW.is_public AND NEW.visibility IS NOT NULL THEN RAISE(ABORT,'contradictory visibility') END;
+WHEN NEW.is_public IS DISTINCT FROM (NEW.visibility='public') BEGIN
+  SELECT CASE WHEN NEW.is_public AND NEW.visibility IS NOT NULL THEN registry_raise('contradictory visibility') END;
   UPDATE repositories SET visibility=COALESCE(NEW.visibility,CASE WHEN NEW.is_public THEN 'public' ELSE 'private' END),
     is_public=COALESCE(NEW.visibility='public',NEW.is_public) WHERE id=NEW.id;
 END;
 CREATE TRIGGER visibility_update AFTER UPDATE OF visibility,is_public ON repositories
-WHEN NEW.is_public IS NOT (NEW.visibility='public') BEGIN
-  SELECT CASE WHEN NEW.visibility IS NULL THEN RAISE(ABORT,'visibility is required') END;
+WHEN NEW.is_public IS DISTINCT FROM (NEW.visibility='public') BEGIN
+  SELECT CASE WHEN NEW.visibility IS NULL THEN registry_raise('visibility is required') END;
   UPDATE repositories SET
-    visibility=CASE WHEN OLD.visibility IS NOT NEW.visibility THEN NEW.visibility WHEN NEW.is_public THEN 'public' ELSE 'private' END,
-    is_public=CASE WHEN OLD.visibility IS NOT NEW.visibility THEN NEW.visibility='public' ELSE NEW.is_public END
+    visibility=CASE WHEN (OLD.visibility IS DISTINCT FROM NEW.visibility) THEN NEW.visibility WHEN NEW.is_public THEN 'public' ELSE 'private' END,
+    is_public=CASE WHEN (OLD.visibility IS DISTINCT FROM NEW.visibility) THEN NEW.visibility='public' ELSE NEW.is_public END
     WHERE id=NEW.id;
 END;
 CREATE TRIGGER artifact_created AFTER INSERT ON artifacts BEGIN
@@ -72,15 +72,15 @@ CREATE TRIGGER artifact_created AFTER INSERT ON artifacts BEGIN
     WHERE id=NEW.id;
 END;
 CREATE TRIGGER artifact_origin_immutable BEFORE UPDATE OF origin ON artifacts
-WHEN OLD.origin IS NOT NULL AND OLD.origin<>'{}' AND NEW.origin IS NOT OLD.origin
- AND (json_type(OLD.origin,'$.upstream_url') IS NOT 'text' OR
-      NEW.origin IS NOT json_set(OLD.origin,'$.upstream_url',ak_normalize_upstream_url(OLD.origin->>'upstream_url'))) BEGIN
-  SELECT RAISE(ABORT,'artifact origin is immutable');
+WHEN OLD.origin IS NOT NULL AND OLD.origin<>'{}' AND (NEW.origin IS DISTINCT FROM OLD.origin)
+ AND (json_type(OLD.origin,'$.upstream_url') IS DISTINCT FROM 'text' OR
+      NEW.origin IS DISTINCT FROM json_set(OLD.origin,'$.upstream_url',ak_normalize_upstream_url(OLD.origin->>'upstream_url'))) BEGIN
+  SELECT registry_raise('artifact origin is immutable');
 END;
 CREATE TRIGGER artifact_deleted AFTER UPDATE OF is_deleted ON artifacts
-WHEN OLD.is_deleted IS NOT NEW.is_deleted BEGIN
+WHEN (OLD.is_deleted IS DISTINCT FROM NEW.is_deleted) BEGIN
   UPDATE artifacts SET deleted_at=CASE WHEN NEW.is_deleted THEN
-    CASE WHEN NEW.deleted_at IS OLD.deleted_at THEN clock_time() ELSE NEW.deleted_at END END WHERE id=NEW.id;
+    CASE WHEN (NEW.deleted_at IS NOT DISTINCT FROM OLD.deleted_at) THEN clock_time() ELSE NEW.deleted_at END END WHERE id=NEW.id;
 END;
 CREATE TRIGGER artifact_renamed AFTER UPDATE OF name,path,version ON artifacts BEGIN
   UPDATE artifacts SET search_vector=lower(NEW.name||' '||NEW.path||' '||coalesce(NEW.version,'')) WHERE id=NEW.id;
@@ -89,7 +89,7 @@ CREATE TRIGGER mcp_check BEFORE INSERT ON artifacts
 WHEN NEW.path LIKE 'servers/%/server.json' AND EXISTS(
  SELECT 1 FROM mcp_version_tombstones t JOIN repositories r ON t.repository_id=r.id
  WHERE t.repository_id=NEW.repository_id AND t.name=NEW.name AND t.version=NEW.version AND r.format='mcp')
-BEGIN SELECT RAISE(ABORT,'mcp_version_tombstones'); END;
+BEGIN SELECT registry_raise('mcp_version_tombstones'); END;
 CREATE TRIGGER mcp_reserve AFTER INSERT ON artifacts
 WHEN NEW.path LIKE 'servers/%/server.json' AND EXISTS(SELECT 1 FROM repositories WHERE id=NEW.repository_id AND format='mcp')
 BEGIN INSERT INTO mcp_version_tombstones(repository_id,name,version,first_artifact_id)
@@ -107,7 +107,7 @@ END;
 CREATE TRIGGER oci_lease AFTER INSERT ON oci_gc_candidates WHEN NEW.source_repository_id IS NULL BEGIN
  UPDATE oci_gc_candidates SET leased_at=NEW.recorded_at WHERE id=NEW.id;
 END;
-CREATE TRIGGER oci_lease_updated AFTER UPDATE OF recorded_at ON oci_gc_candidates WHEN NEW.recorded_at IS NOT OLD.recorded_at BEGIN
+CREATE TRIGGER oci_lease_updated AFTER UPDATE OF recorded_at ON oci_gc_candidates WHEN (NEW.recorded_at IS DISTINCT FROM OLD.recorded_at) BEGIN
  UPDATE oci_gc_candidates SET leased_at=NEW.recorded_at WHERE id=NEW.id;
 END;
 CREATE TRIGGER permissions_INSERT AFTER INSERT ON permissions BEGIN
@@ -234,11 +234,11 @@ CREATE TRIGGER format_updated AFTER UPDATE ON format_handlers BEGIN
  UPDATE format_handlers SET updated_at=clock_time() WHERE rowid=NEW.rowid;
 END;
 CREATE TRIGGER proxy_url_insert AFTER INSERT ON proxy_cache_artifacts
- WHEN NEW.upstream_url IS NOT ak_strip_url_userinfo(NEW.upstream_url) BEGIN
+ WHEN NEW.upstream_url IS DISTINCT FROM ak_strip_url_userinfo(NEW.upstream_url) BEGIN
  UPDATE proxy_cache_artifacts SET upstream_url=ak_strip_url_userinfo(NEW.upstream_url) WHERE rowid=NEW.rowid;
 END;
 CREATE TRIGGER proxy_url_update AFTER UPDATE OF upstream_url ON proxy_cache_artifacts
- WHEN NEW.upstream_url IS NOT ak_strip_url_userinfo(NEW.upstream_url) BEGIN
+ WHEN NEW.upstream_url IS DISTINCT FROM ak_strip_url_userinfo(NEW.upstream_url) BEGIN
  UPDATE proxy_cache_artifacts SET upstream_url=ak_strip_url_userinfo(NEW.upstream_url) WHERE rowid=NEW.rowid;
 END;
 CREATE TRIGGER conda_before_delete BEFORE DELETE ON artifacts

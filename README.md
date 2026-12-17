@@ -51,9 +51,10 @@ bws run -- ./target/release/arsenal
 ```
 
 Read the [full registry migration and verification guide](docs/registry-store.md)
-before switching an existing installation. It explains how the in-memory
-SQLite query evaluator, durable IndentiaDB revisions and search work, how
-to export and validate existing data, and what to test before cutover.
+before switching an existing installation. IndentiaDB holds accounts, permissions,
+background jobs and all other registry records. Arsenal evaluates queries in Rust
+on each verified graph revision. It needs no embedded database. The guide covers
+export, validation, index rebuilding and cold restart checks.
 
 ### Standalone registry
 

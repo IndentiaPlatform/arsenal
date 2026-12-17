@@ -1,5 +1,5 @@
 //! Local helper for integration scripts. There is intentionally no arbitrary query mode.
-use arsenal_store::{query, query_scalar, StorePool};
+use arsenal_store::{StorePool, query, query_scalar};
 use std::env;
 use uuid::Uuid;
 

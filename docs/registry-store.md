@@ -33,10 +33,23 @@ response limit. A transaction can contain up to 128 blocks. Split larger
 operations into batches. An interrupted or competing writer can leave
 unreferenced blocks, but readers cannot observe part of a transaction.
 
-Each process reconstructs a private SQLite projection in memory. It executes
-parameterized queries and transaction constraints there. There is no local
-registry file. The projection refreshes from the graph on transaction entry.
-Acknowledging a changed transaction requires publication to IndentiaDB.
+The registry uses IndentiaDB for every durable record. At transaction entry,
+Arsenal reads the tenant head and verifies the revisions it has yet to apply.
+The Rust store keeps a discardable projection of those rows in memory.
+`sqlparser` parses the backend's parameterized statements. The store evaluates
+them directly against the rows and checks keys, references and domain rules.
+Savepoints share unchanged rows. A rollback discards tentative changes and
+events. A commit publishes the changed rows and deletions to IndentiaDB
+before returning success. There is no embedded database, local registry
+file or secondary SQL endpoint.
+
+Installations already on the v1 IndentiaDB registry graph keep their
+existing tenant and revision history. The offline import below is for a
+registry still using the previous relational service. Rehearse on a copy
+before cutover. The projection must fit in each process's memory and joins
+can scan multiple sets of rows. Test latency and memory use with a
+representative catalog and concurrent workers.
+
 A failed refresh cannot authorize a request from a stale projection. A
 timeout during publication can leave the outcome unknown. Check the actual
 record before retrying a non-idempotent operation.
@@ -121,6 +134,12 @@ node scripts/indentiadb/registry-e2e.mjs --with-index
 cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 ```
 
+The durable registry suite includes a synthetic snapshot from the final source
+schema, covering all 316 source tables. It imports 317 rows into a fresh
+graph, opens a new connection and compares all 2,892 source values, including
+binary columns, null booleans, arrays and normalized timestamps. The target
+has one additional table for migration history.
+
 The first API run keeps the optional search listener disabled. It creates
 five repositories through the API and uploads six files to the Maven, npm
 and generic repositories. It uses `tar` on PATH to generate npm archives.
@@ -151,8 +170,10 @@ For CI, provision the IndentiaDB executable on each test runner. Set
 install `indentiagraph` on PATH. The harness creates its own tenant and
 short-lived credentials. It must never point to a shared installation.
 
-The statement check covers literal queries it can extract. It does not
-execute application request paths, dynamic queries or individual migrations.
+The statement check parses the extracted queries and tries them against the
+fixture with null parameters. Each trial is rolled back. It reports lease
+operations and required inputs separately. Dynamic queries, correct result
+values with real inputs and application request paths need separate tests.
 Test the full API separately. The in-memory projection must fit in each
 replica, writes to a tenant contend on one head, and cold replay grows with
 revision history. The importer limits a serialized row to 16 MiB. Benchmark

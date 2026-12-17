@@ -5,9 +5,9 @@ CREATE VIEW rpm_layout AS
 
 CREATE VIEW rpm_config_check AS SELECT repository_id,value FROM repository_config;
 CREATE TRIGGER rpm_check INSTEAD OF INSERT ON rpm_config_check BEGIN
- SELECT RAISE(ABORT,'AK_RPM_DEPTH_RANGE') WHERE NEW.value IS NULL
+ SELECT registry_raise('AK_RPM_DEPTH_RANGE') WHERE NEW.value IS NULL
   OR NOT regexp('^[0-9]{1,4}$',NEW.value) OR cast(NEW.value AS integer)>1023;
- SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED') WHERE cast(NEW.value AS integer)>0
+ SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED') WHERE cast(NEW.value AS integer)>0
   AND NOT EXISTS (SELECT 1 FROM repositories r WHERE r.id=NEW.repository_id
     AND r.format='rpm' AND r.repo_type='local' AND coalesce(r.format_key,'rpm')='rpm'
     AND NOT r.curation_enabled AND r.curation_source_repo_id IS NULL
@@ -15,7 +15,7 @@ CREATE TRIGGER rpm_check INSTEAD OF INSERT ON rpm_config_check BEGIN
     AND NOT EXISTS (SELECT 1 FROM repository_versions WHERE repository_id=r.id)
     AND NOT EXISTS (SELECT 1 FROM virtual_repo_members WHERE member_repo_id=r.id)
     AND NOT EXISTS (SELECT 1 FROM repositories WHERE r.id IN (curation_source_repo_id,curation_target_repo_id)));
- SELECT RAISE(ABORT,'AK_RPM_DEPTH_POPULATED') WHERE
+ SELECT registry_raise('AK_RPM_DEPTH_POPULATED') WHERE
    cast(NEW.value AS integer)<>coalesce((SELECT depth FROM rpm_layout WHERE repository_id=NEW.repository_id),0)
    AND EXISTS(SELECT 1 FROM artifacts WHERE repository_id=NEW.repository_id);
 END;
@@ -23,7 +23,7 @@ CREATE TRIGGER rpm_config_insert BEFORE INSERT ON repository_config WHEN NEW.key
  INSERT INTO rpm_config_check VALUES(NEW.repository_id,NEW.value);
 END;
 CREATE TRIGGER rpm_config_update BEFORE UPDATE ON repository_config BEGIN
- SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED') WHERE OLD.key='repodata_depth'
+ SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED') WHERE OLD.key='repodata_depth'
    AND (OLD.key<>NEW.key OR OLD.repository_id<>NEW.repository_id);
  INSERT INTO rpm_config_check SELECT NEW.repository_id,NEW.value WHERE NEW.key='repodata_depth';
 END;
@@ -33,33 +33,33 @@ CREATE TRIGGER rpm_config_delete BEFORE DELETE ON repository_config
 END;
 CREATE TRIGGER rpm_virtual_insert BEFORE INSERT ON virtual_repo_members
  WHEN EXISTS (SELECT 1 FROM rpm_layout WHERE repository_id=NEW.member_repo_id)
- BEGIN SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED'); END;
+ BEGIN SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED'); END;
 CREATE TRIGGER rpm_virtual_move BEFORE UPDATE OF member_repo_id ON virtual_repo_members
  WHEN EXISTS (SELECT 1 FROM rpm_layout WHERE repository_id=NEW.member_repo_id)
- BEGIN SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED'); END;
+ BEGIN SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED'); END;
 CREATE TRIGGER rpm_version_insert BEFORE INSERT ON repository_versions
  WHEN EXISTS (SELECT 1 FROM rpm_layout WHERE repository_id=NEW.repository_id)
- BEGIN SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED'); END;
+ BEGIN SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED'); END;
 CREATE TRIGGER rpm_version_move BEFORE UPDATE OF repository_id ON repository_versions
  WHEN EXISTS (SELECT 1 FROM rpm_layout WHERE repository_id=NEW.repository_id)
- BEGIN SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED'); END;
+ BEGIN SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED'); END;
 CREATE TRIGGER rpm_repository_insert BEFORE INSERT ON repositories
  WHEN EXISTS (SELECT 1 FROM rpm_layout WHERE repository_id IN (NEW.curation_source_repo_id,NEW.curation_target_repo_id))
- BEGIN SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED'); END;
+ BEGIN SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED'); END;
 CREATE TRIGGER rpm_repository_change BEFORE UPDATE OF curation_enabled,curation_source_repo_id,
  curation_target_repo_id,active_publication_id,repo_type,format,format_key ON repositories
  WHEN EXISTS (SELECT 1 FROM rpm_layout WHERE repository_id IN (NEW.curation_source_repo_id,NEW.curation_target_repo_id)
   OR (repository_id=NEW.id AND (NEW.format<>'rpm' OR coalesce(NEW.format_key,'rpm')<>'rpm' OR NEW.repo_type<>'local'
       OR NEW.curation_enabled OR NEW.curation_source_repo_id IS NOT NULL OR NEW.curation_target_repo_id IS NOT NULL
       OR NEW.active_publication_id IS NOT NULL)))
- BEGIN SELECT RAISE(ABORT,'AK_RPM_DEPTH_UNSUPPORTED'); END;
+ BEGIN SELECT registry_raise('AK_RPM_DEPTH_UNSUPPORTED'); END;
 
 CREATE VIEW rpm_package_check AS SELECT repository_id,path,checksum_sha256,storage_key FROM artifacts;
 CREATE TRIGGER rpm_guard INSTEAD OF INSERT ON rpm_package_check
  WHEN EXISTS(SELECT 1 FROM rpm_layout WHERE repository_id=NEW.repository_id) BEGIN
- SELECT RAISE(ABORT,'AK_RPM_DEPTH_PATH') WHERE NOT registry_rpm_valid(NEW.path,
+ SELECT registry_raise('AK_RPM_DEPTH_PATH') WHERE NOT registry_rpm_valid(NEW.path,
   (SELECT depth FROM rpm_layout WHERE repository_id=NEW.repository_id));
- SELECT RAISE(ABORT,'AK_RPM_DEPTH_STORAGE') WHERE NOT regexp('^[0-9a-f]{64}$',NEW.checksum_sha256)
+ SELECT registry_raise('AK_RPM_DEPTH_STORAGE') WHERE NOT regexp('^[0-9a-f]{64}$',NEW.checksum_sha256)
   OR NEW.storage_key<>substr(NEW.checksum_sha256,1,2)||'/'||substr(NEW.checksum_sha256,3,2)||'/'||NEW.checksum_sha256;
 END;
 CREATE TRIGGER rpm_guard_insert BEFORE INSERT ON artifacts BEGIN
@@ -99,7 +99,7 @@ CREATE TRIGGER rpm_meta_new AFTER INSERT ON artifact_metadata
  INSERT INTO rpm_metadata VALUES(NEW.artifact_id);
 END;
 CREATE TRIGGER rpm_meta_update AFTER UPDATE ON artifact_metadata
- WHEN OLD.artifact_id<>NEW.artifact_id OR OLD.format<>NEW.format OR OLD.properties IS NOT NEW.properties
+ WHEN OLD.artifact_id<>NEW.artifact_id OR OLD.format<>NEW.format OR (OLD.properties IS DISTINCT FROM NEW.properties)
    OR json_remove(OLD.metadata,'$.repodata','$.repodata_heal_failures')<>json_remove(NEW.metadata,'$.repodata','$.repodata_heal_failures') BEGIN
  INSERT INTO rpm_metadata VALUES(NEW.artifact_id);
 END;

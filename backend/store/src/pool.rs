@@ -1,19 +1,19 @@
 use crate::{
+    Cell, Error, Executor, Graph, Record, Response, Result,
     graph::{Lease, Remote},
     view::View,
-    Cell, Error, Executor, Graph, Record, Response, Result,
 };
 use std::{
     collections::HashMap,
     marker::PhantomData,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{broadcast, Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, broadcast};
 #[derive(Clone, Debug)]
 pub struct PoolOptions {
     max: u32,
@@ -181,27 +181,26 @@ impl StorePool {
 
     #[cfg(feature = "test-support")]
     pub async fn fixture_sql(&self, sql: &str) -> Result<()> {
-        // Use the ordinary in-memory schema. Unlike TEMP triggers, its
-        // triggers are disabled while applying another replica's revisions.
-        // WITHOUT ROWID also keeps markers out of the registry update hook.
-        let view = self.snapshot().await?;
-        view.db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS fixture_veto (reason TEXT PRIMARY KEY) WITHOUT ROWID",
-        )?;
-        view.db.execute_batch(sql)?;
-        Ok(())
+        self.snapshot().await?.db.fixture(sql)
     }
 
     #[cfg(feature = "test-support")]
     pub async fn fixture_counter(&self, name: &str) -> Result<Arc<std::sync::atomic::AtomicUsize>> {
-        crate::fixtures::counter(&self.snapshot().await?.db, name)
+        Ok(self
+            .snapshot()
+            .await?
+            .db
+            .counters
+            .entry(name.into())
+            .or_default()
+            .clone())
     }
     pub async fn acquire(&self) -> Result<PoolConnection<Graph>> {
         #[cfg(feature = "test-support")]
-        if let Some((counter, limit)) = &self.0.options.probe {
-            if counter.fetch_add(1, Ordering::SeqCst) >= *limit {
-                return Err(Error::PoolTimedOut);
-            }
+        if let Some((counter, limit)) = &self.0.options.probe
+            && counter.fetch_add(1, Ordering::SeqCst) >= *limit
+        {
+            return Err(Error::PoolTimedOut);
         }
         let permit = tokio::time::timeout(
             self.0.options.timeout,
@@ -309,7 +308,7 @@ impl StoreConnection {
     async fn start(&mut self) -> Result<()> {
         if let Some(view) = &mut self.view {
             self.pristine = false;
-            view.db.execute_batch("SAVEPOINT nested")?;
+            view.db.begin();
             #[cfg(feature = "test-support")]
             {
                 self.savepoints_opened += 1;
@@ -318,8 +317,8 @@ impl StoreConnection {
         } else {
             self.read_only = false;
             self.lock_timeout = None;
-            let view = self.pool.snapshot().await?;
-            view.db.execute_batch("BEGIN")?;
+            let mut view = self.pool.snapshot().await?;
+            view.db.begin();
             self.view = Some(view);
             self.pristine = true;
         }
@@ -329,7 +328,7 @@ impl StoreConnection {
     fn abort(&mut self) {
         if self.depth > 1 {
             if let Some(view) = &mut self.view {
-                let _ = view.db.execute_batch("ROLLBACK TO nested; RELEASE nested");
+                view.db.rollback();
                 view.invalidations
                     .lock()
                     .unwrap()
@@ -346,11 +345,7 @@ impl StoreConnection {
     }
     async fn finish(&mut self) -> Result<()> {
         if self.depth > 1 {
-            self.view
-                .as_mut()
-                .unwrap()
-                .db
-                .execute_batch("RELEASE nested")?;
+            self.view.as_mut().unwrap().db.release()?;
             self.depth -= 1;
             self.saves.pop();
             return Ok(());
@@ -469,18 +464,16 @@ impl StoreConnection {
                 for event in view.refresh(self.pool.remote()?).await? {
                     let _ = self.pool.0.events.send(Some(event));
                 }
-                view.db.execute_batch("BEGIN")?;
+                view.db.begin();
             }
             return Ok(result);
         }
         if let Some(v) = &mut self.view {
             self.pristine = false;
-            if v.db.is_autocommit() {
+            if v.db.stack.is_empty() {
                 return Err(Error::BeginFailed);
             }
-            if self.read_only && !v.db.prepare(&crate::plan::lower(&query))?.readonly() {
-                return Err(Error::fault("25006", "read-only transaction"));
-            }
+            v.db.readonly = self.read_only;
             return v.statement(&query, args).await;
         }
         for attempt in 0..4 {
@@ -512,7 +505,7 @@ impl StoreConnection {
 }
 pub trait Connection {
     fn begin(&mut self)
-        -> impl std::future::Future<Output = Result<Transaction<'_, Graph>>> + Send;
+    -> impl std::future::Future<Output = Result<Transaction<'_, Graph>>> + Send;
 }
 pub use Connection as Acquire;
 impl Connection for StoreConnection {

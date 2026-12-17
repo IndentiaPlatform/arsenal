@@ -1638,7 +1638,7 @@ async fn primary_key_columns(
     conn: &mut arsenal_store::StoreConnection,
     table: &str,
 ) -> Vec<String> {
-    arsenal_store::query_scalar("SELECT name FROM pragma_table_info($1) WHERE pk > 0 ORDER BY pk")
+    arsenal_store::query_scalar("SELECT name FROM registry_columns($1) WHERE pk > 0 ORDER BY pk")
         .bind(table)
         .fetch_all(conn)
         .await
