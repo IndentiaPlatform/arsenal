@@ -313,7 +313,7 @@ jobs:
       # Same Node major and jscpd major as the per-PR gate in ci.yml, so the
       # two measure with the same detector.
       - name: Setup Node.js for jscpd
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '20'
 
