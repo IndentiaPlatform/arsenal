@@ -10,7 +10,7 @@
 # For production deployments, use this as a reference and adapt it to your
 # environment: swap in managed databases, external object storage, real TLS
 # certificates, secrets management, and appropriate resource constraints.
-# See: https://artifactkeeper.com/docs/deployment/
+# See: https://github.com/IndentiaPlatform/arsenal/tree/main/docs
 #
 # Container images are available from two registries:
 #   ghcr.io (default):  ghcr.io/artifact-keeper/artifact-keeper-{backend,web,openscap}

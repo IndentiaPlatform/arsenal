@@ -35,10 +35,10 @@ pub const STANDARD_SCHEMA_PREFIX: &str = "https://agent-plugins.org/schemas/";
 
 /// `$schema` of the unified `marketplace.json` document.
 pub const UNIFIED_SCHEMA: &str =
-    "https://artifactkeeper.com/schemas/agent-plugins/marketplace-v1.json";
+    "https://github.com/IndentiaPlatform/arsenal/schemas/agent-plugins/marketplace-v1.json";
 
 /// The marketplace owner every generated document names.
-pub const OWNER_NAME: &str = "Artifact Keeper";
+pub const OWNER_NAME: &str = "Arsenal";
 
 /// Largest manifest file read out of a bundle.
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;

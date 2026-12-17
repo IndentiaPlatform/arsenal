@@ -1443,7 +1443,7 @@ pub(crate) fn classify_s3_error(err: &object_store::Error) -> String {
          trusted by the container. Either mount a CA bundle and set \
          S3_CA_CERT_PATH=/path/to/ca.pem, or (only for trusted internal \
          networks) set S3_INSECURE_TLS=true. See docs at \
-         https://artifactkeeper.com/docs/deployment/s3 (issue #981)."
+         https://github.com/IndentiaPlatform/arsenal/blob/main/docs/README.md (issue #981)."
     } else if l.contains("dns")
         || l.contains("no such host")
         || l.contains("name or service not known")

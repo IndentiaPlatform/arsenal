@@ -22,7 +22,7 @@ use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Trans
 use git2::Remote;
 
 /// Sent as the User-Agent; some git hosts expect the `git/` prefix.
-pub(super) const USER_AGENT: &str = "git/2.0 (artifact-keeper)";
+pub(super) const USER_AGENT: &str = "git/2.0 (arsenal)";
 
 /// Register the transport for `http://` and `https://` with libgit2, once
 /// per process. Must run before any clone; registering is not synchronized

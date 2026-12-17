@@ -30,7 +30,7 @@ with `401` and a `WWW-Authenticate` challenge, like they do. Every other `/api/v
 Basic-with-token fallback.",
         version = "1.12.3",
         license(name = "MIT", url = "https://opensource.org/licenses/MIT"),
-        contact(name = "Artifact Keeper", url = "https://artifactkeeper.com")
+        contact(name = "Arsenal", url = "https://github.com/IndentiaPlatform/arsenal")
     ),
     servers(
         (url = "/", description = "Current server"),

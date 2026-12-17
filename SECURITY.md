@@ -16,11 +16,11 @@ We take security seriously. If you discover a vulnerability, please report it re
 
 Use GitHub's built-in private reporting to create a confidential advisory visible only to maintainers:
 
-**[Report a vulnerability](https://github.com/artifact-keeper/artifact-keeper/security/advisories/new)**
+**[Report a vulnerability](https://github.com/IndentiaPlatform/arsenal/security/advisories/new)**
 
 ### Alternative: Email
 
-Send details to **support@artifactkeeper.com**. If possible, include:
+Send details to **security@lvms.nl**. If possible, include:
 
 - Description of the vulnerability
 - Steps to reproduce
@@ -40,18 +40,16 @@ We will coordinate disclosure with you and credit reporters in the release notes
 
 ### In scope
 
-- Backend API server (`artifact-keeper/`)
+- Backend API server (`backend/`)
 - Authentication and authorization (JWT, API keys, OIDC, LDAP, SAML)
 - Package format handlers (upload, download, proxy)
 - Storage backends (filesystem, S3)
 - gRPC services
-- Web frontend (`artifact-keeper-web/`)
+- Web frontend (`web/`)
 - Docker images published to `ghcr.io`
 
 ### Out of scope
 
-- Demo instance at `demo.artifactkeeper.com` (report issues, but no bounties)
-- Example WASM plugin template (`artifact-keeper-example-plugin/`)
 - Third-party dependencies (report upstream, but let us know if it affects us)
 
 ## Verifying a release
@@ -63,11 +61,11 @@ provenance, and ships a software bill of materials. Verify before you run it.
 
 | Asset | What it is |
 |-------|------------|
-| `artifact-keeper-<os>-<arch>.tar.gz` / `.zip` | the binary |
-| `artifact-keeper-<os>-<arch>.tar.gz.sha256` | per-file digest, kept for compatibility |
+| `arsenal-<os>-<arch>.tar.gz` / `.zip` | the binary |
+| `arsenal-<os>-<arch>.tar.gz.sha256` | per-file digest, kept for compatibility |
 | `checksums.txt` | one manifest covering **every** asset on the release |
 | `checksums.txt.cosign.bundle` | the [Sigstore](https://www.sigstore.dev/) keyless signature over `checksums.txt` |
-| `artifact-keeper-<os>-<arch>.cdx.json` | CycloneDX SBOM for that target |
+| `arsenal-<os>-<arch>.cdx.json` | CycloneDX SBOM for that target |
 
 A `.sha256` file on its own proves only that your download was not corrupted in
 transit. It is served from the same place, by the same authority, as the
@@ -80,7 +78,7 @@ individual digests, is the thing that is signed.
 
 ```sh
 VERSION=1.8.2
-gh release download "v${VERSION}" --repo artifact-keeper/artifact-keeper
+gh release download "v${VERSION}" --repo IndentiaPlatform/arsenal
 ```
 
 ### 2. Verify the signature on `checksums.txt`
@@ -90,7 +88,7 @@ v2.4 or later (v3.x recommended).
 
 ```sh
 # The certificate identity contains dots, which are regex metacharacters.
-IDENTITY="^https://github\.com/artifact-keeper/artifact-keeper/\.github/workflows/release\.yml@refs/tags/v${VERSION//./\\.}$"
+IDENTITY="^https://github\.com/IndentiaPlatform/arsenal/\.github/workflows/release\.yml@refs/tags/v${VERSION//./\\.}$"
 
 cosign verify-blob \
   --bundle checksums.txt.cosign.bundle \
@@ -102,7 +100,7 @@ cosign verify-blob \
 For `v1.8.2` that expands to, in full:
 
 ```
-^https://github\.com/artifact-keeper/artifact-keeper/\.github/workflows/release\.yml@refs/tags/v1\.8\.2$
+^https://github\.com/IndentiaPlatform/arsenal/\.github/workflows/release\.yml@refs/tags/v1\.8\.2$
 ```
 
 **Do not relax that pattern.** Sigstore's Fulcio is a public CA: it will issue a
@@ -127,8 +125,8 @@ Requires the [GitHub CLI](https://cli.github.com/) (`gh` 2.49+):
 
 ```sh
 gh attestation verify arsenal-linux-amd64.tar.gz \
-  --repo artifact-keeper/artifact-keeper \
-  --signer-workflow artifact-keeper/artifact-keeper/.github/workflows/release.yml
+  --repo IndentiaPlatform/arsenal \
+  --signer-workflow IndentiaPlatform/arsenal/.github/workflows/release.yml
 ```
 
 `--signer-workflow` is worth including. Without it, `--repo` alone accepts an
@@ -201,8 +199,8 @@ lets an attacker forge tokens if it ever leaks, so treat it like a private key:
 ### SSO group mapping trusts the IdP group taxonomy
 
 The optional `map_groups_to_groups` setting on an OIDC or SAML provider
-reflects the group names supplied by the identity provider into Artifact
-Keeper group memberships (groups are found-or-created **by name** on first
+reflects the group names supplied by the identity provider into Arsenal
+group memberships (groups are found-or-created **by name** on first
 sight). This is convenient for centralizing group management in the IdP, but
 it has a security implication operators must understand before enabling it:
 
@@ -241,4 +239,4 @@ group is authorized to do.
 - **Keep group-to-permission grants least-privilege**, so that even an
   unexpected membership has limited blast radius.
 - Restrict who can create or assign groups in the IdP, since with this setting
-  enabled that control governs Artifact Keeper group membership too.
+  enabled that control governs Arsenal group membership too.

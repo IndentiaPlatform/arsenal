@@ -240,7 +240,7 @@ messages for D5 must say which manifest conflicted and why it matters.
 
 ```json
 {
-  "$schema": "https://artifactkeeper.com/schemas/agent-plugins/marketplace-v1.json",
+  "$schema": "https://github.com/IndentiaPlatform/arsenal/schemas/agent-plugins/marketplace-v1.json",
   "name": "plugins",
   "description": "<repository description>",
   "owner": { "name": "Artifact Keeper", "url": "https://ak.example.com" },

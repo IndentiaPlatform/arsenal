@@ -371,19 +371,27 @@ Extend Arsenal with custom format handlers compiled to WebAssembly.
 
 ## Quick Start
 
-Get running in 5 minutes with Docker Compose. See [`docker-compose.yml`](docker-compose.yml) in
-this repository, or the upstream
-[Quickstart Guide](https://artifactkeeper.com/docs/getting-started/quickstart/) (external — the
-upstream project's documentation, which describes the same API).
+```bash
+git clone https://github.com/IndentiaPlatform/arsenal
+cd arsenal
+docker compose up -d
+```
+
+[`docker-compose.yml`](docker-compose.yml) brings up PostgreSQL, the backend,
+the search index, the scanners and the web UI, and documents every service and
+the environment it reads. Set `ARTIFACT_KEEPER_VERSION` to pin a release.
 
 ## Documentation
 
-Arsenal's own documentation is still being rebuilt. The upstream Artifact Keeper documentation
-describes the same REST API and protocol surface and remains a useful reference
-([artifactkeeper.com/docs](https://artifactkeeper.com/docs/) — external, not maintained by us).
+The documentation lives in [`docs/`](docs/) in this repository, next to the code
+it describes:
 
-In-repo documentation lives in [`docs/`](docs/):
-
+- **[Air-gapped deployments](docs/air-gapped.md)** — Seed-then-disconnect, low-side/high-side peer replication, offline Remote and scanner settings, the background jobs that reach out, and a verification checklist
+- **[Proxy cache freshness](docs/proxy-cache-freshness.md)** — How mutable metadata and immutable artifacts expire on different schedules, and why an upstream yank surfaces as a resolution failure while the artifact still serves
+- **[Chunked uploads](docs/chunked-uploads.md)** — Resumable upload sessions for large artifacts
+- **[Configuration as code](docs/config-as-code.md)** — Declaring repositories and settings instead of clicking them
+- **[Audit events](docs/audit-events.md)** — What is recorded, and how to read it back
+- **[Test plan](docs/TEST_PLAN.md)** — How to verify an installation end to end
 - **[mise / aqua GitHub-Releases proxy](docs/mise-aqua.md)** — Mirror GitHub release assets using the github, mise or aqua format with finite caching
 - **[MCP registry](docs/mcp-registry.md)** — Host an MCP server catalog for VS Code, Copilot and `mcp-publisher`; every package a server runs resolves to an Arsenal repository and is gated like any other artifact
 - **[Hugging Face proxy](docs/huggingface.md)** — Proxy and cache huggingface.co for `huggingface_hub` / `hf download` via `HF_ENDPOINT`

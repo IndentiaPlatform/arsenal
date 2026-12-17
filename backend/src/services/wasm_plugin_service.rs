@@ -3441,7 +3441,7 @@ timeout_secs = 30
             requests.iter().all(|r| r
                 .headers
                 .get("user-agent")
-                .is_some_and(|v| v == "git/2.0 (artifact-keeper)")),
+                .is_some_and(|v| v == "git/2.0 (arsenal)")),
             "every git request went through the guarded client"
         );
     }

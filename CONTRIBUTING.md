@@ -1,11 +1,11 @@
-# Contributing to Artifact Keeper
+# Contributing to Arsenal
 
 Thanks for your interest in contributing! Here's how to get started.
 
 ## Getting Started
 
 1. Fork the repository
-2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/artifact-keeper.git`
+2. Clone your fork: `git clone https://github.com/YOUR_USERNAME/arsenal.git`
 3. Enable the git hooks: `./scripts/setup-hooks.sh` (one time, see [Git hooks](#git-hooks))
 4. Create a feature branch: `git checkout -b feat/your-feature` (use `fix/`, `chore/`, or `docs/` as appropriate)
 5. Make your changes
@@ -144,9 +144,9 @@ cargo nextest run --workspace --lib --test-threads 8
 
 - **Bug reports** — File an issue with steps to reproduce
 - **Bug fixes** — Open a PR referencing the issue
-- **New package format handlers** — See the WASM plugin system and [example plugin](https://github.com/artifact-keeper/artifact-keeper-example-plugin)
+- **New package format handlers** — See the WASM plugin system and [example plugin](https://github.com/IndentiaPlatform/arsenal/tree/main/.assets)
 - **Documentation improvements** — Docs live in `site/src/content/docs/`
-- **Feature requests** — Open a discussion in [GitHub Discussions](https://github.com/artifact-keeper/artifact-keeper/discussions)
+- **Feature requests** — Open a discussion in [GitHub Discussions](https://github.com/IndentiaPlatform/arsenal/discussions
 
 ## Guidelines
 
@@ -196,9 +196,7 @@ The test can live wherever fits the bug:
 For PRs that aren't bug fixes (`feat/`, `chore/`, `docs/`, `ci/`,
 `refactor/`), check the "N/A" box on the template.
 
-This is part of [Hardening Core](https://github.com/orgs/artifact-keeper/projects/2),
-the stability program tracking the work to make every release deploy
-clean from a fresh helm install.
+The goal is that every release deploys clean from a fresh install.
 
 ## End-to-end proof for bug fixes
 

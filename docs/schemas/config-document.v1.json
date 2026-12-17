@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://artifactkeeper.com/schemas/config-document.v1.json",
-  "title": "Artifact Keeper config document, schema_version 1",
+  "$id": "https://github.com/IndentiaPlatform/arsenal/schemas/config-document.v1.json",
+  "title": "Arsenal config document, schema_version 1",
   "description": "Repositories and their per-repository settings, as written by GET /api/v1/admin/config/export and read by POST /api/v1/admin/config/import (#5292). See docs/config-as-code.md.",
   "type": "object",
   "additionalProperties": false,

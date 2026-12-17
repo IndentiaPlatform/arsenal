@@ -967,7 +967,7 @@ async fn route_get(
         .method("GET")
         .uri(path)
         .header(header::HOST, host)
-        .header(header::USER_AGENT, "artifact-keeper-mcp-resolver");
+        .header(header::USER_AGENT, "arsenal-mcp-resolver");
     if format == "oci" {
         req = req.header(
             header::ACCEPT,

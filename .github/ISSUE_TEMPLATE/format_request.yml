@@ -63,7 +63,7 @@ body:
     attributes:
       label: Pre-submission Checklist
       options:
-        - label: I have checked the [supported formats list](https://artifactkeeper.com/docs/guides/package-formats) to confirm this format is not already supported
+        - label: I have checked the [supported formats list](https://github.com/IndentiaPlatform/arsenal#supported-package-formats) to confirm this format is not already supported
           required: true
         - label: I have searched existing issues to ensure this isn't a duplicate
           required: true

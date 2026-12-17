@@ -219,7 +219,7 @@ its `mcp.json` is not read by Claude Code, which only reads `.mcp.json`.
 
 ```json
 {
-  "$schema": "https://artifactkeeper.com/schemas/agent-plugins/marketplace-v1.json",
+  "$schema": "https://github.com/IndentiaPlatform/arsenal/schemas/agent-plugins/marketplace-v1.json",
   "name": "plugins",
   "description": "Agent plugins hosted in plugins",
   "owner": { "name": "Artifact Keeper", "url": "https://registry.example.com" },

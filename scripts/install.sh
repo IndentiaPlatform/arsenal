@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Artifact Keeper - Quickstart Installer
+# Arsenal - Quickstart Installer
 # =============================================================================
 #
-# One-command setup for evaluating Artifact Keeper locally.
+# One-command setup for evaluating Arsenal locally.
 # Detects Docker or Podman, generates secure credentials, downloads the
 # compose file, and starts the full stack.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/artifact-keeper/artifact-keeper/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/IndentiaPlatform/arsenal/main/scripts/install.sh | bash
 #
 # Options go on the `bash` side of the pipe: `AK_X=1 curl ... | bash` sets
 # the variable for curl only, and the installer never sees it (#4313).
@@ -18,7 +18,7 @@
 #   bash scripts/install.sh
 #
 # Options (environment variables):
-#   INSTALL_DIR       - Where to create the project directory (default: ./artifact-keeper)
+#   INSTALL_DIR       - Where to create the project directory (default: ./arsenal)
 #   AK_VERSION        - Version to install (default: latest)
 #   AK_HTTP_PORT      - HTTP port (default: 30080, the compose file's default)
 #   AK_HTTPS_PORT     - HTTPS port (default: 30443)
@@ -43,7 +43,7 @@ set -euo pipefail
 # Configuration
 # ---------------------------------------------------------------------------
 
-INSTALL_DIR="${INSTALL_DIR:-./artifact-keeper}"
+INSTALL_DIR="${INSTALL_DIR:-./arsenal}"
 AK_VERSION="${AK_VERSION:-latest}"
 AK_HTTP_PORT="${AK_HTTP_PORT:-30080}"
 AK_HTTPS_PORT="${AK_HTTPS_PORT:-30443}"
@@ -52,7 +52,7 @@ AK_SKIP_START="${AK_SKIP_START:-0}"
 AK_MINIMAL="${AK_MINIMAL:-0}"
 AK_DTRACK="${AK_DTRACK:-0}"
 
-REPO_BASE="https://raw.githubusercontent.com/artifact-keeper/artifact-keeper/main"
+REPO_BASE="https://raw.githubusercontent.com/IndentiaPlatform/arsenal/main"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -338,7 +338,7 @@ echo "    $COMPOSE_CMD logs -f     # logs"
 echo "    $COMPOSE_CMD down        # stop"
 echo "    $COMPOSE_CMD up -d       # start"
 echo ""
-echo "  Docs: https://artifactkeeper.com/docs"
+echo "  Docs: https://github.com/IndentiaPlatform/arsenal/tree/main/docs"
 echo ""
 
 # Try to open browser (best effort, non-blocking)

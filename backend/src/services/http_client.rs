@@ -21,7 +21,7 @@ const MAX_REDIRECTS: usize = 10;
 /// The `User-Agent` every outbound client sends unless a request overrides it
 /// (#5110). Web application firewalls often refuse requests without one, and
 /// it makes this backend's traffic identifiable in upstream logs.
-pub const DEFAULT_USER_AGENT: &str = concat!("artifact-keeper/", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_USER_AGENT: &str = concat!("arsenal/", env!("CARGO_PKG_VERSION"));
 
 /// A bare [`ClientBuilder`] that already sends [`DEFAULT_USER_AGENT`].
 ///

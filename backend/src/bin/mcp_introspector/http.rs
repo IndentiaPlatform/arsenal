@@ -33,7 +33,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `arsenal-mcp-introspector/<version> (+<docs>; capability probe; never calls tools)`.
 pub fn user_agent() -> String {
     format!(
-        "arsenal-mcp-introspector/{} (+https://github.com/artifact-keeper/artifact-keeper/blob/main/docs/mcp-registry.md; \
+        "arsenal-mcp-introspector/{} (+https://github.com/IndentiaPlatform/arsenal/blob/main/docs/mcp-registry.md; \
          capability probe; never calls tools)",
         arsenal_backend::build_info::VERSION
     )
