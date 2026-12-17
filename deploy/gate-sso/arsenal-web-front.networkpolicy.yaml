@@ -1,0 +1,33 @@
+# deploy/gate-sso/arsenal-web-front.networkpolicy.yaml - only Kong may reach the front.
+#
+# The front (arsenal-web, arsenal-web-front.nginx.conf) adds the gate secret to requests that
+# carry Kong's marker header; this policy is the network half of that boundary: ingress to the
+# front pods is admitted only from Kong's proxy pods (app=kong, component=proxy, as deployed
+# in <env>-indentia-system). Apply it in the namespace of arsenal-web and patch the Kong
+# namespace name per environment (kustomize: replace
+# /spec/ingress/0/from/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name).
+# The backend (arsenal-backend) must in turn not be reachable from outside the namespace
+# except through the front; keep its own policy (or no Service exposure) accordingly.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: arsenal-web-front-from-kong
+  labels:
+    app.kubernetes.io/name: arsenal-web
+    app.kubernetes.io/part-of: arsenal
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: arsenal-web
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Same list item: namespace AND pod must match (Kong proxy pods only).
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: indentia-system
+          podSelector:
+            matchLabels:
+              app: kong
+              component: proxy

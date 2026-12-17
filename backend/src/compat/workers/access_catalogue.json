@@ -1,0 +1,20 @@
+[
+  {
+    "action": { "application": "access", "name": "BEFORE_CREATE_TOKEN" },
+    "description": "Runs before Access mints a token, so a worker can inspect the request and refuse it.",
+    "filterType": "NO_FILTERS",
+    "mandatoryFilter": false,
+    "isAsync": false,
+    "samplePayload": "{\"tokenSpec\":{\"subject\":\"user\",\"scope\":\"applied-permissions/user\",\"expiresIn\":3600,\"refreshable\":false,\"audience\":\"*@*\"},\"userContext\":{\"id\":\"jfac@01example/users/user\",\"isToken\":false,\"realm\":\"internal\"}}",
+    "sampleCode": "export default async (context: PlatformContext, data: BeforeCreateTokenRequest): Promise<BeforeCreateTokenResponse> => {\n  // Allow every token request; set status to ACTION_STOP to refuse one.\n  return { status: CreateTokenStatus.CREATE_TOKEN_PROCEED, message: 'Token creation allowed' };\n};\n"
+  },
+  {
+    "action": { "application": "access", "name": "BEFORE_REVOKE_TOKEN" },
+    "description": "Runs before Access revokes a token, so a worker can inspect the request and refuse it.",
+    "filterType": "NO_FILTERS",
+    "mandatoryFilter": false,
+    "isAsync": false,
+    "samplePayload": "{\"token\":{\"id\":\"0a1b2c3d-0000-4000-8000-000000000001\",\"subject\":\"user\",\"scope\":\"applied-permissions/user\",\"expiry\":1767225600},\"userContext\":{\"id\":\"jfac@01example/users/admin\",\"isToken\":false,\"realm\":\"internal\"}}",
+    "sampleCode": "export default async (context: PlatformContext, data: BeforeRevokeTokenRequest): Promise<BeforeRevokeTokenResponse> => {\n  // Allow every revocation; set status to REVOKE_TOKEN_STOP to refuse one.\n  return { status: RevokeTokenStatus.REVOKE_TOKEN_PROCEED, message: 'Token revocation allowed' };\n};\n"
+  }
+]

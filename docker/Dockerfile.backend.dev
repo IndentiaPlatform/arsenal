@@ -1,0 +1,58 @@
+# Development Dockerfile for backend with cargo-watch hot-reload
+
+# Must match rust-toolchain.toml's `channel` (#3551) - see Dockerfile.backend.
+ARG RUST_VERSION=1.98
+
+FROM rust:${RUST_VERSION}-trixie
+
+# Install build dependencies, cargo-watch, and sccache
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    liblzma-dev \
+    libprotobuf-dev \
+    libssl-dev \
+    pkg-config \
+    protobuf-compiler \
+    zlib1g-dev \
+    unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && cargo install cargo-watch@8.5.3 --locked \
+    && cargo install sccache --locked
+
+# Deno for the Workers service (PLAN-rest 5.1); same version and pins as
+# Dockerfile.backend's deno-bin stage.
+ARG DENO_VERSION=2.6.5
+ARG DENO_BASE_URL=https://github.com
+ARG DENO_SHA256_X86_64=e0f109b9ae6d828512bdbfc0524779ea42d7c117efd351860589c07506803436
+ARG DENO_SHA256_AARCH64=6613f3ccfc7e36d91b1a856d0a3d3a6d1286d09a9f0d775f99e50706e0ebc81d
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64)  DENO_ARCH=x86_64;  DENO_SHA256="${DENO_SHA256_X86_64}" ;; \
+      aarch64) DENO_ARCH=aarch64; DENO_SHA256="${DENO_SHA256_AARCH64}" ;; \
+      *)       echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -sSfL \
+      "${DENO_BASE_URL}/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" \
+      -o /tmp/deno.zip; \
+    echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c -; \
+    unzip -q /tmp/deno.zip -d /usr/local/bin; rm /tmp/deno.zip; \
+    chmod 0755 /usr/local/bin/deno; \
+    deno --version
+
+# Configure sccache as the Rust compiler wrapper
+ENV RUSTC_WRAPPER=sccache
+ENV SCCACHE_DIR=/sccache
+ENV SCCACHE_CACHE_SIZE=10G
+
+WORKDIR /app
+
+# Source and target will be mounted at runtime
+EXPOSE 8080 9090
+
+RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser \
+    && chown -R appuser:appuser /usr/local/cargo \
+    && mkdir -p /target /sccache \
+    && chown appuser:appuser /target /sccache /app
+USER appuser
+
+CMD ["cargo", "watch", "-x", "run --bin artifact-keeper"]

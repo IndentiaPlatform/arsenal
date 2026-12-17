@@ -1,0 +1,682 @@
+{"lid": "L-12df752a4a", "kind": "endpoint", "domain": "governance", "name": "Assign tag to RBv2 version", "note": "From 7.110.1 a call sets a descriptive tag on an RBv2 version."}
+{"lid": "L-6e8b503f37", "kind": "endpoint", "domain": "governance", "name": "Delete RBv2 version tag", "note": "From 7.126.0 a dedicated call removes the tag from an RBv2 version."}
+{"lid": "L-12743d4103", "kind": "endpoint", "domain": "governance", "name": "Evidence REST search and get-by-id", "note": "From 7.129.1 evidence can be searched and fetched by ID through REST, and by ID via GraphQL."}
+{"lid": "L-332226d57f", "kind": "endpoint", "domain": "governance", "name": "Get all RBv2 cleanup policies", "note": "From 7.139.1 a call lists RBv2 cleanup policies per project or system-wide."}
+{"lid": "L-5ec79edc7d", "kind": "endpoint", "domain": "governance", "name": "Prepare evidence for signing", "note": "From 7.129.1 a call turns a predicate (plus optional markdown) into an unsigned in-toto payload to sign client-side."}
+{"lid": "L-e8e8bdc451", "kind": "endpoint", "domain": "governance", "name": "Promotions containing artifact", "note": "From 7.106.2 a call returns RBv2 promotions that include a given artifact."}
+{"lid": "L-d269427224", "kind": "endpoint", "domain": "governance", "name": "RBv2 versions by artifact and by environment", "note": "From 7.107.1 calls list RBv2 versions containing a given artifact or sitting in a given environment/stage."}
+{"lid": "L-c8d2cb63a9", "kind": "endpoint", "domain": "governance", "name": "Unexpire password single user removed", "note": "The unexpire-password-for-one-user call no longer exists in the REST API or the UI."}
+{"lid": "L-765f4a1492", "kind": "endpoint", "domain": "AWS IAM API", "method": "DELETE", "path": "/access/api/v1/aws/iam_role/{username}"}
+{"lid": "L-ea0dad4599", "kind": "endpoint", "domain": "Environments API", "method": "DELETE", "path": "/access/api/v1/environments/{environmentName}"}
+{"lid": "L-dbeed14c14", "kind": "endpoint", "domain": "LDAP API", "method": "DELETE", "path": "/access/api/v1/ldap/groups/{name}"}
+{"lid": "L-cd51c84233", "kind": "endpoint", "domain": "LDAP API", "method": "DELETE", "path": "/access/api/v1/ldap/settings/{key}"}
+{"lid": "L-ffc7653f56", "kind": "endpoint", "domain": "OIDC API", "method": "DELETE", "path": "/access/api/v1/oidc/{name}"}
+{"lid": "L-66151e9d03", "kind": "endpoint", "domain": "OIDC API", "method": "DELETE", "path": "/access/api/v1/oidc/{provider_name}/identity_mappings/{mapping_name}"}
+{"lid": "L-91b455a052", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/_/attach/repositories/{repoName}"}
+{"lid": "L-92889af6b4", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/_/share/repositories/{repoName}"}
+{"lid": "L-b3c1ee52f7", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/_/share/repositories/{repoName}/{targetProjectKey}"}
+{"lid": "L-20fd0a70f8", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/{projectKey}"}
+{"lid": "L-ec594c557c", "kind": "endpoint", "domain": "Environments API", "method": "DELETE", "path": "/access/api/v1/projects/{projectKey}/environments/{environmentName}"}
+{"lid": "L-030b638785", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/{projectKey}/groups/{group}"}
+{"lid": "L-94b91aa3ca", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/{projectKey}/roles/{role}"}
+{"lid": "L-6fa6b354f2", "kind": "endpoint", "domain": "Projects API", "method": "DELETE", "path": "/access/api/v1/projects/{projectKey}/users/{user}"}
+{"lid": "L-43e0252b72", "kind": "endpoint", "domain": "Global Roles API", "method": "DELETE", "path": "/access/api/v1/roles/{role}"}
+{"lid": "L-318696f140", "kind": "endpoint", "domain": "SAML API", "method": "DELETE", "path": "/access/api/v1/saml/{name}"}
+{"lid": "L-ab9cf642ea", "kind": "endpoint", "domain": "SCIM API", "method": "DELETE", "path": "/access/api/v1/scim/v2/Groups/{groupName}"}
+{"lid": "L-fc8c5d2d7d", "kind": "endpoint", "domain": "SCIM API", "method": "DELETE", "path": "/access/api/v1/scim/v2/Users/{username}"}
+{"lid": "L-4699c05ba5", "kind": "endpoint", "domain": "Access Federation API", "method": "DELETE", "path": "/access/api/v1/system/federation/{serverName}"}
+{"lid": "L-998ee6e5c9", "kind": "endpoint", "domain": "Access Tokens API", "method": "DELETE", "path": "/access/api/v1/tokens/revoke"}
+{"lid": "L-19f0628ed6", "kind": "endpoint", "domain": "Access Tokens API", "method": "DELETE", "path": "/access/api/v1/tokens/{tokenId}"}
+{"lid": "L-dcad1cec4c", "kind": "endpoint", "domain": "System & Configuration API", "method": "DELETE", "path": "/access/api/v1/vault/configs/{vault_key}"}
+{"lid": "L-c5c05472d2", "kind": "endpoint", "domain": "Groups API", "method": "DELETE", "path": "/access/api/v2/groups/{name}"}
+{"lid": "L-c623017287", "kind": "endpoint", "domain": "Permissions API", "method": "DELETE", "path": "/access/api/v2/permissions/{permissionName}"}
+{"lid": "L-08effe4fd8", "kind": "endpoint", "domain": "Permissions API", "method": "DELETE", "path": "/access/api/v2/permissions/{permissionName}/{resourceType}"}
+{"lid": "L-59c3256314", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "DELETE", "path": "/access/api/v2/stages/{stageName}"}
+{"lid": "L-a5ca69df3a", "kind": "endpoint", "domain": "Users API", "method": "DELETE", "path": "/access/api/v2/users/{username}"}
+{"lid": "L-9435ed4325", "kind": "endpoint", "domain": "security", "name": "Delete custom license", "method": "DELETE", "path": "/api/v1/catalog/licenses/{name}", "note": "Admin deletes a custom license; rejected if it is assigned to packages."}
+{"lid": "L-d765a3b879", "kind": "endpoint", "domain": "security", "name": "remove license from component", "method": "DELETE", "path": "/api/v1/licenses", "note": "Removes a named license from a component identified by component_id query parameter."}
+{"lid": "L-fc171e5605", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "DELETE", "path": "/artifactory/api/archive/v2/packages/policies/{policyKey}"}
+{"lid": "L-163582214a", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "DELETE", "path": "/artifactory/api/build/{buildName}"}
+{"lid": "L-a9a165ed10", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "DELETE", "path": "/artifactory/api/cleanup/builds/policies/{policyKey}"}
+{"lid": "L-8692a23ff3", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "DELETE", "path": "/artifactory/api/cleanup/bundles/policies/{policyKey}"}
+{"lid": "L-75e24158ec", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "DELETE", "path": "/artifactory/api/cleanup/packages/policies/{policyKey}"}
+{"lid": "L-4e505cb8fe", "kind": "endpoint", "domain": "artifactory", "name": "docker-delete-multiarch-tag", "method": "DELETE", "path": "/artifactory/api/docker/{repoKey}/v2/delete", "note": "Deletes a multi-architecture tag together with all its per-platform sub-manifests given dockerRepository and tag in a JSON body."}
+{"lid": "L-f06cad2ac6", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "DELETE", "path": "/artifactory/api/federation/binaries/failures/delete"}
+{"lid": "L-00dbe99a96", "kind": "endpoint", "domain": "JFrog Artifactory Package Reroute Config API", "method": "DELETE", "path": "/artifactory/api/package-reroute/config/{type}"}
+{"lid": "L-add9eeaa57", "kind": "endpoint", "domain": "JFrog Artifactory Release Bundles V1 API", "method": "DELETE", "path": "/artifactory/api/release/bundles/source/{bundleName}/{bundleVersion}"}
+{"lid": "L-2653b43280", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "DELETE", "path": "/artifactory/api/replications/{repoKey}"}
+{"lid": "L-2a8f550ccb", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "DELETE", "path": "/artifactory/api/repositories/{repoKey}"}
+{"lid": "L-484747a737", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "DELETE", "path": "/artifactory/api/retention/archive/policies/{policyKey}"}
+{"lid": "L-f5f0809c6f", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/security/apiKey"}
+{"lid": "L-09d9627f1e", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/security/apiKey/{username}"}
+{"lid": "L-e2955c98a0", "kind": "endpoint", "domain": "governance", "name": "Delete group (deprecated)", "method": "DELETE", "path": "/artifactory/api/security/groups/{groupName}", "note": "Classic group delete scheduled for removal; Access v2 groups API replaces it."}
+{"lid": "L-8eda8c8292", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/security/keypair/{keyPairName}"}
+{"lid": "L-d215c2b0a3", "kind": "endpoint", "domain": "governance", "name": "Delete permission target (deprecated)", "method": "DELETE", "path": "/artifactory/api/security/permissions/{permissionTargetName}", "note": "Classic permission-target delete scheduled for removal; Access permissions API replaces it."}
+{"lid": "L-1aa2110d46", "kind": "endpoint", "domain": "integrations", "name": "Delete User (deprecated)", "method": "DELETE", "path": "/artifactory/api/security/users/{userName}", "note": "Legacy removal of a user; replaced by DELETE /access/api/v2/users/{username}."}
+{"lid": "L-89b784e23b", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "DELETE", "path": "/artifactory/api/storage/{repoKey}/{itemPath}"}
+{"lid": "L-6e588fd600", "kind": "endpoint", "domain": "JFrog Artifactory Loggers API", "method": "DELETE", "path": "/artifactory/api/system/debug/loggers"}
+{"lid": "L-32365b709f", "kind": "endpoint", "domain": "Artifactory System API", "method": "DELETE", "path": "/artifactory/api/system/licenses"}
+{"lid": "L-b49bc16535", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/system/security/certificates/{certificateAlias}"}
+{"lid": "L-40d106b176", "kind": "endpoint", "domain": "Artifactory System API", "method": "DELETE", "path": "/artifactory/api/system/support/bundle/{bundleId}"}
+{"lid": "L-ce7a7d5c5e", "kind": "endpoint", "domain": "JFrog Artifactory Trash Can/Garbage Collection API", "method": "DELETE", "path": "/artifactory/api/trash/clean/{repoPath}"}
+{"lid": "L-f149b75f49", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "DELETE", "path": "/artifactory/api/v1/service_trust/pairing/{usecase}"}
+{"lid": "L-645d39dcb8", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "DELETE", "path": "/artifactory/api/v2/repositories/batch"}
+{"lid": "L-cfe91fea01", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/primary"}
+{"lid": "L-3738f373ba", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/secondary"}
+{"lid": "L-5da8dde9e6", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/{keyName}"}
+{"lid": "L-684465f494", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "DELETE", "path": "/artifactory/api/v2/security/permissions/{permissionTargetName}"}
+{"lid": "L-a79b8c1466", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "DELETE", "path": "/artifactory/{repoKey}/{filePath}"}
+{"lid": "L-cf717c65d7", "kind": "endpoint", "domain": "Webhooks API", "method": "DELETE", "path": "/event/api/v1/subscriptions/{key}"}
+{"lid": "L-1baadb1827", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "DELETE", "path": "/evidence/api/v1/entity/{type}/{id}/{evidenceName}"}
+{"lid": "L-3aa2490bd6", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "DELETE", "path": "/evidence/api/v1/evidence/{selector}"}
+{"lid": "L-800511bdcc", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "DELETE", "path": "/lifecycle/api/v2/release_bundle/export/{name}/{version}"}
+{"lid": "L-d335df9d61", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "DELETE", "path": "/lifecycle/api/v2/release_bundle/received/{release_bundle_name}/{release_bundle_version}"}
+{"lid": "L-e3dd03d81f", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "DELETE", "path": "/lifecycle/api/v2/release_bundle/records/{name}/{version}"}
+{"lid": "L-4a4a3f9c43", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "DELETE", "path": "/lifecycle/api/v2/release_bundle/records/{name}/{version}/tag"}
+{"lid": "L-bd5c33e67e", "kind": "endpoint", "domain": "Workers API", "method": "DELETE", "path": "/worker/api/v1/workers/{workerKey}"}
+{"lid": "L-204d8a5779", "kind": "endpoint", "domain": "AWS IAM API", "method": "GET", "path": "/access/api/v1/aws/iam_role/{username}"}
+{"lid": "L-9c0e133f0a", "kind": "endpoint", "domain": "System & Configuration API", "method": "GET", "path": "/access/api/v1/cert/ca"}
+{"lid": "L-a01daceac8", "kind": "endpoint", "domain": "System & Configuration API", "method": "GET", "path": "/access/api/v1/cert/root"}
+{"lid": "L-30afa53fed", "kind": "endpoint", "domain": "System & Configuration API", "method": "GET", "path": "/access/api/v1/config/security/authentication/basic_authentication_enabled"}
+{"lid": "L-9f1a6f33b4", "kind": "endpoint", "domain": "System & Configuration API", "method": "GET", "path": "/access/api/v1/config/security/user_lock_policy"}
+{"lid": "L-223205f421", "kind": "endpoint", "domain": "Access Tokens API", "method": "GET", "path": "/access/api/v1/config/token/default_expiry"}
+{"lid": "L-c5976ee626", "kind": "endpoint", "domain": "Crowd API", "method": "GET", "path": "/access/api/v1/crowd"}
+{"lid": "L-ca1e5dccc9", "kind": "endpoint", "domain": "Environments API", "method": "GET", "path": "/access/api/v1/environments"}
+{"lid": "L-4e510afaab", "kind": "endpoint", "domain": "HTTP SSO API", "method": "GET", "path": "/access/api/v1/httpsso"}
+{"lid": "L-bad12a4061", "kind": "endpoint", "domain": "LDAP API", "method": "GET", "path": "/access/api/v1/ldap/groups"}
+{"lid": "L-6fdad6818d", "kind": "endpoint", "domain": "LDAP API", "method": "GET", "path": "/access/api/v1/ldap/groups/strategy"}
+{"lid": "L-356587b0fe", "kind": "endpoint", "domain": "LDAP API", "method": "GET", "path": "/access/api/v1/ldap/groups/{name}"}
+{"lid": "L-63175d91f4", "kind": "endpoint", "domain": "LDAP API", "method": "GET", "path": "/access/api/v1/ldap/settings"}
+{"lid": "L-67ab8d043b", "kind": "endpoint", "domain": "LDAP API", "method": "GET", "path": "/access/api/v1/ldap/settings/{key}"}
+{"lid": "L-38a1941a63", "kind": "endpoint", "domain": "platform", "name": "Access metrics", "method": "GET", "path": "/access/api/v1/metrics", "note": "Returns OpenMetrics text for the Access service."}
+{"lid": "L-01da615781", "kind": "endpoint", "domain": "OIDC API", "method": "GET", "path": "/access/api/v1/oidc"}
+{"lid": "L-69c656e051", "kind": "endpoint", "domain": "OIDC API", "method": "GET", "path": "/access/api/v1/oidc/{name}"}
+{"lid": "L-2b770d3586", "kind": "endpoint", "domain": "OIDC API", "method": "GET", "path": "/access/api/v1/oidc/{provider_name}/identity_mappings"}
+{"lid": "L-4beb9a26c3", "kind": "endpoint", "domain": "OIDC API", "method": "GET", "path": "/access/api/v1/oidc/{provider_name}/identity_mappings/{mapping_name}"}
+{"lid": "L-23de6f7565", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects"}
+{"lid": "L-f3ec798056", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/_/repositories/{repoName}"}
+{"lid": "L-367ec28521", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}"}
+{"lid": "L-d43036a2f7", "kind": "endpoint", "domain": "Environments API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/environments"}
+{"lid": "L-b08dee4c16", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/groups"}
+{"lid": "L-ba41b87846", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/groups/{group}"}
+{"lid": "L-055d07e6e8", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/roles"}
+{"lid": "L-6ddb094bb2", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/roles/{role}"}
+{"lid": "L-81182ee5b7", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/users"}
+{"lid": "L-9aac34c394", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v1/projects/{projectKey}/users/{user}"}
+{"lid": "L-fd80a28068", "kind": "endpoint", "domain": "Global Roles API", "method": "GET", "path": "/access/api/v1/roles"}
+{"lid": "L-7f6e021b10", "kind": "endpoint", "domain": "Global Roles API", "method": "GET", "path": "/access/api/v1/roles/{role}"}
+{"lid": "L-37884d38ce", "kind": "endpoint", "domain": "SAML API", "method": "GET", "path": "/access/api/v1/saml"}
+{"lid": "L-85202979c9", "kind": "endpoint", "domain": "SAML API", "method": "GET", "path": "/access/api/v1/saml/general_settings"}
+{"lid": "L-b2fe111644", "kind": "endpoint", "domain": "SAML API", "method": "GET", "path": "/access/api/v1/saml/{name}"}
+{"lid": "L-eb855ab15d", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/Groups"}
+{"lid": "L-e8e0e312da", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/Groups/{groupName}"}
+{"lid": "L-37d5776857", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/ResourceTypes"}
+{"lid": "L-a5d0482e45", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/Schemas"}
+{"lid": "L-cc7e262a71", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/Schemas/{schemaId}"}
+{"lid": "L-6b43815f55", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/ServiceProviderConfig"}
+{"lid": "L-1b7194b767", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/Users"}
+{"lid": "L-609afa1a32", "kind": "endpoint", "domain": "SCIM API", "method": "GET", "path": "/access/api/v1/scim/v2/Users/{username}"}
+{"lid": "L-1b43647c1a", "kind": "endpoint", "domain": "Access Federation API", "method": "GET", "path": "/access/api/v1/system/federation"}
+{"lid": "L-58e904f51a", "kind": "endpoint", "domain": "Access Federation API", "method": "GET", "path": "/access/api/v1/system/federation/{serverName}"}
+{"lid": "L-d8fe6ea58f", "kind": "endpoint", "domain": "System & Configuration API", "method": "GET", "path": "/access/api/v1/system/ping"}
+{"lid": "L-35d06b1399", "kind": "endpoint", "domain": "Access Tokens API", "method": "GET", "path": "/access/api/v1/tokens"}
+{"lid": "L-1906ae6401", "kind": "endpoint", "domain": "Access Tokens API", "method": "GET", "path": "/access/api/v1/tokens/{tokenId}"}
+{"lid": "L-bd4dfd6b0d", "kind": "endpoint", "domain": "System & Configuration API", "method": "GET", "path": "/access/api/v1/vault/configs"}
+{"lid": "L-e7332a4c2a", "kind": "endpoint", "domain": "Groups API", "method": "GET", "path": "/access/api/v2/groups"}
+{"lid": "L-18b1b2c1c9", "kind": "endpoint", "domain": "Groups API", "method": "GET", "path": "/access/api/v2/groups/{name}"}
+{"lid": "L-06075e0757", "kind": "endpoint", "domain": "integrations", "name": "Get group members", "method": "GET", "path": "/access/api/v2/groups/{name}/members", "note": "Returns the member list of a platform group, used to verify Crossplane GroupMembers state."}
+{"lid": "L-96767f0b98", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "GET", "path": "/access/api/v2/lifecycle"}
+{"lid": "L-e2610e6c17", "kind": "endpoint", "domain": "Permissions API", "method": "GET", "path": "/access/api/v2/permissions"}
+{"lid": "L-17de5fc78b", "kind": "endpoint", "domain": "Permissions API", "method": "GET", "path": "/access/api/v2/permissions/{permissionName}"}
+{"lid": "L-9aca2a81db", "kind": "endpoint", "domain": "Permissions API", "method": "GET", "path": "/access/api/v2/permissions/{permissionName}/{resourceType}"}
+{"lid": "L-77121e096c", "kind": "endpoint", "domain": "Projects API", "method": "GET", "path": "/access/api/v2/projects"}
+{"lid": "L-372afa19da", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "GET", "path": "/access/api/v2/stages"}
+{"lid": "L-a28dfcc4c0", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "GET", "path": "/access/api/v2/stages/{stageName}"}
+{"lid": "L-13362dde8b", "kind": "endpoint", "domain": "Users API", "method": "GET", "path": "/access/api/v2/users"}
+{"lid": "L-e64937f4fb", "kind": "endpoint", "domain": "Users API", "method": "GET", "path": "/access/api/v2/users/{username}"}
+{"lid": "L-f063d6d666", "kind": "endpoint", "domain": "governance", "name": "Composer 1.x /p API and V1 index removal", "method": "GET", "path": "/api/composer/{repoKey}/p/{package}", "note": "Composer v1 /p metadata API and V1 indexing for local repos are slated for removal in December 2026."}
+{"lid": "L-8b79981f5a", "kind": "endpoint", "domain": "governance", "name": "RubyGems dependency API removed for local repos", "method": "GET", "path": "/api/gems/{repoKey}/api/v1/dependencies", "note": "From 1 Mar 2024 local RubyGems repos no longer answer the legacy dependency API; clients must use the compact index."}
+{"lid": "L-d79313fd99", "kind": "endpoint", "domain": "governance", "name": "NuGet V2 GetUpdates deprecated", "method": "GET", "path": "/api/nuget/{repoKey}/GetUpdates()", "note": "From 7.49.3 the NuGet V2 GetUpdates() and GetUpdates()/$count calls are deprecated (end Q1 2023); /search is the alternative."}
+{"lid": "L-9ed6d8c5e5", "kind": "endpoint", "domain": "governance", "name": "Edge RB APIs return RBv2 (type=target)", "method": "GET", "path": "/api/release/bundles?type=target", "note": "From 7.146.0 the edge release-bundle list, versions, version detail and status calls with type=target also return RBv2 versions."}
+{"lid": "L-f940693710", "kind": "endpoint", "domain": "security", "name": "List custom licenses", "method": "GET", "path": "/api/v1/catalog/licenses", "note": "Returns all Catalog custom licenses."}
+{"lid": "L-8bbf1f87d5", "kind": "endpoint", "domain": "security", "name": "Get custom license", "method": "GET", "path": "/api/v1/catalog/licenses/{name}", "note": "Returns a single custom license by name."}
+{"lid": "L-fae9325843", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/admin/projects/{projectKey}/connectableRepos"}
+{"lid": "L-d41dd80daa", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/admin/repositories/{repoKey}/projectScopedConsumers"}
+{"lid": "L-7f11bf0381", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/archive/download/{repoKey}/{path}"}
+{"lid": "L-7fb37f66dc", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "GET", "path": "/artifactory/api/archive/v2/packages/policies"}
+{"lid": "L-680afa4695", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "GET", "path": "/artifactory/api/archive/v2/packages/policies/runs/downloadReport"}
+{"lid": "L-f209cb9b32", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "GET", "path": "/artifactory/api/archive/v2/packages/policies/runs/summaryReports"}
+{"lid": "L-b814bdffc7", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "GET", "path": "/artifactory/api/archive/v2/packages/policies/view"}
+{"lid": "L-f57b2a30f6", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "GET", "path": "/artifactory/api/archive/v2/packages/policies/{policyKey}"}
+{"lid": "L-662a6b7aab", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "GET", "path": "/artifactory/api/build"}
+{"lid": "L-e0b9cc79cb", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "GET", "path": "/artifactory/api/build/{buildName}"}
+{"lid": "L-1f786d5fe2", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "GET", "path": "/artifactory/api/build/{buildName}/{buildNumber}"}
+{"lid": "L-08b7fab69e", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/builds/policies"}
+{"lid": "L-7625690c25", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/builds/policies/{policyKey}"}
+{"lid": "L-b2e5158dd4", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/bundles/policies"}
+{"lid": "L-ae2a702a0e", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/bundles/policies/{policyKey}"}
+{"lid": "L-27fe94e2cd", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/packages/policies"}
+{"lid": "L-99c8625480", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/packages/policies/{policyKey}"}
+{"lid": "L-b17bf96cec", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/policies/runs/downloadReport"}
+{"lid": "L-77f93f3f8e", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/policies/runs/summaryReports"}
+{"lid": "L-d7f625d524", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/policies/runs/view"}
+{"lid": "L-27da2c61cb", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/policies/runs/{policyKey}/{triggerId}"}
+{"lid": "L-f12e7ef35e", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "GET", "path": "/artifactory/api/cleanup/policies/view"}
+{"lid": "L-d0a6e0fa8c", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "GET", "path": "/artifactory/api/config/storage/checksumReplication"}
+{"lid": "L-7da897ea27", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/cran/{repoKey}/move-archives"}
+{"lid": "L-40bae5e8a7", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/docker/{repo-key}/v2/_catalog"}
+{"lid": "L-c164b84b44", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/docker/{repo-key}/v2/{imageName}/tags/list"}
+{"lid": "L-214d694b68", "kind": "endpoint", "domain": "artifactory", "name": "docker-auth-config-snippet", "method": "GET", "path": "/artifactory/api/docker/{repoKey}/{v1or2}/auth", "note": "Returns a ready-made docker config.json auth block containing base64 credentials for the caller."}
+{"lid": "L-54d559c7d9", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/download/{repoKey}/{filePath}"}
+{"lid": "L-7b597f6c14", "kind": "endpoint", "domain": "JFrog Artifactory Import & Export API", "method": "GET", "path": "/artifactory/api/export/system"}
+{"lid": "L-30723f60b1", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/binaries/failures/list"}
+{"lid": "L-a361e837e7", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/inconsistentRepos"}
+{"lid": "L-fdb2c09c9d", "kind": "endpoint", "domain": "artifactory", "name": "federation migration status", "method": "GET", "path": "/artifactory/api/federation/migration/status", "note": "Returns MIGRATION_STARTED, MIGRATING_EVENTS_TO_RTFS, MIGRATION_COMPLETED, COMPLETED_WITH_ERRORS, or a not-configured message."}
+{"lid": "L-4c9d47df28", "kind": "endpoint", "domain": "artifactory", "name": "federation service enablement status", "method": "GET", "path": "/artifactory/api/federation/rtfs", "note": "Returns whether the federation service is enabled, read from shared database so it looks identical on all HA nodes."}
+{"lid": "L-5c7031e6ea", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/state"}
+{"lid": "L-a7bccff8fa", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/status/connectionStates/{repoKey}"}
+{"lid": "L-37f51c1952", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/status/mirrorsLag"}
+{"lid": "L-b7d7b156ba", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/status/repo/{repoKey}"}
+{"lid": "L-8372133c62", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/status/stateList"}
+{"lid": "L-b5eb4a22eb", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/status/stateSummary"}
+{"lid": "L-8250609509", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/federation/status/unavailableMirrors"}
+{"lid": "L-4eea8b329c", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/gems/{repoName}/api/v1/versions/{gemName}"}
+{"lid": "L-0f44db3dc5", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/gpg/key/public"}
+{"lid": "L-053f3a76aa", "kind": "endpoint", "domain": "JFrog Artifactory Import & Export API", "method": "GET", "path": "/artifactory/api/import/system"}
+{"lid": "L-a97e42de2d", "kind": "endpoint", "domain": "artifactory", "name": "npm legacy auth config", "method": "GET", "path": "/artifactory/api/npm/auth", "note": "Returns _auth/email/always-auth lines for the calling user so clients can build an .npmrc."}
+{"lid": "L-acfd93041a", "kind": "endpoint", "domain": "platform", "name": "OAuth callback", "method": "GET", "path": "/artifactory/api/oauth2/loginResponse", "note": "Redirect/callback URL registered at the provider; receives the authorization code after the user approves."}
+{"lid": "L-7f5778c46c", "kind": "endpoint", "domain": "security", "name": "Package reroute redirect entry point", "method": "GET", "path": "/artifactory/api/package-reroute", "note": "Given a percent-encoded url query of the original public registry URL, returns 302/307 with a Location pointing at the mapped Artifactory remote repository path."}
+{"lid": "L-7a984918be", "kind": "endpoint", "domain": "JFrog Artifactory Package Reroute Config API", "method": "GET", "path": "/artifactory/api/package-reroute/config"}
+{"lid": "L-e0c15f0cd6", "kind": "endpoint", "domain": "JFrog Artifactory Package Reroute Config API", "method": "GET", "path": "/artifactory/api/package-reroute/config/{type}"}
+{"lid": "L-50800255b4", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "GET", "path": "/artifactory/api/plugins"}
+{"lid": "L-8f9a785122", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "GET", "path": "/artifactory/api/plugins/build/staging/{strategyName}"}
+{"lid": "L-fd03d2c282", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "GET", "path": "/artifactory/api/plugins/download/{pluginName}"}
+{"lid": "L-a97ee1608d", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "GET", "path": "/artifactory/api/plugins/{pluginType}"}
+{"lid": "L-0227ebb136", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/puppet/{repoKey}/v3/modules"}
+{"lid": "L-88de37d259", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/puppet/{repoKey}/v3/modules/{userModule}"}
+{"lid": "L-68582f4e33", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/puppet/{repoKey}/v3/releases"}
+{"lid": "L-bd33ffe0e7", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/puppet/{repoKey}/v3/releases/{userModuleVersion}"}
+{"lid": "L-19c298b183", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/pypi/{repository}/pypi/{package}/json"}
+{"lid": "L-4d74984b17", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/pypi/{repository}/pypi/{package}/{version}/json"}
+{"lid": "L-ddeded28b1", "kind": "endpoint", "domain": "JFrog Artifactory Release Bundles V1 API", "method": "GET", "path": "/artifactory/api/release/bundles"}
+{"lid": "L-ea19130f02", "kind": "endpoint", "domain": "JFrog Artifactory Release Bundles V1 API", "method": "GET", "path": "/artifactory/api/release/bundles/{bundleName}"}
+{"lid": "L-b870af0297", "kind": "endpoint", "domain": "JFrog Artifactory Release Bundles V1 API", "method": "GET", "path": "/artifactory/api/release/bundles/{bundleName}/{bundleVersion}"}
+{"lid": "L-9baae81c7e", "kind": "endpoint", "domain": "JFrog Artifactory Release Bundles V1 API", "method": "GET", "path": "/artifactory/api/release/import/{name}/{version}/status"}
+{"lid": "L-6494bda458", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "GET", "path": "/artifactory/api/replication/{repoPath}"}
+{"lid": "L-90650ef501", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "GET", "path": "/artifactory/api/replications/channels/{repoKey}"}
+{"lid": "L-4dcf308969", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "GET", "path": "/artifactory/api/replications/{repoKey}"}
+{"lid": "L-dbc9e350dc", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/repositories"}
+{"lid": "L-78d013006a", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/repositories/configurations"}
+{"lid": "L-8f24333758", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/repositories/existence"}
+{"lid": "L-b1eb2f9b78", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/repositories/{repoKey}"}
+{"lid": "L-af4dd09792", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/repositories/{remoteRepoName}/configuration"}
+{"lid": "L-e749c76ea3", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "GET", "path": "/artifactory/api/retention/archive/executions"}
+{"lid": "L-c925f28d9a", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "GET", "path": "/artifactory/api/retention/archive/policies"}
+{"lid": "L-c87ea11443", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "GET", "path": "/artifactory/api/retention/archive/policies/{policyKey}"}
+{"lid": "L-2122e3d001", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "GET", "path": "/artifactory/api/retention/namespace"}
+{"lid": "L-c413f0a970", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "GET", "path": "/artifactory/api/retention/restore/executions"}
+{"lid": "L-cd4312125e", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/archive"}
+{"lid": "L-a4d85edabc", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/artifact"}
+{"lid": "L-cea43b4f94", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/badChecksum"}
+{"lid": "L-cffeed4208", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/checksum"}
+{"lid": "L-0ef5ceb47d", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/creation"}
+{"lid": "L-c005c64253", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/dates"}
+{"lid": "L-57853c829d", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/dependency"}
+{"lid": "L-e13d0fb5a4", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/gavc"}
+{"lid": "L-ab8e2584f2", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/latestVersion"}
+{"lid": "L-cde27bd537", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/license"}
+{"lid": "L-d9084b0296", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/pattern"}
+{"lid": "L-d23c3f526e", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/prop"}
+{"lid": "L-ab1b50a808", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/usage"}
+{"lid": "L-ededf2414f", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/search/versions"}
+{"lid": "L-a8c15cff20", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/apiKey"}
+{"lid": "L-23e918b1f4", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/configuration/passwordExpirationPolicy"}
+{"lid": "L-ac64675ef3", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/encryptedPassword"}
+{"lid": "L-433382bfed", "kind": "endpoint", "domain": "integrations", "name": "Get Groups (deprecated)", "method": "GET", "path": "/artifactory/api/security/groups", "note": "Legacy group listing; replaced by GET /access/api/v2/groups."}
+{"lid": "L-18e731006a", "kind": "endpoint", "domain": "artifactory", "name": "get group", "method": "GET", "path": "/artifactory/api/security/groups/{groupName}", "note": "Returns the group definition, used to verify creation."}
+{"lid": "L-9e1d99fb7a", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/keypair"}
+{"lid": "L-b992ccfebf", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/keypair/public/repositories/{repoKey}"}
+{"lid": "L-6ad1d4dd43", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/keypair/{keyPairName}"}
+{"lid": "L-575b01913c", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/lockedUsers"}
+{"lid": "L-c7cf31d3bc", "kind": "endpoint", "domain": "governance", "name": "Get permission targets (deprecated)", "method": "GET", "path": "/artifactory/api/security/permissions", "note": "Classic permission-target list endpoint scheduled for removal; Access permissions API replaces it."}
+{"lid": "L-4b613d1135", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/permissions/{permissionTargetName}"}
+{"lid": "L-2761cd7775", "kind": "endpoint", "domain": "governance", "name": "Get tokens (deprecated)", "method": "GET", "path": "/artifactory/api/security/token", "note": "Classic token list endpoint scheduled for removal; Access tokens API replaces it."}
+{"lid": "L-dda2b3199f", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/userLockPolicy"}
+{"lid": "L-1b1393270b", "kind": "endpoint", "domain": "integrations", "name": "Get Users (deprecated)", "method": "GET", "path": "/artifactory/api/security/users", "note": "Legacy list of users with name, URI and realm; replaced by GET /access/api/v2/users."}
+{"lid": "L-e0e3c0a834", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/security/users/{userName}"}
+{"lid": "L-3780d41908", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/storage/{repoKey}/{itemPath}"}
+{"lid": "L-b0f269e607", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/storageinfo"}
+{"lid": "L-61de0705c8", "kind": "endpoint", "domain": "integrations", "name": "Folder Sync (deprecated)", "method": "GET", "path": "/artifactory/api/sync/{remoteRepositoryKey}/{folderPath}", "note": "Pro-only no-content download of everything under a remote folder with progress, mark, delete, overwrite (never/force) and timeout options, returning text progress marks."}
+{"lid": "L-6ae17b3860", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system"}
+{"lid": "L-d41467c076", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/configuration"}
+{"lid": "L-86935f9496", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/configuration/reverseProxy/nginx"}
+{"lid": "L-a1be02bbd1", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/configuration/webServer"}
+{"lid": "L-6f2495591f", "kind": "endpoint", "domain": "JFrog Artifactory Loggers API", "method": "GET", "path": "/artifactory/api/system/debug/loggers/{className}"}
+{"lid": "L-ecf04220ad", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/license"}
+{"lid": "L-395e4d5052", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/licenses"}
+{"lid": "L-a7185afc15", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/locks"}
+{"lid": "L-638fce8c37", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/locks/local"}
+{"lid": "L-e0e066a13f", "kind": "endpoint", "domain": "JFrog Artifactory Live Logs API", "method": "GET", "path": "/artifactory/api/system/logs/config"}
+{"lid": "L-abee918736", "kind": "endpoint", "domain": "JFrog Artifactory Live Logs API", "method": "GET", "path": "/artifactory/api/system/logs/data"}
+{"lid": "L-1d54e77e73", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/ping"}
+{"lid": "L-44fb4ca785", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "GET", "path": "/artifactory/api/system/replications"}
+{"lid": "L-c172e398ac", "kind": "endpoint", "domain": "governance", "name": "Get security configuration (deprecated)", "method": "GET", "path": "/artifactory/api/system/security", "note": "Classic security-config read endpoint scheduled for removal on the same schedule."}
+{"lid": "L-9f4c3d5545", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/system/security/certificates"}
+{"lid": "L-8b4d898268", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/system/service_id"}
+{"lid": "L-747eecc42e", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/system/storage/prune/status"}
+{"lid": "L-a4d9a63a45", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/support/bundle/{bundleId}"}
+{"lid": "L-e8dfcef232", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/support/bundle/{bundleId}/archive"}
+{"lid": "L-88315991b6", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/support/bundles"}
+{"lid": "L-014bef6f97", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/system/version"}
+{"lid": "L-4360a43216", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/tasks"}
+{"lid": "L-c2f378aade", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "GET", "path": "/artifactory/api/v1/bundle/retention/audit"}
+{"lid": "L-66476a5374", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "GET", "path": "/artifactory/api/v1/bundle/retention/config"}
+{"lid": "L-801b5fb575", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "GET", "path": "/artifactory/api/v1/bundle/retention/config/enable"}
+{"lid": "L-4db27dc395", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/v1/metrics"}
+{"lid": "L-15369713aa", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/api/v1/metrics/application"}
+{"lid": "L-97d5772bb1", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/v1/system/liveness"}
+{"lid": "L-c51afbd4cd", "kind": "endpoint", "domain": "Artifactory System API", "method": "GET", "path": "/artifactory/api/v1/system/readiness"}
+{"lid": "L-e15c14221a", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "GET", "path": "/artifactory/api/v2/federation/status/repo/{repoKey}"}
+{"lid": "L-b6c5d2170b", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/v2/repositories/batch"}
+{"lid": "L-08456be247", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "GET", "path": "/artifactory/api/v2/repositories/{repoKey}"}
+{"lid": "L-52d726d72f", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/primary/public"}
+{"lid": "L-956e8fb2b6", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/secondary/public"}
+{"lid": "L-f1f881cd9d", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/v2/security/permissions"}
+{"lid": "L-38cd5c05c5", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/v2/security/permissions/groups/{groupName}"}
+{"lid": "L-aeca8b6444", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/v2/security/permissions/users/{userName}"}
+{"lid": "L-1efe932b9e", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "GET", "path": "/artifactory/api/v2/security/permissions/{permissionTargetName}"}
+{"lid": "L-a36936cd12", "kind": "endpoint", "domain": "artifactory", "name": "repositories-v3-list", "method": "GET", "path": "/artifactory/api/v3/repositories", "note": "Lists repositories with rclass plus a federated flag, filterable with federated=true or false."}
+{"lid": "L-88ed45bb1e", "kind": "endpoint", "domain": "artifactory", "name": "repositories-v3-batch", "method": "GET", "path": "/artifactory/api/v3/repositories/batch", "note": "Batch repository read that also reports the federated flag per repository."}
+{"lid": "L-a85ecd64fa", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/branches/{repoKey}/{userOrg}/{repo}"}
+{"lid": "L-34c58d16be", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadBranch/{repoKey}/{userOrg}/{branchName}"}
+{"lid": "L-df3fafe3b6", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadBranch/{repoKey}/{userOrg}/{repo}/archive/refs/{branchName}"}
+{"lid": "L-e8f948ce0e", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadBranch/{repoKey}/{userOrg}/{repo}/{branchName}"}
+{"lid": "L-9f7b08681c", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadBranchFile/{repoKey}/{userOrg}/{branchName}"}
+{"lid": "L-8bb2a92df7", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadBranchFile/{repoKey}/{userOrg}/{repo}/archive/refs/{branchName}"}
+{"lid": "L-ff3a29eaa6", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadBranchFile/{repoKey}/{userOrg}/{repo}/{branchName}"}
+{"lid": "L-79f19e4807", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadCommit/{repoKey}/{userOrg}/{repo}/{commitId}"}
+{"lid": "L-4630e932f7", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadRelease/{repoKey}/{userOrg}/{repo}/{releaseName}"}
+{"lid": "L-eef8c7a61f", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadTag/{repoKey}/{userOrg}/{tagName}"}
+{"lid": "L-51ff8d0c61", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadTag/{repoKey}/{userOrg}/{repo}/archive/refs/{tagName}"}
+{"lid": "L-6853cc218a", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadTag/{repoKey}/{userOrg}/{repo}/{tagName}"}
+{"lid": "L-0017aec2d1", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadTagFile/{repoKey}/{userOrg}/{tagName}"}
+{"lid": "L-2b02f0c80e", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadTagFile/{repoKey}/{userOrg}/{repo}/archive/refs/{tagName}"}
+{"lid": "L-d6fc085d63", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/downloadTagFile/{repoKey}/{userOrg}/{repo}/{tagName}"}
+{"lid": "L-1d185f2263", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/refs/{repoKey}/{userOrg}/{repo}"}
+{"lid": "L-3e72b5f4bb", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "GET", "path": "/artifactory/api/vcs/tags/{repoKey}/{userOrg}/{repo}"}
+{"lid": "L-6fe784caa7", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "GET", "path": "/artifactory/api/versions/{repo}/{path}"}
+{"lid": "L-1a69b725c1", "kind": "endpoint", "domain": "install", "name": "RTFS liveness (legacy path)", "method": "GET", "path": "/artifactory/service/rtfs/api/v1/system/liveness", "note": "Older-version path that returns 200 when the Federation Service is running."}
+{"lid": "L-e638e35eca", "kind": "endpoint", "domain": "artifactory", "name": "ui-federation-connection-states", "method": "GET", "path": "/artifactory/ui/federation/status/connectionStates/{repoKey}", "note": "UI API returning per-connection source, target, latency and queued event counts for a repo."}
+{"lid": "L-d97290dee9", "kind": "endpoint", "domain": "artifactory", "name": "ui-federation-state-list", "method": "GET", "path": "/artifactory/ui/federation/status/stateList", "note": "UI API returning the full list of federation member states."}
+{"lid": "L-0ffb6d787c", "kind": "endpoint", "domain": "artifactory", "name": "ui-federation-state-summary", "method": "GET", "path": "/artifactory/ui/federation/status/stateSummary", "note": "UI API returning summary tile counts of federation states."}
+{"lid": "L-f0f15898d6", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/{repoKey}/{archivePath}!/{entryPath}"}
+{"lid": "L-de8e6ac831", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "GET", "path": "/artifactory/{repoKey}/{filePath}"}
+{"lid": "L-73c9aaf515", "kind": "endpoint", "domain": "install", "name": "Catalog app health", "method": "GET", "path": "/catalog/api/v1/system/app_health", "note": "Returns JSON with status, db_connection_working and entitlement flags (entitled_for_catalog, has_central_token)."}
+{"lid": "L-9b28bea80c", "kind": "endpoint", "domain": "security", "name": "Catalog service ping", "method": "GET", "path": "/catalog/api/v1/system/ping", "note": "Standalone Catalog answers 200 on its ping path; 404 indicates legacy embedded catalog."}
+{"lid": "L-29df5ae3da", "kind": "endpoint", "domain": "Evaluation Service API", "method": "GET", "path": "/evaluation/api/v1/evaluations"}
+{"lid": "L-df7573f944", "kind": "endpoint", "domain": "platform", "name": "Event service metrics", "method": "GET", "path": "/event/api/v1/metrics", "note": "Returns OpenMetrics text for the Event (webhook trigger) service."}
+{"lid": "L-80b7e364a6", "kind": "endpoint", "domain": "Webhooks API", "method": "GET", "path": "/event/api/v1/subscriptions"}
+{"lid": "L-5f0d9f29ad", "kind": "endpoint", "domain": "Webhooks API", "method": "GET", "path": "/event/api/v1/subscriptions/{key}"}
+{"lid": "L-ef3609140e", "kind": "endpoint", "domain": "Webhooks API", "method": "GET", "path": "/event/api/v1/troubleshooting"}
+{"lid": "L-b04029eca8", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "GET", "path": "/evidence/api/v1/entity/{type}/{id}"}
+{"lid": "L-21e2c943c5", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "GET", "path": "/evidence/api/v1/evidence-by-id/{id}"}
+{"lid": "L-0edc69fc43", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "GET", "path": "/evidence/api/v1/evidence-search"}
+{"lid": "L-04e1d9bb2d", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "GET", "path": "/evidence/api/v1/subject/{subjectRepoPath}"}
+{"lid": "L-cb661e6718", "kind": "endpoint", "domain": "platform", "name": "JFConnect metrics", "method": "GET", "path": "/jfconnect/api/v1/metrics", "note": "Returns OpenMetrics text for the JFConnect service."}
+{"lid": "L-93d9e95dd0", "kind": "endpoint", "domain": "JFConnect API", "method": "GET", "path": "/jfconnect/api/v1/offline/start_register"}
+{"lid": "L-91172c61c7", "kind": "endpoint", "domain": "JFConnect API", "method": "GET", "path": "/jfconnect/api/v1/system/jpd_id"}
+{"lid": "L-19cd879771", "kind": "endpoint", "domain": "JFConnect API", "method": "GET", "path": "/jfconnect/api/v1/system/liveness"}
+{"lid": "L-318b46564a", "kind": "endpoint", "domain": "JFConnect API", "method": "GET", "path": "/jfconnect/api/v1/system/readiness"}
+{"lid": "L-1987f2ac26", "kind": "endpoint", "domain": "JFConnect API", "method": "GET", "path": "/jfconnect/api/v1/system/service_id"}
+{"lid": "L-68dab16221", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/promotion/records/{name}"}
+{"lid": "L-8be41dac00", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/promotion/records/{name}/{version}"}
+{"lid": "L-90d4c078d3", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/promotion/records/{name}/{version}/{created}"}
+{"lid": "L-cad42b6eb5", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/promotion/release-bundles-by-environment/{environment}"}
+{"lid": "L-aef76ec8c6", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/promotion/statuses/{name}/{version}/{created}"}
+{"lid": "L-0c4be559ff", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/promotion/{repositoryPath}"}
+{"lid": "L-5f9f05f5c2", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/export/{name}/{version}/status"}
+{"lid": "L-ffe83ae6bd", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/groups"}
+{"lid": "L-a9bcda2de1", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/names"}
+{"lid": "L-ad58d4a289", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/received"}
+{"lid": "L-67d5aaa4a6", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/received/{release_bundle_name}"}
+{"lid": "L-bf245b0c29", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/received/{release_bundle_name}/{release_bundle_version}/artifacts"}
+{"lid": "L-16ac0c17c5", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/received/{release_bundle_name}/{release_bundle_version}/status"}
+{"lid": "L-e9e42c3a2f", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/records/deleted"}
+{"lid": "L-bf0ddcb16e", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/records/{name}"}
+{"lid": "L-9d44a0a272", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/records/{name}/latest"}
+{"lid": "L-e633dfe62d", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/records/{name}/{version}"}
+{"lid": "L-5c0909713d", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/search-by-artifact"}
+{"lid": "L-cee6830030", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/signatures/{name}/{version}"}
+{"lid": "L-13aa33a4b5", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "GET", "path": "/lifecycle/api/v2/release_bundle/statuses/{name}/{version}"}
+{"lid": "L-3a1983aa38", "kind": "endpoint", "domain": "platform", "name": "Observability metrics", "method": "GET", "path": "/observability/api/v1/metrics", "note": "Returns OpenMetrics text for the Observability service."}
+{"lid": "L-0178a8a219", "kind": "endpoint", "domain": "OneModel API", "method": "GET", "path": "/onemodel/api/v1/cosmo/metrics"}
+{"lid": "L-929a1eac53", "kind": "endpoint", "domain": "OneModel API", "method": "GET", "path": "/onemodel/api/v1/metrics"}
+{"lid": "L-c36f11ea79", "kind": "endpoint", "domain": "OneModel API", "method": "GET", "path": "/onemodel/api/v1/supergraph/schema"}
+{"lid": "L-9b27c6e3f6", "kind": "endpoint", "domain": "OneModel API", "method": "GET", "path": "/onemodel/api/v1/system/liveness"}
+{"lid": "L-3f5f9fe493", "kind": "endpoint", "domain": "OneModel API", "method": "GET", "path": "/onemodel/api/v1/system/ping"}
+{"lid": "L-3c9315e5da", "kind": "endpoint", "domain": "OneModel API", "method": "GET", "path": "/onemodel/api/v1/system/readiness"}
+{"lid": "L-5f9e794ebf", "kind": "endpoint", "domain": "platform", "name": "Router metrics", "method": "GET", "path": "/router/api/v1/metrics", "note": "Returns OpenMetrics text for the Router (Traefik-based) service."}
+{"lid": "L-4ad9671d8a", "kind": "endpoint", "domain": "install", "name": "router system health", "method": "GET", "path": "/router/api/v1/system/health", "note": "Returns per-service health with status HEALTHY once the platform has started."}
+{"lid": "L-c67b9ad748", "kind": "endpoint", "domain": "install", "name": "router liveness", "method": "GET", "path": "/router/api/v1/system/liveness", "note": "Returns JSON code OK when the router container is alive."}
+{"lid": "L-78e9ff8197", "kind": "endpoint", "domain": "install", "name": "Router readiness check", "method": "GET", "path": "/router/api/v1/system/readiness", "note": "Returns HTTP 200 with code OK when the platform behind the router is ready."}
+{"lid": "L-ce22e75a53", "kind": "endpoint", "domain": "install", "name": "router topology health", "method": "GET", "path": "/router/api/v1/topology/health", "note": "Router endpoint (local port 8046) listing registered service nodes and health, used to confirm catalog nodes joined."}
+{"lid": "L-7b7a7b2391", "kind": "endpoint", "domain": "artifactory", "name": "RTFS open metrics", "method": "GET", "path": "/rtfs/api/v1/metrics", "note": "Prometheus-format jfrtfs_* metrics exposed by the federation service."}
+{"lid": "L-72165c4e14", "kind": "endpoint", "domain": "artifactory", "name": "RTFS liveness probe", "method": "GET", "path": "/rtfs/api/v1/system/liveness", "note": "Returns 200 while the federation service process is alive."}
+{"lid": "L-5510ce5b18", "kind": "endpoint", "domain": "artifactory", "name": "RTFS readiness probe", "method": "GET", "path": "/rtfs/api/v1/system/readiness", "note": "Returns success once the federation service has its database and configuration loaded."}
+{"lid": "L-7839fc9c6b", "kind": "endpoint", "domain": "platform", "name": "Topology metrics", "method": "GET", "path": "/topology/api/v1/metrics", "note": "Returns OpenMetrics text for the Topology service."}
+{"lid": "L-018d631f01", "kind": "endpoint", "domain": "artifactory", "name": "RTFS active check", "method": "GET", "path": "/ui/federation/rtfs", "note": "Indicates whether the federation service is active."}
+{"lid": "L-56ea6337bb", "kind": "endpoint", "domain": "artifactory", "name": "federation connection states", "method": "GET", "path": "/ui/federation/status/connectionStates/{repoKey}", "note": "Returns metadata event connections for a federated repo."}
+{"lid": "L-f4337347f3", "kind": "endpoint", "domain": "artifactory", "name": "federation member binary tasks", "method": "GET", "path": "/ui/federation/status/repoState/{repoKey}/binaries", "note": "Returns binary task counts for a member given by url query param."}
+{"lid": "L-e67539e963", "kind": "endpoint", "domain": "artifactory", "name": "federation status list", "method": "GET", "path": "/ui/federation/status/stateList", "note": "Returns federated repos with members and status."}
+{"lid": "L-cf3cde4393", "kind": "endpoint", "domain": "artifactory", "name": "federation status summary", "method": "GET", "path": "/ui/federation/status/stateSummary", "note": "Returns counts of federated repos per status category."}
+{"lid": "L-9cac812015", "kind": "endpoint", "domain": "integrations", "name": "Web login URL with jfClientSession, jfClientName, jfClientCode", "method": "GET", "path": "/ui/login", "note": "The CLI directs the browser to /ui/login with client session, client name JFrog-CLI and client code query params to start the CLI login session."}
+{"lid": "L-27921f7724", "kind": "endpoint", "domain": "governance", "name": "ui/repos/simple browsing path deprecated", "method": "GET", "path": "/ui/repos/simple/{repoKey}/{path}", "note": "From 7.17.0 the native browser replaces the per-repo ui/repos/simple path, which should no longer be used."}
+{"lid": "L-77c36845bf", "kind": "endpoint", "domain": "artifactory", "name": "federated URL lookup", "method": "GET", "path": "/ui/system/configuration/platform/federatedUrl", "note": "Returns the local platform's federated URL."}
+{"lid": "L-f0cf59a55a", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/actions"}
+{"lid": "L-06e320c71e", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/execution_history"}
+{"lid": "L-c6a205e78a", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/scaffold/tsconfig"}
+{"lid": "L-12fa78bdc8", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/system/liveness"}
+{"lid": "L-da9a9a734c", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/system/readiness"}
+{"lid": "L-cc9a91bea0", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/workers"}
+{"lid": "L-44632c119d", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v1/workers/{workerKey}"}
+{"lid": "L-eee8f522c5", "kind": "endpoint", "domain": "Workers API", "method": "GET", "path": "/worker/api/v2/actions"}
+{"lid": "L-369aeba146", "kind": "endpoint", "domain": "platform", "name": "Workers metrics", "method": "GET", "path": "/workers/api/v1/metrics", "note": "Returns OpenMetrics text for worker executions."}
+{"lid": "L-31701e8490", "kind": "endpoint", "domain": "security", "name": "Package reroute redirect target (HEAD)", "method": "HEAD", "path": "/artifactory/api/package-reroute", "note": "HEAD requests redirected by the SASE edge are also resolved by the package reroute endpoint."}
+{"lid": "L-a80d8078f1", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "HEAD", "path": "/artifactory/api/v2/security/permissions/{permissionTargetName}"}
+{"lid": "L-768a0456a1", "kind": "endpoint", "domain": "System & Configuration API", "method": "PATCH", "path": "/access/api/v1/config/security/password_policy"}
+{"lid": "L-6505602d35", "kind": "endpoint", "domain": "SCIM API", "method": "PATCH", "path": "/access/api/v1/scim/v2/Groups/{groupName}"}
+{"lid": "L-981f571118", "kind": "endpoint", "domain": "SCIM API", "method": "PATCH", "path": "/access/api/v1/scim/v2/Users/{username}"}
+{"lid": "L-be9d36c538", "kind": "endpoint", "domain": "Access Federation API", "method": "PATCH", "path": "/access/api/v1/system/federation/{serverName}"}
+{"lid": "L-28515f6eaa", "kind": "endpoint", "domain": "Groups API", "method": "PATCH", "path": "/access/api/v2/groups/{name}"}
+{"lid": "L-85a27e30f2", "kind": "endpoint", "domain": "Groups API", "method": "PATCH", "path": "/access/api/v2/groups/{name}/members"}
+{"lid": "L-4c4b1f877d", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "PATCH", "path": "/access/api/v2/lifecycle"}
+{"lid": "L-384604e54d", "kind": "endpoint", "domain": "Permissions API", "method": "PATCH", "path": "/access/api/v2/permissions/{permissionName}/{resourceType}"}
+{"lid": "L-b4801c25d0", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "PATCH", "path": "/access/api/v2/stages/{stageName}"}
+{"lid": "L-8e1a5971dc", "kind": "endpoint", "domain": "Users API", "method": "PATCH", "path": "/access/api/v2/users/{username}"}
+{"lid": "L-6e38e53d54", "kind": "endpoint", "domain": "Users API", "method": "PATCH", "path": "/access/api/v2/users/{username}/groups"}
+{"lid": "L-81d850739f", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "PATCH", "path": "/artifactory/api/metadata/{repoKey}/{itemPath}"}
+{"lid": "L-6ea8c34a2c", "kind": "endpoint", "domain": "Artifactory System API", "method": "PATCH", "path": "/artifactory/api/system/configuration"}
+{"lid": "L-124d0bc37c", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "PATCH", "path": "/lifecycle/api/v2/release_bundle"}
+{"lid": "L-9399556c8e", "kind": "endpoint", "domain": "install", "name": "Toggle MCP beta tools", "method": "PATCH", "path": "/mcp/admin/platform-integrations/current", "note": "Updates beta_tools_approved on the existing ACTIVATED integration in place without new OAuth client; effective on next tool listing or call."}
+{"lid": "L-2d910cb84b", "kind": "endpoint", "domain": "platform", "name": "AWS IAM token exchange", "method": "POST", "path": "/access/api/v1/aws/token", "note": "Accepts SigV4 STS GetCallerIdentity headers (Authorization, X-Amz-Date, X-Amz-Security-Token, X-Amz-Region-Set) plus expires_in/description and returns a JFrog access token for the mapped user."}
+{"lid": "L-c3f2d8c69c", "kind": "endpoint", "domain": "Environments API", "method": "POST", "path": "/access/api/v1/environments"}
+{"lid": "L-88a5c6ec09", "kind": "endpoint", "domain": "Environments API", "method": "POST", "path": "/access/api/v1/environments/{environmentName}/rename"}
+{"lid": "L-067e7daed3", "kind": "endpoint", "domain": "LDAP API", "method": "POST", "path": "/access/api/v1/ldap/groups"}
+{"lid": "L-90102298d2", "kind": "endpoint", "domain": "LDAP API", "method": "POST", "path": "/access/api/v1/ldap/groups/import"}
+{"lid": "L-5b20081acb", "kind": "endpoint", "domain": "LDAP API", "method": "POST", "path": "/access/api/v1/ldap/groups/search"}
+{"lid": "L-8407e8edf3", "kind": "endpoint", "domain": "LDAP API", "method": "POST", "path": "/access/api/v1/ldap/groups/{name}/refresh"}
+{"lid": "L-adbb9f5532", "kind": "endpoint", "domain": "LDAP API", "method": "POST", "path": "/access/api/v1/ldap/settings"}
+{"lid": "L-7796fb1ee2", "kind": "endpoint", "domain": "LDAP API", "method": "POST", "path": "/access/api/v1/ldap/settings/test"}
+{"lid": "L-09d26e2147", "kind": "endpoint", "domain": "System & Configuration API", "method": "POST", "path": "/access/api/v1/logshipping/config"}
+{"lid": "L-50a8d824ee", "kind": "endpoint", "domain": "OIDC API", "method": "POST", "path": "/access/api/v1/oidc"}
+{"lid": "L-41a891392b", "kind": "endpoint", "domain": "OIDC API", "method": "POST", "path": "/access/api/v1/oidc/token"}
+{"lid": "L-347fae73db", "kind": "endpoint", "domain": "OIDC API", "method": "POST", "path": "/access/api/v1/oidc/{provider_name}/identity_mappings"}
+{"lid": "L-21aa57bd5a", "kind": "endpoint", "domain": "Projects API", "method": "POST", "path": "/access/api/v1/projects"}
+{"lid": "L-18ff769818", "kind": "endpoint", "domain": "Environments API", "method": "POST", "path": "/access/api/v1/projects/{projectKey}/environments"}
+{"lid": "L-ebc61685fc", "kind": "endpoint", "domain": "Environments API", "method": "POST", "path": "/access/api/v1/projects/{projectKey}/environments/{environmentName}/rename"}
+{"lid": "L-a41be46d2a", "kind": "endpoint", "domain": "Projects API", "method": "POST", "path": "/access/api/v1/projects/{projectKey}/roles"}
+{"lid": "L-62f79cc1b9", "kind": "endpoint", "domain": "Global Roles API", "method": "POST", "path": "/access/api/v1/roles"}
+{"lid": "L-40155ff12b", "kind": "endpoint", "domain": "SAML API", "method": "POST", "path": "/access/api/v1/saml"}
+{"lid": "L-99088a762f", "kind": "endpoint", "domain": "SCIM API", "method": "POST", "path": "/access/api/v1/scim/v2/Groups"}
+{"lid": "L-a97a18b2fa", "kind": "endpoint", "domain": "SCIM API", "method": "POST", "path": "/access/api/v1/scim/v2/Users"}
+{"lid": "L-2852a682a4", "kind": "endpoint", "domain": "Access Tokens API", "method": "POST", "path": "/access/api/v1/service_trust/pairing/{useCase}"}
+{"lid": "L-b6f09682df", "kind": "endpoint", "domain": "System & Configuration API", "method": "POST", "path": "/access/api/v1/system/backup/export"}
+{"lid": "L-781b4a6001", "kind": "endpoint", "domain": "System & Configuration API", "method": "POST", "path": "/access/api/v1/system/backup/import"}
+{"lid": "L-79ed3d5ef9", "kind": "endpoint", "domain": "Access Federation API", "method": "POST", "path": "/access/api/v1/system/federation"}
+{"lid": "L-5f76e5fc72", "kind": "endpoint", "domain": "Access Federation API", "method": "POST", "path": "/access/api/v1/system/federation/validate_server"}
+{"lid": "L-7046b7bd5c", "kind": "endpoint", "domain": "Access Tokens API", "method": "POST", "path": "/access/api/v1/tokens"}
+{"lid": "L-02f8ee296a", "kind": "endpoint", "domain": "System & Configuration API", "method": "POST", "path": "/access/api/v1/vault/configs/test"}
+{"lid": "L-38870616f9", "kind": "endpoint", "domain": "Groups API", "method": "POST", "path": "/access/api/v2/groups"}
+{"lid": "L-4ac095477f", "kind": "endpoint", "domain": "Permissions API", "method": "POST", "path": "/access/api/v2/permissions"}
+{"lid": "L-c1d0620d0d", "kind": "endpoint", "domain": "Stages & Lifecycles", "method": "POST", "path": "/access/api/v2/stages"}
+{"lid": "L-031d08445a", "kind": "endpoint", "domain": "Users API", "method": "POST", "path": "/access/api/v2/users"}
+{"lid": "L-e5a0b8910c", "kind": "endpoint", "domain": "Users API", "method": "POST", "path": "/access/api/v2/users/expire_password_for_all_users"}
+{"lid": "L-8755b127ac", "kind": "endpoint", "domain": "Users API", "method": "POST", "path": "/access/api/v2/users/unexpire_password_for_all_users"}
+{"lid": "L-914dfc077e", "kind": "endpoint", "domain": "Users API", "method": "POST", "path": "/access/api/v2/users/{username}/password/expire"}
+{"lid": "L-ee709aafdc", "kind": "endpoint", "domain": "Users API", "method": "POST", "path": "/access/api/v2/users/{username}/unlock"}
+{"lid": "L-8c69c34117", "kind": "endpoint", "domain": "security", "name": "Create custom license", "method": "POST", "path": "/api/v1/catalog/licenses", "note": "Admin creates a custom license with name, license_text and category."}
+{"lid": "L-246762a611", "kind": "endpoint", "domain": "security", "name": "add license to component", "method": "POST", "path": "/api/v1/licenses", "note": "Assigns a named license to one component version given package_id and version."}
+{"lid": "L-66977bdc58", "kind": "endpoint", "domain": "security", "name": "add license to multiple components", "method": "POST", "path": "/api/v1/licenses/bulk", "note": "Assigns one license to a list of component versions in one request."}
+{"lid": "L-8ff6462622", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/alpine/{repoKey}/reindex"}
+{"lid": "L-7da5885ef1", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/archive/buildArtifacts"}
+{"lid": "L-68eb519f41", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "POST", "path": "/artifactory/api/archive/v2/packages/policies/{policyKey}"}
+{"lid": "L-c71e19bd43", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "POST", "path": "/artifactory/api/archive/v2/packages/policies/{policyKey}/enablement"}
+{"lid": "L-f52578a4bb", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "POST", "path": "/artifactory/api/archive/v2/restore/packages"}
+{"lid": "L-49c4accbaa", "kind": "endpoint", "domain": "artifactory", "name": "restore legacy HF layout", "method": "POST", "path": "/artifactory/api/artifactactions/restore_layout", "note": "With repoKey and packageType=HuggingFaceML query params, restores the snapshot taken before layout migration and returns a 200 message."}
+{"lid": "L-e74416efab", "kind": "endpoint", "domain": "JFrog Artifactory Import & Export API", "method": "POST", "path": "/artifactory/api/artifactexport/repository"}
+{"lid": "L-7bc32376e6", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/bower/{repoKey}/reindex"}
+{"lid": "L-5a21fa9676", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "POST", "path": "/artifactory/api/build/append/{buildName}/{buildNumber}"}
+{"lid": "L-b4a2b1ff47", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "POST", "path": "/artifactory/api/build/delete"}
+{"lid": "L-22b418e6db", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "POST", "path": "/artifactory/api/build/promote/{buildName}/{buildNumber}"}
+{"lid": "L-6585d5a4fd", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "POST", "path": "/artifactory/api/build/rename/{buildName}"}
+{"lid": "L-a56941d6ec", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "POST", "path": "/artifactory/api/build/retention/{buildName}"}
+{"lid": "L-592bc14858", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/cargo/{repoKey}/reindex"}
+{"lid": "L-a98970bb4e", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/checksum/sha256"}
+{"lid": "L-f2f762cc2f", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "POST", "path": "/artifactory/api/cleanup/builds/policies/{policyKey}"}
+{"lid": "L-fcf2d894eb", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "POST", "path": "/artifactory/api/cleanup/builds/policies/{policyKey}/enablement"}
+{"lid": "L-617c5a44ee", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "POST", "path": "/artifactory/api/cleanup/bundles/policies/{policyKey}"}
+{"lid": "L-18f092237a", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "POST", "path": "/artifactory/api/cleanup/bundles/policies/{policyKey}/enablement"}
+{"lid": "L-43f67e71d2", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "POST", "path": "/artifactory/api/cleanup/packages/policies/{policyKey}"}
+{"lid": "L-2c50f49daf", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "POST", "path": "/artifactory/api/cleanup/packages/policies/{policyKey}/enablement"}
+{"lid": "L-b301d7b9a3", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/cocoapods/{repoKey}/reindex"}
+{"lid": "L-621ff6b3d6", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/conan/{repoKey}/reindex"}
+{"lid": "L-fb0d17bdc0", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/conda/{repoKey}/reindex"}
+{"lid": "L-4dc8e03a59", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/copy/{srcRepoKey}/{srcFilePath}"}
+{"lid": "L-2fe95a1048", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/cran/reindex/{repoKey}"}
+{"lid": "L-ce728538eb", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/deb/indexCached/{repoKey}"}
+{"lid": "L-ae85b39521", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/deb/reindex/{repoKey}"}
+{"lid": "L-f0556ec88b", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/deb/{repoKey}/snapshot"}
+{"lid": "L-459dbd8f8b", "kind": "endpoint", "domain": "JFrog Artifactory Trash Can/Garbage Collection API", "method": "POST", "path": "/artifactory/api/deleteDirectoryTrashProperty/start"}
+{"lid": "L-18c2ba56f3", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/distribute"}
+{"lid": "L-7a9db4a003", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "POST", "path": "/artifactory/api/docker/{repo-key}/v2/parentManifests"}
+{"lid": "L-6a046ef944", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "POST", "path": "/artifactory/api/docker/{repoKey}/v2/promote"}
+{"lid": "L-fa62430af0", "kind": "endpoint", "domain": "JFrog Artifactory Import & Export API", "method": "POST", "path": "/artifactory/api/export/system"}
+{"lid": "L-25b63dc1d7", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/configSync/{repoKey}"}
+{"lid": "L-b1f779fc18", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/convertToLocal"}
+{"lid": "L-52512a0de6", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/forceFullSync/{repoKey}"}
+{"lid": "L-1245093d75", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/fullSync/{repoKey}"}
+{"lid": "L-67335433be", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/migrate/{repoKey}"}
+{"lid": "L-a3010d33db", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/reconnect"}
+{"lid": "L-8f4a380f7e", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/recovery"}
+{"lid": "L-05b6865219", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/federation/removeMember"}
+{"lid": "L-e0dd359c14", "kind": "endpoint", "domain": "artifactory", "name": "federation-replace-member-url", "method": "POST", "path": "/artifactory/api/federation/replaceUrl", "note": "Updates the receiving member's record of another member's base URL given oldBaseUrl and newBaseUrl."}
+{"lid": "L-b53ae14627", "kind": "endpoint", "domain": "artifactory", "name": "create full sync file", "method": "POST", "path": "/artifactory/api/fullsync/createFile", "note": "On the remote member, writes a file list for a federated repository to a chosen repository and path named <repoKey>_fullsync_result, given repoKey, targetRepo and path in the body."}
+{"lid": "L-481f8e4665", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/gems/{repoKey}/reindex"}
+{"lid": "L-8d37f37b17", "kind": "endpoint", "domain": "artifactory", "name": "gems update index", "method": "POST", "path": "/artifactory/api/gems/{repoKey}/updateIndex", "note": "Incrementally updates spec index files if needed."}
+{"lid": "L-d97d7e8cc0", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/helm/{repoKey}/reindex"}
+{"lid": "L-e8b0e7f1ca", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/helm/{repoKey}/{pathForPartialReindex}/reindex"}
+{"lid": "L-513358d59b", "kind": "endpoint", "domain": "JFrog Artifactory Import & Export API", "method": "POST", "path": "/artifactory/api/import/repositories"}
+{"lid": "L-65e70b7aef", "kind": "endpoint", "domain": "JFrog Artifactory Import & Export API", "method": "POST", "path": "/artifactory/api/import/system"}
+{"lid": "L-4c9ae3b41e", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/maven"}
+{"lid": "L-94e95ba5cc", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/maven/calculateMetadata/{repoKey}/{folderPath}"}
+{"lid": "L-03db95a6e2", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/maven/generatePom/{repoKey}/{jarFilePath}"}
+{"lid": "L-a3f4684d89", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/metadata_server/reindex"}
+{"lid": "L-5dc1dc2081", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/move/{srcRepoKey}/{srcFilePath}"}
+{"lid": "L-d2e6f585ff", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/npm/{repoKey}/reindex"}
+{"lid": "L-bcc3eb4103", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/nuget/{repoKey}/reindex"}
+{"lid": "L-a88a2b167c", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/opkg/reindex/{repoKey}"}
+{"lid": "L-7cf238e1f0", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "POST", "path": "/artifactory/api/plugins/build/promote/{promotionName}/{buildName}/{buildNumber}"}
+{"lid": "L-c579e5d1f4", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "POST", "path": "/artifactory/api/plugins/execute/{executionName}"}
+{"lid": "L-4c9b1d4b0f", "kind": "endpoint", "domain": "JFrog Artifactory Plugins API", "method": "POST", "path": "/artifactory/api/plugins/reload"}
+{"lid": "L-66f556531f", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/pub/{repoKey}/reindex"}
+{"lid": "L-22235cce53", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/pypi/{repoKey}/reindex"}
+{"lid": "L-1776298faf", "kind": "endpoint", "domain": "JFrog Artifactory Release Bundles V1 API", "method": "POST", "path": "/artifactory/api/release/import"}
+{"lid": "L-dc4b925684", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replication/execute/{repoPath}"}
+{"lid": "L-9e8fdafd3b", "kind": "endpoint", "domain": "integrations", "name": "Pull/Push Replication (deprecated)", "method": "POST", "path": "/artifactory/api/replication/{srcRepoKey}/{srcPath}", "note": "Pro-only on-demand pull or push replication of a path with optional url, username, password, properties, delete and proxy fields."}
+{"lid": "L-1940893f23", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replications/channels/establishChannel"}
+{"lid": "L-d4fb4a2fda", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replications/channels/release"}
+{"lid": "L-b6c6ff5e2f", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replications/channels/removeChannel"}
+{"lid": "L-ddf0285df8", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replications/multiple/{repoKey}"}
+{"lid": "L-4918d8f53a", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replications/propagateEvents"}
+{"lid": "L-e09a7e4f8c", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/replications/{action}"}
+{"lid": "L-f15dc7fb29", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "POST", "path": "/artifactory/api/repositories/{repoKey}"}
+{"lid": "L-8e582c1664", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/archive/policies/convertToAql"}
+{"lid": "L-f918d29ba3", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/archive/policies/preview"}
+{"lid": "L-6a7b93669f", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/archive/policies/{policyKey}"}
+{"lid": "L-95752d8cf7", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/archive/policies/{policyKey}/preview"}
+{"lid": "L-c64d83c671", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/archive/policies/{policyKey}/stop"}
+{"lid": "L-92a14655a9", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/archive/policies/{policyKey}/trigger"}
+{"lid": "L-aca16d3e37", "kind": "endpoint", "domain": "artifactory", "name": "retention-policy-create", "method": "POST", "path": "/artifactory/api/retention/policies", "note": "Creates a retention (cleanup) policy from a JSON definition."}
+{"lid": "L-e5cf18c391", "kind": "endpoint", "domain": "artifactory", "name": "retention-policy-execute", "method": "POST", "path": "/artifactory/api/retention/policies/{policyName}/execute", "note": "Runs a named retention policy immediately; dryRun=true only reports candidates."}
+{"lid": "L-f9e2bb9296", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/restore"}
+{"lid": "L-0db145fca8", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/search"}
+{"lid": "L-970b7736d8", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "POST", "path": "/artifactory/api/retention/searchPackages"}
+{"lid": "L-7333c7d2af", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "POST", "path": "/artifactory/api/search/aql"}
+{"lid": "L-dd17e5e187", "kind": "endpoint", "domain": "JFrog Artifactory Searches API", "method": "POST", "path": "/artifactory/api/search/buildArtifacts"}
+{"lid": "L-6eed3b445c", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/apiKey"}
+{"lid": "L-15dc0db20e", "kind": "endpoint", "domain": "integrations", "name": "Update Group (deprecated)", "method": "POST", "path": "/artifactory/api/security/groups/{groupName}", "note": "Legacy partial group update; replaced by PATCH /access/api/v2/groups/{name}."}
+{"lid": "L-c9ec700421", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/keypair"}
+{"lid": "L-cb8287777a", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/keypair/verify"}
+{"lid": "L-ce570fb7bf", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/keys/trusted"}
+{"lid": "L-68cc8c53c6", "kind": "endpoint", "domain": "governance", "name": "Revoke token (deprecated)", "method": "POST", "path": "/artifactory/api/security/token/revoke", "note": "Classic token revoke endpoint scheduled for removal; Access tokens API replaces it."}
+{"lid": "L-d12319604b", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/unlockAllUsers"}
+{"lid": "L-dc14249e55", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/unlockUsers"}
+{"lid": "L-55f953019d", "kind": "endpoint", "domain": "governance", "name": "Unlock locked-out user (deprecated)", "method": "POST", "path": "/artifactory/api/security/unlockUsers/{userName}", "note": "Classic unlock endpoint scheduled for removal; Access users API replaces it."}
+{"lid": "L-1286519b65", "kind": "endpoint", "domain": "governance", "name": "Change password (deprecated)", "method": "POST", "path": "/artifactory/api/security/users/authorization/changePassword", "note": "Classic change-password endpoint scheduled for removal; Access users API replaces it."}
+{"lid": "L-19355e4b9e", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/users/authorization/expirePassword"}
+{"lid": "L-2a0dd2c84d", "kind": "endpoint", "domain": "governance", "name": "Expire password single user (deprecated)", "method": "POST", "path": "/artifactory/api/security/users/authorization/expirePassword/{userName}", "note": "Classic endpoint deprecated since 7.161.5; removed on SaaS 30 Jan 2027, flag-disabled in the January and removed in the April self-managed release; Access API replaces it."}
+{"lid": "L-f2ed2d5edf", "kind": "endpoint", "domain": "governance", "name": "Expire password all users (deprecated)", "method": "POST", "path": "/artifactory/api/security/users/authorization/expirePasswordForAllUsers", "note": "Classic endpoint on the same removal schedule as the other Artifactory security APIs (SaaS 30 Jan 2027)."}
+{"lid": "L-688f22e30a", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/security/users/authorization/unexpirePassword/{userName}"}
+{"lid": "L-f1ed40836d", "kind": "endpoint", "domain": "integrations", "name": "Update User (deprecated)", "method": "POST", "path": "/artifactory/api/security/users/{userName}", "note": "Legacy partial update of a user; replaced by PATCH /access/api/v2/users/{username}."}
+{"lid": "L-8a3fbb2bfe", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/signed/url"}
+{"lid": "L-e88031cb9e", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/signed/url/key"}
+{"lid": "L-3ec5709558", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/storageinfo/calculate"}
+{"lid": "L-4c86da03ed", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/swift/{repoKey}/reindex"}
+{"lid": "L-4c8000e008", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/configuration"}
+{"lid": "L-fc4103dd55", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/configuration/webServer"}
+{"lid": "L-9eec030e64", "kind": "endpoint", "domain": "JFrog Artifactory Loggers API", "method": "POST", "path": "/artifactory/api/system/debug/loggers"}
+{"lid": "L-ed52e6c93e", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/system/decrypt"}
+{"lid": "L-b4d315e85f", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/system/encrypt"}
+{"lid": "L-89e83d17ba", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/license"}
+{"lid": "L-7185bfe6e3", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/licenses"}
+{"lid": "L-f08a0433eb", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/migration/sha2/start"}
+{"lid": "L-1a44e6b405", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/migration/sha2/stop"}
+{"lid": "L-4af4fae003", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/system/replications/block"}
+{"lid": "L-b73f53ed3d", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "POST", "path": "/artifactory/api/system/replications/unblock"}
+{"lid": "L-e7b74b1530", "kind": "endpoint", "domain": "governance", "name": "Save security configuration (deprecated)", "method": "POST", "path": "/artifactory/api/system/security", "note": "Classic security-config save endpoint scheduled for removal (SaaS 30 Jan 2027, self-managed April release)."}
+{"lid": "L-4dabfacee0", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/system/security/certificates/{certificateAlias}"}
+{"lid": "L-361bf69f17", "kind": "endpoint", "domain": "JFrog Artifactory Trash Can/Garbage Collection API", "method": "POST", "path": "/artifactory/api/system/storage/gc"}
+{"lid": "L-a55b02c6f6", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/system/storage/optimize"}
+{"lid": "L-66ad5b26b9", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/system/storage/prune/start"}
+{"lid": "L-66b0bfb0f7", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/system/storage/prune/stop"}
+{"lid": "L-ca12572808", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/support/bundle"}
+{"lid": "L-a2e6efddfa", "kind": "endpoint", "domain": "Artifactory System API", "method": "POST", "path": "/artifactory/api/system/verifyconnection"}
+{"lid": "L-ac869b4282", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/terraform/{repoKey}/reindex"}
+{"lid": "L-ec80a7f172", "kind": "endpoint", "domain": "JFrog Artifactory Trash Can/Garbage Collection API", "method": "POST", "path": "/artifactory/api/trash/empty"}
+{"lid": "L-3f410b91df", "kind": "endpoint", "domain": "JFrog Artifactory Trash Can/Garbage Collection API", "method": "POST", "path": "/artifactory/api/trash/restore/{fromPath}"}
+{"lid": "L-2543cef948", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "POST", "path": "/artifactory/api/v1/bundle/retention/config"}
+{"lid": "L-b23e21afe8", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "POST", "path": "/artifactory/api/v1/bundle/retention/config/enable"}
+{"lid": "L-22b7d32325", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "POST", "path": "/artifactory/api/v1/bundle/retention/delete"}
+{"lid": "L-d90fb96e5e", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "POST", "path": "/artifactory/api/v1/bundle/retention/keep"}
+{"lid": "L-0f76f03eab", "kind": "endpoint", "domain": "JFrog Artifactory Retention (Release Bundle v1) API", "method": "POST", "path": "/artifactory/api/v1/bundle/retention/report"}
+{"lid": "L-2352514b36", "kind": "endpoint", "domain": "artifactory", "name": "npm strict layout convert", "method": "POST", "path": "/artifactory/api/v1/migrations/npm/repositories/{repoKey}/migrate", "note": "Starts the strict layout conversion of an npm local repo; requires Manage permission."}
+{"lid": "L-82d140f883", "kind": "endpoint", "domain": "artifactory", "name": "npm strict layout resume", "method": "POST", "path": "/artifactory/api/v1/migrations/npm/repositories/{repoKey}/resume", "note": "Resumes a cancelled or failed strict layout conversion from where it stopped."}
+{"lid": "L-4dd7567aa2", "kind": "endpoint", "domain": "platform", "name": "regenerate cold pairing token for namespace", "method": "POST", "path": "/artifactory/api/v1/service_trust/pairing/artifactory-cold/{namespace}", "note": "Re-issues a pairing token for an existing cold namespace to re-establish trust after token revocation."}
+{"lid": "L-b48a009faf", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "POST", "path": "/artifactory/api/v1/service_trust/pairing/{usecase}"}
+{"lid": "L-fe78891bea", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "POST", "path": "/artifactory/api/v2/repositories/batch"}
+{"lid": "L-8af97dd5ec", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs"}
+{"lid": "L-06118f7009", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/primary"}
+{"lid": "L-f02b3794f6", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/promote"}
+{"lid": "L-20df9365de", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/v2/repositories/{repoName}/keyPairs/secondary"}
+{"lid": "L-e1b332ddbc", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "POST", "path": "/artifactory/api/v2/security/permissions/{permissionTargetName}"}
+{"lid": "L-5b4668afef", "kind": "endpoint", "domain": "JFrog Artifactory Package Type Specific APIs", "method": "POST", "path": "/artifactory/api/yum/{repoKey}"}
+{"lid": "L-b6d29bb1a3", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "POST", "path": "/artifactory/api/zap/{repoPath}"}
+{"lid": "L-34be6f5097", "kind": "endpoint", "domain": "Webhooks API", "method": "POST", "path": "/event/api/v1/subscriptions"}
+{"lid": "L-41c66d0d34", "kind": "endpoint", "domain": "Webhooks API", "method": "POST", "path": "/event/api/v1/subscriptions/test"}
+{"lid": "L-c53ea74a8f", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "POST", "path": "/evidence/api/v1/entity/{type}/{id}"}
+{"lid": "L-36d8839967", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "POST", "path": "/evidence/api/v1/evidence/prepare"}
+{"lid": "L-1fd1de6cd7", "kind": "endpoint", "domain": "JFrog Artifactory Evidence API", "method": "POST", "path": "/evidence/api/v1/subject/{subjectRepoPath}"}
+{"lid": "L-c1f1f47c5d", "kind": "endpoint", "domain": "JFConnect API", "method": "POST", "path": "/jfconnect/api/v1/offline/register"}
+{"lid": "L-409e181bdc", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/promotion/records/{name}/{version}"}
+{"lid": "L-2ea5ea77f7", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/promotion/rollback/{name}/{version}"}
+{"lid": "L-9ff45c9064", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/release_bundle"}
+{"lid": "L-c552d869b6", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/release_bundle/export/{name}/{version}"}
+{"lid": "L-bdb2928042", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/release_bundle/import"}
+{"lid": "L-2ecd08392f", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/release_bundle/records/{name}/{version}/restore"}
+{"lid": "L-fe4151381b", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "POST", "path": "/lifecycle/api/v2/release_bundle/{name}/{version}/finalize"}
+{"lid": "L-a3351a06d0", "kind": "endpoint", "domain": "integrations", "name": "Metadata GraphQL API (deprecated)", "method": "POST", "path": "/metadata/api/v1/query", "note": "Bearer-token GraphQL endpoint on the metadata service for querying packages, versions and files."}
+{"lid": "L-65ddbc248c", "kind": "endpoint", "domain": "OneModel API", "method": "POST", "path": "/onemodel/api/v1/graphql"}
+{"lid": "L-7d525bb4d8", "kind": "endpoint", "domain": "artifactory", "name": "federation service token exchange", "method": "POST", "path": "/rtfs/v1/service_trust/exchange", "note": "The federation service trades a deployment master token for a short-lived access token limited to an operation scope."}
+{"lid": "L-168ddd4e5d", "kind": "endpoint", "domain": "platform", "name": "SAML assertion consumer service", "method": "POST", "path": "/ui/api/v1/auth/saml/loginResponse/{name}", "note": "Receives the IdP's HTTP-POST SAML response, verifies its signature and logs the user in."}
+{"lid": "L-5bc96866b5", "kind": "endpoint", "domain": "security", "name": "set component copyrights", "method": "POST", "path": "/ui/copyrights", "note": "Replaces the list of copyright strings for a component id."}
+{"lid": "L-622d6b99ba", "kind": "endpoint", "domain": "Workers API", "method": "POST", "path": "/worker/api/v1/execute/{workerKey}"}
+{"lid": "L-79536d18d3", "kind": "endpoint", "domain": "Workers API", "method": "POST", "path": "/worker/api/v1/rerun/{workerKey}"}
+{"lid": "L-fb8da8d5ec", "kind": "endpoint", "domain": "Workers API", "method": "POST", "path": "/worker/api/v1/test"}
+{"lid": "L-64242028fe", "kind": "endpoint", "domain": "Workers API", "method": "POST", "path": "/worker/api/v1/test/{workerKey}"}
+{"lid": "L-bc0254bc92", "kind": "endpoint", "domain": "Workers API", "method": "POST", "path": "/worker/api/v1/workers"}
+{"lid": "L-be8547d89e", "kind": "endpoint", "domain": "AWS IAM API", "method": "PUT", "path": "/access/api/v1/aws/iam_role"}
+{"lid": "L-7bf096e072", "kind": "endpoint", "domain": "System & Configuration API", "method": "PUT", "path": "/access/api/v1/config/security/authentication/basic_authentication_enabled"}
+{"lid": "L-abf59fe785", "kind": "endpoint", "domain": "System & Configuration API", "method": "PUT", "path": "/access/api/v1/config/security/password_policy"}
+{"lid": "L-abfe3946ae", "kind": "endpoint", "domain": "System & Configuration API", "method": "PUT", "path": "/access/api/v1/config/security/user_lock_policy"}
+{"lid": "L-3fdf544932", "kind": "endpoint", "domain": "Access Tokens API", "method": "PUT", "path": "/access/api/v1/config/token/default_expiry"}
+{"lid": "L-81906f4cf5", "kind": "endpoint", "domain": "Crowd API", "method": "PUT", "path": "/access/api/v1/crowd"}
+{"lid": "L-ac9a611345", "kind": "endpoint", "domain": "HTTP SSO API", "method": "PUT", "path": "/access/api/v1/httpsso"}
+{"lid": "L-82483e706f", "kind": "endpoint", "domain": "LDAP API", "method": "PUT", "path": "/access/api/v1/ldap/groups"}
+{"lid": "L-72e7f2c7c6", "kind": "endpoint", "domain": "LDAP API", "method": "PUT", "path": "/access/api/v1/ldap/settings"}
+{"lid": "L-9291ac396e", "kind": "endpoint", "domain": "OIDC API", "method": "PUT", "path": "/access/api/v1/oidc/{name}"}
+{"lid": "L-920ca69db5", "kind": "endpoint", "domain": "OIDC API", "method": "PUT", "path": "/access/api/v1/oidc/{provider_name}/identity_mappings/{mapping_name}"}
+{"lid": "L-9e6d2a70de", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/_/attach/repositories/{repoName}/{targetProjectKey}"}
+{"lid": "L-f09ecbba67", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/_/share/repositories/{repoName}"}
+{"lid": "L-b3634c371c", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/_/share/repositories/{repoName}/{targetProjectKey}"}
+{"lid": "L-04ef899ce5", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/{projectKey}"}
+{"lid": "L-8175efb936", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/{projectKey}/groups/{group}"}
+{"lid": "L-4fc0eff091", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/{projectKey}/roles/{role}"}
+{"lid": "L-97d444b1d8", "kind": "endpoint", "domain": "Projects API", "method": "PUT", "path": "/access/api/v1/projects/{projectKey}/users/{user}"}
+{"lid": "L-538f2fc64e", "kind": "endpoint", "domain": "Global Roles API", "method": "PUT", "path": "/access/api/v1/roles/{role}"}
+{"lid": "L-ca276b1797", "kind": "endpoint", "domain": "SAML API", "method": "PUT", "path": "/access/api/v1/saml/general_settings"}
+{"lid": "L-184b1f4fde", "kind": "endpoint", "domain": "SAML API", "method": "PUT", "path": "/access/api/v1/saml/{name}"}
+{"lid": "L-996471da40", "kind": "endpoint", "domain": "SCIM API", "method": "PUT", "path": "/access/api/v1/scim/v2/Groups/{groupName}"}
+{"lid": "L-bbac28861a", "kind": "endpoint", "domain": "SCIM API", "method": "PUT", "path": "/access/api/v1/scim/v2/Users/{username}"}
+{"lid": "L-b8d6283647", "kind": "endpoint", "domain": "Access Federation API", "method": "PUT", "path": "/access/api/v1/system/federation/{serverName}/full_broadcast"}
+{"lid": "L-964ff5205c", "kind": "endpoint", "domain": "System & Configuration API", "method": "PUT", "path": "/access/api/v1/vault/configs/{vault_key}"}
+{"lid": "L-0916862d4e", "kind": "endpoint", "domain": "Groups API", "method": "PUT", "path": "/access/api/v2/groups/{name}"}
+{"lid": "L-31e9296bcc", "kind": "endpoint", "domain": "Permissions API", "method": "PUT", "path": "/access/api/v2/permissions/{permissionName}/{resourceType}"}
+{"lid": "L-e7223d27f5", "kind": "endpoint", "domain": "integrations", "name": "Replace user (Access v2)", "method": "PUT", "path": "/access/api/v2/users/{username}", "note": "Replaces an existing user's definition with the JSON body supplied."}
+{"lid": "L-c6f5b5c407", "kind": "endpoint", "domain": "Users API", "method": "PUT", "path": "/access/api/v2/users/{username}/password"}
+{"lid": "L-3758c9fe86", "kind": "endpoint", "domain": "security", "name": "Update custom license", "method": "PUT", "path": "/api/v1/catalog/licenses/{name}", "note": "Admin updates an existing custom license."}
+{"lid": "L-95f9d62201", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "PUT", "path": "/artifactory/api/archive/v2/packages/policies/forceDisableAll"}
+{"lid": "L-5465190797", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "PUT", "path": "/artifactory/api/archive/v2/packages/policies/runs/forceStopAll"}
+{"lid": "L-bf8c93198b", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "PUT", "path": "/artifactory/api/archive/v2/packages/policies/runs/{runId}"}
+{"lid": "L-f67704fded", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "PUT", "path": "/artifactory/api/archive/v2/packages/policies/{policyKey}"}
+{"lid": "L-d01058c2eb", "kind": "endpoint", "domain": "JFrog Artifactory Smart Archiving API", "method": "PUT", "path": "/artifactory/api/archive/v2/packages/policies/{policyKey}/run"}
+{"lid": "L-04f867a3b9", "kind": "endpoint", "domain": "JFrog Artifactory Build API", "method": "PUT", "path": "/artifactory/api/build"}
+{"lid": "L-9c2225d3c2", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/builds/policies/{policyKey}"}
+{"lid": "L-4431e75b32", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/builds/policies/{policyKey}/run"}
+{"lid": "L-e61d000729", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/bundles/policies/{policyKey}"}
+{"lid": "L-811e86034d", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/bundles/policies/{policyKey}/run"}
+{"lid": "L-599bfb5e58", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/packages/policies/{policyKey}"}
+{"lid": "L-fc367e1f07", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/packages/policies/{policyKey}/run"}
+{"lid": "L-4bfe5c21bf", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/policies/forceDisableAll"}
+{"lid": "L-abea2fa933", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/policies/runs/forceStopAll"}
+{"lid": "L-63415f88a4", "kind": "endpoint", "domain": "JFrog Artifactory Cleanup Policies API", "method": "PUT", "path": "/artifactory/api/cleanup/policies/runs/{runId}"}
+{"lid": "L-699c7d3153", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "PUT", "path": "/artifactory/api/config/storage/checksumReplication"}
+{"lid": "L-68e1530d8c", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "PUT", "path": "/artifactory/api/federation/binaries/failures/replay"}
+{"lid": "L-b8749bd695", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "PUT", "path": "/artifactory/api/federation/prioritization/{repoKey}"}
+{"lid": "L-b0e7029574", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "PUT", "path": "/artifactory/api/federation/propagateCreatedTime"}
+{"lid": "L-836db5f395", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/gpg/key/private"}
+{"lid": "L-bc7cd4b1e0", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/gpg/key/public"}
+{"lid": "L-4f8a471f7c", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/gpg/passphrase"}
+{"lid": "L-44cca87d5a", "kind": "endpoint", "domain": "JFrog Artifactory Package Reroute Config API", "method": "PUT", "path": "/artifactory/api/package-reroute/config/{type}"}
+{"lid": "L-09c049bae2", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "PUT", "path": "/artifactory/api/replications/multiple/{repoKey}"}
+{"lid": "L-b69a9b253b", "kind": "endpoint", "domain": "JFrog Artifactory Repository Replication API", "method": "PUT", "path": "/artifactory/api/replications/{repoKey}"}
+{"lid": "L-282798155d", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "PUT", "path": "/artifactory/api/repositories/{repoKey}"}
+{"lid": "L-8ca65b8f75", "kind": "endpoint", "domain": "JFrog Artifactory Cold Storage API", "method": "PUT", "path": "/artifactory/api/retention/archive/policies/{policyKey}"}
+{"lid": "L-10264a0fd6", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/security/apiKey"}
+{"lid": "L-ce57eab74f", "kind": "endpoint", "domain": "governance", "name": "Set password expiration policy (deprecated)", "method": "PUT", "path": "/artifactory/api/security/configuration/passwordExpirationPolicy", "note": "Classic password-policy endpoint scheduled for removal; Access configuration replaces it."}
+{"lid": "L-26beec5759", "kind": "endpoint", "domain": "artifactory", "name": "create or replace group", "method": "PUT", "path": "/artifactory/api/security/groups/{groupName}", "note": "Creates a group, or replaces it when it already exists."}
+{"lid": "L-0f92c8c8df", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/security/keypair"}
+{"lid": "L-f90d971eb7", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/security/permissions/{permissionTargetName}"}
+{"lid": "L-830593c8a1", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/security/userLockPolicy"}
+{"lid": "L-a45386c9f3", "kind": "endpoint", "domain": "integrations", "name": "Create or Replace User (deprecated)", "method": "PUT", "path": "/artifactory/api/security/users/{userName}", "note": "Legacy creation or full replacement of a user; replaced by POST /access/api/v2/users."}
+{"lid": "L-e4d1f8d631", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "PUT", "path": "/artifactory/api/storage/{repoKey}/{itemPath}"}
+{"lid": "L-fa28d99300", "kind": "endpoint", "domain": "Artifactory System API", "method": "PUT", "path": "/artifactory/api/system/configuration/baseUrl"}
+{"lid": "L-0a330cc902", "kind": "endpoint", "domain": "JFrog Artifactory Federated Repositories API", "method": "PUT", "path": "/artifactory/api/v1/service_trust/pairing/{usecase}"}
+{"lid": "L-321a3f89fb", "kind": "endpoint", "domain": "JFrog Artifactory Repositories API", "method": "PUT", "path": "/artifactory/api/v2/repositories/batch"}
+{"lid": "L-b7f0c49182", "kind": "endpoint", "domain": "JFrog Artifactory Security API", "method": "PUT", "path": "/artifactory/api/v2/security/permissions/{permissionTargetName}"}
+{"lid": "L-b3012c0454", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "PUT", "path": "/artifactory/{repoKey}/{archivePath}"}
+{"lid": "L-11bc6beb93", "kind": "endpoint", "domain": "JFrog Artifactory Artifacts & Storage API", "method": "PUT", "path": "/artifactory/{repoKey}/{filePath}/checksum"}
+{"lid": "L-215995743f", "kind": "endpoint", "domain": "Webhooks API", "method": "PUT", "path": "/event/api/v1/subscriptions/{key}"}
+{"lid": "L-ccf08055d4", "kind": "endpoint", "domain": "integrations", "name": "Update webhook secret value", "method": "PUT", "path": "/event/api/v1/subscriptions/{sub-key}/secrets/{secret-name}", "note": "Admin call with a text/plain body that replaces one secret's value on an existing webhook subscription."}
+{"lid": "L-0308152627", "kind": "endpoint", "domain": "Release Lifecycle Management API", "method": "PUT", "path": "/lifecycle/api/v2/release_bundle/records/{name}/{version}/tag"}
+{"lid": "L-2483ccda20", "kind": "endpoint", "domain": "artifactory", "name": "set federation priority", "method": "PUT", "path": "/ui/admin/repositories/federatedRepo/prioritization/{repoKey}", "note": "Sets priorityLevel HIGH or STANDARD for a federated repo."}
+{"lid": "L-a7c33694dc", "kind": "endpoint", "domain": "Workers API", "method": "PUT", "path": "/worker/api/v1/workers"}

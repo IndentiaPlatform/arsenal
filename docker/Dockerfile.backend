@@ -1,0 +1,1139 @@
+# syntax=docker/dockerfile:1
+# ---------- Base: Rust toolchain on UBI 9 ----------
+FROM registry.access.redhat.com/ubi9/ubi:9.8 AS rust-base
+
+# Build toolchain versions, declared once per image rather than inline.
+#
+# RUST_VERSION must match rust-toolchain.toml's `channel` (#3551). rustup reads
+# that file at build time and it outranks the toolchain installed here, so a
+# mismatch does not fail — it silently downloads a second toolchain and builds
+# with the file's version, leaving this ARG looking authoritative while being
+# dead weight. scripts/ci/check-toolchain-pin.sh does not cover Dockerfiles.
+ARG RUST_VERSION=1.98.0
+ARG PROTOC_VERSION=36.1
+
+# sha256 of the protoc release assets, per architecture. Fetching over HTTPS
+# authenticates the host, not the bytes; these pin the bytes. Refresh both when
+# PROTOC_VERSION moves:
+#   curl -sL https://github.com/protocolbuffers/protobuf/releases/download/v${V}/protoc-${V}-linux-x86_64.zip | sha256sum
+ARG PROTOC_SHA256_X86_64=c4bc672d9d49214dc8cafdceadf4df92182d6ca8e3ec65a56b2d7de5602669b4
+ARG PROTOC_SHA256_AARCH64=237a68856edf1bd28b6204bddd0596c1cf46d298bc29c620012540b2e44c73e7
+
+RUN dnf install -y --nodocs \
+    gcc gcc-c++ make pkg-config perl-core \
+    openssl-devel zlib-devel xz-devel bzip2-devel \
+    unzip \
+    && dnf clean all && \
+    ARCH=$(uname -m) && \
+    case "$ARCH" in \
+      x86_64)  PROTOC_ARCH="linux-x86_64";   PROTOC_SHA256="${PROTOC_SHA256_X86_64}" ;; \
+      aarch64) PROTOC_ARCH="linux-aarch_64"; PROTOC_SHA256="${PROTOC_SHA256_AARCH64}" ;; \
+      *)       echo "Unsupported architecture: $ARCH" && exit 1 ;; \
+    esac && \
+    curl --proto '=https' --tlsv1.2 -sSfL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${PROTOC_ARCH}.zip" \
+      -o /tmp/protoc.zip && \
+    echo "${PROTOC_SHA256}  /tmp/protoc.zip" | sha256sum -c - && \
+    unzip -q /tmp/protoc.zip -d /usr/local && rm /tmp/protoc.zip && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${RUST_VERSION} && \
+    . "$HOME/.cargo/env" && \
+    cargo install cargo-chef --locked
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# ---------- Stage 1: Plan dependencies ----------
+FROM rust-base AS planner
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY backend ./backend
+RUN cargo chef prepare --recipe-path recipe.json
+
+# ---------- Stage 2: Build dependencies (cached) ----------
+FROM rust-base AS deps
+WORKDIR /app
+COPY --from=planner /app/recipe.json recipe.json
+ENV SQLX_OFFLINE=true
+# Parallel rustc cap for the two compiling stages. On the self-hosted
+# ak-docker-runners / ak-e2e-runners pools this build runs inside the pod's
+# DinD daemon, where cargo sees all of the host's CPUs (88 on rocky) rather
+# than the pod's share and, unbounded, blows the DinD container's memory
+# limit. The workflows pass the value explicitly (docker-publish.yml: 4, the
+# core count of its GitHub-hosted runners; e2e.yml: 8 on its pool); the default
+# covers `docker compose --build` in the E2E suites, which passes no build
+# args. Declared per stage because an ARG does not cross a FROM.
+ARG CARGO_BUILD_JOBS=8
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+# The shipped allocator (#5130). This image is UBI 9/glibc, and glibc's malloc
+# keeps freed memory in per-thread arenas: a proxy mirror serving bursts of
+# concurrent Maven downloads grew RSS to the 4 GiB limit and was OOM-killed,
+# and the memory stayed resident while the container was idle. jemalloc returns
+# freed pages after its decay interval instead of holding every arena warm.
+# The builder stage below declares the same default: an ARG does not cross a
+# FROM, and the cook and the build must agree or the cooked dependencies are
+# not reused. Source builds get the same allocator with
+# `cargo build --features jemalloc`; see
+# docs/operations/backend-memory-allocator.md.
+ARG CARGO_FEATURES="jemalloc"
+# Cargo profile for the two compiling stages and the binary path the runtime
+# stage copies (`target/<profile>/`). `release` is what ships and is the
+# default for every build that does not say otherwise: docker-publish.yml,
+# e2e.yml and the compose files. Only ci.yml's per-PR image build passes
+# `ci` (root Cargo.toml: release without LTO, 16 codegen units, opt-level 2),
+# roughly halving the compile for an image that is never published. The cook
+# RUN below sees the value, so each profile gets its own dependency layer.
+# Must name a profile whose output directory is its own name (`release` or a
+# custom one), not `dev`/`test`, which write to `target/debug/`.
+ARG CARGO_PROFILE=release
+# jemalloc fixes its page size when it is compiled, from the build host, and
+# refuses to start on a kernel with larger pages ("<jemalloc>: Unsupported
+# system page size"). The arm64 image is built on 4 KiB-page runners but must
+# also run on 64 KiB-page arm64 kernels (RHEL's kernel-64k, NVIDIA Grace), so
+# aarch64 builds jemalloc for 64 KiB pages, which also works on 4 KiB kernels.
+# The builder stage sets the same value; a mismatch rebuilds jemalloc there.
+RUN if [ "$(uname -m)" = aarch64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi && \
+    if [ -n "$CARGO_FEATURES" ]; then \
+      cargo chef cook --profile "$CARGO_PROFILE" --features "$CARGO_FEATURES" --recipe-path recipe.json; \
+    else \
+      cargo chef cook --profile "$CARGO_PROFILE" --recipe-path recipe.json; \
+    fi
+
+# ---------- Stage 3: Build binary ----------
+FROM rust-base AS builder
+WORKDIR /app
+COPY --from=deps /app/target target
+COPY --from=deps /root/.cargo/registry /root/.cargo/registry
+COPY Cargo.toml Cargo.lock ./
+COPY .sqlx ./.sqlx
+COPY backend ./backend
+ARG GIT_SHA=unknown
+# Same allocator as the deps stage above (#5130); the two must match.
+ARG CARGO_FEATURES="jemalloc"
+ARG APP_VERSION=""
+# Same cap as the deps stage above.
+ARG CARGO_BUILD_JOBS=8
+# Same profile as the deps stage above; the two must match or the cooked
+# dependencies are not reused.
+ARG CARGO_PROFILE=release
+ENV SQLX_OFFLINE=true
+ENV GIT_SHA=${GIT_SHA}
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+# Same jemalloc page size as the deps stage above.
+RUN if [ "$(uname -m)" = aarch64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi && \
+    if [ -n "${APP_VERSION}" ]; then \
+      CLEAN_VERSION=$(echo "${APP_VERSION}" | sed 's/^v//'); \
+      sed -i "s/^version = \".*\"/version = \"${CLEAN_VERSION}\"/" Cargo.toml; \
+    fi && \
+    if [ -n "$CARGO_FEATURES" ]; then \
+      cargo build --profile "$CARGO_PROFILE" --features "$CARGO_FEATURES" --bin artifact-keeper; \
+    else \
+      cargo build --profile "$CARGO_PROFILE" --bin artifact-keeper; \
+    fi
+
+# ---------- Stage 4: Build minimal rootfs ----------
+FROM registry.access.redhat.com/ubi9/ubi:9.8 AS rootfs-builder
+
+# Install only essential runtime libraries into a clean rootfs.
+# --refresh forces fresh repo metadata and the follow-up `upgrade -y` pulls
+# the latest RHEL 9 z-stream security errata for every installed package
+# (glibc*, tar, openssl-libs, xz, xz-libs, zlib, zstd) that the install
+# step alone may miss when the metadata cache is
+# stale. This guarantees the rootfs is rebuilt against current errata on every
+# image build. The reposdir override is required on the upgrade step because
+# once the installroot has a populated /etc, dnf reads repos from inside it
+# (which is empty) instead of falling back to the host's /etc/yum.repos.d.
+#
+# NOTE on residual base-OS CVEs: `upgrade -y` can only pull a *fixed* package
+# once Red Hat ships errata for it. Trivy currently reports MEDIUM CVEs in
+# these UBI 9.8 packages that Red Hat has marked "Affected" or "Will not fix"
+# (no fixed RPM exists yet) — those cannot be cleared here and are reported by
+# CI with `ignore-unfixed: true`, so they do not produce code-scanning alerts.
+# When Red Hat publishes the errata, the next rebuild picks the fixes up
+# automatically with no Dockerfile change. See the linked hardening issue.
+#
+# NO curl RPM (#5991). Every curl in UBI 9 (curl and curl-minimal alike)
+# links libcurl, and both libcurl and libcurl-minimal require libgssapi_krb5,
+# so the curl RPM was the only reason krb5-libs was in this image -- and,
+# because dnf resolved curl-minimal's libcurl dependency to the full libcurl,
+# also libssh, openldap, cyrus-sasl-lib, libbrotli, libpsl, libidn2 and their
+# own dependencies (27 RPMs leave; libnghttp2 stays, see below).
+# krb5-libs-1.21.1-10.el9_8.1 carries 14 HIGH CVEs whose fix (el9_9.2) is in
+# the entitled RHEL 9 repositories only. Nothing else here uses any of them: the backend binary links glibc,
+# libgcc, openssl, zlib and xz-libs; grype and buildctl are static Go;
+# unsquashfs links zlib/xz/zstd. The `curl` command that compose files,
+# scripts and probes exec inside this container is now built from source in
+# the curl-bin stage below, without Kerberos, LDAP or SSH, and the image
+# HEALTHCHECK is the binary's own `artifact-keeper healthcheck`. libnghttp2
+# is installed for that curl's HTTP/2 support; it needs only glibc.
+# Do not add curl, libcurl or any libcurl consumer RPM back: it re-imports
+# krb5-libs.
+RUN mkdir -p /mnt/rootfs && \
+    dnf install --installroot /mnt/rootfs --releasever 9 --refresh \
+        --setopt=reposdir=/etc/yum.repos.d/ \
+        --setopt install_weak_deps=0 --nodocs -y \
+        glibc-minimal-langpack \
+        ca-certificates \
+        openssl-libs \
+        zlib \
+        xz-libs \
+        xz \
+        tar \
+        gzip \
+        zstd \
+        libzstd \
+        libnghttp2 \
+    && dnf --installroot /mnt/rootfs --releasever 9 \
+        --setopt=reposdir=/etc/yum.repos.d/ upgrade -y \
+    && dnf --installroot /mnt/rootfs clean all \
+    && rm -rf /mnt/rootfs/var/cache/* /mnt/rootfs/var/log/* /mnt/rootfs/tmp/*
+
+# Create non-root user and required directories in the rootfs.
+#
+# `chmod -R g=rwX` is Red Hat's documented pattern for arbitrary-UID images:
+# restricted-v2 runs the container as a random high UID whose ONLY group is
+# GID 0, so `chown 1001:0` at the default 0755 still denies the write.
+#
+# The `g+s` pass is DIRECTORIES ONLY, deliberately. A recursive `chmod g=rwXs`
+# would also set the setgid bit on plain files (verified on coreutils 9.4:
+# files land 02664 and any executable 02775), which is a group-privilege
+# escalation primitive and a container-certification finding. On directories
+# the bit means "new entries inherit GID 0", which is the point: a PVC
+# populated by UID 1000670000 stays writable after OpenShift reallocates the
+# namespace a different UID, because every file underneath is still group-
+# owned by 0 and group-writable. The setuid/setgid strip further down is
+# `-type f`, so it does not undo this.
+RUN echo 'artifact:x:1001:0:Artifact Keeper:/home/artifact:/sbin/nologin' >> /mnt/rootfs/etc/passwd && \
+    echo 'artifact:x:1001:' >> /mnt/rootfs/etc/group && \
+    mkdir -p /mnt/rootfs/app \
+             /mnt/rootfs/data/storage \
+             /mnt/rootfs/data/backups \
+             /mnt/rootfs/data/plugins \
+             /mnt/rootfs/scan-workspace \
+             /mnt/rootfs/shared \
+             /mnt/rootfs/home/artifact/.cache/grype \
+             /mnt/rootfs/home/artifact/.cache/trivy \
+             /mnt/rootfs/usr/local/bin && \
+    chown -R 1001:0 /mnt/rootfs/data /mnt/rootfs/scan-workspace \
+                     /mnt/rootfs/home/artifact /mnt/rootfs/app \
+                     /mnt/rootfs/shared && \
+    chmod -R g=rwX /mnt/rootfs/data /mnt/rootfs/scan-workspace \
+                     /mnt/rootfs/home/artifact /mnt/rootfs/app \
+                     /mnt/rootfs/shared && \
+    find /mnt/rootfs/data /mnt/rootfs/scan-workspace \
+         /mnt/rootfs/home/artifact /mnt/rootfs/app \
+         /mnt/rootfs/shared -type d -exec chmod g+s {} +
+
+# ---------- STIG hardening (applicable subset for ubi-micro) ----------
+# Derived from DISA STIG controls applied in registry.access.redhat.com/ubi9/ubi-stig
+
+# Crypto policy: FIPS-grade defaults for OpenSSL
+RUN if [ -f /mnt/rootfs/etc/pki/tls/openssl.cnf ]; then \
+      echo -e "\n[algorithm_sect]\ndefault_properties = fips=yes" >> /mnt/rootfs/etc/pki/tls/openssl.cnf; \
+    fi
+
+# Disable core dumps (xccdf_org.ssgproject.content_rule_disable_users_coredumps)
+RUN mkdir -p /mnt/rootfs/etc/security/limits.d && \
+    echo "* hard core 0" > /mnt/rootfs/etc/security/limits.d/50-coredump.conf
+
+# Max concurrent login sessions (xccdf_org.ssgproject.content_rule_accounts_max_concurrent_login_sessions)
+RUN echo "* hard maxlogins 10" > /mnt/rootfs/etc/security/limits.d/50-maxlogins.conf
+
+# Ensure no empty passwords (xccdf_org.ssgproject.content_rule_no_empty_passwords)
+RUN sed -i 's/\bnullok\b//g' /mnt/rootfs/etc/pam.d/* 2>/dev/null || true
+
+# Restrictive umask (xccdf_org.ssgproject.content_rule_accounts_umask_etc_login_defs)
+RUN if [ -f /mnt/rootfs/etc/login.defs ]; then \
+      sed -i 's/^UMASK.*/UMASK\t\t077/' /mnt/rootfs/etc/login.defs; \
+    fi
+
+# Clean machine-id (regenerated at runtime)
+RUN rm -f /mnt/rootfs/etc/machine-id && \
+    touch /mnt/rootfs/etc/machine-id && \
+    chmod 0444 /mnt/rootfs/etc/machine-id
+
+# Ensure GPG checking for packages (xccdf_org.ssgproject.content_rule_ensure_gpgcheck_local_packages)
+RUN if [ -f /mnt/rootfs/etc/dnf/dnf.conf ]; then \
+      sed -i 's/^localpkg_gpgcheck.*/localpkg_gpgcheck=1/' /mnt/rootfs/etc/dnf/dnf.conf || \
+      echo "localpkg_gpgcheck=1" >> /mnt/rootfs/etc/dnf/dnf.conf; \
+    fi
+
+# Remove any leftover cache/tmp artifacts
+RUN rm -rf /mnt/rootfs/var/cache/* /mnt/rootfs/var/log/* /mnt/rootfs/tmp/*
+
+# Strip residual setuid/setgid bits (shadow-utils chage/gpasswd/newgrp etc. are
+# pulled transitively and are never used by a non-root, no-login container) and
+# drop interpreters/shells the runtime does not need. The CMD (`artifact-keeper`)
+# and the healthcheck (`artifact-keeper healthcheck`) do not invoke
+# bash/gawk/sed; jq is referenced only in code comments and never spawned. Removing them shrinks attack surface and
+# clears jq's MEDIUM-CVE load. /bin/sh (coreutils-supplied) is intentionally
+# left in place.
+RUN find /mnt/rootfs -xdev -perm /6000 -type f -exec chmod a-s {} + && \
+    rm -f /mnt/rootfs/usr/bin/bash \
+          /mnt/rootfs/usr/bin/gawk \
+          /mnt/rootfs/usr/bin/sed \
+          /mnt/rootfs/usr/bin/bashbug*
+
+# ---------- Stage 5: Build the grype scanner CLI from source ----------
+# The trivy CLI is intentionally NOT bundled in the runtime image. Container
+# image scans go through a Harbor scanner-adapter over HTTP (TRIVY_ADAPTER_URL,
+# #2088); the fs/incus scanners drive the trivy sidecar in server mode
+# (TRIVY_URL). Neither needs an in-image binary. Dropping it removes the trivy
+# binary's HIGH-severity Go-dependency CVEs and ~150 MB of image size with no
+# functional loss. See issues #1544 and #2088.
+#
+# Grype is BUILT FROM SOURCE at the pinned upstream tag (#3352), the same
+# treatment #3123 gave trivy. It is NOT copied out of ghcr.io/anchore/grype
+# any more, and the two are not interchangeable: that image's binary is
+# compiled with whatever Go toolchain Anchore's release ran on, and a Go
+# STDLIB advisory against it is unfixable by us. Bumping the grype tag does
+# not help, because a stdlib CVE is a property of the compiler, not of grype
+# — v0.117.0 was the current release and was itself built on go1.26.3.
+#
+# That is not hypothetical. `Security Scan` in docker-publish.yml failed on
+# every run on main and on release/1.7.x with six HIGH stdlib findings against
+# usr/local/bin/grype (CVE-2026-33818 encoding/asn1, -56853 net/http, -56858
+# html/template, -56859 encoding/xml, -56860 net/url, -56862 crypto/tls), all
+# fixed in go1.26.6. No images published from either branch, blocking both a
+# v1.7.5 security tag and v1.8.0. Rebuilding on go1.26.6 clears those six plus
+# the five older stdlib CVEs .trivyignore was suppressing (-27145, -39821,
+# -39822, -42504, -46600): 12 HIGH+fixed findings against the binary drop to 1.
+#
+# The upstream SOURCE tag is unchanged, so this is a repackaging, not a fork:
+# `grype --version` still prints exactly `grype 0.118.0` (GrypeScanner parses
+# that, and #3287 composes it with the CVE-DB build date into
+# `scanner_version`), `grype version` still reports GitCommit/GitDescription
+# for the upstream tag, and `Supported DB Schema` is still 6, so the DB seeded
+# in stage 5b below still loads. The one field that moves is GoVersion, which
+# is the entire point.
+#
+# History worth keeping: v0.116.0 -> v0.117.0 was bumped for #3307
+# (CVE-2026-71556 HIGH, go-git v5.19.1 -> v5.19.2, plus grpc-go 1.80.0 ->
+# 1.82.1 and x/text 0.39.0 -> 0.40.0). Nothing regressed to cause that —
+# v0.116.0 scanned clean when it was pinned and went red days later when the
+# advisory was published against a dependency it already shipped. A clean scan
+# is a statement about a moment, not a property of a pin, which is why this
+# stage is listed in `no-cache-filters` and rebuilt on every publish.
+#
+# v0.117.0 -> v0.118.0 is #3655, which is the same story told twice about two
+# different modules. The bump RETIRES the x/mod override this stage carried
+# (v0.118.0's own go.mod pins x/mod v0.40.0, so lever 1 finally reached it),
+# and in the same breath it fails to reach CVE-2026-84304 (HIGH,
+# google.golang.org/grpc, fixed in v1.83.1) because v0.118.0 pins grpc
+# v1.83.0 — one patch short. A bump and an override in one change, which is why
+# the override block below is now about grpc and not about x/mod.
+#
+# v1.83.1 -> v1.83.2 is #3790, a second patch on the same override rather than
+# a new one: CVE-2026-84445 (HIGH, google.golang.org/grpc, fixed in v1.83.2)
+# was published 2026-09-08 against the v1.83.1 this stage had just moved to,
+# and failed the gate on every main build from 2026-09-09. No grype release
+# moved in between (v0.118.0 is still the newest), so GRPC_FROM stays put and
+# only GRPC_TO moves; the guard, the MVS assertion and the removal condition
+# below keep their shape.
+#
+# Still NOT fixed by this stage: github.com/docker/docker v28.5.2
+# (CVE-2026-34040 HIGH, fixed in 29.3.1) is a DEPENDENCY, not the toolchain,
+# and stays suppressed in /.trivyignore. Overriding it was tried and does not
+# work: `go mod edit -require=github.com/docker/docker@v29.3.1+incompatible`
+# fails module resolution with "unknown revision v29.3.1", so unlike the
+# artifact-keeper/trivy overrides there is no version to point at. Suppress
+# when there is no fix; rebuild when the fix is a toolchain away.
+# Re-tried on the v0.118.0 tree (2026-09-03, #3655): the pin is unchanged at
+# v28.5.2+incompatible and `go mod edit -require=...@v29.3.1+incompatible`
+# still fails with "unknown revision v29.3.1", so those .trivyignore entries
+# stay exactly as they are. Retry again on the next grype bump.
+# Re-tried on the v0.120.1 tree (2026-10-17, #3698): still v28.5.2+incompatible,
+# still "unknown revision v29.3.1". The entries stay.
+# On the v0.121.3 tree (2026-11-09, #5565) there is nothing left to retry:
+# upstream dropped github.com/docker/docker from its module graph and talks to
+# the engine through github.com/moby/moby/client v0.6.2 (+ moby/moby/api
+# v1.56.1) instead, so `go mod edit -require=github.com/docker/docker@...` would
+# ADD a module rather than move one. The compiled binary's build info no longer
+# lists docker/docker, and Trivy/Grype report none of its advisories against it.
+#
+# v0.118.0 -> v0.120.1 at #3698 (2026-10-17). v0.120.1 (2026-10-06, commit
+# 6f8d854a) is the newest anchore/grype release. Its go.mod pins
+# google.golang.org/grpc v1.83.2 and golang.org/x/crypto v0.57.0 itself, so the
+# grpc override described in the next paragraph reached its removal condition
+# and is deleted (its guard is what would have stopped this build otherwise),
+# and x/crypto is >= v0.56.0 from upstream rather than as a side effect of our
+# x/net override. That override stays, re-based on v0.120.1's x/net v0.59.0;
+# see its block.
+#
+# v0.120.1 -> v0.121.3 at #5565 (2026-11-09). A scan of the 1.11.12 image
+# reported, against usr/local/bin/grype, GO-2026-6888 (CRITICAL,
+# github.com/andybalholm/brotli v1.2.0, fixed in 1.2.7) and GO-2026-6865 (HIGH,
+# github.com/klauspost/compress v1.20.1, fixed in 1.20.2) from Grype, plus the
+# docker/docker v28.5.2 set (GO-2026-4887 from Grype, CVE-2026-41567 /
+# CVE-2026-42306 from Trivy, no fixed version). v0.121.3 (2026-11-09, commit
+# cd1f23eb) is the newest anchore/grype release, and lever 1 reaches all of
+# them at once: its go.mod pins brotli v1.2.8, klauspost/compress v1.20.3,
+# golang.org/x/net v0.62.0, github.com/go-jose/go-jose/v4 v4.1.6 and
+# golang.org/x/crypto v0.58.0, and it no longer requires github.com/docker/docker
+# at all (see the docker/docker note above). Both remaining overrides reached
+# their removal conditions in the same bump and are deleted: x/net (upstream
+# >= v0.60.0) and go-jose (upstream >= v4.1.6). Their tombstones sit below the
+# clone. For the first time since #3465 this stage carries NO override and
+# builds upstream's module graph unmodified; only the toolchain is ours.
+#
+# Fixed by this stage from #3655 to #3698: google.golang.org/grpc (retired; see
+# the tombstone below the clone). Overriding a module is the third lever this stage has
+# needed — bump the tag (#3307, #3655), rebuild on a newer toolchain (#3352),
+# override a module (#3465, now #3655) — and the only one that makes our build
+# differ from upstream's, so it carries more machinery than the other two.
+#
+# The golang.org/x/mod override #3465 added here is GONE as of #3655, and that
+# is the override life cycle working rather than an accident: v0.118.0 ships
+# x/mod v0.40.0 itself, so the override became a duplicate of a shipped release
+# — "strictly worse than the bump it imitates", in its own words — and the
+# staleness guard it carried is what stopped the build until it was deleted.
+# The grpc block that replaced it carried the same guard and reached its own
+# end the same way at #3698.
+#
+# Build on $BUILDPLATFORM and cross-compile to $TARGETARCH (same pattern as
+# Dockerfile.scanner-adapter) so the multi-arch build does not run the Go
+# compiler under emulation. The output is still a TARGETARCH binary, exactly
+# as the multi-arch upstream image used to supply.
+#
+# GO_MIN_PATCH is a hard floor asserted below, not a comment. The FROM line
+# floats — `golang:1.27-alpine` resolves to the newest 1.27.x, which is what
+# you want for a security rebuild — and the floor means a mirror lagging behind
+# fails the build loudly instead of silently shipping a vulnerable stdlib.
+# Raise it when a new Go stdlib advisory lands; that one-line bump replaces
+# what used to be a .trivyignore entry.
+#
+# The floor moves 1.26.6 -> 1.27.1 at #3655 because it had stopped guarding
+# anything. #3579 moved this stage from `golang:1.26` to `golang:1.27-alpine`
+# but left the floor on the 1.26 line, and the check is a `sort -V`: every
+# 1.27.x sorts above 1.26.6, so no lagging mirror could fail it. go1.27.1
+# (2026-09-01) is the newest 1.27 patch and is what the image serves today —
+# `go env GOVERSION` prints go1.27.1, echoed by the check below. It is the 1.27
+# half of the same paired security release as go1.26.8, and it supersedes the
+# go1.26.6 stdlib fixes #3352 floored on (go1.26.6 is 2026-08-13; go1.27.0 is
+# 2026-08-19). Keep the floor on the newest patch of whatever minor the FROM
+# line names, or this check goes inert again.
+#
+# 1.27.1 -> 1.27.2 on 2026-10-10, for Go's paired security release
+# (go1.27.2 / go1.26.9): CVE-2026-78667 (net/http, DoS via crafted Range
+# headers), CVE-2026-78669 (the bundled HTTP/2 stack, DoS via excessive
+# SETTINGS frames) and CVE-2026-97031 (crypto/tls, DoS via repeated ECH outer
+# extension references), all HIGH. The Docker Publish gate reported them on
+# main from a8fd2b47 (run 38087035953) against buildctl, built by Docker on
+# go1.26.8, and against the scanner adapter's trivy, NOT against grype: the
+# floating FROM had already resolved go1.27.2, so grype was stdlib-clean.
+# The bump turns that timing into a guarantee. buildctl is now built in the
+# buildkit-bin stage below on the same floor, which is how its half clears.
+#
+# The FROM stays floating on purpose, as the paragraph above argues: pinning
+# it to `golang:1.27.2-alpine` would make the floor redundant today and stale
+# the day go1.27.3 ships, and a stale pin fails no check.
+#
+# 1.27.2 -> 1.27.3 on 2026-10-21, for CVE-2026-111943 (HIGH) against stdlib
+# v1.27.2. Unlike the bumps above this one was not found by a red publish: it
+# came from the pinned-base-image watch (#4852), which reported it against the
+# scanner-adapter's bundled trivy. The same stdlib is compiled into grype and
+# buildctl here, so every Go stage moves in the same edit rather than waiting
+# for its own gate failure -- the class is a property of the toolchain, not of
+# one image. CVE-2026-111943 is fixed in BOTH go1.26.10 and go1.27.3; 1.27.3
+# is the patch of the minor the floating FROM names, which is the rule this
+# floor has followed since #3655.
+
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS grype-bin
+ARG TARGETOS
+ARG TARGETARCH
+ARG GRYPE_VERSION=0.121.3
+ARG GRYPE_COMMIT=cd1f23eb50dfb52647090158f453c7359172591f
+ARG GO_MIN_PATCH=1.27.3
+# No declared divergences from upstream grype at this tag: the x/net and
+# go-jose overrides were retired by the v0.121.3 bump (#5565); see their
+# tombstones below the clone.
+# Not an override: a floor asserted against the compiled binary's build info.
+# v0.120.1 shipped x/crypto v0.57.0 on its own and v0.121.3 ships v0.58.0;
+# this keeps a future tag or override from silently dropping below the
+# CVE-2026-56855 / CVE-2026-78662 fix (#3698).
+ARG XCRYPTO_MIN=v0.56.0
+
+RUN apk add --no-cache git ca-certificates
+
+RUN set -eu; \
+    have="$(go env GOVERSION | sed 's/^go//')"; \
+    oldest="$(printf '%s\n%s\n' "${have}" "${GO_MIN_PATCH}" | sort -V | head -n1)"; \
+    if [ "${have}" != "${GO_MIN_PATCH}" ] && [ "${oldest}" != "${GO_MIN_PATCH}" ]; then \
+      echo "ERROR: Go toolchain go${have} is older than the required go${GO_MIN_PATCH}." >&2; \
+      echo "       Building grype on it would ship known-vulnerable stdlib (#3352)." >&2; \
+      exit 1; \
+    fi; \
+    echo "grype build: go${have} satisfies the go${GO_MIN_PATCH} floor"
+
+WORKDIR /src
+
+# Clone the pinned TAG and verify it resolves to the pinned COMMIT: a tag is
+# mutable, a commit is not, so this is what makes the pin a supply-chain
+# statement rather than a naming convention. Module downloads still go through
+# the Go module proxy and are checksum-verified against go.sum.
+RUN set -eu; \
+    git clone --depth 1 --branch "v${GRYPE_VERSION}" https://github.com/anchore/grype.git .; \
+    actual="$(git rev-parse HEAD)"; \
+    if [ "${actual}" != "${GRYPE_COMMIT}" ]; then \
+      echo "ERROR: grype v${GRYPE_VERSION} resolved to ${actual}, expected ${GRYPE_COMMIT}" >&2; \
+      exit 1; \
+    fi
+
+# ---- RETIRED: google.golang.org/grpc override (#3655, #3790 -> removed at #3698)
+#
+# This stage used to `go get google.golang.org/grpc@v1.83.2` on top of
+# v0.118.0's v1.83.0 for CVE-2026-84304 and CVE-2026-84445 (both HIGH). Its
+# removal condition was "the first grype release whose go.mod pins grpc >=
+# v1.83.2"; v0.120.1 pins exactly v1.83.2, so the block, its GRPC_FROM/GRPC_TO
+# ARGs and its build-info assertion are gone and grpc is upstream's choice
+# again. The full history is in CHANGELOG.md under #3655 and #3790.
+
+# ---- RETIRED: golang.org/x/net override (2026-10-10, re-based #3698 -> removed at #5565)
+#
+# This stage used to `go get golang.org/x/net@v0.60.0` on top of upstream's
+# pin (v0.58.0 on v0.118.0, v0.59.0 on v0.120.1) for CVE-2026-78669 (HIGH,
+# HTTP/2 SETTINGS-frame DoS). Its removal condition was "a grype release whose
+# go.mod pins golang.org/x/net >= v0.60.0"; v0.121.3 pins v0.62.0, which also
+# carries the CVE-2026-78661 fix the buildkit-bin override below now targets.
+# The block, its XNET_FROM/XNET_TO ARGs and its build-info check are gone. The
+# full history is in CHANGELOG.md under #3698.
+
+# ---- RETIRED: github.com/go-jose/go-jose/v4 override (#5041 -> removed at #5565)
+#
+# This stage used to `go get github.com/go-jose/go-jose/v4@v4.1.6` on top of
+# v0.120.1's v4.1.5 for CVE-2026-116587 / GHSA-mgcc-cww5-fp2q (HIGH, JWK RSA
+# parsing DoS), following anchore/grype#3854. Its removal condition was "a grype
+# release whose go.mod pins go-jose/v4 >= v4.1.6"; v0.121.3 pins exactly
+# v4.1.6, so the block, its GOJOSE_FROM/GOJOSE_TO ARGs and its build-info check
+# are gone. The full history is in CHANGELOG.md under #5041.
+
+# ldflags mirror .goreleaser.yaml at this tag so the built binary reports the
+# same identity upstream's release does. buildDate is the commit timestamp
+# rather than "now": a wall-clock date would make every rebuild produce a
+# different binary and defeat layer caching, and nothing in AK reads it
+# (GrypeScanner only parses `grype --version`).
+RUN set -eu; \
+    build_date="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)"; \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -o /grype \
+        -ldflags "-w -s -extldflags '-static' \
+          -X main.version=${GRYPE_VERSION} \
+          -X main.gitCommit=${GRYPE_COMMIT} \
+          -X main.gitDescription=v${GRYPE_VERSION} \
+          -X main.buildDate=${build_date}" \
+        ./cmd/grype; \
+    install -Dm644 LICENSE /licenses/grype/LICENSE
+
+# Prove the floors hold in the artifact, not just the source tree. A version
+# that resolves in go.mod but does not end up in the compiled binary's Go build
+# info means nothing: the build info is exactly what Trivy reads, so it is what
+# the gate will see. The dep-record count is a plausibility check in the same
+# spirit as the trivy repo's assert-buildinfo.sh — without it this step would
+# happily report "verified" against a binary whose build info it failed to
+# parse at all. Since #5565 there is no override left to check here, only the
+# x/crypto floor; the next override, if one is ever needed again, adds its own
+# exact-version check back to this step.
+RUN set -eu; \
+    info="$(go version -m /grype)"; \
+    deps="$(printf '%s\n' "${info}" | grep -c '^[[:space:]]*dep[[:space:]]')"; \
+    if [ "${deps}" -lt 50 ]; then \
+      echo "ERROR: /grype reports only ${deps} dependency records; build info is" >&2; \
+      echo "       unreadable or implausible, so the x/crypto floor is unverified." >&2; \
+      exit 1; \
+    fi; \
+    xcrypto="$(printf '%s\n' "${info}" \
+               | sed -n 's|^[[:space:]]*dep[[:space:]]*golang\.org/x/crypto[[:space:]]*\(v[^[:space:]]*\).*|\1|p' \
+               | head -n1)"; \
+    lowest="$(printf '%s\n%s\n' "${xcrypto}" "${XCRYPTO_MIN}" | sort -V | head -n1)"; \
+    if [ -z "${xcrypto}" ] || { [ "${xcrypto}" != "${XCRYPTO_MIN}" ] && [ "${lowest}" != "${XCRYPTO_MIN}" ]; }; then \
+      echo "ERROR: compiled grype records golang.org/x/crypto '${xcrypto}', below ${XCRYPTO_MIN}." >&2; \
+      echo "       That re-ships CVE-2026-56855 / CVE-2026-78662 (#3698)." >&2; \
+      exit 1; \
+    fi; \
+    echo "grype build: build info verified: golang.org/x/crypto ${xcrypto} across ${deps} deps"
+
+# ---------- Stage 5-bk: Build the buildctl client from source ----------
+# buildctl: the BuildKit client the image builder shells out to
+# (services/image_build_service.rs). A static Go binary; the daemon it talks
+# to runs elsewhere (AK_BUILDKIT_ADDR), so nothing else from BuildKit is
+# needed in the runtime image.
+#
+# BUILT FROM SOURCE at the pinned upstream tag (2026-10-10), for the reason
+# grype is (#3352) and with the same guards. It used to be copied out of
+# docker.io/moby/buildkit:v0.33.0, whose buildctl is compiled on go1.26.8 and
+# links golang.org/x/net v0.58.0. Docker Publish's gate failed on main from
+# a8fd2b47 (run 38087035953) with four HIGH, fixed findings against
+# usr/local/bin/buildctl:
+#   golang.org/x/net v0.58.0  CVE-2026-78669                  fixed in v0.60.0
+#   stdlib go1.26.8           CVE-2026-78667, -78669, -97031  fixed in 1.26.9 / 1.27.2
+#
+# No moby/buildkit release reaches either fix (checked 2026-10-10). v0.33.1
+# (2026-09-30) and v0.34.0 (2026-10-07, the newest) both ship a buildctl built
+# on go1.26.8 (measured with `go version -m` on the image's binary), and their
+# go.mod files pin x/net v0.58.0 and v0.59.0; master pins v0.59.0. So a tag
+# bump fixes nothing, and copying a prebuilt binary leaves no other lever: a
+# stdlib CVE belongs to whoever ran the compiler. Built here, the toolchain is
+# ours (GO_MIN_PATCH, same floor as grype-bin) and so is the module graph (the
+# x/net override below).
+#
+# That is why this is a build and not a .trivyignore entry. That file's bar is
+# "no fixed version we can BUILD AGAINST exists", and both fixes exist:
+# go1.27.2 is what golang:1.27-alpine serves and x/net v0.60.0 is on the module
+# proxy. buildctl has never been listed there and still is not.
+#
+# The move to source build left the tag UNCHANGED (v0.33.0 @ dddd5621), so it
+# was a repackaging, not an upgrade. `buildctl --version` prints the tag the
+# ARGs name (`buildctl github.com/moby/buildkit v0.33.1 8c91502c...` since the
+# bump below), because the ldflags below are upstream's own (the
+# `buildkit-version` stage of moby/buildkit's Dockerfile at the tag). Upstream
+# builds buildctl with CGO_ENABLED=0 and no build tags, as here; -trimpath and
+# the static check are ours.
+#
+# TAG BUMP v0.33.0 -> v0.33.1 (2026-10-18, #4780). The push-time Trivy scan
+# of the 1.11.2 image (code-scanning category trivy-backend, 2026-10-17)
+# reported three MEDIUM findings against usr/local/bin/buildctl, all in the
+# containerd module v0.33.0 vendors:
+#   github.com/containerd/containerd/v2 v2.3.4  CVE-2026-53493  fixed in 2.3.6
+#                                               CVE-2026-53495  fixed in 2.3.5
+#                                               CVE-2026-95838  fixed in 2.3.5
+# Unlike x/net, upstream HAS made this bump, on the release branch we already
+# track: v0.33.1 (2026-09-30, commit 8c91502c) vendors containerd v2.3.6
+# (upstream commits 9d198b8f and a9d42a81), so a tag move is the fix and no
+# containerd override is needed. v0.33.1 is a patch release of the same
+# v0.33 line: 35 commits, the containerd and x/crypto v0.56.0 vendor bumps
+# plus input-validation hardening in daemon-side code (solver, gateway,
+# executor, cache, source). Its go.mod otherwise only raises the `go`
+# directive to 1.26.8, still below the GO_MIN_PATCH toolchain we compile
+# with, and promotes cyphar/filepath-securejoin from indirect. v0.34.0 also reaches the fix (containerd v2.4.1) but
+# is a minor release, so it is not taken here. Measured on the built stage:
+# `go version -m /buildctl` records containerd/v2 v2.3.6, and Trivy 0.76.0
+# reports none of the three advisories (main's stage: all three). The
+# build-info check at the end of this stage now also asserts containerd/v2 >=
+# CONTAINERD_MIN, so a tag change that vendors an older containerd fails the
+# build here rather than at Docker Publish's gate. That floor is not an
+# override and has no removal condition; raise it with the next containerd
+# advisory.
+#
+# The x/net override follows the grype x/net block's reasoning and makes the
+# same policy exception, stated the same way: upstream has NOT made this bump
+# (master pins v0.59.0; x/net v0.60.0 was tagged 2026-10-08), and what stands
+# in for it is that v0.60.0 is the Go team's own fix release for this
+# advisory. REACHABILITY: x/net/http2 is linked (`go list -deps ./cmd/buildctl`
+# lists golang.org/x/net/http2 among 8 x/net packages); buildctl talks gRPC,
+# which is HTTP/2, to the daemon AK_BUILDKIT_ADDR names. That is a peer we
+# configure, so the exposure is narrow, but unlike grype this binary really
+# does speak HTTP/2 at runtime.
+#
+# MVS consequences, measured 2026-10-10 on the v0.33.0 tree: the same seven
+# golang.org/x modules move, from the same versions to the same versions, as
+# in grype-bin (x/crypto v0.57.0, x/mod v0.41.0, x/net v0.60.0, x/sync
+# v0.23.0, x/sys v0.48.0, x/term v0.46.0, x/text v0.42.0), because buildkit
+# v0.33.0 pins the same x/ versions grype v0.118.0 does. Re-measured
+# 2026-10-18 on the v0.33.1 tree: the same seven modules move to the same
+# versions; the one difference is that x/crypto starts from v0.56.0, not
+# v0.55.0, so the declared set in the guard is unchanged. BuildKit VENDORS its
+# dependencies, so `go mod vendor` re-materializes vendor/ from the
+# checksum-verified graph after `go get`, and the build keeps upstream's
+# default -mod=vendor.
+#
+# RE-TARGETED v0.60.0 -> v0.62.0 (2026-11-09, #5565). A scan of the 1.11.12
+# image reported CVE-2026-78661 (HIGH, golang.org/x/net, fixed in v0.62.0)
+# against usr/local/bin/buildctl at the v0.60.0 this override had moved it to.
+# Lever 1 still does not reach it: BuildKit v0.34.2 (2026-11-03, the newest
+# stable release) pins x/net v0.59.0, and only the v0.35.0-rc1 pre-release pins
+# v0.62.0. So, as #3790 did for grype's grpc override, XNET_FROM stays on
+# v0.33.1's v0.58.0 and only XNET_TO moves; the guard, the moved-set assertion
+# and the removal condition keep their shape. x/net v0.62.0 is also the
+# version anchore/grype v0.121.3 pins itself (see grype-bin), so this stays the
+# Go team's own fix release rather than a version of our choosing. The grype
+# x/net block this override's reasoning was modelled on is retired by the same
+# change (see its tombstone in grype-bin), so this is now the only dependency
+# override in the image.
+#
+# MVS consequences, measured 2026-11-09 on the v0.33.1 tree: the declared set
+# is still the same seven golang.org/x modules, now landing one step further on:
+# x/crypto v0.58.0, x/mod v0.41.0, x/net v0.62.0, x/sync v0.24.0, x/sys
+# v0.49.0, x/term v0.47.0, x/text v0.43.0 (x/net v0.62.0 requires x/crypto
+# v0.58.0, x/sys v0.49.0, x/term v0.47.0 and x/text v0.43.0; x/text v0.43.0
+# requires x/mod v0.41.0 and x/sync v0.24.0). Every one of those is at or below
+# what anchore/grype v0.121.3 pins.
+#
+# REMOVAL CONDITION for the override: delete it, and the XNET_FROM/XNET_TO
+# ARGs, when BUILDKIT_VERSION moves to a release whose go.mod pins
+# golang.org/x/net >= v0.62.0 (it read v0.60.0 until #5565 raised XNET_TO):
+#   git show <tag>:go.mod | grep golang.org/x/net
+# The guard fails the build when the source stops pinning ${XNET_FROM}, as in
+# grype-bin. Going back to copying moby/buildkit's binary is NOT the removal
+# condition: the stdlib half of this finding is the half no tag bump can fix,
+# which is the whole lesson of #3352.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS buildkit-bin
+ARG TARGETOS
+ARG TARGETARCH
+ARG BUILDKIT_VERSION=0.33.1
+ARG BUILDKIT_COMMIT=8c91502cf280bd70a0c50912ce251c46a8881d9f
+ARG GO_MIN_PATCH=1.27.3
+# The one declared divergence from upstream buildkit at this tag.
+ARG XNET_FROM=v0.58.0
+ARG XNET_TO=v0.62.0
+# Floor for the vendored containerd (#4780), asserted on the build info below.
+ARG CONTAINERD_MIN=v2.3.6
+
+RUN apk add --no-cache git ca-certificates
+
+RUN set -eu; \
+    have="$(go env GOVERSION | sed 's/^go//')"; \
+    oldest="$(printf '%s\n%s\n' "${have}" "${GO_MIN_PATCH}" | sort -V | head -n1)"; \
+    if [ "${have}" != "${GO_MIN_PATCH}" ] && [ "${oldest}" != "${GO_MIN_PATCH}" ]; then \
+      echo "ERROR: Go toolchain go${have} is older than the required go${GO_MIN_PATCH}." >&2; \
+      echo "       Building buildctl on it would ship known-vulnerable stdlib." >&2; \
+      exit 1; \
+    fi; \
+    echo "buildctl build: go${have} satisfies the go${GO_MIN_PATCH} floor"
+
+WORKDIR /src
+
+# Tag is mutable, commit is not; same check as grype-bin.
+RUN set -eu; \
+    git clone --depth 1 --branch "v${BUILDKIT_VERSION}" https://github.com/moby/buildkit.git .; \
+    actual="$(git rev-parse HEAD)"; \
+    if [ "${actual}" != "${BUILDKIT_COMMIT}" ]; then \
+      echo "ERROR: buildkit v${BUILDKIT_VERSION} resolved to ${actual}, expected ${BUILDKIT_COMMIT}" >&2; \
+      exit 1; \
+    fi
+
+RUN set -eu; \
+    xnet_pin() { sed -n 's|^[[:space:]]*golang\.org/x/net \(v[^ ]*\).*|\1|p' go.mod | head -n1; }; \
+    have="$(xnet_pin)"; \
+    if [ "${have}" != "${XNET_FROM}" ]; then \
+      echo "ERROR: buildkit v${BUILDKIT_VERSION} pins golang.org/x/net ${have}, not ${XNET_FROM}." >&2; \
+      echo "       This override was written against ${XNET_FROM}. If upstream now" >&2; \
+      echo "       ships >= ${XNET_TO}, DELETE the override block in this stage." >&2; \
+      echo "       If it moved to some other version, re-review it." >&2; \
+      exit 1; \
+    fi; \
+    go get "golang.org/x/net@${XNET_TO}"; \
+    got="$(xnet_pin)"; \
+    if [ "${got}" != "${XNET_TO}" ]; then \
+      echo "ERROR: override did not take: go.mod pins golang.org/x/net ${got}." >&2; \
+      exit 1; \
+    fi; \
+    moved="$(git --no-pager diff --unified=0 go.mod \
+             | sed -n 's|^+[[:space:]]*\([^ ]*\) v.*|\1|p' | sort -u | tr '\n' ' ')"; \
+    expected="golang.org/x/crypto golang.org/x/mod golang.org/x/net golang.org/x/sync golang.org/x/sys golang.org/x/term golang.org/x/text "; \
+    if [ "${moved}" != "${expected}" ]; then \
+      echo "ERROR: go get moved an undeclared set of modules." >&2; \
+      echo "       expected: ${expected}" >&2; \
+      echo "       actual:   ${moved}" >&2; \
+      echo "       Re-review the x/net override and update the declared set." >&2; \
+      exit 1; \
+    fi; \
+    go mod verify; \
+    go mod vendor; \
+    echo "buildctl build: override applied — golang.org/x/net ${XNET_FROM} -> ${XNET_TO}"
+
+# ldflags are upstream's (moby/buildkit Dockerfile, `buildkit-version` stage),
+# with the version and revision the clean tag would have produced.
+RUN set -eu; \
+    pkg=github.com/moby/buildkit; \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -o /buildctl \
+        -ldflags "-X ${pkg}/version.Version=v${BUILDKIT_VERSION} \
+          -X ${pkg}/version.Revision=${BUILDKIT_COMMIT} \
+          -X ${pkg}/version.Package=${pkg}" \
+        ./cmd/buildctl; \
+    install -Dm644 LICENSE /licenses/buildkit/LICENSE
+
+# Prove the toolchain and the override reached the artifact: the Go build info
+# is exactly what the Trivy gate reads (same check as grype-bin).
+RUN set -eu; \
+    info="$(go version -m /buildctl)"; \
+    deps="$(printf '%s\n' "${info}" | grep -c '^[[:space:]]*dep[[:space:]]')"; \
+    if [ "${deps}" -lt 50 ]; then \
+      echo "ERROR: /buildctl reports only ${deps} dependency records; build info is" >&2; \
+      echo "       unreadable or implausible, so the override is unverified." >&2; \
+      exit 1; \
+    fi; \
+    xnet="$(printf '%s\n' "${info}" \
+            | sed -n 's|^[[:space:]]*dep[[:space:]]*golang\.org/x/net[[:space:]]*\(v[^[:space:]]*\).*|\1|p' \
+            | head -n1)"; \
+    if [ "${xnet}" != "${XNET_TO}" ]; then \
+      echo "ERROR: compiled buildctl records golang.org/x/net '${xnet}', want ${XNET_TO}." >&2; \
+      echo "       The Trivy gate reads this build info; the override did not ship." >&2; \
+      exit 1; \
+    fi; \
+    ctrd="$(printf '%s\n' "${info}" \
+            | sed -n 's|^[[:space:]]*dep[[:space:]]*github\.com/containerd/containerd/v2[[:space:]]*\(v[^[:space:]]*\).*|\1|p' \
+            | head -n1)"; \
+    lowest="$(printf '%s\n%s\n' "${ctrd#v}" "${CONTAINERD_MIN#v}" | sort -V | head -n1)"; \
+    if [ -z "${ctrd}" ] || [ "${lowest}" != "${CONTAINERD_MIN#v}" ]; then \
+      echo "ERROR: compiled buildctl records github.com/containerd/containerd/v2 '${ctrd}'," >&2; \
+      echo "       below the ${CONTAINERD_MIN} floor (CVE-2026-53493, -53495, -95838; #4780)." >&2; \
+      exit 1; \
+    fi; \
+    echo "buildctl build: build info verified — $(printf '%s\n' "${info}" | head -n1 | sed 's|^/buildctl: ||'), golang.org/x/net ${xnet}, containerd/v2 ${ctrd} across ${deps} deps"
+
+# ---------- Stage 5a: unsquashfs for the Incus scanner (#4469) ----------
+# incus_scanner.rs extracts SquashFS rootfs images with `unsquashfs`, on both
+# the local Trivy path and the scanner-adapter path. squashfs-tools is a RHEL
+# BaseOS package that the UBI 9 repositories do not carry (checked: `dnf list
+# --available squashfs-tools` and `dnf provides '*/unsquashfs'` find nothing
+# in ubi-9-baseos/appstream/codeready-builder), and CI builds unentitled, so
+# it is built here from the pinned upstream release, as grype is above.
+#
+# Only unsquashfs ships. gzip, xz and zstd cover what Incus/LXD images use;
+# LZO and LZ4 are left out because their runtime libraries are not in the
+# rootfs. The binary links zlib, liblzma and libzstd, all installed by
+# rootfs-builder (`libzstd` is listed there explicitly: the `zstd` CLI package
+# does not pull it in). This UBI build therefore cannot extract LZO- or
+# LZ4-compressed images, which the Alpine image's distro package can.
+#
+# unsquashfs parses attacker-supplied images, so it is built hardened (stack
+# protector, _FORTIFY_SOURCE, PIE, full RELRO); upstream's Makefile defaults to
+# a bare -O2 and RHEL's gcc only adds these under rpmbuild. The build asserts
+# PIE and BIND_NOW with readelf.
+#
+# A self-built C binary is INVISIBLE to the image scanners (Trivy, grype) and
+# to dependabot: nothing will report a future squashfs-tools CVE. Watch
+# upstream releases by hand. The version lives in the one ARG below, so a bump
+# is that line plus its sha256:
+#   curl -sL https://github.com/plougher/squashfs-tools/releases/download/${V}/squashfs-tools-${V}.tar.gz | sha256sum
+#
+# GPL-2.0 s.3(a): the exact source tarball this binary is built from ships in
+# the runtime image next to the licence, under /licenses/squashfs-tools/.
+FROM registry.access.redhat.com/ubi9/ubi:9.8 AS squashfs-bin
+ARG SQUASHFS_TOOLS_VERSION=4.7.5
+ARG SQUASHFS_TOOLS_SHA256=547b7b7f4d2e44bf91b6fc554664850c69563701deab9fd9cd7e21f694c88ea6
+RUN dnf install -y --nodocs gcc make binutils zlib-devel xz-devel libzstd-devel \
+    && dnf clean all
+RUN set -eu; \
+    curl --proto '=https' --tlsv1.2 -sSfL \
+      "https://github.com/plougher/squashfs-tools/releases/download/${SQUASHFS_TOOLS_VERSION}/squashfs-tools-${SQUASHFS_TOOLS_VERSION}.tar.gz" \
+      -o /tmp/squashfs-tools.tar.gz; \
+    echo "${SQUASHFS_TOOLS_SHA256}  /tmp/squashfs-tools.tar.gz" | sha256sum -c -; \
+    mkdir -p /src; \
+    tar -xzf /tmp/squashfs-tools.tar.gz -C /src --strip-components=1; \
+    make -C /src/squashfs-tools -j"$(nproc)" \
+      GZIP_SUPPORT=1 XZ_SUPPORT=1 ZSTD_SUPPORT=1 LZO_SUPPORT=0 LZ4_SUPPORT=0 \
+      EXTRA_CFLAGS="-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE" \
+      EXTRA_LDFLAGS="-pie -Wl,-z,relro,-z,now" \
+      unsquashfs; \
+    readelf -h /src/squashfs-tools/unsquashfs | grep -q 'DYN '; \
+    readelf -d /src/squashfs-tools/unsquashfs | grep -q 'BIND_NOW'; \
+    install -Dm755 /src/squashfs-tools/unsquashfs /out/unsquashfs; \
+    install -Dm644 /src/COPYING /licenses/squashfs-tools/COPYING; \
+    install -Dm644 /tmp/squashfs-tools.tar.gz \
+      "/licenses/squashfs-tools/squashfs-tools-${SQUASHFS_TOOLS_VERSION}.tar.gz"; \
+    /out/unsquashfs -help >/dev/null
+
+# ---------- Stage 5c: curl without Kerberos, LDAP or SSH (#5991) ----------
+# The image keeps a `curl` command because compose files, docs, deployment
+# tests and downstream deployments exec `curl -sf http://localhost:8080/health`
+# (and friends) inside this container as their healthcheck. The UBI 9 curl
+# RPMs cannot provide it without krb5-libs (see rootfs-builder), so curl is
+# built here from the signed upstream release instead:
+#   - libcurl is linked STATICALLY into the curl binary, so the image has no
+#     libcurl.so at all; the binary's only shared libraries are glibc,
+#     openssl-libs, zlib and libnghttp2, all installed by rootfs-builder
+#     (the stage below refuses any other NEEDED entry, and the runtime
+#     stage's ldd sweep fails the build on anything unresolved);
+#   - HTTP/1.1 and HTTP/2 (UBI's libnghttp2, which needs only glibc) over
+#     plain TCP and OpenSSL with the system CA bundle, as the RPM curl did,
+#     plus file:// and ftp(s)://;
+#   - NOT: GSSAPI/Kerberos (Negotiate) or NTLM auth, LDAP, SCP/SFTP (no
+#     libssh), SASL (libgsasl), brotli or zstd content decoding, and the
+#     telnet/tftp/gopher/dict/imap/pop3/smtp/mqtt/rtsp/ipfs protocols.
+#     IDN hostnames and PSL cookie checks are also off: UBI 9 ships libidn2
+#     and libpsl but not their -devel packages, so curl cannot be built
+#     against them from the UBI repositories.
+#   - hardened as unsquashfs is (stack protector, _FORTIFY_SOURCE, PIE, full
+#     RELRO), asserted with readelf.
+#
+# Built natively per target platform, like unsquashfs: CI builds the amd64
+# and arm64 images on runners of that architecture, so no cross toolchain.
+#
+# The tarball is verified TWICE: its detached signature against the curl
+# release key committed at docker/keys/curl-daniel-stenberg.gpg (Daniel
+# Stenberg, fingerprint 27ED EAF2 2F3A BCEB 50DB 9A12 5CC9 08FD B71E 12C2,
+# exported from https://daniel.haxx.se/mykey.asc), and its SHA-256 pinned
+# below. A bump is CURL_VERSION + CURL_SHA256; the build fails on a mismatch
+# of either.
+#
+# Trade-off: a self-built curl is INVISIBLE to Trivy and dependabot, so they
+# will not report a future curl CVE against this image. grype DOES detect it
+# (from the binary's version string, as pkg:generic/curl with CPE haxx:curl),
+# so grype is the one scanner that still matches curl CVEs here. Two
+# controls cover the blind spot (#6003): scheduled-curl-advisory-watch.yml
+# checks CURL_VERSION against https://curl.se/docs/vuln.json daily and opens a
+# type:security issue when it is affected, and the image carries a CycloneDX
+# entry for curl and libcurl at /usr/share/sbom/curl.cdx.json, generated
+# below from CURL_VERSION. Nothing bumps the pin: do that by hand. Retire this
+# stage (and go back to the curl-minimal RPM) once UBI 9 ships a fixed
+# krb5-libs.
+FROM registry.access.redhat.com/ubi9/ubi:9.8 AS curl-bin
+ARG CURL_VERSION=8.23.0
+ARG CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+ARG CURL_KEY_FINGERPRINT=27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2
+RUN dnf install -y --nodocs gcc make binutils diffutils perl xz gnupg2 \
+      openssl-devel zlib-devel libnghttp2-devel \
+    && dnf clean all
+COPY docker/keys/curl-daniel-stenberg.gpg /tmp/curl-release.gpg
+COPY docker/curl-sbom.sh /usr/local/bin/curl-sbom.sh
+RUN set -eu; \
+    base="https://curl.se/download/curl-${CURL_VERSION}.tar.xz"; \
+    curl --proto '=https' --tlsv1.2 -sSfL "${base}" -o /tmp/curl.tar.xz; \
+    curl --proto '=https' --tlsv1.2 -sSfL "${base}.asc" -o /tmp/curl.tar.xz.asc; \
+    echo "${CURL_SHA256}  /tmp/curl.tar.xz" | sha256sum -c -; \
+    gpgv --status-fd 1 --keyring /tmp/curl-release.gpg /tmp/curl.tar.xz.asc /tmp/curl.tar.xz \
+      | grep -q "^\[GNUPG:\] VALIDSIG ${CURL_KEY_FINGERPRINT} "; \
+    mkdir -p /src; \
+    tar -xJf /tmp/curl.tar.xz -C /src --strip-components=1; \
+    cd /src; \
+    CFLAGS="-O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE" \
+    LDFLAGS="-pie -Wl,-z,relro,-z,now" \
+    ./configure --prefix=/usr \
+        --disable-shared --enable-static \
+        --with-openssl --with-zlib \
+        --with-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt \
+        --without-gssapi --without-libssh --without-libssh2 --without-libgsasl \
+        --disable-ldap --disable-ldaps \
+        --with-nghttp2 --without-libidn2 --without-libpsl \
+        --without-brotli --without-zstd --without-libuv \
+        --disable-ntlm \
+        --disable-telnet --disable-tftp --disable-gopher --disable-dict \
+        --disable-imap --disable-pop3 --disable-smtp --disable-mqtt \
+        --disable-rtsp --disable-ipfs \
+        --disable-manual --disable-docs \
+        --enable-symbol-hiding; \
+    make -j"$(nproc)"; \
+    install -Dm755 src/curl /out/curl; \
+    install -Dm644 COPYING /licenses/curl/COPYING; \
+    readelf -h /out/curl | grep -q 'DYN '; \
+    readelf -d /out/curl | grep -q 'BIND_NOW'; \
+    needed="$(readelf -d /out/curl | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')"; \
+    echo "curl ${CURL_VERSION} NEEDED: ${needed}"; \
+    for lib in ${needed}; do \
+      case "${lib}" in \
+        libc.so.6|ld-linux-*.so.[12]|libssl.so.3|libcrypto.so.3|libz.so.1|libnghttp2.so.14) ;; \
+        *) echo "ERROR: curl links ${lib}, which the runtime rootfs is not meant to carry" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    features="$(/out/curl -V)"; echo "${features}"; \
+    if printf '%s\n' "${features}" | grep -Eiq 'GSS-API|Kerberos|SPNEGO|NTLM|ldap|scp|sftp|libssh|gsasl'; then \
+      echo "ERROR: curl was built with Kerberos/NTLM/LDAP/SSH/SASL support" >&2; exit 1; \
+    fi; \
+    printf '%s\n' "${features}" | grep -q '^Features:.* HTTP2' \
+      || { echo "ERROR: curl was built without HTTP/2" >&2; exit 1; }; \
+    printf '%s\n' "${features}" | head -1 | grep -q "^curl ${CURL_VERSION} .* libcurl/${CURL_VERSION} " \
+      || { echo "ERROR: the built curl does not report ${CURL_VERSION}" >&2; exit 1; }; \
+    mkdir -p /out/sbom; \
+    sh /usr/local/bin/curl-sbom.sh curl "${CURL_VERSION}" "${CURL_SHA256}" \
+      "statically linked into /usr/bin/curl" > /out/sbom/curl.cdx.json
+
+# ---------- Stage 5b: Pre-seed the Grype vulnerability DB ----------
+# Populates the Grype DB at build time so the image works on egress-restricted
+# networks (e.g. ARC runner pods) without a first-scan network fetch from
+# grype.anchore.io. See artifact-keeper#1001.
+#
+# Uses the GHCR mirror (maintained by .github/workflows/mirror-images.yml) to
+# avoid Docker Hub anonymous-pull rate limits that intermittently break CI.
+FROM ghcr.io/artifact-keeper/ci-mirror/alpine:3.24 AS grype-db-seed
+RUN apk add --no-cache ca-certificates
+COPY --from=grype-bin /grype /usr/local/bin/grype
+ENV GRYPE_DB_CACHE_DIR=/grype-db
+RUN mkdir -p /grype-db && grype db update && grype db status
+
+# ---------- Stage 5d: Deno, the Workers runtime (PLAN-rest 5.1) ----------
+# The compat Workers service (backend/src/compat/workers/service/runtime.rs)
+# runs each worker in its own `deno run` process, sandboxed by Deno's
+# permission flags (no read/write/env/run, --allow-net limited to the
+# platform). It is OFF by default (`workers.enabled`); without this binary an
+# enabled service fails every run with "worker runtime unavailable".
+#
+# The official release zip, pinned by SHA-256 per architecture (fetching over
+# HTTPS authenticates the host, not the bytes). DENO_BASE_URL may point at a
+# GitHub-releases mirror (e.g. a Nexus raw proxy of github.com); the pins keep
+# the bytes the same whatever the source. Refresh all three when DENO_VERSION
+# moves:
+#   curl -sL ${BASE}/denoland/deno/releases/download/v${V}/deno-x86_64-unknown-linux-gnu.zip | sha256sum
+#   curl -sL ${BASE}/denoland/deno/releases/download/v${V}/deno-aarch64-unknown-linux-gnu.zip | sha256sum
+#   curl -sL https://raw.githubusercontent.com/denoland/deno/v${V}/LICENSE.md | sha256sum
+# The binary needs only glibc and libgcc_s, both in the rootfs (the runtime
+# stage's ldd sweep enforces that).
+FROM registry.access.redhat.com/ubi9/ubi:9.8 AS deno-bin
+ARG DENO_VERSION=2.6.5
+ARG DENO_BASE_URL=https://github.com
+ARG DENO_SHA256_X86_64=e0f109b9ae6d828512bdbfc0524779ea42d7c117efd351860589c07506803436
+ARG DENO_SHA256_AARCH64=6613f3ccfc7e36d91b1a856d0a3d3a6d1286d09a9f0d775f99e50706e0ebc81d
+ARG DENO_LICENSE_SHA256=f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588
+RUN dnf install -y --nodocs unzip && dnf clean all
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64)  DENO_ARCH=x86_64;  DENO_SHA256="${DENO_SHA256_X86_64}" ;; \
+      aarch64) DENO_ARCH=aarch64; DENO_SHA256="${DENO_SHA256_AARCH64}" ;; \
+      *)       echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -sSfL \
+      "${DENO_BASE_URL}/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" \
+      -o /tmp/deno.zip; \
+    echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c -; \
+    mkdir -p /out; unzip -q /tmp/deno.zip -d /out; rm /tmp/deno.zip; \
+    chmod 0755 /out/deno; \
+    curl --proto '=https' --tlsv1.2 -sSfL \
+      "https://raw.githubusercontent.com/denoland/deno/v${DENO_VERSION}/LICENSE.md" \
+      -o /tmp/LICENSE.md; \
+    echo "${DENO_LICENSE_SHA256}  /tmp/LICENSE.md" | sha256sum -c -; \
+    install -Dm644 /tmp/LICENSE.md /licenses/deno/LICENSE.md; \
+    /out/deno --version | grep -q "^deno ${DENO_VERSION} "
+
+# ---------- Stage 6: UBI 9 Micro runtime ----------
+# Named so CI can cache-bust the package-refresh stages (`no-cache-filters`);
+# see docker-publish.yml. Without that, the registry build cache can serve the
+# rootfs-builder `dnf upgrade` layer stale and ship months-old errata (#2391).
+FROM registry.access.redhat.com/ubi9/ubi-micro:9.8 AS runtime
+
+# Copy minimal rootfs (glibc, openssl, ca-certs, tar/xz/zstd, user/group, dirs).
+# No curl RPM: /usr/bin/curl comes from the curl-bin stage below.
+COPY --from=rootfs-builder /mnt/rootfs /
+
+# Copy the grype scanner CLI (local SBOM/vuln scans). The trivy CLI is
+# deliberately omitted; image scans use the trivy sidecar via TRIVY_URL.
+COPY --from=grype-bin /grype /usr/local/bin/
+COPY --from=buildkit-bin /buildctl /usr/local/bin/buildctl
+
+# Apache-2.0 §4(a): grype is now built from source here rather than copied out
+# of an upstream image, so we are the ones distributing the binary and the
+# licence has to travel with it. Same arrangement the scanner-adapter uses for
+# its self-built trivy (/licenses/trivy).
+COPY --from=grype-bin /licenses/grype /licenses/grype
+# Same for buildctl (Apache-2.0), built from source here since 2026-10-10.
+COPY --from=buildkit-bin /licenses/buildkit /licenses/buildkit
+
+# unsquashfs for the Incus scanner's SquashFS extraction (#4469), with its
+# GPL-2.0 licence text and the corresponding source tarball (GPL-2.0 s.3(a)).
+COPY --from=squashfs-bin /out/unsquashfs /usr/local/bin/unsquashfs
+COPY --from=squashfs-bin /licenses/squashfs-tools /licenses/squashfs-tools
+
+# Deno for the Workers service (PLAN-rest 5.1, off by default), MIT licence
+# alongside. runtime.rs finds it on the PATH (ARSENAL_DENO_BIN overrides).
+COPY --from=deno-bin /out/deno /usr/local/bin/deno
+COPY --from=deno-bin /licenses/deno /licenses/deno
+
+# curl without Kerberos/LDAP/SSH (#5991), at the path the curl RPM used, so
+# `docker exec <backend> curl ...` and curl-based compose healthchecks keep
+# working. Its licence travels with it.
+COPY --from=curl-bin /out/curl /usr/bin/curl
+COPY --from=curl-bin /licenses/curl /licenses/curl
+# CycloneDX entry for that curl and its static libcurl (#6003), generated in
+# the curl-bin stage from the same CURL_VERSION. RPM-database scanners cannot
+# see a source-built curl; this gives CPE-matching scanners (syft's
+# sbom-cataloger, grype) cpe:2.3:a:haxx:curl and cpe:2.3:a:haxx:libcurl.
+COPY --from=curl-bin /out/sbom/curl.cdx.json /usr/share/sbom/curl.cdx.json
+
+# Pre-seeded Grype vulnerability DB (avoids first-scan network fetch).
+#
+# --chmod is READ-ONLY (0550), not writable. An earlier revision of this line
+# said the mode existed "so an arbitrary OpenShift UID can refresh the DB at
+# runtime", which this same file contradicts: GRYPE_DB_AUTO_UPDATE=false and
+# GRYPE_DB_VALIDATE_AGE=false below, re-asserted per invocation in
+# grype_scanner.rs, and the comment on that ENV block says outright that the
+# DB is refreshed by rebuilding the image. Nothing writes it at runtime, so
+# group-write on the DB was privilege the process never needs.
+#
+# The mode is 0550 and not 0440/0660 because BuildKit applies a SINGLE --chmod
+# to every copied entry, directories included: the DB lives under a schema
+# subdirectory (`6/`), and any mode without the group execute bit makes that
+# directory untraversable and the DB unreadable. 0550 is the least-privilege
+# mode that still traverses.
+#
+# This COPY depends on /home/artifact/.cache/grype ALREADY EXISTING from the
+# rootfs COPY above (it is in the rootfs-builder `mkdir -p`), which is what
+# keeps the parent at 0775. If the destination did not pre-exist, BuildKit
+# would auto-create the intermediates at 0750 and ignore --chmod for them.
+# Do not drop it from that mkdir, and do not reorder this COPY above the
+# rootfs COPY.
+COPY --from=grype-db-seed --chown=1001:0 --chmod=0550 /grype-db /home/artifact/.cache/grype
+
+# Copy application binary (from `target/<profile>/`; see CARGO_PROFILE in the
+# deps stage).
+ARG CARGO_PROFILE=release
+COPY --from=builder /app/target/${CARGO_PROFILE}/artifact-keeper /usr/local/bin/
+
+# Fail the build if any executable or shared library in the final filesystem
+# has an unresolved dependency: the guard for #5991, where removing the curl
+# RPM's dependency chain (krb5-libs and 27 more) must not strand anything that
+# still needs one of them. Shell-form on purpose: /bin/sh (bash) still exists
+# here and is removed just below. Uses the image's own ldd. Also refuses a
+# Kerberos/LDAP/SSH/SASL library or a libcurl reappearing in /usr/lib64.
+RUN set -eu; \
+    if ls /usr/lib64 | grep -E '^lib(krb5|gssapi_krb5|k5crypto|kdb5|ldap|lber|sasl2|ssh|curl)\.so'; then \
+      echo 'ERROR: Kerberos/LDAP/SSH/SASL/libcurl library in the runtime image (#5991)' >&2; exit 1; \
+    fi; \
+    unresolved=''; checked=0; \
+    for f in /usr/bin/* /usr/sbin/* /usr/libexec/*/* /usr/local/bin/* /usr/lib64/*.so* /usr/lib64/*/*.so*; do \
+      [ -f "$f" ] && [ ! -L "$f" ] || continue; \
+      [ "$(head -c4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue; \
+      checked=$((checked+1)); \
+      missing="$(/usr/bin/ldd "$f" 2>&1 | grep 'not found' || true)"; \
+      if [ -n "$missing" ]; then unresolved="${unresolved}${f}: $(echo $missing) | "; fi; \
+    done; \
+    if [ -n "$unresolved" ]; then echo "ERROR: unresolved shared libraries: ${unresolved}" >&2; exit 1; fi; \
+    echo "ldd sweep: ${checked} ELF files, all dependencies resolved"; \
+    /usr/bin/curl -V | head -n1
+
+# Remove the bash shell that the ubi-micro BASE layer ships (the rootfs-builder
+# strip only affects the copied rootfs, not files already present in the base).
+# On ubi-micro `/bin/sh` and `/usr/bin/sh` are symlinks to bash, so dropping
+# bash removes the only interactive shell. Nothing at runtime needs it: the
+# binary spawns its subprocesses (tar/chmod/grype) directly via Command::new
+# (no `sh -c`), CMD is exec-form `["artifact-keeper"]`, and the HEALTHCHECK is
+# exec-form `artifact-keeper healthcheck`. Done with the real coreutils `rm`
+# (exec-form RUN) so it does not depend on the shell being deleted. See issue #1544.
+RUN ["/usr/bin/rm", "-f", \
+     "/usr/bin/bash", "/bin/bash", \
+     "/usr/bin/sh", "/bin/sh", \
+     "/usr/bin/bashbug", "/usr/bin/bashbug-64"]
+
+WORKDIR /app
+USER 1001
+
+# Grype defaults `db.auto-update=true` and `db.validate-age=true`. With those
+# defaults, Grype at scan time checks the pre-seeded DB's build timestamp; if
+# it is older than `db.max-allowed-built-age` (5 days), Grype refuses to use
+# it and tries to download a fresh copy from grype.anchore.io. In the
+# network-restricted environments PR #1002 (#1001) was meant to fix (ARC
+# runner pods, release-gate jobs), that fetch fails and Grype exits 1 with
+# no stderr (because the scanner invocation passes `-q`). We disable both
+# knobs so the seeded DB is honored for the full image lifetime; the DB is
+# refreshed by rebuilding the image, not at runtime. See artifact-keeper#1001
+# and PR #1002 (commit 23d9743) which added the seed stage.
+#
+# HOME/XDG_CACHE_HOME are set explicitly because restricted-v2 runs the
+# container as a UID with no /etc/passwd entry, so glibc cannot resolve a home
+# directory and HOME arrives as `/` — which the process cannot write (verified:
+# `mkdir /.cache` -> EACCES as UID 1000730000). Any tool that falls back to
+# $HOME/.cache or $XDG_CACHE_HOME would land there instead of on the seeded,
+# group-writable cache this image ships. TRIVY_CACHE_DIR names the trivy cache
+# directory the rootfs-builder creates; the trivy CLI is not bundled today
+# (image scans go through the sidecar), but the directory exists and a derived
+# image that re-bundles trivy would otherwise write to an unreachable path.
+ENV RUST_LOG=info \
+    STORAGE_PATH=/data/storage \
+    BACKUP_PATH=/data/backups \
+    HOME=/home/artifact \
+    XDG_CACHE_HOME=/home/artifact/.cache \
+    GRYPE_DB_CACHE_DIR=/home/artifact/.cache/grype \
+    TRIVY_CACHE_DIR=/home/artifact/.cache/trivy \
+    GRYPE_DB_AUTO_UPDATE=false \
+    GRYPE_DB_VALIDATE_AGE=false \
+    GRYPE_CHECK_FOR_APP_UPDATE=false \
+    HOST=0.0.0.0 \
+    PORT=8080
+
+EXPOSE 8080 9090
+
+# The probe is the backend binary itself (backend/src/cli/healthcheck.rs): a
+# plain HTTP GET of /health (the endpoint the old curl HEALTHCHECK checked:
+# database and storage) on the BIND_ADDRESS port, exit 0 on 2xx,
+# without loading any config or opening a database connection itself (#5991).
+# The image still ships a curl (the curl-bin stage) for compose files and
+# scripts that exec it here; the HEALTHCHECK itself no longer depends on it.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD ["artifact-keeper", "healthcheck"]
+
+CMD ["artifact-keeper"]

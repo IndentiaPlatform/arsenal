@@ -1,0 +1,158 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE format_handlers\n            SET is_enabled = false, updated_at = NOW()\n            WHERE format_key = $1\n            RETURNING id, format_key, plugin_id,\n                      handler_type as \"handler_type: FormatHandlerType\",\n                      display_name, description, extensions,\n                      is_enabled, priority, created_at, updated_at\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "format_key",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "format_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "plugin_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "plugin_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "handler_type: FormatHandlerType",
+        "type_info": {
+          "Custom": {
+            "name": "format_handler_type",
+            "kind": {
+              "Enum": [
+                "core",
+                "wasm"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "handler_type"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "display_name",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "display_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "extensions",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "extensions"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "is_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "is_enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "priority",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "format_handlers",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2aacaf9168963de6823e7e08f7785a067b6f3a6846eff4cc7825087156762f75"
+}

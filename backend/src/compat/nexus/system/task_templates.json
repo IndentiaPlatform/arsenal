@@ -1,0 +1,2060 @@
+[
+  {
+    "type": "repository.docker.gc",
+    "name": "Docker - Delete unused manifests and images",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "deployOffset": "24"
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Docker repository to clean up",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "facets": "com.sonatype.nexus.repository.docker.DockerGCFacet"
+        }
+      },
+      {
+        "id": "deployOffset",
+        "type": "number",
+        "label": "Deploy offset in hours",
+        "helpText": "Manifests and images deployed within this period before the task starts will not be deleted",
+        "required": true,
+        "initialValue": "24",
+        "minValue": "0",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.docker.upload-purge",
+    "name": "Docker - Delete incomplete uploads",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "age": "24"
+    },
+    "formFields": [
+      {
+        "id": "age",
+        "type": "number",
+        "label": "Age in hours",
+        "helpText": "Delete incomplete docker uploads that are older than the specified age in hours.",
+        "required": true,
+        "initialValue": "24",
+        "minValue": "0",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.pypi.generate-missing-sha256-checksums",
+    "name": "PyPI - Generate Missing SHA256 Checksums",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "itemselect",
+        "label": "Repository",
+        "helpText": "Select the Pypi repository(ies) to generate missing SHA256 checksums",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "pypi",
+          "type": "!group"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.purge-unused",
+    "name": "Repository - Delete unused components",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "lastUsed": "1"
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the repository to purge components/assets from",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "facets": "org.sonatype.nexus.repository.purge.PurgeUnusedFacet"
+        }
+      },
+      {
+        "id": "lastUsed",
+        "type": "number",
+        "label": "Last used in days",
+        "helpText": "Purge all components and assets that were last used before given number of days",
+        "required": true,
+        "initialValue": "1",
+        "minValue": "1",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "create.browse.nodes",
+    "name": "Repair - Rebuild repository browse",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "itemselect",
+        "label": "Repository",
+        "helpText": "Select the repository(ies) to rebuild browse tree",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "type": "!group"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.evaluation.scheduler",
+    "name": "Repository Evaluation Scheduler",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {},
+    "formFields": [],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.group.rendered-view.cleanup",
+    "name": "Remove unused rendered group views",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "daysHorizon": "14"
+    },
+    "formFields": [
+      {
+        "id": "daysHorizon",
+        "type": "number",
+        "label": "Days horizon",
+        "helpText": "Delete rendered-view assets not downloaded within this many days",
+        "required": false,
+        "initialValue": "14",
+        "minValue": "1",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "security.purge-api-keys",
+    "name": "Admin - Delete orphaned API keys",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {},
+    "formFields": [],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.helm.rebuild.metadata",
+    "name": "Helm - Rebuild Helm metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "rebuildHelmMetadataFullRebuild": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Helm repository to populate table",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "helm",
+          "type": "hosted"
+        }
+      },
+      {
+        "id": "rebuildHelmMetadataFullRebuild",
+        "type": "checkbox",
+        "label": "Full rebuild",
+        "helpText": "Repopulate helm_key_value table and execute full rebuild of index.yaml",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "telemetry.upload.retry",
+    "name": "Telemetry upload retry",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {},
+    "formFields": [],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.oci.referrers.rebuild",
+    "name": "OCI - Rebuild Referrers index",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the OCI repository to rebuild the referrers index for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "oci",
+          "facets": "org.sonatype.nexus.repository.oci.internal.datastore.OciContentFacet"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.yum.rebuild.metadata",
+    "name": "Repair - Rebuild Yum repository metadata (repodata)",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "yumMetadataCaching": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Yum repository to rebuild metadata for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "yum",
+          "type": "hosted"
+        }
+      },
+      {
+        "id": "yumMetadataCaching",
+        "type": "checkbox",
+        "label": "Soft repair",
+        "helpText": "Only update the metadata with RPM changes since the last metadata generation",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.docker.blobreference.rebuild",
+    "name": "Docker - Rebuild Blob Reference index",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Docker repository to rebuild the blob reference index for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "docker",
+          "facets": "com.sonatype.nexus.repository.docker.internal.datastore.DockerContentFacet"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.conda.rebuild-metadata",
+    "name": "Repair - Rebuild Conda repository metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the hosted Conda repository to rebuild metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "conda",
+          "type": "hosted"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "pypi.mark.for.rebuild",
+    "name": "Repair - Rebuild PyPi repository metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the PyPI repository to rebuild metadata for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "pypi",
+          "type": "hosted"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "blobstore.compact",
+    "name": "Admin - Compact blob store",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "blobstoreName": "",
+      "blobsOlderThan": ""
+    },
+    "formFields": [
+      {
+        "id": "blobstoreName",
+        "type": "combobox",
+        "label": "Blob store",
+        "helpText": "Select the blob store to compact",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Blobstore.readWithAll",
+        "storeFilters": null
+      },
+      {
+        "id": "blobsOlderThan",
+        "type": "number",
+        "label": "Blobs Older Than",
+        "helpText": "The number of days a blob should kept before permanent deletion (default 0)",
+        "required": false,
+        "initialValue": null,
+        "minValue": "0",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.alpine.rebuild.metadata",
+    "name": "Alpine - Rebuild metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "rebuildAlpineMetadataFullRebuild": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Alpine repository to rebuild metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "alpine",
+          "type": "hosted,proxy"
+        }
+      },
+      {
+        "id": "rebuildAlpineMetadataFullRebuild",
+        "type": "checkbox",
+        "label": "Full rebuild",
+        "helpText": "Execute full rebuild of metadata. Use this if the index is out of sync with stored packages.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "blobstore.delete-temp-files",
+    "name": "Admin - Delete blob store temporary files",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "blobstoreName": "",
+      "olderThanDays": ""
+    },
+    "formFields": [
+      {
+        "id": "blobstoreName",
+        "type": "combobox",
+        "label": "Blob store",
+        "helpText": "Select the blob store to delete temporary files",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Blobstore.read",
+        "storeFilters": null
+      },
+      {
+        "id": "olderThanDays",
+        "type": "number",
+        "label": "Delete Files Older Than X days",
+        "helpText": "Delete files that are older than X days",
+        "required": false,
+        "initialValue": null,
+        "minValue": "0",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.oci.blobreference.rebuild",
+    "name": "OCI - Rebuild Blob Reference index",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the OCI repository to rebuild the blob reference index for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "oci",
+          "facets": "org.sonatype.nexus.repository.oci.internal.datastore.OciContentFacet"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.trim-browse-tree",
+    "name": "Repair - Repository trim browse tree",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the repository to trim empty browse nodes from",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "facets": "org.sonatype.nexus.repository.content.browse.BrowseFacet"
+        }
+      }
+    ],
+    "concurrentRun": false
+  },
+  {
+    "type": "repository.maven.publish-dotindex",
+    "name": "Maven - Publish Maven Indexer files",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Maven repository to publish indexer files for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "maven2"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.npm.reindex",
+    "name": "Repair - Reconcile npm /-/v1/search metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the npm repository to reconcile",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "facets": "com.sonatype.nexus.repository.npm.internal.search.v1.NpmSearchFacet"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "nuget.symbol.reindex",
+    "name": "Repair - Rebuild NuGet symbol index",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the NuGet hosted repository to rebuild the symbol index for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "nuget",
+          "type": "hosted"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "h2.backup.task",
+    "name": "Admin - Backup H2 Database",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "location": ""
+    },
+    "formFields": [
+      {
+        "id": "location",
+        "type": "string",
+        "label": "Location",
+        "helpText": "Specify a directory for the database backup",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.maven.purge-unused-snapshots",
+    "name": "Maven - Delete unused SNAPSHOT",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "lastUsed": "1"
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the repository to delete unused snapshot versions from",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "versionPolicies": "!RELEASE",
+          "facets": "org.sonatype.nexus.repository.maven.PurgeUnusedSnapshotsFacet"
+        }
+      },
+      {
+        "id": "lastUsed",
+        "type": "number",
+        "label": "Last used in days",
+        "helpText": "Delete all snapshots that were last used before given number of days",
+        "required": true,
+        "initialValue": "1",
+        "minValue": "1",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.docker.ecr.token.refresh",
+    "name": "Docker - ECR Token Refresh",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "forceRefresh": ""
+    },
+    "formFields": [
+      {
+        "id": "forceRefresh",
+        "type": "checkbox",
+        "label": "Force refresh",
+        "helpText": "Refresh every ECR token now, ignoring the 6-hour expiry horizon. Use after rotating AWS credentials.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": false
+  },
+  {
+    "type": "repository.ruby.rebuild.versions",
+    "name": "Repair - Rebuild Rubygems versions file",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "forceRebuild": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Rubygems repository to rebuild metadata for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "rubygems",
+          "type": "hosted"
+        }
+      },
+      {
+        "id": "forceRebuild",
+        "type": "checkbox",
+        "label": "Force rebuild",
+        "helpText": "Rebuilds even if not marked as out of date",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.pypi.rebuild-metadata",
+    "name": "PyPI - Delete Index Asset MD5 Metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "itemselect",
+        "label": "Repository",
+        "helpText": "Select the PyPI repository(ies) to rebuild MD5 metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "pypi",
+          "type": "!proxy"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "blobstore.metrics.reconcile",
+    "name": "Repair - Recalculate blob store storage",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "blobstoreName": ""
+    },
+    "formFields": [
+      {
+        "id": "blobstoreName",
+        "type": "combobox",
+        "label": "Blob store",
+        "helpText": "Select the blob store(s) to recalculate",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Blobstore.readNoneGroupEntriesIncludingEntryForAll",
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "blobstore.planReconciliation",
+    "name": "Repair - Data Repair Plan",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "topAlertBanner": "",
+      "bottomAlertBanner": "",
+      "onlyNotify": "true",
+      "blobstoreName": "(All Blob Stores)",
+      "repositoryName": "",
+      "taskScope": "duration",
+      "name": "Repair - Data Repair Plan",
+      "sinceDays": "",
+      "sinceHours": "",
+      "sinceMinutes": "30",
+      "reconcileStartDate": "",
+      "reconcileEndDate": ""
+    },
+    "formFields": [
+      {
+        "id": "topAlertBanner",
+        "type": "templateOnly",
+        "label": "TOP",
+        "helpText": "This task generates recovery plans to reconcile blobstores and their associated repositories. To apply generated plans, run the \"Repair - Execute Data Repair Plan\" task. You can view created plans using the /v1/reconcile/plan API",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "bottomAlertBanner",
+        "type": "templateOnly",
+        "label": "BOTTOM",
+        "helpText": "Tasks do not run automatically after creation. You must manually run the task after saving.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "onlyNotify",
+        "type": "checkbox",
+        "label": "Keep database records when blob is missing:",
+        "helpText": "Notify when records have missing blobs in the plan-details API, do not remove database records for missing blobs.",
+        "required": false,
+        "initialValue": "true",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "blobstoreName",
+        "type": "itemselect",
+        "label": "Blob store",
+        "helpText": "Select the blob stores to repair. The repository list updates to match your selection",
+        "required": false,
+        "initialValue": "(All Blob Stores)",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Blobstore.read",
+        "storeFilters": null
+      },
+      {
+        "id": "repositoryName",
+        "type": "itemselect",
+        "label": "Repository",
+        "helpText": "Select the priority order of the repositories to repair",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": null
+      },
+      {
+        "id": "taskScope",
+        "type": "taskScope",
+        "label": "",
+        "helpText": "",
+        "required": true,
+        "initialValue": "duration",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "name",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": "Repair - Data Repair Plan",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "sinceDays",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "sinceHours",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "sinceMinutes",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": "30",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "reconcileStartDate",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "reconcileEndDate",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.metrics.blob.size.copy",
+    "name": "Repository - Copy Blob Size to Asset Table",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {},
+    "formFields": [],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.maven.repair-base-version",
+    "name": "Maven - Repair Base Version",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the repository to repair base version in",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "maven2",
+          "type": "hosted"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.rebuild-index",
+    "name": "Repair - Rebuild repository search",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the repository to rebuild index",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "facets": "org.sonatype.nexus.repository.search.index.SearchIndexFacet"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "blobstore.gcs.soft-deleted-blobs.migration",
+    "name": "Google Cloud - Migrate soft-deleted blobs",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "blobstoreName": ""
+    },
+    "formFields": [
+      {
+        "id": "blobstoreName",
+        "type": "combobox",
+        "label": "Blob store",
+        "helpText": "Select the blob store(s) to recalculate",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Blobstore.readNoneGroupEntriesIncludingEntryForAll",
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "telemetry.cleanup",
+    "name": "Telemetry data cleanup",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {},
+    "formFields": [],
+    "concurrentRun": true
+  },
+  {
+    "type": "blobstore.executeReconciliationPlan",
+    "name": "Repair - Execute Data Repair Plan",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "topAlertBanner": "",
+      "planOptionsLabelId": "",
+      "planInformationLabelId": "",
+      "planInformation": "",
+      "blobstoreName": "(All Blob Stores)",
+      "repositoryName": "",
+      "taskScope": "dates",
+      "reconcileStartDate": "",
+      "name": "Repair - Execute Data Repair Plan",
+      "reconcileEndDate": ""
+    },
+    "formFields": [
+      {
+        "id": "topAlertBanner",
+        "type": "templateOnly",
+        "label": "TOP",
+        "helpText": "This task executes recovery plans created using the \"Repair - Data Repair Plan\" task. Execution is limited to the blob stores that were selected when creating the plan. It is recommended to perform a backup before executing a recovery plan. View available plans using the /v1/reconcile/plan-details API.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "planOptionsLabelId",
+        "type": "staticInfo",
+        "label": "Execution Information",
+        "helpText": "<span class='nx-boxlabel'>Execution details for recovery plan generated by the Data Repair Plan task.</span>",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "planInformationLabelId",
+        "type": "staticInfo",
+        "label": "Plan Information",
+        "helpText": "Displays details for recovery plans generated by the \"Repair - Data Repair Plan\", including the number of plans, associated blob stores and repositories, and the date range covered.<br/>",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "planInformation",
+        "type": "reconcile.planInformation",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "blobstoreName",
+        "type": "itemselect",
+        "label": "Blob store",
+        "helpText": "Select the blob stores to repair. The repository list updates to match your selection",
+        "required": false,
+        "initialValue": "(All Blob Stores)",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Blobstore.read",
+        "storeFilters": null
+      },
+      {
+        "id": "repositoryName",
+        "type": "itemselect",
+        "label": "Repository",
+        "helpText": "Select the priority order of the repositories to repair",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": null
+      },
+      {
+        "id": "taskScope",
+        "type": "taskScope",
+        "label": "",
+        "helpText": "",
+        "required": false,
+        "initialValue": "dates",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "reconcileStartDate",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "name",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": "Repair - Execute Data Repair Plan",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "reconcileEndDate",
+        "type": "templateOnly",
+        "label": null,
+        "helpText": null,
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.maven.rebuild-metadata",
+    "name": "Repair - Rebuild Maven repository metadata (maven-metadata.xml)",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "groupId": "",
+      "artifactId": "",
+      "baseVersion": "",
+      "rebuildChecksums": "false",
+      "cascadeRebuild": "true"
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the hosted Maven repository to rebuild metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "maven2",
+          "type": "hosted"
+        }
+      },
+      {
+        "id": "groupId",
+        "type": "string",
+        "label": "GroupId",
+        "helpText": "Maven groupId to narrow operation (limit to given groupId only)",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "artifactId",
+        "type": "string",
+        "label": "ArtifactId (only if GroupId given)",
+        "helpText": "Maven artifactId to narrow operation (limit to given groupId:artifactId, only used if groupId set)",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "baseVersion",
+        "type": "string",
+        "label": "Base Version (only if ArtifactId given)",
+        "helpText": "Maven base version to narrow operation (limit to given groupId:artifactId:baseVersion, used if groupId and artifactId set!)",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "rebuildChecksums",
+        "type": "checkbox",
+        "label": "Rebuild checksums",
+        "helpText": "Compare maven checksum files with recorded metadata, creating files if they are missing and updating them if they are incorrect. This can significantly increase the time needed for this task.",
+        "required": false,
+        "initialValue": "false",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "cascadeRebuild",
+        "type": "checkbox",
+        "label": "Cascade rebuild",
+        "helpText": "If you do not specify groupId and/or artifactId and/or base version, all nested components will be rebuilt. If there is no groupId - all repository components will be rebuilt; no artifactId - all artifacts related to groupId will be rebuilt etc.",
+        "required": false,
+        "initialValue": "true",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "nexus.huggingface.xet.xorb.cleanup",
+    "name": "Admin - Cleanup HuggingFace XET xorb cache",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "maxAgeDays": "30",
+      "dryRun": "true"
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the HuggingFace repository whose XET xorb cache should be evicted.",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferences",
+        "storeFilters": {
+          "format": "huggingface"
+        }
+      },
+      {
+        "id": "maxAgeDays",
+        "type": "number",
+        "label": "Age (days)",
+        "helpText": "Evict xorbs whose last-downloaded timestamp is older than this many days. Xorbs without a last-downloaded timestamp fall back to blob-created time.",
+        "required": true,
+        "initialValue": "30",
+        "minValue": "1",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "dryRun",
+        "type": "checkbox",
+        "label": "Dry run",
+        "helpText": "When enabled, log which xorbs would be deleted but do not delete them.",
+        "required": false,
+        "initialValue": "true",
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.composer.rebuild-metadata",
+    "name": "Repair - Rebuild Composer repository metadata (p2 manifests)",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "baseUrl": "",
+      "vendor": "",
+      "packageName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the hosted Composer repository to rebuild metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "composer",
+          "type": "hosted"
+        }
+      },
+      {
+        "id": "baseUrl",
+        "type": "url",
+        "label": "Base URL",
+        "helpText": "The base URL of the Nexus Repository server. Required if Base URL Capability is not configured.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "vendor",
+        "type": "string",
+        "label": "Vendor",
+        "helpText": "Scope the rebuild to packages with the specified vendor.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "packageName",
+        "type": "string",
+        "label": "Package Name",
+        "helpText": "Scope the rebuild to a particular package. Vendor must also be configured.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.npm.rebuild-metadata",
+    "name": "Repair - Rebuild npm metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "packageName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the hosted npm repository to rebuild metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "npm",
+          "type": "hosted"
+        }
+      },
+      {
+        "id": "packageName",
+        "type": "string",
+        "label": "Package name",
+        "helpText": "npm package name to narrow operation (limit to given package name only)",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.maven.remove-snapshots",
+    "name": "Maven - Delete SNAPSHOT",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "minimumRetained": "1",
+      "snapshotRetentionDays": "30",
+      "removeIfReleased": "",
+      "gracePeriodInDays": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Maven repository or repository group to remove snapshots from.",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "versionPolicies": "!RELEASE",
+          "facets": "org.sonatype.nexus.repository.maven.RemoveSnapshotsFacet"
+        }
+      },
+      {
+        "id": "minimumRetained",
+        "type": "number",
+        "label": "Minimum snapshot count",
+        "helpText": "Minimum number of snapshots to keep for one GAV.",
+        "required": true,
+        "initialValue": "1",
+        "minValue": "-1",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "snapshotRetentionDays",
+        "type": "number",
+        "label": "Snapshot retention (days)",
+        "helpText": "Delete all snapshots older than this, provided we still keep the minimum number specified.",
+        "required": true,
+        "initialValue": "30",
+        "minValue": "0",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "removeIfReleased",
+        "type": "checkbox",
+        "label": "Remove if released",
+        "helpText": "Delete all snapshots that have a corresponding release",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "gracePeriodInDays",
+        "type": "number",
+        "label": "Grace period after release (days)",
+        "helpText": "The grace period during which snapshots with an associated release will not be deleted.",
+        "required": false,
+        "initialValue": null,
+        "minValue": "0",
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.maven.unpublish-dotindex",
+    "name": "Maven - Unpublish Maven Indexer files",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Maven repository to remove indexes for",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "maven2"
+        }
+      }
+    ],
+    "concurrentRun": true
+  },
+  {
+    "type": "repository.apt.rebuild.metadata",
+    "name": "Apt - Rebuild Apt metadata",
+    "enabled": true,
+    "alertEmail": "admin@example.com",
+    "notificationCondition": "FAILURE",
+    "frequency": {
+      "schedule": "manual",
+      "startDate": null,
+      "timeZoneOffset": null,
+      "recurringDays": null,
+      "cronExpression": null
+    },
+    "properties": {
+      "repositoryName": "",
+      "rebuildAptMetadataFullRebuild": "",
+      "resetProxyMetadata": ""
+    },
+    "formFields": [
+      {
+        "id": "repositoryName",
+        "type": "combobox",
+        "label": "Repository",
+        "helpText": "Select the Apt repository to rebuild metadata",
+        "required": true,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": "coreui_Repository.readReferencesAddingEntryForAll",
+        "storeFilters": {
+          "format": "apt",
+          "type": "hosted,proxy"
+        }
+      },
+      {
+        "id": "rebuildAptMetadataFullRebuild",
+        "type": "checkbox",
+        "label": "Full rebuild (hosted only)",
+        "helpText": "Repopulate apt_key_value table and execute full rebuild of metadata. Only applies to hosted repositories.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      },
+      {
+        "id": "resetProxyMetadata",
+        "type": "checkbox",
+        "label": "Reset proxy metadata",
+        "helpText": "Clear all generated metadata before rebuild. Use this after changing the upstream URL. Only applies to proxy repositories.",
+        "required": false,
+        "initialValue": null,
+        "minValue": null,
+        "maxValue": null,
+        "regexValidation": null,
+        "storeApi": null,
+        "storeFilters": null
+      }
+    ],
+    "concurrentRun": true
+  }
+]

@@ -1,0 +1,650 @@
+[
+  {
+    "name": "AFTER_BUILD_INFO_SAVE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after build info has been stored.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterBuildInfoSaveRequest): Promise<AfterBuildInfoSaveResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_BUILD_INFO_SAVE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"build\": {\n    \"name\": \"acme-app\",\n    \"number\": \"42\",\n    \"started\": \"2026-12-04T10:00:00.000+0000\",\n    \"buildAgent\": \"jfrog-cli\",\n    \"agent\": \"github-actions\",\n    \"durationMillis\": 61000,\n    \"principal\": \"deployer\",\n    \"url\": \"https://ci.example/acme-app/42\",\n    \"modules\": [\n      {\n        \"id\": \"org.acme:app:1.0\",\n        \"artifacts\": [\n          {\n            \"name\": \"app-1.0.jar\",\n            \"sha1\": \"0000000000000000000000000000000000000000\"\n          }\n        ],\n        \"dependencies\": []\n      }\n    ]\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "AfterBuildInfoSaveRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterBuildInfoSaveRequest {\n  build: any;\n  userContext: any;\n}\n\ninterface AfterBuildInfoSaveResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_COPY",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after an item has been copied.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterCopyRequest): Promise<AfterCopyResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_COPY: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"targetRepoPath\": {\n    \"key\": \"libs-release\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-release:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"properties\": {}\n}"
+    },
+    "executionRequestType": "AfterCopyRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterCopyRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n  targetRepoPath: any;\n  properties: any;\n}\n\ninterface AfterCopyResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_CREATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a file or folder has been created in a repository.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterCreateRequest): Promise<AfterCreateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_CREATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\",\n    \"created\": 1733300000000,\n    \"lastModified\": 1733300000000\n  }\n}"
+    },
+    "executionRequestType": "AfterCreateRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterCreateRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n}\n\ninterface AfterCreateResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_DELETE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after an item has been deleted from a repository.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterDeleteRequest): Promise<AfterDeleteResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_DELETE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\",\n    \"created\": 1733300000000,\n    \"lastModified\": 1733300000000\n  }\n}"
+    },
+    "executionRequestType": "AfterDeleteRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterDeleteRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n}\n\ninterface AfterDeleteResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_DOWNLOAD",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after an item has been served to a client.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterDownloadRequest): Promise<AfterDownloadResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_DOWNLOAD: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"headers\": {\n    \"Accept\": {\n      \"value\": [\n        \"*/*\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"response\": {\n    \"isSuccessful\": true\n  }\n}"
+    },
+    "executionRequestType": "AfterDownloadRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterDownloadRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n  response: any;\n}\n\ninterface AfterDownloadResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_DOWNLOAD_ERROR",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs when a download fails; the worker may replace the error status and message sent to the client.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterDownloadErrorRequest): Promise<AfterDownloadErrorResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_DOWNLOAD_ERROR: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"headers\": {},\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"response\": {\n    \"status\": 404,\n    \"message\": \"Item not found\"\n  }\n}"
+    },
+    "executionRequestType": "AfterDownloadErrorRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterDownloadErrorRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n  response: any;\n}\n\ninterface AfterDownloadErrorResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_MOVE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after an item has been moved.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterMoveRequest): Promise<AfterMoveResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_MOVE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"targetRepoPath\": {\n    \"key\": \"libs-release\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-release:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"properties\": {}\n}"
+    },
+    "executionRequestType": "AfterMoveRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterMoveRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n  targetRepoPath: any;\n  properties: any;\n}\n\ninterface AfterMoveResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_PROPERTY_CREATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a property has been set on an item.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterPropertyCreateRequest): Promise<AfterPropertyCreateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_PROPERTY_CREATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"item\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"name\": \"qa.status\",\n  \"values\": [\n    \"approved\"\n  ]\n}"
+    },
+    "executionRequestType": "AfterPropertyCreateRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterPropertyCreateRequest {\n  metadata: any;\n  userContext: any;\n  item: any;\n  name: string;\n  values: any;\n}\n\ninterface AfterPropertyCreateResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_PROPERTY_DELETE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a property has been removed from an item.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterPropertyDeleteRequest): Promise<AfterPropertyDeleteResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_PROPERTY_DELETE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"item\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"name\": \"qa.status\",\n  \"values\": [\n    \"approved\"\n  ]\n}"
+    },
+    "executionRequestType": "AfterPropertyDeleteRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterPropertyDeleteRequest {\n  metadata: any;\n  userContext: any;\n  item: any;\n  name: string;\n  values: any;\n}\n\ninterface AfterPropertyDeleteResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_REMOTE_DOWNLOAD",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a remote repository has fetched and cached an item from its upstream.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AfterRemoteDownloadRequest): Promise<AfterRemoteDownloadResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_REMOTE_DOWNLOAD: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 3\n  },\n  \"headers\": {\n    \"User-Agent\": {\n      \"value\": [\n        \"jfrog-cli\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  }\n}"
+    },
+    "executionRequestType": "AfterRemoteDownloadRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterRemoteDownloadRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n}\n\ninterface AfterRemoteDownloadResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_REPO_CREATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a repository has been created.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (\n  context: PlatformContext,\n  data: AfterRepoCreateRequest\n): Promise<AfterRepoCreateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_REPO_CREATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"repoKey\": \"libs-local\",\n  \"repoType\": \"local\",\n  \"packageType\": \"maven\",\n  \"config\": {\n    \"key\": \"libs-local\",\n    \"rclass\": \"local\",\n    \"packageType\": \"maven\",\n    \"description\": \"release builds\"\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "AfterRepoCreateRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterRepoCreateRequest {\n  repoKey: string;\n  repoType: string;\n  packageType: string;\n  config: any;\n  userContext: any;\n}\n\ninterface AfterRepoCreateResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_REPO_DELETE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a repository has been deleted.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (\n  context: PlatformContext,\n  data: AfterRepoDeleteRequest\n): Promise<AfterRepoDeleteResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_REPO_DELETE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"repoKey\": \"libs-local\",\n  \"repoType\": \"local\",\n  \"packageType\": \"maven\",\n  \"config\": {\n    \"key\": \"libs-local\",\n    \"rclass\": \"local\",\n    \"packageType\": \"maven\",\n    \"description\": \"release builds\"\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "AfterRepoDeleteRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterRepoDeleteRequest {\n  repoKey: string;\n  repoType: string;\n  packageType: string;\n  config: any;\n  userContext: any;\n}\n\ninterface AfterRepoDeleteResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "AFTER_REPO_UPDATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs after a repository configuration has been changed.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (\n  context: PlatformContext,\n  data: AfterRepoUpdateRequest\n): Promise<AfterRepoUpdateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`AFTER_REPO_UPDATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { message: \"Notification received\" };\n};\n",
+      "payload": "{\n  \"repoKey\": \"libs-local\",\n  \"repoType\": \"local\",\n  \"packageType\": \"maven\",\n  \"config\": {\n    \"key\": \"libs-local\",\n    \"rclass\": \"local\",\n    \"packageType\": \"maven\",\n    \"description\": \"release builds\"\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "AfterRepoUpdateRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AfterRepoUpdateRequest {\n  repoKey: string;\n  repoType: string;\n  packageType: string;\n  config: any;\n  userContext: any;\n}\n\ninterface AfterRepoUpdateResponse {\n  message: string;\n}\n"
+  },
+  {
+    "name": "ALT_ALL_RESPONSES",
+    "service": "artifactory",
+    "meta": {
+      "description": "Lets the worker change the status and headers of every response a remote repository receives from its upstream.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AltAllResponsesRequest): Promise<AltAllResponsesResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`ALT_ALL_RESPONSES: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"No change\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 3\n  },\n  \"headers\": {\n    \"User-Agent\": {\n      \"value\": [\n        \"jfrog-cli\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"response\": {\n    \"status\": 200,\n    \"headers\": {}\n  }\n}"
+    },
+    "executionRequestType": "AltAllResponsesRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AltAllResponsesRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n  response: any;\n}\n\ninterface AltAllResponsesResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "ALT_REMOTE_CONTENT",
+    "service": "artifactory",
+    "meta": {
+      "description": "Lets the worker replace the content a remote repository receives from its upstream.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AltRemoteContentRequest): Promise<AltRemoteContentResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`ALT_REMOTE_CONTENT: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"No change\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 3\n  },\n  \"headers\": {\n    \"User-Agent\": {\n      \"value\": [\n        \"jfrog-cli\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"content\": {\n    \"length\": 1024\n  }\n}"
+    },
+    "executionRequestType": "AltRemoteContentRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AltRemoteContentRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n  content: any;\n}\n\ninterface AltRemoteContentResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "ALT_REMOTE_PATH",
+    "service": "artifactory",
+    "meta": {
+      "description": "Lets the worker rewrite the upstream path a remote repository requests.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: AltRemotePathRequest): Promise<AltRemotePathResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`ALT_REMOTE_PATH: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"No change\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 3\n  },\n  \"headers\": {\n    \"User-Agent\": {\n      \"value\": [\n        \"jfrog-cli\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  }\n}"
+    },
+    "executionRequestType": "AltRemotePathRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface AltRemotePathRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n}\n\ninterface AltRemotePathResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_BUILD_INFO_SAVE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before build info is stored. The worker may refuse it.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeBuildInfoSaveRequest): Promise<BeforeBuildInfoSaveResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_BUILD_INFO_SAVE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"build\": {\n    \"name\": \"acme-app\",\n    \"number\": \"42\",\n    \"started\": \"2026-12-04T10:00:00.000+0000\",\n    \"buildAgent\": \"jfrog-cli\",\n    \"agent\": \"github-actions\",\n    \"durationMillis\": 61000,\n    \"principal\": \"deployer\",\n    \"url\": \"https://ci.example/acme-app/42\",\n    \"modules\": [\n      {\n        \"id\": \"org.acme:app:1.0\",\n        \"artifacts\": [\n          {\n            \"name\": \"app-1.0.jar\",\n            \"sha1\": \"0000000000000000000000000000000000000000\"\n          }\n        ],\n        \"dependencies\": []\n      }\n    ]\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeBuildInfoSaveRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeBuildInfoSaveRequest {\n  build: any;\n  userContext: any;\n}\n\ninterface BeforeBuildInfoSaveResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_COPY",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before an item is copied to another location. The worker may stop the copy.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeCopyRequest): Promise<BeforeCopyResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_COPY: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"targetRepoPath\": {\n    \"key\": \"libs-release\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-release:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"properties\": {}\n}"
+    },
+    "executionRequestType": "BeforeCopyRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeCopyRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n  targetRepoPath: any;\n  properties: any;\n}\n\ninterface BeforeCopyResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_CREATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a file or folder is created in a repository.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeCreateRequest): Promise<BeforeCreateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_CREATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\",\n    \"created\": 1733300000000,\n    \"lastModified\": 1733300000000\n  }\n}"
+    },
+    "executionRequestType": "BeforeCreateRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeCreateRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n}\n\ninterface BeforeCreateResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_DELETE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before an item is deleted from a repository.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeDeleteRequest): Promise<BeforeDeleteResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_DELETE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\",\n    \"created\": 1733300000000,\n    \"lastModified\": 1733300000000\n  }\n}"
+    },
+    "executionRequestType": "BeforeDeleteRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeDeleteRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n}\n\ninterface BeforeDeleteResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_DELETE_REPLICATION",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a deletion is replicated to a target. The worker may skip it.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeDeleteReplicationRequest): Promise<BeforeDeleteReplicationResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_DELETE_REPLICATION: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"target\": {\n    \"url\": \"https://mirror.example/artifactory/libs-local\",\n    \"repoKey\": \"libs-local\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeDeleteReplicationRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeDeleteReplicationRequest {\n  metadata: any;\n  userContext: any;\n  repoPath: any;\n  target: any;\n}\n\ninterface BeforeDeleteReplicationResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_DIRECTORY_REPLICATION",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a folder is replicated to a target. The worker may skip it.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeDirectoryReplicationRequest): Promise<BeforeDirectoryReplicationResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_DIRECTORY_REPLICATION: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"target\": {\n    \"url\": \"https://mirror.example/artifactory/libs-local\",\n    \"repoKey\": \"libs-local\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeDirectoryReplicationRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeDirectoryReplicationRequest {\n  metadata: any;\n  userContext: any;\n  repoPath: any;\n  target: any;\n}\n\ninterface BeforeDirectoryReplicationResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_DOWNLOAD",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs once the requested item is resolved and just before its content is streamed to the client.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeDownloadRequest): Promise<BeforeDownloadResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_DOWNLOAD: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"headers\": {\n    \"Accept\": {\n      \"value\": [\n        \"*/*\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  }\n}"
+    },
+    "executionRequestType": "BeforeDownloadRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeDownloadRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n}\n\ninterface BeforeDownloadResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_DOWNLOAD_REQUEST",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs as soon as a download request reaches a repository, before the item is looked up. The worker may refuse the request.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeDownloadRequestRequest): Promise<BeforeDownloadRequestResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_DOWNLOAD_REQUEST: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"headers\": {\n    \"Accept\": {\n      \"value\": [\n        \"*/*\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  }\n}"
+    },
+    "executionRequestType": "BeforeDownloadRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeDownloadRequestRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n}\n\ninterface BeforeDownloadRequestResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_FILE_REPLICATION",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a file is replicated to a target. The worker may skip it.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeFileReplicationRequest): Promise<BeforeFileReplicationResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_FILE_REPLICATION: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"target\": {\n    \"url\": \"https://mirror.example/artifactory/libs-local\",\n    \"repoKey\": \"libs-local\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeFileReplicationRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeFileReplicationRequest {\n  metadata: any;\n  userContext: any;\n  repoPath: any;\n  target: any;\n}\n\ninterface BeforeFileReplicationResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_MOVE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before an item is moved to another location. The worker may stop the move.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeMoveRequest): Promise<BeforeMoveResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_MOVE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"targetRepoPath\": {\n    \"key\": \"libs-release\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-release:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"properties\": {}\n}"
+    },
+    "executionRequestType": "BeforeMoveRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeMoveRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n  targetRepoPath: any;\n  properties: any;\n}\n\ninterface BeforeMoveResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_PROPERTY_CREATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a property is set on an item.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforePropertyCreateRequest): Promise<BeforePropertyCreateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_PROPERTY_CREATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"item\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"name\": \"qa.status\",\n  \"values\": [\n    \"approved\"\n  ]\n}"
+    },
+    "executionRequestType": "BeforePropertyCreateRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforePropertyCreateRequest {\n  metadata: any;\n  userContext: any;\n  item: any;\n  name: string;\n  values: any;\n}\n\ninterface BeforePropertyCreateResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_PROPERTY_DELETE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a property is removed from an item.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforePropertyDeleteRequest): Promise<BeforePropertyDeleteResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_PROPERTY_DELETE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"item\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\"\n  },\n  \"name\": \"qa.status\",\n  \"values\": [\n    \"approved\"\n  ]\n}"
+    },
+    "executionRequestType": "BeforePropertyDeleteRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforePropertyDeleteRequest {\n  metadata: any;\n  userContext: any;\n  item: any;\n  name: string;\n  values: any;\n}\n\ninterface BeforePropertyDeleteResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_PROPERTY_REPLICATION",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before item properties are replicated to a target. The worker may skip them.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforePropertyReplicationRequest): Promise<BeforePropertyReplicationResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_PROPERTY_REPLICATION: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"target\": {\n    \"url\": \"https://mirror.example/artifactory/libs-local\",\n    \"repoKey\": \"libs-local\"\n  }\n}"
+    },
+    "executionRequestType": "BeforePropertyReplicationRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforePropertyReplicationRequest {\n  metadata: any;\n  userContext: any;\n  repoPath: any;\n  target: any;\n}\n\ninterface BeforePropertyReplicationResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_REMOTE_DOWNLOAD",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a remote repository fetches an item from its upstream.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeRemoteDownloadRequest): Promise<BeforeRemoteDownloadResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_REMOTE_DOWNLOAD: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 3\n  },\n  \"headers\": {\n    \"User-Agent\": {\n      \"value\": [\n        \"jfrog-cli\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  }\n}"
+    },
+    "executionRequestType": "BeforeRemoteDownloadRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeRemoteDownloadRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n}\n\ninterface BeforeRemoteDownloadResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_REMOTE_INFO",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a remote repository asks its upstream for item metadata (HEAD request); the worker may add request headers.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeRemoteInfoRequest): Promise<BeforeRemoteInfoResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_REMOTE_INFO: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 3\n  },\n  \"headers\": {\n    \"User-Agent\": {\n      \"value\": [\n        \"jfrog-cli\"\n      ]\n    }\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  }\n}"
+    },
+    "executionRequestType": "BeforeRemoteInfoRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeRemoteInfoRequest {\n  metadata: any;\n  headers: any;\n  userContext: any;\n  repoPath: any;\n}\n\ninterface BeforeRemoteInfoResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_REPO_CREATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a repository is created. The worker may refuse the configuration.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (\n  context: PlatformContext,\n  data: BeforeRepoCreateRequest\n): Promise<BeforeRepoCreateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_REPO_CREATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"repoKey\": \"libs-local\",\n  \"repoType\": \"local\",\n  \"packageType\": \"maven\",\n  \"config\": {\n    \"key\": \"libs-local\",\n    \"rclass\": \"local\",\n    \"packageType\": \"maven\",\n    \"description\": \"release builds\"\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeRepoCreateRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeRepoCreateRequest {\n  repoKey: string;\n  repoType: string;\n  packageType: string;\n  config: any;\n  userContext: any;\n}\n\ninterface BeforeRepoCreateResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_REPO_DELETE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a repository is deleted. The worker may refuse the deletion.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (\n  context: PlatformContext,\n  data: BeforeRepoDeleteRequest\n): Promise<BeforeRepoDeleteResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_REPO_DELETE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"repoKey\": \"libs-local\",\n  \"repoType\": \"local\",\n  \"packageType\": \"maven\",\n  \"config\": {\n    \"key\": \"libs-local\",\n    \"rclass\": \"local\",\n    \"packageType\": \"maven\",\n    \"description\": \"release builds\"\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeRepoDeleteRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeRepoDeleteRequest {\n  repoKey: string;\n  repoType: string;\n  packageType: string;\n  config: any;\n  userContext: any;\n}\n\ninterface BeforeRepoDeleteResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_REPO_UPDATE",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before a repository configuration is changed. The worker may refuse the change.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (\n  context: PlatformContext,\n  data: BeforeRepoUpdateRequest\n): Promise<BeforeRepoUpdateResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_REPO_UPDATE: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"repoKey\": \"libs-local\",\n  \"repoType\": \"local\",\n  \"packageType\": \"maven\",\n  \"config\": {\n    \"key\": \"libs-local\",\n    \"rclass\": \"local\",\n    \"packageType\": \"maven\",\n    \"description\": \"release builds\"\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeRepoUpdateRequest",
+    "filterType": "none",
+    "mandatoryFilter": false,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeRepoUpdateRequest {\n  repoKey: string;\n  repoType: string;\n  packageType: string;\n  config: any;\n  userContext: any;\n}\n\ninterface BeforeRepoUpdateResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_STATISTICS_REPLICATION",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before download statistics are replicated to a target. The worker may skip them.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeStatisticsReplicationRequest): Promise<BeforeStatisticsReplicationResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_STATISTICS_REPLICATION: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"repoPath\": {\n    \"key\": \"libs-local\",\n    \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n    \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n    \"isRoot\": false,\n    \"isFolder\": false\n  },\n  \"target\": {\n    \"url\": \"https://mirror.example/artifactory/libs-local\",\n    \"repoKey\": \"libs-local\"\n  }\n}"
+    },
+    "executionRequestType": "BeforeStatisticsReplicationRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": false,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeStatisticsReplicationRequest {\n  metadata: any;\n  userContext: any;\n  repoPath: any;\n  target: any;\n}\n\ninterface BeforeStatisticsReplicationResponse {\n  message: string;\n  status: number;\n}\n"
+  },
+  {
+    "name": "BEFORE_UPLOAD",
+    "service": "artifactory",
+    "meta": {
+      "description": "Runs before an item is written to a repository. The worker may stop the upload or add properties.",
+      "docUrl": "https://jfrog.com/help/r/jfrog-platform-administration-documentation/workers"
+    },
+    "sample": {
+      "code": "export default async (context: PlatformContext, data: BeforeUploadRequest): Promise<BeforeUploadResponse> => {\n  // Inspect `data` here; context.clients.platformHttp calls the platform as the worker.\n  console.log(`BEFORE_UPLOAD: ${JSON.stringify(data).length} bytes of event data`);\n  return { status: ActionStatus.PROCEED, message: \"Allowed by worker\" };\n};\n",
+      "payload": "{\n  \"metadata\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"contentLength\": 1024,\n    \"lastModified\": 1733300000000,\n    \"trustServerChecksums\": false,\n    \"servletContextUrl\": \"https://acme.example/artifactory\",\n    \"skipJarIndexing\": false,\n    \"disableRedirect\": false,\n    \"repoType\": 1\n  },\n  \"userContext\": {\n    \"id\": \"jfrt@01h0000000000000000000000/users/deployer\",\n    \"isToken\": false,\n    \"realm\": \"internal\"\n  },\n  \"itemInfo\": {\n    \"repoPath\": {\n      \"key\": \"libs-local\",\n      \"path\": \"org/acme/app/1.0/app-1.0.jar\",\n      \"id\": \"libs-local:org/acme/app/1.0/app-1.0.jar\",\n      \"isRoot\": false,\n      \"isFolder\": false\n    },\n    \"name\": \"app-1.0.jar\",\n    \"created\": 1733300000000,\n    \"lastModified\": 1733300000000\n  },\n  \"artifactProperties\": {\n    \"build.name\": {\n      \"value\": [\n        \"acme-app\"\n      ]\n    }\n  }\n}"
+    },
+    "executionRequestType": "BeforeUploadRequest",
+    "filterType": "repo",
+    "mandatoryFilter": true,
+    "isAsync": true,
+    "supportProjects": true,
+    "payloadDocumentation": "interface BeforeUploadRequest {\n  metadata: any;\n  userContext: any;\n  itemInfo: any;\n  artifactProperties: any;\n}\n\ninterface BeforeUploadResponse {\n  message: string;\n  status: number;\n}\n"
+  }
+]

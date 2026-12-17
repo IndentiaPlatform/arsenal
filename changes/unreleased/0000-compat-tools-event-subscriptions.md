@@ -1,0 +1,5 @@
+---
+section: Added
+issues: [#0000]
+---
+- **Webhook event subscriptions through `/event/api/v1/subscriptions`** (#0000). The JFrog event service API answered `501`, so the Terraform `*_webhook`/`*_custom_webhook` resources and scripts that manage webhooks failed. Subscriptions can now be created, listed, read, replaced and deleted by an admin with a Bearer token. Event types keep their order and criteria read back with sorted keys. An enabled artifact, property or docker subscription accepts only the camelCase criteria fields, and an enabled build subscription must name existing builds. `project_key` must name an existing project, and `user.locked` cannot be project-scoped. A handler host that does not resolve is refused. Handler secrets are encrypted at rest (`AK_WEBHOOK_SECRET_KEY`) and read back as `secret:""` with `secret_configured`, or by name only. `PUT /event/api/v1/subscriptions/<key>/secrets/<name>` with a `text/plain` body rotates one named secret without echoing it. Deliveries are described in the next entry.

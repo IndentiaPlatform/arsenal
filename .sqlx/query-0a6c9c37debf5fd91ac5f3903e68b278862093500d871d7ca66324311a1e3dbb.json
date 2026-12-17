@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT logical_bytes, physical_bytes, unique_bytes, shared_bytes,\n               blob_count, dedup_scope, computed_at\n          FROM repository_storage_stats\n         WHERE repository_id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "logical_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "logical_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "physical_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "physical_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "unique_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "unique_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "shared_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "shared_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "blob_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "blob_count"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "dedup_scope",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "dedup_scope"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "computed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "repository_storage_stats",
+            "name": "computed_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0a6c9c37debf5fd91ac5f3903e68b278862093500d871d7ca66324311a1e3dbb"
+}
