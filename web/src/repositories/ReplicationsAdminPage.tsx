@@ -34,7 +34,7 @@ import {
 import { Button } from "@indentia/ui/primitives/button";
 import { Card, CardAction, CardDescription, CardHeader, CardTitle } from "@indentia/ui/primitives/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@indentia/ui/primitives/empty";
-import { artifactory, queries, type RepoClass } from "../api";
+import { artifactory, queries, type ReplicationConfig, type RepoClass } from "../api";
 import { useProjectScope, withScope } from "../app/scope";
 import { ErrorState, Loading } from "../components/State";
 import { served } from "../api/served";
@@ -78,7 +78,17 @@ export function ReplicationsAdminPage() {
   const candidates = (repos.data?.items ?? [])
     .map((r) => ({ key: r.key, rclass: CLASS[r.type.toUpperCase()] ?? r.type.toLowerCase(), url: r.url }))
     .filter((r) => directionOf(r.rclass));
-  const configs = useQueries({ queries: candidates.map((r) => queries.replications(r.key)) });
+  // One list of every replication first, so only repositories that have one are read in detail
+  // (the others answer 404). A server without the list falls back to reading each repository.
+  const all = useQuery(queries.allReplications());
+  const configured = all.isSuccess ? new Set(all.data.map((r) => r.repoKey)) : undefined;
+  const configs = useQueries({
+    queries: candidates.map((r) =>
+      configured && !configured.has(r.key)
+        ? { queryKey: [...queries.keys.replications(r.key), "none"], queryFn: () => [] as ReplicationConfig[] }
+        : { ...queries.replications(r.key), enabled: !all.isPending },
+    ),
+  });
   const withReplications = candidates.filter((_r, i) => (configs[i]?.data?.length ?? 0) > 0);
   const statuses = useQueries({ queries: withReplications.map((r) => queries.replicationStatus(r.key)) });
 

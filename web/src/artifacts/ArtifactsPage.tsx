@@ -12,7 +12,15 @@ import { useProjectScope } from "../app/scope";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
 import type { MessageKey } from "../i18n/messages";
-import { createRepoAdapter, createTrashAdapter, folderPath, repoClass, trimSlashes, type RepoClassName } from "./adapter";
+import {
+  cacheRepo,
+  createRepoAdapter,
+  createTrashAdapter,
+  folderPath,
+  repoClass,
+  trimSlashes,
+  type RepoClassName,
+} from "./adapter";
 import type { ItemChange } from "./actions/ItemActions";
 import { ItemDetails } from "./ItemDetails";
 import { TrashPane } from "./trash/TrashPane";
@@ -199,6 +207,11 @@ export function ArtifactsPage() {
     );
   } else if (repoKey === TRASH_REPO && trash.isError && !(trash.error instanceof ApiError && trash.error.status === 404)) {
     body = <ErrorState error={trash.error} onRetry={() => trash.refetch()} />;
+  } else if (repoKey && !current && cacheOwner(all, repoKey)) {
+    // A remote's `<key>-cache` storage (named by storage summaries and
+    // projects) is browsed through the remote itself, which merges it.
+    const owner = cacheOwner(all, repoKey)!;
+    return <Navigate replace to={artifactsUrl(owner.key, file ?? folder, !file, search)} />;
   } else if (repoKey && !current) {
     body = (
       <Alert variant="destructive" role="alert">
@@ -270,4 +283,9 @@ export function ArtifactsPage() {
       {body}
     </section>
   );
+}
+
+/** The remote repository whose cache is stored under `key`, if any. */
+function cacheOwner<R extends { key: string; type: string }>(repos: R[], key: string): R | undefined {
+  return repos.find((r) => repoClass(r) === "remote" && cacheRepo(r.key) === key);
 }

@@ -142,6 +142,33 @@ function transfer(op: "copy" | "move", repo: string, path: string, toRepo: strin
   }).then((r) => ({ messages: r?.messages ?? [] }));
 }
 
+/**
+ * `status/stateSummary` answers `{"federationStates":{"HEALTHY":n,…}}` (one
+ * counter per federation state); the dashboard reads in-sync, lagging,
+ * failing and paused totals. A body already in that form passes through.
+ */
+export function toStateSummary(body: unknown): FederationStateSummary {
+  const states = (body as { federationStates?: Record<string, unknown> } | null)?.federationStates;
+  if (!states || typeof states !== "object") return (body ?? {}) as FederationStateSummary;
+  const n = (...keys: string[]) => keys.reduce((sum, k) => sum + (Number(states[k]) || 0), 0);
+  const inSync = n("HEALTHY");
+  const lagging = n("DELAYED", "PENDING_FS", "FULL_SYNC_RUNNING");
+  const failing = n("ERROR");
+  const paused = n("DISABLED", "READ_ONLY");
+  return { inSync, lagging, failing, paused, total: inSync + lagging + failing + paused };
+}
+
+/** `status/stateList` answers `{"federations":[…]}`; a bare array passes through. */
+export function toStateList(body: unknown): FederationRepoState[] {
+  const rows = Array.isArray(body) ? body : (body as { federations?: unknown } | null)?.federations;
+  if (!Array.isArray(rows)) return [];
+  return rows.map((r: Record<string, unknown>) => ({
+    ...r,
+    repoKey: String(r.repoKey ?? r.localKey ?? r.key ?? ""),
+    status: String(r.status ?? r.state ?? "UNKNOWN"),
+  })) as FederationRepoState[];
+}
+
 export const artifactory = {
   ping: () => request<string>(artifactoryPaths.ping, { text: true }),
   version: () => request<SystemVersion>(`${AF}/system/version`),
@@ -252,9 +279,9 @@ export const artifactory = {
     request<FederationRepoStatus>(`${AF}/v2/federation/status/repo/${encodeURIComponent(key)}`, { signal }),
   /** Federation monitoring (task 3.6): federated repositories per state, optionally of one project. */
   federationStateSummary: (project?: string, signal?: AbortSignal) =>
-    request<FederationStateSummary>(`${AF}/federation/status/stateSummary`, { query: { project }, signal }),
+    request<unknown>(`${AF}/federation/status/stateSummary`, { query: { project }, signal }).then(toStateSummary),
   federationStateList: (project?: string, signal?: AbortSignal) =>
-    request<FederationRepoState[]>(`${AF}/federation/status/stateList`, { query: { project }, signal }),
+    request<unknown>(`${AF}/federation/status/stateList`, { query: { project }, signal }).then(toStateList),
   federationMirrorsLag: (signal?: AbortSignal) => request<FederationMirrorLag[]>(`${AF}/federation/status/mirrorsLag`, { signal }),
   federationUnavailableMirrors: (signal?: AbortSignal) =>
     request<FederationUnavailableMirror[]>(`${AF}/federation/status/unavailableMirrors`, { signal }),
@@ -288,6 +315,8 @@ export const artifactory = {
         throw e;
       },
     ),
+  /** Every replication of the instance, one row per repository and target. */
+  allReplications: (signal?: AbortSignal) => request<{ repoKey: string }[]>(`${AF}/replications`, { signal }),
   /** Add a push target (local) or set up the pull replication (remote). */
   createReplication: (key: string, config: ReplicationConfig) =>
     request<unknown>(`${AF}/replications/${encodeURIComponent(key)}`, { method: "PUT", body: config, text: true }),

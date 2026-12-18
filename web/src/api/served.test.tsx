@@ -1,4 +1,5 @@
 import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { visibleSections } from "../app/nav";
 import { renderApp } from "../test/render";
@@ -44,14 +45,26 @@ describe("features on a backend that does not route their calls", () => {
     expect(await screen.findByText("Not available on this server")).toBeInTheDocument();
   });
 
-  it("drop the signing key tab and the bulk user actions", async () => {
+  it("drop the signing key and trusted key tabs and the unserved bulk user actions", async () => {
+    const user = userEvent.setup();
     const { unmount } = renderApp("/admin/security/keys");
     expect(await screen.findByRole("tab", { name: "Key pairs", selected: true })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Signing key" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Public keys" })).not.toBeInTheDocument();
     unmount();
     renderApp("/admin/users");
     expect(await screen.findByRole("button", { name: /new user/i })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "All users" })).not.toBeInTheDocument();
+    // Unlocking every user is served; expiring every password is not.
+    await user.click(screen.getByRole("button", { name: "All users" }));
+    expect(await screen.findByRole("menuitem", { name: "Unlock all users" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Expire all passwords" })).not.toBeInTheDocument();
+  });
+
+  it("hide the model hub on the full registry and name its runtime", async () => {
+    const admin = visibleSections(true).find((s) => s.id === "admin")!.items.map((i) => i.id);
+    expect(admin).not.toContain("models");
+    renderApp("/admin/models");
+    expect(await screen.findByText("Available on the IndentiaDB runtime")).toBeInTheDocument();
   });
 
   it("keep the garbage collection run when the maintenance schedules are unserved", async () => {

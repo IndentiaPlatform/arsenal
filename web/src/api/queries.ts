@@ -59,6 +59,7 @@ export const keys = {
   /** Everything of replication (task 3.7); invalidate this after a change. */
   replication: ["replication"] as const,
   replications: (key: string) => ["replication", "configs", key] as const,
+  allReplications: ["replication", "all"] as const,
   replicationStatus: (key: string) => ["replication", "status", key] as const,
   replicationBlock: ["replication", "block"] as const,
   tasks: ["system", "tasks"] as const,
@@ -135,6 +136,8 @@ export const federationRepoMonitor = (key: string) =>
   queryOptions({ queryKey: keys.federationRepoMonitor(key), queryFn: ({ signal }) => artifactory.federationRepoMonitor(key, signal) });
 export const federationFailures = (key: string) =>
   queryOptions({ queryKey: keys.federationFailures(key), queryFn: ({ signal }) => artifactory.federationFailures(key, signal) });
+export const allReplications = () =>
+  queryOptions({ queryKey: keys.allReplications, queryFn: ({ signal }) => artifactory.allReplications(signal) });
 export const replications = (key: string) =>
   queryOptions({ queryKey: keys.replications(key), queryFn: ({ signal }) => artifactory.replications(key, signal) });
 export const replicationStatus = (key: string) =>

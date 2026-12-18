@@ -68,6 +68,7 @@ import { Input } from "@indentia/ui/primitives/input";
 import { queries } from "../api";
 import { useI18n } from "../i18n/i18n";
 import { activeItem, NAV_SECTIONS, sectionForPath, visibleSections } from "./nav";
+import { setNativeRuntime } from "../api/served";
 import { ProjectSelector } from "./ProjectSelector";
 import { GlobalSearch } from "../search/GlobalSearch";
 import { useProjectScope, withScope } from "./scope";
@@ -390,6 +391,7 @@ export function Shell() {
   const nl = locale === "nl";
   const me = useQuery(queries.me()).data;
   const native = me?.runtime === "indentiadb";
+  setNativeRuntime(native);
   const isAdmin = me?.is_admin === true;
   const name = me?.display_name || me?.username || "—";
   const { pathname } = useLocation();

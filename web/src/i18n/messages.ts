@@ -299,6 +299,9 @@ export const en = {
   "common.retry": "Retry",
   "common.notServed": "Not available on this server",
   "common.notServedHint": "This server does not provide this feature yet.",
+  "common.nativeOnly": "Available on the IndentiaDB runtime",
+  "common.nativeOnlyHint":
+    "This page belongs to the standalone IndentiaDB runtime (ARSENAL_RUNTIME=indentiadb). This server runs the full registry, which does not serve it.",
   "common.empty": "Nothing here yet",
   "common.back": "Back",
   "common.cancel": "Cancel",
@@ -4379,6 +4382,9 @@ export const nl: Messages = {
   "common.retry": "Opnieuw",
   "common.notServed": "Niet beschikbaar op deze server",
   "common.notServedHint": "Deze server biedt deze functie nog niet aan.",
+  "common.nativeOnly": "Beschikbaar op de IndentiaDB-runtime",
+  "common.nativeOnlyHint":
+    "Deze pagina hoort bij de zelfstandige IndentiaDB-runtime (ARSENAL_RUNTIME=indentiadb). Deze server draait het volledige register, dat haar niet aanbiedt.",
   "common.empty": "Nog niets hier",
   "common.back": "Terug",
   "common.cancel": "Annuleren",

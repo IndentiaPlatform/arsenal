@@ -830,6 +830,19 @@ pub(crate) fn set_auth_cookies(
     );
     headers.append(SET_COOKIE, access_cookie.parse().unwrap());
     headers.append(SET_COOKIE, refresh_cookie.parse().unwrap());
+    headers.append(
+        SET_COOKIE,
+        session_hint(flag, 7 * 24 * 3600).parse().unwrap(),
+    );
+}
+
+/// The script-readable `ak_session=1` marker that lives as long as the
+/// refresh cookie: it carries no credential, only tells the web UI that a
+/// session may exist, so a signed-out browser goes straight to the sign-in
+/// page instead of probing `/auth/me` and `/auth/refresh` for two 401s.
+fn session_hint(flag: &str, max_age: u64) -> String {
+    let value = if max_age == 0 { "" } else { "1" };
+    format!("ak_session={value};{flag} SameSite=Strict; Path=/; Max-Age={max_age}")
 }
 
 /// Clear auth cookies by setting Max-Age=0.
@@ -849,6 +862,7 @@ fn clear_auth_cookies(headers: &mut HeaderMap, client_is_https: bool) {
     );
     headers.append(SET_COOKIE, clear_access.parse().unwrap());
     headers.append(SET_COOKIE, clear_refresh.parse().unwrap());
+    headers.append(SET_COOKIE, session_hint(flag, 0).parse().unwrap());
 }
 
 /// Revoke an API token
@@ -2259,11 +2273,25 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_set_auth_cookies_adds_two_cookies() {
+    fn test_set_auth_cookies_adds_both_tokens_and_the_session_hint() {
         let mut headers = HeaderMap::new();
         set_auth_cookies(&mut headers, "access_tok", "refresh_tok", 3600, false);
-        let cookies: Vec<_> = headers.get_all(SET_COOKIE).iter().collect();
-        assert_eq!(cookies.len(), 2);
+        let cookies: Vec<String> = headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(cookies.len(), 3);
+        // The hint is readable by the UI and carries no credential.
+        let hint = cookies
+            .iter()
+            .find(|c| c.starts_with("ak_session="))
+            .unwrap();
+        assert!(hint.starts_with("ak_session=1;"), "{hint}");
+        assert!(!hint.contains("HttpOnly"), "{hint}");
+        assert!(hint.contains("SameSite=Strict"), "{hint}");
+        assert!(hint.contains("Path=/;"), "{hint}");
+        assert!(hint.contains("Max-Age=604800"), "{hint}");
     }
 
     #[test]
@@ -2481,7 +2509,12 @@ mod tests {
             set_auth_cookies(&mut headers, "a", "r", 3600, false);
             for v in headers.get_all(SET_COOKIE).iter() {
                 let c = v.to_str().unwrap();
-                assert!(c.contains("HttpOnly"), "HttpOnly must be present: {c}");
+                // Only the credential-free session hint is script-readable.
+                assert_eq!(
+                    c.contains("HttpOnly"),
+                    !c.starts_with("ak_session="),
+                    "HttpOnly on every cookie but the session hint: {c}"
+                );
                 assert!(
                     c.contains("SameSite=Strict"),
                     "SameSite=Strict must be present: {c}"
@@ -2497,7 +2530,12 @@ mod tests {
             set_auth_cookies(&mut headers, "a", "r", 3600, false);
             for v in headers.get_all(SET_COOKIE).iter() {
                 let c = v.to_str().unwrap();
-                assert!(c.contains("HttpOnly"), "HttpOnly must be present: {c}");
+                // Only the credential-free session hint is script-readable.
+                assert_eq!(
+                    c.contains("HttpOnly"),
+                    !c.starts_with("ak_session="),
+                    "HttpOnly on every cookie but the session hint: {c}"
+                );
                 assert!(
                     c.contains("SameSite=Strict"),
                     "SameSite=Strict must be present: {c}"
@@ -2568,7 +2606,12 @@ mod tests {
             set_auth_cookies(&mut secure_headers, "a", "r", 3600, true);
             for v in secure_headers.get_all(SET_COOKIE).iter() {
                 let c = v.to_str().unwrap();
-                assert!(c.contains("HttpOnly"), "HttpOnly must be present: {c}");
+                // Only the credential-free session hint is script-readable.
+                assert_eq!(
+                    c.contains("HttpOnly"),
+                    !c.starts_with("ak_session="),
+                    "HttpOnly on every cookie but the session hint: {c}"
+                );
                 assert!(
                     c.contains("SameSite=Strict"),
                     "SameSite=Strict must be present: {c}"
@@ -2583,7 +2626,12 @@ mod tests {
             set_auth_cookies(&mut plain_headers, "a", "r", 3600, false);
             for v in plain_headers.get_all(SET_COOKIE).iter() {
                 let c = v.to_str().unwrap();
-                assert!(c.contains("HttpOnly"), "HttpOnly must be present: {c}");
+                // Only the credential-free session hint is script-readable.
+                assert_eq!(
+                    c.contains("HttpOnly"),
+                    !c.starts_with("ak_session="),
+                    "HttpOnly on every cookie but the session hint: {c}"
+                );
                 assert!(
                     c.contains("SameSite=Strict"),
                     "SameSite=Strict must be present: {c}"
@@ -2606,7 +2654,8 @@ mod tests {
             .iter()
             .map(|v| v.to_str().unwrap().to_string())
             .collect();
-        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies.len(), 3);
+        assert!(cookies.iter().any(|c| c.starts_with("ak_session=;")));
         for cookie in &cookies {
             assert!(
                 cookie.contains("Max-Age=0"),

@@ -66,6 +66,12 @@ describe("artifacts page", () => {
     expect(await row("example-1.0.jar")).toBeInTheDocument();
   });
 
+  it("browses a remote's cache storage through the remote", async () => {
+    const { router } = renderApp("/artifacts/npm-remote-cache/lodash/");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/npm-remote/lodash/"));
+    expect(screen.queryByText(/does not exist/)).not.toBeInTheDocument();
+  });
+
   it("opens the first repository when the URL names none", async () => {
     const { router } = renderApp("/artifacts?project=beta");
     await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/pypi-local/"));

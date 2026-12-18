@@ -52,6 +52,8 @@ describe("security settings model", () => {
     expect(readBasicAuthentication({ enabled: true })).toBe(true);
     expect(readBasicAuthentication(undefined)).toBeUndefined();
     expect(lockPolicyFromAccess({ enabled: true, max_login_attempts: 3 })).toEqual({ enabled: true, attempts: 3, source: "access" });
+    // This backend's Access answer names the limit `attempts` (and `loginAttempts`).
+    expect(lockPolicyFromAccess({ enabled: true, attempts: 5, loginAttempts: 5 })).toEqual({ enabled: true, attempts: 5, source: "access" });
     expect(lockPolicyFromClassic({ enabled: false, loginAttempts: 7 })).toEqual({ enabled: false, attempts: 7, source: "classic" });
     expect(lockPolicyFromClassic({})).toEqual({ enabled: undefined, attempts: undefined, source: "classic" });
   });

@@ -32,12 +32,19 @@ export type RepoUsage = {
 /** Rows of the storage summary that are not a repository. */
 const NOT_REPOSITORIES = new Set(["TOTAL", "auto-trashcan"]);
 
+/**
+ * A remote repository's cache is listed as `<remote>-cache` of type CACHE:
+ * the cache belongs to the remote, which is the repository a project holds.
+ */
+function ownerOf(key: string, type: string): { key: string; type: string } {
+  return type === "cache" && key.endsWith("-cache") ? { key: key.slice(0, -"-cache".length), type: "remote" } : { key, type };
+}
+
 export function repositoryUsages(info: StorageInfo | undefined): RepoUsage[] {
   return (info?.repositoriesSummaryList ?? [])
     .filter((r) => r?.repoKey && !NOT_REPOSITORIES.has(r.repoKey) && r.repoType?.toUpperCase() !== "NA")
     .map((r) => ({
-      key: r.repoKey,
-      type: (r.repoType ?? "").toLowerCase(),
+      ...ownerOf(r.repoKey, (r.repoType ?? "").toLowerCase()),
       packageType: (r.packageType ?? "").toLowerCase(),
       bytes: typeof r.usedSpaceInBytes === "number" ? r.usedSpaceInBytes : parseSize(r.usedSpace),
       files: Number(r.filesCount ?? 0) || 0,

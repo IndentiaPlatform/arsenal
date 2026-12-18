@@ -40,6 +40,10 @@ function classify(status, body) {
   if (status === 501 || (status === 405 && text === "")) return "unserved";
   if (status === 404 && (text === "" || /^\{"code":"NOT_FOUND","message":"Not found"\}$/.test(text))) return "unserved";
   if (status === 403 && /Enterprise Plus/.test(text)) return "unserved";
+  // The catch-all of unknown security reads (`compat/platform/api_reads.rs`): no handler behind it.
+  if (status === 400 && /^\{"errors":\[\{"message":"Bad Request","status":400\}\]\}$/.test(text)) return "unserved";
+  // The legacy federation status views: superseded by stateList/stateSummary and refused for good.
+  if (status === 405 && /not supported by the federation service|RTFS is enabled/.test(text)) return "unserved";
   return "served";
 }
 

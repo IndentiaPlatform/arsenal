@@ -597,7 +597,7 @@ async fn set_me_up(
     let hostname = base.split("://").nth(1).unwrap_or(base);
     Ok(Json(json!({
         "repoKeyTypes": entries(&state, &u, &all).await?,
-        "serverId": "artifact-keeper",
+        "serverId": "arsenal",
         "hostname": hostname,
         "baseUrl": base,
     })))

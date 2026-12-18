@@ -30,6 +30,7 @@ import {
   permissionDraftOf,
   permissionProblems,
   type PermissionDraft,
+  type PermissionProblems,
   type ResourceChange,
 } from "./model";
 import { PrincipalsStep } from "./PrincipalsStep";
@@ -141,6 +142,13 @@ function PermissionWizard({ initial, creating }: { initial: PermissionDraft; cre
   const wizard = useLabelled('nav[aria-label="Wizard steps"]', t("perms.steps"));
   const problems = permissionProblems(draft, creating);
   const resourcesOk = !hasProblems(problems);
+  // A new permission starts empty: name each problem once the user has edited that part, not on the blank form.
+  const [edited, setEdited] = useState({ name: false, resources: false });
+  const shown: PermissionProblems = {
+    name: edited.name ? problems.name : undefined,
+    resources: edited.resources ? problems.resources : undefined,
+    targets: edited.resources ? problems.targets : undefined,
+  };
   const changes = creating ? [] : permissionChanges(baseline, draft);
 
   const save = useMutation({
@@ -170,9 +178,15 @@ function PermissionWizard({ initial, creating }: { initial: PermissionDraft; cre
         <ResourcesStep
           draft={draft}
           creating={creating}
-          problems={problems}
-          onName={(name) => setDraft((d) => ({ ...d, name }))}
-          onResource={(type, patch) => setDraft((d) => ({ ...d, resources: { ...d.resources, [type]: { ...d.resources[type], ...patch } } }))}
+          problems={shown}
+          onName={(name) => {
+            setEdited((e) => ({ ...e, name: true }));
+            setDraft((d) => ({ ...d, name }));
+          }}
+          onResource={(type, patch) => {
+            setEdited((e) => ({ ...e, resources: true }));
+            setDraft((d) => ({ ...d, resources: { ...d.resources, [type]: { ...d.resources[type], ...patch } } }));
+          }}
         />
       ),
     },

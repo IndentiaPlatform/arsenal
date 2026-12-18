@@ -4,7 +4,7 @@
  * Administration is only offered to admins (and route-guarded, see AdminRoute).
  */
 import type { MessageKey } from "../i18n/messages";
-import { servedAll, SYSTEM_CONFIG, type Call } from "../api/served";
+import { MODEL_HUB, servedAll, SYSTEM_CONFIG, type Call } from "../api/served";
 
 export type NavSectionId = "platform" | "admin";
 /** `requires`: backend calls the page cannot work without; the item is hidden when one is unserved (api/served.ts). */
@@ -32,7 +32,7 @@ export const NAV_SECTIONS: NavSection[] = [
     items: [
       { id: "admin-repositories", to: "/admin/repositories", key: "nav.admin.repositories" },
       { id: "governance", to: "/governance", key: "nav.governance" },
-      { id: "models", to: "/admin/models", key: "nav.models" },
+      { id: "models", to: "/admin/models", key: "nav.models", requires: MODEL_HUB },
       { id: "distribution", to: "/distribution", key: "nav.distribution" },
       { id: "runtime", to: "/runtime", key: "nav.runtime" },
       { id: "admin-replications", to: "/admin/replications", key: "nav.admin.replications" },

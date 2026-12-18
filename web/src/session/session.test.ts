@@ -11,6 +11,7 @@ import {
   onSessionExpired,
   recordTokens,
   refreshDelay,
+  maySignedIn,
   refreshSession,
 } from "./session";
 
@@ -85,6 +86,23 @@ describe("silent refresh on 401", () => {
     await expect(request("/artifactory/api/probe")).rejects.toMatchObject({ status: 401 });
     expect(expired).toHaveBeenCalledTimes(1);
     off();
+  });
+
+  it("skips the refresh call without the session hint, and drops the hint when the refresh fails", async () => {
+    resetMockState(false, false);
+    let refreshes = 0;
+    server.use(
+      http.post("*/api/v1/auth/refresh", () => {
+        refreshes++;
+        return HttpResponse.json({}, { status: 401 });
+      }),
+    );
+    expect(maySignedIn()).toBe(true);
+    await expect(refreshSession()).resolves.toBe(false);
+    expect(refreshes).toBe(1);
+    expect(maySignedIn()).toBe(false);
+    await expect(refreshSession()).resolves.toBe(false);
+    expect(refreshes).toBe(1);
   });
 
   it("does not refresh for the auth endpoints themselves", async () => {

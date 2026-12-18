@@ -5,8 +5,8 @@ import { AuthGate } from "./AuthGate";
 import { Shell } from "./Shell";
 import { SpaLinks } from "./SpaLinks";
 import { lazy, Suspense, type ReactNode } from "react";
-import { SYSTEM_CONFIG, type Call } from "../api/served";
-import { Loading, NotServed, Served } from "../components/State";
+import { MODEL_HUB, SYSTEM_CONFIG, type Call } from "../api/served";
+import { Loading, NativeOnly, NotServed, Served } from "../components/State";
 import { LoginPage } from "../pages/LoginPage";
 import { AuthCallbackPage } from "../pages/AuthCallbackPage";
 import { LogoutPage } from "../pages/LogoutPage";
@@ -235,7 +235,9 @@ export const routes: RouteObject[] = [
         path: "admin/models",
         element: (
           <AdminRoute>
-            <ModelsPage />
+            <Served calls={MODEL_HUB} fallback={<NativeOnly />}>
+              <ModelsPage />
+            </Served>
           </AdminRoute>
         ),
       },

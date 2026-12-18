@@ -1210,6 +1210,11 @@ const evidenceHandlers = [
   }),
 ];
 
+/** Mirror the backend's script-readable `ak_session` hint cookie (session/session.ts). */
+export function sessionHint(on: boolean) {
+  if (typeof document !== "undefined") document.cookie = on ? "ak_session=1; Path=/" : "ak_session=; Path=/; Max-Age=0";
+}
+
 export const handlers = [
   ...workspaceHandlers,
   ...operationHandlers,
@@ -1220,6 +1225,7 @@ export const handlers = [
     if (body.username === "admin" && body.password === state.password) {
       state.signedIn = true;
       state.refreshable = true;
+      sessionHint(true);
       return tokenResponse();
     }
     return HttpResponse.json({ code: "UNAUTHORIZED", message: "Invalid credentials" }, { status: 401 });
@@ -1228,16 +1234,19 @@ export const handlers = [
     if (!state.gate) return HttpResponse.json({ code: "NOT_FOUND", message: "Gate sign-in is not enabled" }, { status: 404 });
     state.signedIn = true;
     state.refreshable = true;
+    sessionHint(true);
     return tokenResponse();
   }),
   http.post("*/api/v1/auth/refresh", () => {
     if (!state.refreshable) return HttpResponse.json({ message: "Invalid or expired refresh token" }, { status: 401 });
     state.signedIn = true;
+    sessionHint(true);
     return tokenResponse();
   }),
   http.post("*/api/v1/auth/logout", () => {
     state.signedIn = false;
     state.refreshable = false;
+    sessionHint(false);
     return HttpResponse.json({});
   }),
   http.get("*/api/v1/auth/me", () =>

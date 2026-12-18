@@ -4,7 +4,7 @@
  * it can refresh shortly before, and tells the app when the session is gone.
  */
 import { auth } from "../api/auth";
-import { setUnauthorizedHandler } from "../api/http";
+import { apiBase, setUnauthorizedHandler } from "../api/http";
 
 const EXPIRY_KEY = "arsenal.session.expiresAt";
 /** Refresh this long before the access token expires. */
@@ -41,10 +41,33 @@ export function refreshDelay(now = Date.now()): number | null {
   return Math.max(MIN_DELAY_MS, at - now - REFRESH_LEAD_MS);
 }
 
+/**
+ * Whether this browser may hold a session. The backend sets the
+ * credential-free `ak_session=1` cookie next to its httpOnly token cookies and
+ * clears it with them, so a signed-out browser skips the `/auth/me` and
+ * `/auth/refresh` probes (two 401s) and goes straight to the sign-in page.
+ * Always true where the hint cannot be read: the mocks, and an API on another
+ * origin (`VITE_API_BASE`), whose cookies this page does not see.
+ */
+export function maySignedIn(): boolean {
+  if (import.meta.env.VITE_MOCK === "1" || apiBase() !== "") return true;
+  return typeof document !== "undefined" && /(?:^|;\s*)ak_session=1(?:;|$)/.test(document.cookie);
+}
+
+/** Forget the hint once the server refused the session (it may outlive an expired refresh token). */
+function dropHint() {
+  if (typeof document !== "undefined") document.cookie = "ak_session=; Path=/; Max-Age=0; SameSite=Strict";
+}
+
 let inflight: Promise<boolean> | null = null;
 
 /** Renew the session from the refresh cookie; concurrent callers share one call. */
 export function refreshSession(): Promise<boolean> {
+  if (!maySignedIn()) {
+    clearSession();
+    expiredListeners.forEach((l) => l());
+    return Promise.resolve(false);
+  }
   inflight ??= auth
     .refresh()
     .then((r) => {
@@ -53,6 +76,7 @@ export function refreshSession(): Promise<boolean> {
     })
     .catch(() => {
       clearSession();
+      dropHint();
       expiredListeners.forEach((l) => l());
       return false;
     })

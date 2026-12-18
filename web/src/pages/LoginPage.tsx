@@ -13,7 +13,7 @@ import { Spinner } from "@indentia/ui/primitives/spinner";
 import { ApiError, artifactoryPaths, auth, buildUrl, queries, type LoginResponse, type SsoProviderInfo } from "../api";
 import { useI18n } from "../i18n/i18n";
 import { safeNext } from "../session/next";
-import { recordTokens } from "../session/session";
+import { maySignedIn, recordTokens } from "../session/session";
 
 /** "Remember me" keeps the username on this device for the next sign-in. */
 export const REMEMBER_KEY = "arsenal.login.username";
@@ -256,6 +256,8 @@ export function ForcedPasswordChangeForm({
   };
   return (
     <form onSubmit={submit} className="flex flex-col gap-4" noValidate aria-busy={change.isPending}>
+      {/* For password managers: the account this password belongs to. */}
+      <input type="text" name="username" autoComplete="username" value={username} readOnly hidden />
       <Alert role="status">
         <AlertTitle>{t("login.forced.title")}</AlertTitle>
         <AlertDescription>{t("login.forced.prompt")}</AlertDescription>
@@ -528,13 +530,15 @@ export function LoginPage() {
   const { t } = useI18n();
   const [params] = useSearchParams();
   const next = safeNext(params.get("next"));
-  const me = useQuery({ ...queries.me(), staleTime: 0 });
+  // Ask who is signed in only where a session may exist (session/session.ts maySignedIn).
+  const session = maySignedIn();
+  const me = useQuery({ ...queries.me(), staleTime: 0, enabled: session });
 
   if (me.isSuccess) return <Navigate to={next} replace />;
 
   return (
     <main className="ar-login relative flex min-h-screen items-center justify-center bg-muted/40 p-6">
-      {me.isPending ? (
+      {session && me.isPending ? (
         <div className="flex flex-col items-center gap-6">
           <Brand />
           <div role="status" aria-label={t("login.checking")}>

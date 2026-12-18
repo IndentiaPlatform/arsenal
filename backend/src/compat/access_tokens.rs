@@ -113,7 +113,7 @@ macro_rules! persisted_live_sql {
     () => {
         "(t.refreshable OR t.reference_token_id IS NOT NULL OR t.force_revocable \
          OR t.expires_at IS NULL \
-         OR t.expires_at - t.issued_at >= interval '10800 seconds') \
+         OR EXTRACT(EPOCH FROM (t.expires_at - t.issued_at)) >= 10800) \
          AND (t.expires_at IS NULL OR t.expires_at > now())"
     };
 }
@@ -1554,7 +1554,13 @@ mod tests {
         assert!(is_persisted(false, true, false, Some(600)));
         assert!(is_persisted(false, false, true, Some(600)));
         let sql = persisted_live_sql!();
-        assert!(sql.contains(&format!("'{PERSIST_THRESHOLD_SECS} seconds'")));
+        // The store evaluates `EXTRACT(EPOCH FROM (a - b))`; a timestamp
+        // difference compared with an `interval` fails there ("invalid or
+        // missing float"), which turned every token list into a 500.
+        assert!(sql.contains(&format!(
+            "EXTRACT(EPOCH FROM (t.expires_at - t.issued_at)) >= {PERSIST_THRESHOLD_SECS}"
+        )));
+        assert!(!sql.contains("interval"));
         assert!(sql.contains("expires_at > now()"));
         assert!(sql.contains("t.force_revocable"));
     }

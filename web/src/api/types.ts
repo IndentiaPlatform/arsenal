@@ -344,7 +344,7 @@ export type PasswordExpirationPolicy = { enabled?: boolean; passwordMaxAge?: num
 export type PasswordPolicy = { length?: number; uppercase?: number; lowercase?: number; digit?: number; special_char?: number };
 
 /** `GET /access/api/v1/config/security/user_lock_policy` (task 5.7). */
-export type AccessUserLockPolicy = { enabled?: boolean; max_login_attempts?: number };
+export type AccessUserLockPolicy = { enabled?: boolean; max_login_attempts?: number; attempts?: number; loginAttempts?: number };
 
 /** `GET /artifactory/api/security/userLockPolicy` (task 5.7). */
 export type ClassicUserLockPolicy = { enabled?: boolean; loginAttempts?: number };

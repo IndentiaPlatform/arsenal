@@ -47,7 +47,7 @@ export type CleanupRun = {
 /** `GET …/cleanup/policies/runs/view`: a list, `{runs:[…]}` (assumed) or the backend's `{runViews:[…]}` (numeric `runId`). */
 export type CleanupRunView = CleanupRun[] | { runs?: CleanupRun[]; runViews?: CleanupRun[] };
 
-/** The backend requires `itemType` on the runs view (`cleanup/views.rs` ITEM_TYPES). */
+/** The backend requires `itemType` on both views (`cleanup/views.rs` ITEM_TYPES). */
 const RUN_ITEM_TYPES = "package,artifact,build,releaseBundle";
 
 export type CleanupReportLine = { name?: string; type?: string; items?: number; sizeBytes?: number; [extra: string]: unknown };
@@ -73,7 +73,8 @@ export const cleanupPaths = {
 const stopRun = (runId: string) => request<unknown>(cleanupPaths.run(runId), { method: "PUT", body: { action: "stop" } });
 
 export const cleanup = {
-  view: (signal?: AbortSignal) => request<CleanupPolicyView | null>(cleanupPaths.view, { signal }),
+  view: (signal?: AbortSignal) =>
+    request<CleanupPolicyView | null>(cleanupPaths.view, { query: { itemType: RUN_ITEM_TYPES }, signal }),
   get: (kind: PolicyKind, key: string, signal?: AbortSignal) => request<CleanupPolicy>(cleanupPaths.policy(kind, key), { signal }),
   create: (kind: PolicyKind, p: CleanupPolicy) => request<unknown>(cleanupPaths.policy(kind, p.key), { method: "POST", body: p }),
   update: (kind: PolicyKind, p: CleanupPolicy) => request<unknown>(cleanupPaths.policy(kind, p.key), { method: "PUT", body: p }),

@@ -26,7 +26,7 @@ import { KeyPairsTab } from "./KeyPairsTab";
 import { expiryOf, keysTab, materialProblem, PGP_PRIVATE, PGP_PUBLIC } from "./keysModel";
 import { keyQueries, MaterialField, useKeysMutation } from "./keysShared";
 import { TrustedKeysTab } from "./TrustedKeysTab";
-import { servedAll } from "../api/served";
+import { served, servedAll } from "../api/served";
 
 /** The system GPG key calls; the signing tab is offered only when this server routes them. */
 const gpgServed = () =>
@@ -41,8 +41,10 @@ export function KeysPage() {
   const { t } = useI18n();
   const [params, setParams] = useSearchParams();
   const signing = gpgServed();
+  // Trusted keys only on a server that lists them.
+  const trustedOn = served("GET /artifactory/api/security/keys/trusted");
   const asked = keysTab(params.get("tab"));
-  const tab = asked === "signing" && !signing ? "pairs" : asked;
+  const tab = (asked === "signing" && !signing) || (asked === "trusted" && !trustedOn) ? "pairs" : asked;
   const setTab = (next: string) =>
     setParams(
       (prev) => {
@@ -56,7 +58,7 @@ export function KeysPage() {
 
   const gpg = useQuery({ ...keyQueries.gpg(), enabled: signing });
   const pairs = useQuery(keyQueries.pairs());
-  const trusted = useQuery(keyQueries.trusted());
+  const trusted = useQuery({ ...keyQueries.trusted(), enabled: trustedOn });
   const certs = useQuery(keyQueries.certificates());
   const count = (q: { isSuccess: boolean; data?: unknown[] }) => (q.isSuccess ? String(q.data?.length ?? 0) : "–");
   const now = new Date();
@@ -74,7 +76,7 @@ export function KeysPage() {
               ? [{ id: "signing", label: t("keys.tab.signing"), value: gpg.isSuccess ? t(gpg.data ? "keys.signing.set" : "keys.signing.notSet") : "–" }]
               : []),
             { id: "pairs", label: t("keys.tab.pairs"), value: count(pairs) },
-            { id: "trusted", label: t("keys.tab.trusted"), value: count(trusted) },
+            ...(trustedOn ? [{ id: "trusted", label: t("keys.tab.trusted"), value: count(trusted) }] : []),
             {
               id: "certificates",
               label: t("keys.tab.certificates"),
@@ -88,7 +90,7 @@ export function KeysPage() {
         <TabsList variant="line" aria-label={t("keys.tabs")}>
           {signing ? <TabsTrigger value="signing">{t("keys.tab.signing")}</TabsTrigger> : null}
           <TabsTrigger value="pairs">{t("keys.tab.pairs")}</TabsTrigger>
-          <TabsTrigger value="trusted">{t("keys.tab.trusted")}</TabsTrigger>
+          {trustedOn ? <TabsTrigger value="trusted">{t("keys.tab.trusted")}</TabsTrigger> : null}
           <TabsTrigger value="certificates">{t("keys.tab.certificates")}</TabsTrigger>
         </TabsList>
         {signing ? (
@@ -99,9 +101,11 @@ export function KeysPage() {
         <TabsContent value="pairs" className="pt-4">
           <KeyPairsTab />
         </TabsContent>
-        <TabsContent value="trusted" className="pt-4">
-          <TrustedKeysTab />
-        </TabsContent>
+        {trustedOn ? (
+          <TabsContent value="trusted" className="pt-4">
+            <TrustedKeysTab />
+          </TabsContent>
+        ) : null}
         <TabsContent value="certificates" className="pt-4">
           <CertificatesTab />
         </TabsContent>

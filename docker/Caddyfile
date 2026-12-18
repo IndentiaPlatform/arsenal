@@ -24,6 +24,11 @@
 	reverse_proxy /onemodel/* backend:8080
 	reverse_proxy /router/* backend:8080
 	reverse_proxy /xray/* backend:8080
+	# Nexus Repository Manager REST API, browse/upload UI endpoints and
+	# repository content (backend/src/compat/nexus/mod.rs). Without these the
+	# SPA answers them with its index.html.
+	reverse_proxy /service/* backend:8080
+	reverse_proxy /repository/* backend:8080
 	reverse_proxy /.well-known/terraform.json backend:8080
 	reverse_proxy /health backend:8080
 	reverse_proxy /livez backend:8080

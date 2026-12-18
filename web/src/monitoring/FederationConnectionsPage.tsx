@@ -50,7 +50,8 @@ export function FederationConnectionsPage() {
   const client = useQueryClient();
   const [project] = useProjectScope();
   const base = useSiteBase();
-  const monitor = useQuery(queries.federationRepoMonitor(key));
+  // The per-repository monitor (binary task counters) only where this server routes it.
+  const monitor = useQuery({ ...queries.federationRepoMonitor(key), enabled: served("GET /artifactory/api/federation/status/repo/:p") });
   const connections = useQuery(queries.federationConnections(key));
   const failures = useQuery(queries.federationFailures(key));
   const [drawer, setDrawer] = useState<FederationConnection | undefined>();

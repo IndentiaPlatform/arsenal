@@ -49,11 +49,14 @@ describe("project model", () => {
         { repoKey: "a-remote", repoType: "REMOTE", usedSpaceInBytes: 10 },
         { repoKey: "TOTAL", repoType: "NA", usedSpace: "1 GB" },
         { repoKey: "auto-trashcan", usedSpace: "1 KB" },
+        // A remote's cache counts for the remote, the repository a project holds.
+        { repoKey: "npm-remote-cache", repoType: "CACHE", packageType: "npm", usedSpaceInBytes: 5, filesCount: 1 },
       ],
     });
     expect(usages).toEqual([
       { key: "a-remote", type: "remote", packageType: "", bytes: 10, files: 0 },
       { key: "b-local", type: "local", packageType: "maven", bytes: 1024, files: 2 },
+      { key: "npm-remote", type: "remote", packageType: "npm", bytes: 5, files: 1 },
     ]);
     expect(repositoryUsages(undefined)).toEqual([]);
     const data = { repos: [{ ...usages[0], project: "p" }, { ...usages[1], project: "p" }, { ...usages[1], key: "c", project: "q" }], failed: [] };

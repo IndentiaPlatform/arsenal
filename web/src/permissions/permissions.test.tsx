@@ -166,13 +166,21 @@ describe("permissions page", () => {
     await table();
     await user.click(screen.getByRole("link", { name: "New permission" }));
     expect(await screen.findByRole("heading", { level: 1, name: "New permission" })).toBeInTheDocument();
-    expect(screen.getByText("Enter a permission name.")).toBeInTheDocument();
-    expect(screen.getByText("Add at least one target.")).toBeInTheDocument();
+    // The blank form names no problems yet; Continue stays closed until it is valid.
+    expect(screen.queryByText("Enter a permission name.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Add at least one target.")).not.toBeInTheDocument();
     expect(cont()).toBeDisabled();
     // Later steps stay closed while Resources is invalid.
     await user.click(within(steps()).getByRole("button", { name: /Review/ }));
     expect(screen.getByRole("heading", { level: 2, name: "Resources" })).toBeInTheDocument();
 
+    // Once edited, an emptied name and a section without targets are named.
+    await user.type(screen.getByRole("textbox", { name: "Permission name" }), "x");
+    await user.clear(screen.getByRole("textbox", { name: "Permission name" }));
+    expect(screen.getByText("Enter a permission name.")).toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "Any remote repository" }));
+    await user.click(screen.getByRole("checkbox", { name: "Any remote repository" }));
+    expect(screen.getByText("Add at least one target.")).toBeInTheDocument();
     await user.type(screen.getByRole("textbox", { name: "Permission name" }), "qa-read");
     await user.click(screen.getByRole("checkbox", { name: "Any local repository" }));
     await user.type(screen.getByRole("textbox", { name: "Repositories" }), "npm-remote{Enter}");

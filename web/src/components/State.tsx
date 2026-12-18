@@ -37,6 +37,17 @@ export function NotServed() {
   );
 }
 
+/** Notice for a page of the standalone IndentiaDB runtime, opened on the full registry. */
+export function NativeOnly() {
+  const { t } = useI18n();
+  return (
+    <Alert role="status" className="my-4">
+      <AlertTitle>{t("common.nativeOnly")}</AlertTitle>
+      <AlertDescription>{t("common.nativeOnlyHint")}</AlertDescription>
+    </Alert>
+  );
+}
+
 /**
  * `children` when this server routes every one of `calls` (api/served.ts),
  * else `fallback` (nothing by default; pass `<NotServed />` for a page).

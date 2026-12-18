@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
-import { afterAll, afterEach, beforeAll } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach } from "vitest";
 import { resetMockState } from "../mocks/handlers";
 import { server } from "../mocks/server";
 
@@ -30,6 +30,10 @@ for (const name of ["localStorage", "sessionStorage"] as const) {
 configure({ asyncUtilTimeout: 4_000 });
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+// The backend's credential-free session hint (session/session.ts maySignedIn): tests run signed in.
+beforeEach(() => {
+  document.cookie = "ak_session=1; Path=/";
+});
 afterEach(() => {
   cleanup();
   server.resetHandlers();

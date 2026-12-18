@@ -185,7 +185,7 @@ pub const CANNED: &[Canned] = &[
         "Cannot redirect to requested service, access token could not be extracted and verified from request")),
     af(U, "/auth/reset-password", 307, Body::Redirect("/ui/auth/reset-password")),
     af(U, "/auth/screen/footer", 200,
-        J(r#"{"userLogo":false,"haConfigured":false,"platformId":"artifact-keeper","licenseInfo":null,"serverName":"artifact-keeper"}"#)),
+        J(r#"{"userLogo":false,"haConfigured":false,"platformId":"arsenal","licenseInfo":null,"serverName":"arsenal"}"#)),
     af(U, "/auth/screen/globalState", 200, J(r#"{"messages":[],"state":{}}"#)),
     af(U, "/auth/screen/logo", 400, Env(r#"{"error":"no user logo found"}"#)),
     af(U, "/oauth/user/tokens", 200, J("[]")),

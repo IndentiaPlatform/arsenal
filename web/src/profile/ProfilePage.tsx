@@ -145,6 +145,8 @@ function PasswordSection({ user, onChanged }: { user: CurrentUser; onChanged: (m
   return (
     <FormSectionCard icon={Lock} title={t("profile.password")} description={t("profile.password.hint")}>
       <form noValidate onSubmit={submit} aria-label={t("profile.password.form")} className="flex max-w-md flex-col gap-4">
+        {/* For password managers: the account this password belongs to. */}
+        <input type="text" name="username" autoComplete="username" value={user.username} readOnly hidden />
         <TextField
           id="profile-current"
           type="password"

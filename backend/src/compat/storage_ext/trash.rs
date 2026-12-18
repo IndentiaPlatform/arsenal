@@ -244,6 +244,57 @@ async fn locate(
     Ok((target, file, id))
 }
 
+/// Most trashed files a folder listing reads.
+const FOLDER_CAP: i64 = 100_000;
+
+/// The trash can laid out as `<repo>/<path>` folders: the root (always there
+/// for an admin, empty or not), a repository with trashed files, or a folder
+/// inside one. `None` when `path` is not such a folder (a trashed file, or
+/// nothing), so the caller resolves it as a file.
+async fn folder(
+    state: &SharedState,
+    user: &AuthExtension,
+    base: &str,
+    path: &str,
+) -> ApiResult<Option<serde_json::Value>> {
+    if !user.is_admin {
+        return Err(storage::missing(TRASH_REPO, path));
+    }
+    let rows: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = arsenal_store::query_as(
+        "SELECT r.key, a.path, COALESCE(a.deleted_at, a.updated_at) \
+         FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+         WHERE a.is_deleted = true ORDER BY r.key, a.path LIMIT $1",
+    )
+    .bind(FOLDER_CAP)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let shown: Vec<String> = rows
+        .iter()
+        .map(|(key, p, _)| format!("{key}/{}", p.trim_start_matches('/')))
+        .collect();
+    Ok(trash_folder(base, path, &shown, rows.iter().map(|r| r.2)))
+}
+
+/// The folder body of `path` among the trashed `shown` paths
+/// (`<repo>/<path>`), dated by the newest deletion; `None` when `path` is
+/// not a folder of them. The root is always a folder.
+fn trash_folder(
+    base: &str,
+    path: &str,
+    shown: &[String],
+    deleted: impl Iterator<Item = chrono::DateTime<chrono::Utc>>,
+) -> Option<serde_json::Value> {
+    let children = storage::children_of(path, shown.iter().map(String::as_str));
+    if !path.is_empty() && children.is_empty() {
+        return None;
+    }
+    let created = deleted.max().unwrap_or_else(chrono::Utc::now);
+    Some(storage::folder_info(
+        base, TRASH_REPO, path, created, &children,
+    ))
+}
+
 /// `GET api/storage/auto-trashcan/<repo>/<path>[?properties]`: the trashed
 /// file's info or properties. Only reads; anything else `405`.
 pub(in crate::compat) async fn storage(
@@ -259,6 +310,10 @@ pub(in crate::compat) async fn storage(
             StatusCode::METHOD_NOT_ALLOWED,
             "The trash can is read-only through the storage API",
         ));
+    }
+    let path = path.trim_matches('/');
+    if let Some(body) = folder(state, user, base, path).await? {
+        return Ok(Json(body).into_response());
     }
     let (_, _, id) = locate(state, user, path).await?;
     if let Some((_, raw)) = query.iter().find(|(k, _)| k == "properties") {
@@ -389,6 +444,34 @@ mod tests {
         assert_eq!(get("trash.deletedBy"), Some("admin"));
         assert_eq!(get("trash.time"), Some("1700000000000"));
         assert!(props.iter().all(|(k, _)| k.starts_with(TRASH_KEY_PREFIX)));
+    }
+
+    #[test]
+    fn trash_folders_list_repositories_then_paths() {
+        let shown = vec![
+            "libs/a/x.jar".to_string(),
+            "libs/b.txt".to_string(),
+            "npm/p.tgz".to_string(),
+        ];
+        let none = || std::iter::empty();
+        let root = trash_folder("http://h/artifactory", "", &shown, none()).unwrap();
+        assert_eq!(root["repo"], "auto-trashcan");
+        assert_eq!(root["path"], "/");
+        assert_eq!(
+            root["children"],
+            serde_json::json!([{"uri": "/libs", "folder": true}, {"uri": "/npm", "folder": true}])
+        );
+        let libs = trash_folder("http://h/artifactory", "libs", &shown, none()).unwrap();
+        assert_eq!(
+            libs["children"],
+            serde_json::json!([{"uri": "/a", "folder": true}, {"uri": "/b.txt", "folder": false}])
+        );
+        // A trashed file or an unknown path is not a folder.
+        assert!(trash_folder("http://h/artifactory", "libs/b.txt", &shown, none()).is_none());
+        assert!(trash_folder("http://h/artifactory", "gone", &shown, none()).is_none());
+        // An empty trash can still has its root.
+        let empty = trash_folder("http://h/artifactory", "", &[], none()).unwrap();
+        assert_eq!(empty["children"], serde_json::json!([]));
     }
 
     #[test]

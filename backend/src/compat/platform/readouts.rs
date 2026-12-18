@@ -35,7 +35,7 @@ use crate::error::AppError;
 use super::system::SERVICE_ID;
 
 /// The single node this server reports.
-pub const NODE_ID: &str = "artifact-keeper";
+pub const NODE_ID: &str = "arsenal";
 
 /// The lock implementation the node reports (locks live in the database).
 pub const LOCK_TYPE: &str = "DB";

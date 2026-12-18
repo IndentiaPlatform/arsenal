@@ -21,6 +21,7 @@ import { Toggle } from "@indentia/ui/primitives/toggle";
 import { artifactory, queries, type FederationDeploymentState, type FederationPriority, type FederationRepoState } from "../api";
 import { useProjectScope, withScope } from "../app/scope";
 import { ErrorState, Loading } from "../components/State";
+import { served } from "../api/served";
 import { useI18n } from "../i18n/i18n";
 import { formatDate } from "../packages/PackagesPage";
 import { formatLag } from "../repositories/federationModel";
@@ -180,7 +181,7 @@ export function FederationDashboardPage() {
           </Button>
         }
       />
-      <UnavailableMirrors />
+      {served("GET /artifactory/api/federation/status/unavailableMirrors") && <UnavailableMirrors />}
       <section aria-label={t("fedmon.summary")}>
         {summary.isPending ? (
           <Loading />
@@ -212,8 +213,8 @@ export function FederationDashboardPage() {
         ) : null}
         {body}
       </section>
-      <MirrorsLag />
-      <Deployments />
+      {served("GET /artifactory/api/federation/status/mirrorsLag") && <MirrorsLag />}
+      {served("GET /artifactory/api/federation/state") && <Deployments />}
     </section>
   );
 }

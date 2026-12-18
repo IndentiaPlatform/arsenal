@@ -75,7 +75,9 @@ export type LockPolicy = { enabled?: boolean; attempts?: number; source: "access
 
 /** Both lock policy answers in one shape. */
 export function lockPolicyFromAccess(p: AccessUserLockPolicy): LockPolicy {
-  return { enabled: bool(p.enabled), attempts: count(p.max_login_attempts), source: "access" };
+  // Access names the limit `max_login_attempts`; this backend answers `attempts`/`loginAttempts`.
+  const attempts = count(p.max_login_attempts) ?? count(p.attempts) ?? count(p.loginAttempts);
+  return { enabled: bool(p.enabled), attempts, source: "access" };
 }
 export function lockPolicyFromClassic(p: ClassicUserLockPolicy): LockPolicy {
   return { enabled: bool(p.enabled), attempts: count(p.loginAttempts), source: "classic" };

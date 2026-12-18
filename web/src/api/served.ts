@@ -19,6 +19,41 @@ export type Call = `${"GET" | "PUT" | "POST" | "DELETE" | "PATCH"} /${string}`;
 
 const UNSERVED: ReadonlySet<string> = new Set(manifest.unserved);
 
+/**
+ * Calls only the standalone IndentiaDB runtime (`ARSENAL_RUNTIME=indentiadb`)
+ * routes. The probe runs against the full registry, which leaves them
+ * unserved; on the native runtime (`runtime: "indentiadb"` in `/auth/me`) they
+ * are served. The Shell reports the runtime through {@link setNativeRuntime}.
+ */
+export const NATIVE_CALLS: readonly Call[] = [
+  "GET /api/v1/me",
+  "GET /api/v1/models/sources",
+  "GET /api/v1/models/catalog/:p",
+  "POST /api/v1/models/sync",
+  "GET /api/v1/models/sync/:p",
+  "DELETE /api/v1/models/sync/:p",
+  "GET /api/v1/models/snapshots/:p",
+  "POST /api/v1/models/snapshots/:p/evidence",
+  "POST /api/v1/models/snapshots/:p/decision",
+  "GET /api/v1/containers",
+  "POST /api/v1/containers",
+  "GET /api/v1/containers/evidence",
+  "GET /api/v1/containers/manifest",
+  "GET /api/v1/jobs",
+  "POST /api/v1/jobs",
+  "GET /api/v1/jobs/:p",
+  "GET /api/v1/supply-chain",
+];
+const NATIVE: ReadonlySet<string> = new Set(NATIVE_CALLS);
+/** The model hub: the model pages need both. */
+export const MODEL_HUB: Call[] = ["GET /api/v1/models/sources", "GET /api/v1/models/catalog/:p"];
+
+let nativeRuntime = false;
+/** Record which runtime answered `/auth/me` (the Shell calls this on every render). */
+export function setNativeRuntime(native: boolean): void {
+  nativeRuntime = native;
+}
+
 /** Every unserved call of the manifest. */
 export const unservedCalls = (): readonly string[] => manifest.unserved;
 
@@ -28,7 +63,8 @@ function showAll(): boolean {
 
 /** Whether this server routes `call` (always true in mock mode and unit tests). */
 export function served(call: Call): boolean {
-  return showAll() || !UNSERVED.has(call);
+  if (showAll()) return true;
+  return NATIVE.has(call) ? nativeRuntime : !UNSERVED.has(call);
 }
 
 /** Whether this server routes every one of `calls`. */

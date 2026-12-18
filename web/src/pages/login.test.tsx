@@ -2,7 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
-import { resetMockState, state } from "../mocks/handlers";
+import { resetMockState, sessionHint, state } from "../mocks/handlers";
 import { server } from "../mocks/server";
 import { expiresAt } from "../session/session";
 import { renderApp } from "../test/render";
@@ -93,6 +93,7 @@ describe("login", () => {
       http.post("*/api/v1/auth/totp/verify", async ({ request }) => {
         verified = await request.json();
         state.signedIn = true;
+        sessionHint(true);
         return HttpResponse.json({ access_token: "a", refresh_token: "r", expires_in: 900, token_type: "Bearer", must_change_password: false });
       }),
     );
@@ -115,7 +116,10 @@ describe("login", () => {
         const body = (await request.json()) as { password: string };
         logins.push(body);
         const first = body.password === "generated";
-        if (!first) state.signedIn = true;
+        if (!first) {
+          state.signedIn = true;
+          sessionHint(true);
+        }
         return HttpResponse.json({ access_token: "a", refresh_token: "r", expires_in: 900, token_type: "Bearer", must_change_password: first });
       }),
       http.post("*/api/v1/users/me/password", async ({ request }) => {
@@ -314,6 +318,7 @@ describe("login through the Indentia gateway", () => {
       http.post("*/api/v1/auth/totp/verify", async ({ request }) => {
         verified = await request.json();
         state.signedIn = true;
+        sessionHint(true);
         return HttpResponse.json({ access_token: "a", refresh_token: "r", expires_in: 900, token_type: "Bearer", must_change_password: false });
       }),
     );

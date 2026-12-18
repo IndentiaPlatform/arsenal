@@ -819,11 +819,11 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-27921f7724](api-endpoints.jsonl#L373) | ui/repos/simple browsing path deprecated | No exact client match · From 7.17.0 the native browser replaces the per-repo ui/repos/simple path, which should no longer be used. |
 | [L-68cc8c53c6](api-endpoints.jsonl#L531) | Revoke token (deprecated) | No exact client match · Classic token revoke endpoint scheduled for removal; Access tokens API replaces it. |
 | [L-55f953019d](api-endpoints.jsonl#L534) | Unlock locked-out user (deprecated) | No exact client match · Classic unlock endpoint scheduled for removal; Access users API replaces it. |
-| [L-1286519b65](api-endpoints.jsonl#L535) | Change password (deprecated) | Gated client match · Classic change-password endpoint scheduled for removal; Access users API replaces it. |
+| [L-1286519b65](api-endpoints.jsonl#L535) | Change password (deprecated) | Client match · Classic change-password endpoint scheduled for removal; Access users API replaces it. |
 | [L-2a0dd2c84d](api-endpoints.jsonl#L537) | Expire password single user (deprecated) | No exact client match · Classic endpoint deprecated since 7.161.5; removed on SaaS 30 Jan 2027, flag-disabled in the January and removed in the April self-managed release; Access API replaces it. |
 | [L-f2ed2d5edf](api-endpoints.jsonl#L538) | Expire password all users (deprecated) | No exact client match · Classic endpoint on the same removal schedule as the other Artifactory security APIs (SaaS 30 Jan 2027). |
 | [L-e7b74b1530](api-endpoints.jsonl#L556) | Save security configuration (deprecated) | No exact client match · Classic security-config save endpoint scheduled for removal (SaaS 30 Jan 2027, self-managed April release). |
-| [L-ce57eab74f](api-endpoints.jsonl#L665) | Set password expiration policy (deprecated) | Gated client match · Classic password-policy endpoint scheduled for removal; Access configuration replaces it. |
+| [L-ce57eab74f](api-endpoints.jsonl#L665) | Set password expiration policy (deprecated) | Client match · Classic password-policy endpoint scheduled for removal; Access configuration replaces it. |
 
 ### Groups API
 
@@ -890,7 +890,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | ID | Capability | Expected behaviour |
 |---|---|---|
 | [L-89b784e23b](api-endpoints.jsonl#L56) | DELETE /artifactory/api/storage/{repoKey}/{itemPath} | Client match |
-| [L-a79b8c1466](api-endpoints.jsonl#L68) | DELETE /artifactory/{repoKey}/{filePath} | Client match, source only |
+| [L-a79b8c1466](api-endpoints.jsonl#L68) | DELETE /artifactory/{repoKey}/{filePath} | Client match |
 | [L-7f11bf0381](api-endpoints.jsonl#L145) | GET /artifactory/api/archive/download/{repoKey}/{path} | No exact client match |
 | [L-54d559c7d9](api-endpoints.jsonl#L170) | GET /artifactory/api/download/{repoKey}/{filePath} | No exact client match |
 | [L-4eea8b329c](api-endpoints.jsonl#L183) | GET /artifactory/api/gems/{repoName}/api/v1/versions/{gemName} | No exact client match |
@@ -1012,14 +1012,14 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-f149b75f49](api-endpoints.jsonl#L62) | DELETE /artifactory/api/v1/service_trust/pairing/{usecase} | No exact client match |
 | [L-30723f60b1](api-endpoints.jsonl#L172) | GET /artifactory/api/federation/binaries/failures/list | Client match |
 | [L-a361e837e7](api-endpoints.jsonl#L173) | GET /artifactory/api/federation/inconsistentRepos | No exact client match |
-| [L-5c7031e6ea](api-endpoints.jsonl#L176) | GET /artifactory/api/federation/state | Client match |
+| [L-5c7031e6ea](api-endpoints.jsonl#L176) | GET /artifactory/api/federation/state | Gated client match |
 | [L-a7bccff8fa](api-endpoints.jsonl#L177) | GET /artifactory/api/federation/status/connectionStates/{repoKey} | Client match |
-| [L-37f51c1952](api-endpoints.jsonl#L178) | GET /artifactory/api/federation/status/mirrorsLag | Client match |
-| [L-b7d7b156ba](api-endpoints.jsonl#L179) | GET /artifactory/api/federation/status/repo/{repoKey} | Client match |
+| [L-37f51c1952](api-endpoints.jsonl#L178) | GET /artifactory/api/federation/status/mirrorsLag | Gated client match |
+| [L-b7d7b156ba](api-endpoints.jsonl#L179) | GET /artifactory/api/federation/status/repo/{repoKey} | Gated client match |
 | [L-8372133c62](api-endpoints.jsonl#L180) | GET /artifactory/api/federation/status/stateList | Client match |
 | [L-b5eb4a22eb](api-endpoints.jsonl#L181) | GET /artifactory/api/federation/status/stateSummary | Client match |
-| [L-8250609509](api-endpoints.jsonl#L182) | GET /artifactory/api/federation/status/unavailableMirrors | Client match |
-| [L-e15c14221a](api-endpoints.jsonl#L279) | GET /artifactory/api/v2/federation/status/repo/{repoKey} | Client match |
+| [L-8250609509](api-endpoints.jsonl#L182) | GET /artifactory/api/federation/status/unavailableMirrors | Gated client match |
+| [L-e15c14221a](api-endpoints.jsonl#L279) | GET /artifactory/api/v2/federation/status/repo/{repoKey} | Gated client match |
 | [L-25b63dc1d7](api-endpoints.jsonl#L474) | POST /artifactory/api/federation/configSync/{repoKey} | Client match |
 | [L-b1f779fc18](api-endpoints.jsonl#L475) | POST /artifactory/api/federation/convertToLocal | Client match |
 | [L-52512a0de6](api-endpoints.jsonl#L476) | POST /artifactory/api/federation/forceFullSync/{repoKey} | Client match |
@@ -1152,7 +1152,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-2a8f550ccb](api-endpoints.jsonl#L48) | DELETE /artifactory/api/repositories/{repoKey} | Client match |
 | [L-645d39dcb8](api-endpoints.jsonl#L63) | DELETE /artifactory/api/v2/repositories/batch | Client match |
 | [L-fae9325843](api-endpoints.jsonl#L143) | GET /artifactory/api/admin/projects/{projectKey}/connectableRepos | Client match |
-| [L-d41dd80daa](api-endpoints.jsonl#L144) | GET /artifactory/api/admin/repositories/{repoKey}/projectScopedConsumers | Gated client match |
+| [L-d41dd80daa](api-endpoints.jsonl#L144) | GET /artifactory/api/admin/repositories/{repoKey}/projectScopedConsumers | Client match |
 | [L-dbc9e350dc](api-endpoints.jsonl#L208) | GET /artifactory/api/repositories | Client match |
 | [L-78d013006a](api-endpoints.jsonl#L209) | GET /artifactory/api/repositories/configurations | Client match |
 | [L-8f24333758](api-endpoints.jsonl#L210) | GET /artifactory/api/repositories/existence | Client match |
@@ -1182,7 +1182,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-ddf0285df8](api-endpoints.jsonl#L509) | POST /artifactory/api/replications/multiple/{repoKey} | Client match |
 | [L-4918d8f53a](api-endpoints.jsonl#L510) | POST /artifactory/api/replications/propagateEvents | No exact client match |
 | [L-e09a7e4f8c](api-endpoints.jsonl#L511) | POST /artifactory/api/replications/{action} | Client match |
-| [L-4af4fae003](api-endpoints.jsonl#L554) | POST /artifactory/api/system/replications/block | Gated client match |
+| [L-4af4fae003](api-endpoints.jsonl#L554) | POST /artifactory/api/system/replications/block | Client match |
 | [L-b73f53ed3d](api-endpoints.jsonl#L555) | POST /artifactory/api/system/replications/unblock | No exact client match |
 | [L-699c7d3153](api-endpoints.jsonl#L652) | PUT /artifactory/api/config/storage/checksumReplication | No exact client match |
 | [L-09c049bae2](api-endpoints.jsonl#L660) | PUT /artifactory/api/replications/multiple/{repoKey} | No exact client match |
@@ -1238,7 +1238,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-3738f373ba](api-endpoints.jsonl#L65) | DELETE /artifactory/api/v2/repositories/{repoName}/keyPairs/secondary | No exact client match |
 | [L-5da8dde9e6](api-endpoints.jsonl#L66) | DELETE /artifactory/api/v2/repositories/{repoName}/keyPairs/{keyName} | No exact client match |
 | [L-684465f494](api-endpoints.jsonl#L67) | DELETE /artifactory/api/v2/security/permissions/{permissionTargetName} | No exact client match |
-| [L-0f44db3dc5](api-endpoints.jsonl#L184) | GET /artifactory/api/gpg/key/public | Gated client match |
+| [L-0f44db3dc5](api-endpoints.jsonl#L184) | GET /artifactory/api/gpg/key/public | Client match |
 | [L-a8c15cff20](api-endpoints.jsonl#L232) | GET /artifactory/api/security/apiKey | No exact client match |
 | [L-23e918b1f4](api-endpoints.jsonl#L233) | GET /artifactory/api/security/configuration/passwordExpirationPolicy | Client match |
 | [L-ac64675ef3](api-endpoints.jsonl#L234) | GET /artifactory/api/security/encryptedPassword | No exact client match |
@@ -1262,7 +1262,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-c9ec700421](api-endpoints.jsonl#L528) | POST /artifactory/api/security/keypair | Client match |
 | [L-cb8287777a](api-endpoints.jsonl#L529) | POST /artifactory/api/security/keypair/verify | Gated client match |
 | [L-ce570fb7bf](api-endpoints.jsonl#L530) | POST /artifactory/api/security/keys/trusted | Gated client match |
-| [L-d12319604b](api-endpoints.jsonl#L532) | POST /artifactory/api/security/unlockAllUsers | Gated client match |
+| [L-d12319604b](api-endpoints.jsonl#L532) | POST /artifactory/api/security/unlockAllUsers | Client match |
 | [L-dc14249e55](api-endpoints.jsonl#L533) | POST /artifactory/api/security/unlockUsers | No exact client match |
 | [L-19355e4b9e](api-endpoints.jsonl#L536) | POST /artifactory/api/security/users/authorization/expirePassword | No exact client match |
 | [L-688f22e30a](api-endpoints.jsonl#L539) | POST /artifactory/api/security/users/authorization/unexpirePassword/{userName} | No exact client match |
@@ -1531,7 +1531,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-9f1a6f33b4](api-endpoints.jsonl#L81) | GET /access/api/v1/config/security/user_lock_policy | Client match |
 | [L-d8fe6ea58f](api-endpoints.jsonl#L121) | GET /access/api/v1/system/ping | No exact client match |
 | [L-bd4dfd6b0d](api-endpoints.jsonl#L124) | GET /access/api/v1/vault/configs | No exact client match |
-| [L-768a0456a1](api-endpoints.jsonl#L386) | PATCH /access/api/v1/config/security/password_policy | Gated client match |
+| [L-768a0456a1](api-endpoints.jsonl#L386) | PATCH /access/api/v1/config/security/password_policy | Client match |
 | [L-09d26e2147](api-endpoints.jsonl#L410) | POST /access/api/v1/logshipping/config | No exact client match |
 | [L-b6f09682df](api-endpoints.jsonl#L423) | POST /access/api/v1/system/backup/export | No exact client match |
 | [L-781b4a6001](api-endpoints.jsonl#L424) | POST /access/api/v1/system/backup/import | No exact client match |
@@ -1589,55 +1589,6 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-bc0254bc92](api-endpoints.jsonl#L606) | POST /worker/api/v1/workers | No exact client match |
 | [L-a7c33694dc](api-endpoints.jsonl#L682) | PUT /worker/api/v1/workers | No exact client match |
 
-## Client calls verified against route declarations only (50)
+## Client calls verified against route declarations only (0)
 
-- `DELETE /api/v1/admin/sso/oidc/:p`
-- `DELETE /api/v1/security/findings/:p/acknowledge`
-- `DELETE /artifactory/:p/:p`
-- `DELETE /xray/api/v1/ignore_rules/:p`
-- `DELETE /xray/api/v1/reports/:p`
-- `DELETE /xray/api/v2/policies/:p`
-- `DELETE /xray/api/v2/watches/:p`
-- `GET /api/v1/admin/sso/oidc`
-- `GET /api/v1/containers`
-- `GET /api/v1/containers/evidence`
-- `GET /api/v1/containers/manifest`
-- `GET /api/v1/curation/packages`
-- `GET /api/v1/jobs`
-- `GET /api/v1/jobs/:p`
-- `GET /api/v1/me`
-- `GET /api/v1/sbom`
-- `GET /api/v1/sbom/:p`
-- `GET /api/v1/search/quick`
-- `GET /api/v1/security/scans`
-- `GET /api/v1/security/scans/:p/findings`
-- `GET /api/v1/supply-chain`
-- `GET /api/v1/supply-chain/:p/:p`
-- `GET /xray/api/v1/ignore_rules`
-- `GET /xray/api/v1/reports/export/:p`
-- `GET /xray/api/v2/policies`
-- `GET /xray/api/v2/watches`
-- `PATCH /api/v1/admin/sso/oidc/:p/toggle`
-- `POST /api/v1/admin/sso/oidc`
-- `POST /api/v1/admin/sso/oidc/:p/groups`
-- `POST /api/v1/containers`
-- `POST /api/v1/curation/packages/:p/approve`
-- `POST /api/v1/curation/packages/:p/block`
-- `POST /api/v1/jobs`
-- `POST /api/v1/models/snapshots/:p/evidence`
-- `POST /api/v1/sbom`
-- `POST /api/v1/security/findings/:p/acknowledge`
-- `POST /api/v1/security/scan`
-- `POST /xray/api/v1/ignore_rules`
-- `POST /xray/api/v1/reports`
-- `POST /xray/api/v1/reports/abort/:p`
-- `POST /xray/api/v1/reports/licenses`
-- `POST /xray/api/v1/reports/operationalRisks`
-- `POST /xray/api/v1/reports/violations`
-- `POST /xray/api/v1/reports/vulnerabilities`
-- `POST /xray/api/v1/violations`
-- `POST /xray/api/v2/policies`
-- `POST /xray/api/v2/watches`
-- `PUT /api/v1/admin/sso/oidc/:p`
-- `PUT /xray/api/v2/policies/:p`
-- `PUT /xray/api/v2/watches/:p`
+

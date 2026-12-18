@@ -56,7 +56,7 @@ async fn service_id() -> Response {
 pub fn router_health_doc() -> Value {
     let service = |id: &str| json!({ "service_id": id, "state": "HEALTHY" });
     json!({
-        "router": { "node_id": "artifact-keeper", "state": "HEALTHY" },
+        "router": { "node_id": super::readouts::NODE_ID, "state": "HEALTHY" },
         "services": [service(SERVICE_ID), service(ACCESS_SERVICE_ID)],
         "status": "HEALTHY",
     })

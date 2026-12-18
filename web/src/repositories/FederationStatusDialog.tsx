@@ -25,7 +25,8 @@ import { Badge } from "@indentia/ui/primitives/badge";
 import { Button } from "@indentia/ui/primitives/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@indentia/ui/primitives/dialog";
 import { artifactory, queries, type FederationMirrorStatus } from "../api";
-import { ErrorState, Loading } from "../components/State";
+import { ErrorState, Loading, NotServed } from "../components/State";
+import { served } from "../api/served";
 import { useI18n } from "../i18n/i18n";
 import type { MessageKey } from "../i18n/messages";
 import { formatDate } from "../packages/PackagesPage";
@@ -38,7 +39,8 @@ export function FederationStatusDialog({ repoKey, onClose }: { repoKey: string; 
   const { t, locale } = useI18n();
   const client = useQueryClient();
   const base = useSiteBase();
-  const status = useQuery(queries.federationStatus(repoKey));
+  const routed = served("GET /artifactory/api/v2/federation/status/repo/:p");
+  const status = useQuery({ ...queries.federationStatus(repoKey), enabled: routed });
   const [confirmForce, setConfirmForce] = useState(false);
   const [done, setDone] = useState("");
   const sync = useMutation({
@@ -83,7 +85,8 @@ export function FederationStatusDialog({ repoKey, onClose }: { repoKey: string; 
   ];
 
   let body;
-  if (status.isPending) body = <Loading />;
+  if (!routed) body = <NotServed />;
+  else if (status.isPending) body = <Loading />;
   else if (status.isError) body = <ErrorState error={status.error} onRetry={() => void status.refetch()} />;
   else {
     const s = status.data;
