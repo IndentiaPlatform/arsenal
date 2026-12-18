@@ -18,15 +18,15 @@ Deze pagina geldt alleen voor de native backend. Voor de compatibiliteitsbackend
 
 ## De client instellen
 
-Zet de waarden in je omgeving, met het token als verwijzing naar je secretsmanager:
+Zet de waarden in je omgeving. Haal het token uit je secretsmanager in plaats van het in een bestand te zetten:
 
 ```sh
 HF_ENDPOINT=https://arsenal.example.com/huggingface/models
 HF_HUB_DISABLE_XET=1
-HF_TOKEN=bws://<SECRET_ID>
+HF_TOKEN=<login>:<api-sleutel>
 ```
 
-`HF_TOKEN` verwijst naar je Arsenal-login en API-sleutel als `login:sleutel`.
+`HF_TOKEN` bevat je Arsenal-login en API-sleutel als `login:sleutel`.
 
 ## Een map uploaden
 
@@ -46,7 +46,7 @@ print(result.oid)
 Voer het uit met de secrets ingevuld:
 
 ```sh
-bws run -- python upload.py
+python upload.py
 ```
 
 De afgedrukte waarde is de commit van de nieuwe versie.

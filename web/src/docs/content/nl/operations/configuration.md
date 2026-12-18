@@ -8,7 +8,7 @@ order: 3
 
 De IndentiaDB-runtime configureer je uitsluitend met omgevingsvariabelen. Ze worden bij het starten gelezen; wijzig ze en herstart het proces. Ontbreekt een verplichte waarde of is die ongeldig, dan start de server niet en stopt hij met een foutmelding.
 
-Geef geheimen (tokens, clientgeheimen, sleutels) mee via je secretmanager, bijvoorbeeld `bws run -- ...`. Zet ze nooit in de webbuild, in een gecommit bestand of in een argument op de opdrachtregel.
+Geef geheimen (tokens, clientgeheimen, sleutels) mee via je secretmanager. Zet ze nooit in de webbuild, in een gecommit bestand of in een argument op de opdrachtregel.
 
 ## Native API
 
@@ -49,7 +49,7 @@ Details bij [Modellen](/docs/models/index).
 | `ARSENAL_MODEL_STORAGE` | `filesystem` | `filesystem` bewaart modelbytes in de blobmap; `seaweedfs` gebruikt een S3-bucket. |
 | `ARSENAL_SEAWEEDFS_ENDPOINT` | verplicht bij `seaweedfs` | S3-origin zonder bucket of pad. HTTPS, of HTTP op loopback. |
 | `ARSENAL_SEAWEEDFS_BUCKET` | verplicht bij `seaweedfs` | Naam van de bucket. |
-| `ARSENAL_SEAWEEDFS_ACCESS_KEY` | verplicht bij `seaweedfs` | Geheim. Een waarde die nog met `bws://` begint, wordt geweigerd. |
+| `ARSENAL_SEAWEEDFS_ACCESS_KEY` | verplicht bij `seaweedfs` | Geheim. |
 | `ARSENAL_SEAWEEDFS_SECRET_KEY` | verplicht bij `seaweedfs` | Geheim. |
 | `ARSENAL_SEAWEEDFS_REGION` | `us-east-1` | Regio die naar de S3-API gaat. |
 | `ARSENAL_MODEL_PUBLIC_URL` | niet gezet | Canoniek publiek origin, zonder `/huggingface`. Verplicht voor uploads vanuit Hugging Face-clients. |

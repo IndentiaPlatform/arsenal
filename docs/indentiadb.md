@@ -16,7 +16,7 @@ Use the tenant slug from the service token. Graphs live under
 `https://id.indentia.ai/sources/{tenant}/arsenal/`. Enforce tenant scope in
 IndentiaDB and restrict access to this installation within the tenant.
 
-Use a separate BWS environment per identity. Provide `INDENTIADB_TOKEN` to
+Give each identity its own set of credentials. Provide `INDENTIADB_TOKEN` to
 the runtime. Inject a distinct `ARSENAL_ACCOUNT_KEY` only when provisioning
 or rotating that account. Generate a random value of at least 32 bytes and
 encode it as unpadded base64url. A human password is unsuitable. The account
@@ -49,10 +49,10 @@ Keep the same catalog revision across API processes and operator commands.
 
 ```sh
 # One-time provisioning with a dedicated administrator key
-bws run -- node registry/cli.mjs account admin operator
+node registry/cli.mjs account admin operator
 # Run these in separate terminals without the provisioning key
-bws run -- ./bin/arsenal-indentiadb
-bws run -- node registry/cli.mjs worker
+./bin/arsenal-indentiadb
+node registry/cli.mjs worker
 ```
 
 The API binds only to loopback. `ARSENAL_PORT` defaults to 8080. Terminate
@@ -71,12 +71,12 @@ file containing the entire desired set of repository permissions, for example
 all repository grants. Administrator access is instance-wide.
 
 ```sh
-bws run -- node registry/cli.mjs account create publisher
-bws run -- node registry/cli.mjs account permissions publisher /private/grants.json
-bws run -- node registry/cli.mjs account show publisher
+node registry/cli.mjs account create publisher
+node registry/cli.mjs account permissions publisher /private/grants.json
+node registry/cli.mjs account show publisher
 # Inject the replacement key only for rotation
-bws run -- node registry/cli.mjs account rotate publisher
-bws run -- node registry/cli.mjs account disable publisher
+node registry/cli.mjs account rotate publisher
+node registry/cli.mjs account disable publisher
 ```
 
 For migration, export during the same write freeze as the filesystem
@@ -86,16 +86,16 @@ It excludes credentials, authenticators, password hashes and sessions.
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-accounts.sql > /private/accounts.jsonl
-bws run -- node registry/cli.mjs stage-accounts /private/accounts.jsonl
-bws run -- node registry/cli.mjs account show publisher
+psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-accounts.sql > /private/accounts.jsonl
+node registry/cli.mjs stage-accounts /private/accounts.jsonl
+node registry/cli.mjs account show publisher
 ```
 
 Imported identities start **disabled and non-administrative**. No previous
 password, session, SSO or MFA enrollment authenticates against this service.
-Review each account before issuing a new BWS key with `account rotate`.
+Review each account before issuing a new key with `account rotate`.
 For a previously active source administrator, an operator may explicitly
-run `bws run -- node registry/cli.mjs account restore-admin NAME` with a
+run `node registry/cli.mjs account restore-admin NAME` with a
 fresh key while the account is still inactive. This action rejects ordinary
 users. Reimport skips staged identities and refuses conflicting logins.
 
@@ -104,7 +104,7 @@ existing repository keys. It uses repository roles only where no matching
 rule exists. A conditional rule suppresses that principal's repository pair.
 Global roles and conditional grants need manual review. View the original
 group UUIDs in `account show NAME`. Run
-`bws run -- node registry/cli.mjs account revoke-group NAME GROUP_UUID`
+`node registry/cli.mjs account revoke-group NAME GROUP_UUID`
 to remove the specified group's contributions for that account. Independent
 grants remain in effect. Replacing the complete permission list removes its
 old group associations. Membership changes in the source do not synchronize.
@@ -155,8 +155,8 @@ After an independent scan and policy review, an operator can release or reject
 the exact digest. This command records a decision. It does not run a scanner.
 
 ```sh
-bws run -- node registry/cli.mjs decision released libs example/demo.bin "$digest"
-bws run -- node registry/cli.mjs decision rejected libs example/demo.bin "$digest"
+node registry/cli.mjs decision released libs example/demo.bin "$digest"
+node registry/cli.mjs decision rejected libs example/demo.bin "$digest"
 ```
 
 Uploads and downloads need temporary space for one copy per concurrent
@@ -165,7 +165,7 @@ blob directory together. Preserve tombstones when restoring a catalog.
 
 ### Supply chain jobs
 
-Publish a snapshot with `bws run -- node registry/cli.mjs publish registry/example.json`
+Publish a snapshot with `node registry/cli.mjs publish registry/example.json`
 in a disposable tenant. Replace the example with your own inventory for
 operational use. Administrators can request a synchronous report at
 `GET /api/v1/supply-chain/{revision}/{kind}` or submit the following JSON to
@@ -182,7 +182,7 @@ claims a versioned IndentiaDB record with a two-minute lease and conditionally
 publishes the result. A new worker can recover an expired lease. Jobs have
 at most three attempts and a 256 KiB result limit. Use a synchronous report
 for larger responses. Keep worker clocks synchronized. Running
-`bws run -- node registry/cli.mjs work` processes at most one job.
+`node registry/cli.mjs work` processes at most one job.
 
 The queue also supports two file operations. Both require an exact digest
 and access to the same storage and catalog as the API. A job never accepts
@@ -208,9 +208,9 @@ private. Use the source checkout for the read-only export commands.
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-jobs.sql > /private/scans.jsonl
+psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-jobs.sql > /private/scans.jsonl
 # After importing the catalog, set ARSENAL_CATALOG to its verified revision
-bws run -- node registry/cli.mjs stage-scans /private/scans.jsonl
+node registry/cli.mjs stage-scans /private/scans.jsonl
 ```
 
 Each record keeps its UUID, priority, attempts, retry limit and earliest run
@@ -246,8 +246,8 @@ For a non-UUID source ID the CLI returns a stable replacement UUID in
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-job-history.sql > /private/history.jsonl
-bws run -- node registry/cli.mjs stage-history /private/history.jsonl
+psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export-job-history.sql > /private/history.jsonl
+node registry/cli.mjs stage-history /private/history.jsonl
 ```
 
 ## Native registry configuration
@@ -260,7 +260,7 @@ Anonymous loopback HTTP is supported for disposable local instances.
 | --- | --- |
 | `ARSENAL_TENANT` | Lowercase tenant slug, up to 63 letters, digits and hyphens, starting with a letter or digit. |
 | `INDENTIADB_URL` | Origin serving `/sparql` and `/update`. |
-| `INDENTIADB_TOKEN` | Tenant-scoped bearer credential supplied through BWS. |
+| `INDENTIADB_TOKEN` | Tenant-scoped bearer credential supplied from your secret manager. |
 | `ARSENAL_BLOB_ROOT` | Absolute private directory for registry bytes and temporary model transfers. |
 
 See the [model hub guide](model-hub.md) for SeaweedFS configuration.
@@ -317,16 +317,16 @@ backups until all workflows have been verified.
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
+psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
 # Optional while the original API is still online
-bws run -- node registry/verify-downloads.mjs source.jsonl > catalog.jsonl
+node registry/verify-downloads.mjs source.jsonl > catalog.jsonl
 export ARSENAL_BLOB_ROOT=/private/arsenal/blobs
-catalog=$(bws run -- node registry/cli.mjs migrate catalog.jsonl /mnt/arsenal/storage | jq -er .revision)
-bws run -- node registry/cli.mjs find "$catalog" libs demo
-bws run -- node registry/cli.mjs get "$catalog" libs example/demo.bin ./demo.bin
+catalog=$(node registry/cli.mjs migrate catalog.jsonl /mnt/arsenal/storage | jq -er .revision)
+node registry/cli.mjs find "$catalog" libs demo
+node registry/cli.mjs get "$catalog" libs example/demo.bin ./demo.bin
 ```
 
-The optional verification step uses `ARSENAL_SOURCE_URL` and a BWS-supplied
+The optional verification step uses `ARSENAL_SOURCE_URL` and a
 `ARSENAL_SOURCE_TOKEN` with the intended audience's read scope. It reads
 only generic local uploads whose quarantine state, hold time and hold source
 were all null. Only HTTP 200 with matching size and SHA-256 preserves the
@@ -364,9 +364,9 @@ For a separate authentication check, set `ARSENAL_TEST_AUTH_DB` to a
 disposable loopback instance with authentication and tenant scoping enabled.
 Disable anonymous access. Configure
 `ARSENAL_TENANT` and `ARSENAL_TEST_OTHER_TENANT` as distinct test tenants.
-Use BWS to inject `ARSENAL_TEST_WRITER` and `ARSENAL_TEST_READER` for the
+Inject `ARSENAL_TEST_WRITER` and `ARSENAL_TEST_READER` for the
 first tenant and `ARSENAL_TEST_OTHER` as a writer for the second. Run
-`bws run -- node --test registry/graph.test.mjs`. The test publishes an
+`node --test registry/graph.test.mjs`. The test publishes an
 example in each tenant and checks anonymous, read-only and cross-tenant
 access, including a check for residual triples after denied writes.
 
@@ -378,5 +378,5 @@ suite uses synthetic identities and artifacts in disposable tenant graphs.
 
 ```sh
 cargo test --locked -p arsenal-indentiadb
-bws run -- node --test registry/*.test.mjs
+node --test registry/*.test.mjs
 ```

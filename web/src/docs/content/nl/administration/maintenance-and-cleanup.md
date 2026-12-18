@@ -25,8 +25,8 @@ Zet vanuit [Taken](/docs/administration/jobs) een `integrity`-taak in de wachtri
 Nieuwe uploads starten als `unscanned` en zijn niet te downloaden. Na een onafhankelijke scan en beleidstoets legt een beheerder het besluit vast met de CLI:
 
 ```sh
-bws run -- node registry/cli.mjs decision released libs example/demo.bin "$digest"
-bws run -- node registry/cli.mjs decision rejected libs example/demo.bin "$digest"
+node registry/cli.mjs decision released libs example/demo.bin "$digest"
+node registry/cli.mjs decision rejected libs example/demo.bin "$digest"
 ```
 
 Dit legt een besluit vast; het start geen scanner.

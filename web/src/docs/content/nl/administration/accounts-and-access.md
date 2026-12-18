@@ -32,7 +32,7 @@ De CLI leest de sleutel uit de omgevingsvariabele `ARSENAL_ACCOUNT_KEY`, nooit u
 
 ### CLI-commando's
 
-Draai elk commando met dezelfde `ARSENAL_TENANT`, `INDENTIADB_URL` en `INDENTIADB_TOKEN` als de server. Geef geheimen mee via je secretmanager, bijvoorbeeld `bws run -- ...`.
+Draai elk commando met dezelfde `ARSENAL_TENANT`, `INDENTIADB_URL` en `INDENTIADB_TOKEN` als de server. Geef geheimen mee via je secretmanager, zodat ze niet in een bestand of je shellgeschiedenis belanden.
 
 | Commando | Wat het doet |
 | --- | --- |

@@ -25,8 +25,8 @@ Queue an `integrity` job from [Jobs](/docs/administration/jobs) to verify that a
 New uploads start as `unscanned` and are not downloadable. After an independent scan and policy review, an operator records a decision with the CLI:
 
 ```sh
-bws run -- node registry/cli.mjs decision released libs example/demo.bin "$digest"
-bws run -- node registry/cli.mjs decision rejected libs example/demo.bin "$digest"
+node registry/cli.mjs decision released libs example/demo.bin "$digest"
+node registry/cli.mjs decision rejected libs example/demo.bin "$digest"
 ```
 
 This records a decision; it does not run a scanner.

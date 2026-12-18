@@ -50,9 +50,9 @@ Inhoud in S3, metadata van pakketformaten, beleidshistorie, replicatiestatus, an
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
-catalog=$(bws run -- node registry/cli.mjs migrate source.jsonl /mnt/arsenal/storage | jq -er .revision)
-bws run -- node registry/cli.mjs find "$catalog" libs demo
+psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
+catalog=$(node registry/cli.mjs migrate source.jsonl /mnt/arsenal/storage | jq -er .revision)
+node registry/cli.mjs find "$catalog" libs demo
 ```
 
 De volledige procedure, inclusief geërfde groepsrechten en de afhandeling van scans, staat in `docs/indentiadb.md` in de repository.

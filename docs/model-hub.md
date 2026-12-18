@@ -2,7 +2,7 @@
 
 Use the native `arsenal-indentiadb` HTTP service or the combined binary with
 `ARSENAL_RUNTIME=indentiadb`. See [runtime setup](indentiadb.md) for tenant,
-account, BWS and storage configuration. Serve the built web app with SPA
+account, secret and storage configuration. Serve the built web app with SPA
 fallback and forward `/api/`, `/artifactory/`, `/access/` and `/huggingface/`
 to the backend on the same HTTPS origin. Forward the original Host. The web
 bundle is built separately. This feature is independent of the legacy API,
@@ -23,7 +23,7 @@ Set the non-secret service configuration on the server. An example for
 Names consist of uppercase ASCII letters, digits and underscores. Use the
 base of the HF API, without a model path, query, embedded credentials or
 fragment. HTTPS is required except for loopback tests. For this example
-inject `ARSENAL_MODEL_TOKEN_MATRIX` into the native process with BWS. Give
+inject `ARSENAL_MODEL_TOKEN_MATRIX` into the native process from your secret manager. Give
 the upstream identity read access only to projects approved for import.
 For a public source, omit `authenticated`. An optional `cdn` array allows
 exact HTTPS origins for redirects. Requests to other origins never receive
@@ -49,11 +49,11 @@ records or model manifests.
    caches cannot be recalled.
 4. Configure clients with `HF_ENDPOINT=https://arsenal.example.org/huggingface/models`
    for repository `models`. Inject an Arsenal reader credential in
-   `login:key` form as `HF_TOKEN` through BWS. Keep the upstream token separate.
+   `login:key` form as `HF_TOKEN` from your secret manager. Keep the upstream token separate.
    Prefer the exact commit shown on the release.
 
 ```sh
-bws run -- hf download team/model --revision "$MODEL_COMMIT"
+hf download team/model --revision "$MODEL_COMMIT"
 ```
 
 ## Control API
@@ -109,11 +109,11 @@ export ARSENAL_SEAWEEDFS_ENDPOINT=https://s3.example.org
 export ARSENAL_SEAWEEDFS_BUCKET=arsenal-models
 export ARSENAL_SEAWEEDFS_REGION=us-east-1
 export ARSENAL_MODEL_PUBLIC_URL=https://arsenal.example.org
-bws run -- ./target/release/arsenal-indentiadb
+./target/release/arsenal-indentiadb
 ```
 
 Inject `ARSENAL_SEAWEEDFS_ACCESS_KEY` and `ARSENAL_SEAWEEDFS_SECRET_KEY`
-through BWS. The endpoint is the S3 origin without a bucket, credentials or
+from your secret manager. The endpoint is the S3 origin without a bucket, credentials or
 path. Use HTTPS except for loopback tests. Requests use path-style addressing.
 Object keys are `tenants/<tenant>/models/sha256/<first-two-hex>/<sha256>`.
 Arsenal verifies bytes before storage, checks them again during inspection
@@ -136,11 +136,11 @@ Set `ARSENAL_MODEL_PUBLIC_URL` to the canonical Arsenal origin, without
 `/huggingface`. The server uses it to issue upload URLs, independent of the
 request Host. Allow streaming PUTs sized for the largest shard through the
 reverse proxy. Redact `/huggingface/*/arsenal-lfs/*` in access logs. Inject a
-dedicated Arsenal account with repository read and write as `HF_TOKEN` via
-BWS. Set `HF_ENDPOINT` as in the download example. Use the basic LFS client
+dedicated Arsenal account with repository read and write as `HF_TOKEN` from
+your secret manager. Set `HF_ENDPOINT` as in the download example. Use the basic LFS client
 with `HF_HUB_DISABLE_XET=1`.
 
-Save the following as `upload.py` and run `bws run -- python upload.py`.
+Save the following as `upload.py` and run `python upload.py`.
 
 ```python
 from dotenv import load_dotenv
@@ -171,7 +171,7 @@ Use the same tenant and IndentiaDB endpoint as the API. Grant the worker
 read/write access to the tenant's `modelSchedules` graph. Set
 `ARSENAL_MODEL_API` to the public Arsenal origin. Supply
 `ARSENAL_MODEL_CREDENTIAL` as a dedicated administrator's `login:key` and
-the database credential through BWS. These credentials belong only in the
+the database credential from your secret manager. These credentials belong only in the
 operator environment. For private HTTPS Git remotes use
 `ARSENAL_MODEL_GIT_TOKEN_<NAME>` and optionally `ARSENAL_MODEL_GIT_USER_<NAME>`
 (default `oauth2`). Never include credentials in a remote URL.
@@ -189,9 +189,9 @@ The following example sets two entries in `ARSENAL_MODEL_SCHEDULES`.
 ```
 
 ```sh
-bws run -- node registry/model-sync.mjs watch
+node registry/model-sync.mjs watch
 # Alternatively, run a single pass over due schedules from a timer
-bws run -- node registry/model-sync.mjs once
+node registry/model-sync.mjs once
 ```
 
 - The first run is due immediately. Subsequent runs are due the configured
@@ -257,7 +257,7 @@ huggingface_hub for a real snapshot_download check.
 
 ```sh
 cargo build --locked -p arsenal-indentiadb
-bws run -- sh registry/test-matrixhub.sh
+sh registry/test-matrixhub.sh
 ```
 
 The test overlays an extra upstream Go test without editing the checkout.
@@ -277,8 +277,8 @@ local flat model snapshot containing the data-only files. Allow space for the
 bucket and a full staging copy of the largest file.
 
 ```sh
-bws run -- node --test registry/model-sync.test.mjs
-bws run -- node --test registry/model-uploads.test.mjs
+node --test registry/model-sync.test.mjs
+node --test registry/model-uploads.test.mjs
 ```
 
 The Git check uses a local bare remote, real LFS objects, concurrent claims,

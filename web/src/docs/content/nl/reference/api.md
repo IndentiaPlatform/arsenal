@@ -25,7 +25,7 @@ curl -fsS -H "Authorization: Bearer ci-bot:$ARSENAL_KEY" \
   https://registry.example.org/api/v1/me
 ```
 
-Geef de sleutel mee via `bws run`, zodat hij niet in je shellgeschiedenis belandt.
+Laat je secretsmanager de sleutel invullen, zodat hij niet in je shellgeschiedenis belandt.
 
 ### Sessies
 

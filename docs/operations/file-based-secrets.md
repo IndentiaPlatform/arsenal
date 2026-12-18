@@ -11,7 +11,7 @@ JWT_SECRET=...              # value in the environment (the legacy form)
 JWT_SECRET_FILE=...         # path to a file holding the value
 ```
 
-Supply `INDENTIADB_TOKEN` directly through BWS at process startup. The registry
+Supply `INDENTIADB_TOKEN` directly from your secret manager at process startup. The registry
 client reads it from the environment.
 
 ## Supported settings

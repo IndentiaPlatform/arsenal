@@ -4,18 +4,18 @@
 # =============================================================================
 #
 # One-command setup for evaluating Arsenal locally.
-# Detects Docker or Podman, uses credentials injected by BWS, downloads the
+# Detects Docker or Podman, reads credentials from the environment, downloads the
 # compose file, and starts the full stack.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/IndentiaPlatform/arsenal/main/scripts/install.sh | bws run -- bash
+#   curl -fsSL https://raw.githubusercontent.com/IndentiaPlatform/arsenal/main/scripts/install.sh | bash
 #
 # Options go on the `bash` side of the pipe: `AK_X=1 curl ... | bash` sets
 # the variable for curl only, and the installer never sees it (#4313).
-#   curl -fsSL <url> | AK_HTTP_PORT=8080 bws run -- bash
+#   curl -fsSL <url> | AK_HTTP_PORT=8080 bash
 #
 # Or run directly:
-#   bws run -- bash scripts/install.sh
+#   bash scripts/install.sh
 #
 # Options (environment variables):
 #   INSTALL_DIR       - Where to create the project directory (default: ./arsenal)
@@ -23,7 +23,7 @@
 #   AK_HTTP_PORT      - HTTP port (default: 30080, the compose file's default)
 #   AK_HTTPS_PORT     - HTTPS port (default: 30443)
 #   INDENTIADB_URL, ARSENAL_TENANT - configured registry destination
-#   INDENTIADB_TOKEN, JWT_SECRET, ADMIN_PASSWORD, AK_WEBHOOK_SECRET_KEY - via BWS
+#   INDENTIADB_TOKEN, JWT_SECRET, ADMIN_PASSWORD, AK_WEBHOOK_SECRET_KEY - from your secret manager
 #   AK_SKIP_START     - Set to 1 to generate files without starting (default: 0)
 #   AK_MINIMAL        - Set to 1 to pull only the core images
 #   AK_DTRACK         - Set to 1 to also run Dependency-Track (the compose
@@ -128,7 +128,7 @@ done
 if [ "$AK_SKIP_START" != "1" ]; then
     export ADMIN_PASSWORD="${ADMIN_PASSWORD:-${AK_ADMIN_PASSWORD:-}}"
     : "${INDENTIADB_URL:?Set the IndentiaDB origin}" "${ARSENAL_TENANT:?Set a dedicated tenant}"
-    : "${INDENTIADB_TOKEN:?Supply via BWS}" "${JWT_SECRET:?Supply via BWS}" "${ADMIN_PASSWORD:?Supply via BWS}" "${AK_WEBHOOK_SECRET_KEY:?Supply via BWS}"
+    : "${INDENTIADB_TOKEN:?Set this in the environment}" "${JWT_SECRET:?Set this in the environment}" "${ADMIN_PASSWORD:?Set this in the environment}" "${AK_WEBHOOK_SECRET_KEY:?Set this in the environment}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -178,7 +178,7 @@ cat > .env <<ENVEOF
 ARTIFACT_KEEPER_VERSION=${AK_VERSION}
 
 # Supply INDENTIADB_URL and ARSENAL_TENANT in the environment.
-# Inject INDENTIADB_TOKEN, JWT_SECRET, ADMIN_PASSWORD and AK_WEBHOOK_SECRET_KEY via BWS.
+# Inject INDENTIADB_TOKEN, JWT_SECRET, ADMIN_PASSWORD and AK_WEBHOOK_SECRET_KEY from your secret manager.
 
 # IndentiaDB search listener
 # INDENTIADB_SEARCH_URL=https://search.example.org:9200
@@ -218,9 +218,9 @@ fi
 if [ "$AK_SKIP_START" = "1" ]; then
     ok "Configuration written to $INSTALL_DIR"
     echo ""
-    echo "  To start: cd $INSTALL_DIR && bws run -- $COMPOSE_CMD up -d"
+    echo "  To start: cd $INSTALL_DIR && $COMPOSE_CMD up -d"
     echo "  Then open http://localhost:${AK_HTTP_PORT} and log in as admin with the"
-    echo "  ADMIN_PASSWORD provided by BWS (applied on the first start only)."
+    echo "  ADMIN_PASSWORD from the environment (applied on the first start only)."
     echo ""
     exit 0
 fi
@@ -274,14 +274,14 @@ echo "  API:       http://localhost:${AK_HTTP_PORT}/api/v1"
 echo "  Swagger:   http://localhost:${AK_HTTP_PORT}/swagger-ui (set ENABLE_SWAGGER=true to serve it)"
 echo ""
 echo "  Username:  admin"
-echo "  Use the initial ADMIN_PASSWORD from BWS, then change it in the UI."
+echo "  Use the initial ADMIN_PASSWORD you supplied, then change it in the UI."
 echo ""
 echo "  Manage:"
 echo "    cd $INSTALL_DIR"
-echo "    bws run -- $COMPOSE_CMD ps          # status"
-echo "    bws run -- $COMPOSE_CMD logs -f     # logs"
-echo "    bws run -- $COMPOSE_CMD down        # stop"
-echo "    bws run -- $COMPOSE_CMD up -d       # start"
+echo "    $COMPOSE_CMD ps          # status"
+echo "    $COMPOSE_CMD logs -f     # logs"
+echo "    $COMPOSE_CMD down        # stop"
+echo "    $COMPOSE_CMD up -d       # start"
 echo ""
 echo "  Docs: https://github.com/IndentiaPlatform/arsenal/tree/main/docs"
 echo ""

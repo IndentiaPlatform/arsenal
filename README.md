@@ -38,12 +38,13 @@ bytes stay in the configured filesystem or object store. The registry needs
 no separate database server or search service.
 
 Set `ARSENAL_TENANT` to a dedicated installation slug, `INDENTIADB_URL` to the
-HTTPS origin and `STORAGE_PATH` to a private absolute directory. Use BWS for
-`INDENTIADB_TOKEN`, `JWT_SECRET` and the initial `ADMIN_PASSWORD`.
+HTTPS origin and `STORAGE_PATH` to a private absolute directory. Supply
+`INDENTIADB_TOKEN`, `JWT_SECRET` and the initial `ADMIN_PASSWORD` as environment
+variables from your secret manager, not from a file.
 
 ```sh
 cargo build --locked --release -p arsenal-backend --bin arsenal
-bws run -- ./target/release/arsenal
+./target/release/arsenal
 ```
 
 Read the [full registry migration and verification guide](docs/registry-store.md)
@@ -63,15 +64,15 @@ modes does not migrate any data. Model payloads can use SeaweedFS.
 Build the API with `cargo build --locked --release -p arsenal-indentiadb`.
 Use Node.js 22+ for the operator CLI and worker. Set `ARSENAL_TENANT`,
 `INDENTIADB_URL` and an absolute `ARSENAL_BLOB_ROOT`. Supply the database
-token through BWS. For one-time administrator setup, inject a separate
+token from your secret manager. For one-time administrator setup, inject a separate
 `ARSENAL_ACCOUNT_KEY` containing 32 random bytes encoded as unpadded
 base64url. Keep this key out of the API and worker environments.
 
 ```sh
-bws run -- node registry/cli.mjs account admin operator
-bws run -- ./target/release/arsenal-indentiadb
+node registry/cli.mjs account admin operator
+./target/release/arsenal-indentiadb
 # In another terminal, with the same tenant and storage
-bws run -- node registry/cli.mjs worker
+node registry/cli.mjs worker
 ```
 
 The HTTP service binds to loopback on port 8080. Send a bearer key as
@@ -94,10 +95,10 @@ start in review. Only an administrator can release them.
 - **Hugging Face clients** can create a private model, upload a folder or
   file, browse revisions and download a released snapshot. Set
   `HF_ENDPOINT=https://arsenal.example.org/huggingface/models` for the
-  repository named `models`. Inject `HF_TOKEN` through BWS.
+  repository named `models`. Inject `HF_TOKEN` from your secret manager.
 - **SeaweedFS** stores model bytes through its S3 gateway. Set
   `ARSENAL_MODEL_STORAGE=seaweedfs`, configure the bucket and endpoint, and
-  supply tenant credentials through BWS. IndentiaDB holds manifests,
+  supply tenant credentials from your secret manager. IndentiaDB holds manifests,
   permissions, decisions, report digests and synchronization state.
 - **Scheduled replication** imports from an approved HF source or synchronizes
   a dedicated Git branch in either or both directions, including Git LFS.
@@ -105,7 +106,7 @@ start in review. Only an administrator can release them.
 - **Fabrica** can read released manifests and attach report digests through
   the API. Arsenal operates independently of Fabrica in this runtime.
 
-See the [model hub guide](docs/model-hub.md) for the upload URL, BWS keys,
+See the [model hub guide](docs/model-hub.md) for the upload URL, credentials,
 SeaweedFS setup, worker configuration, protocol limits and reproducible
 integration checks with real model weights.
 
@@ -137,12 +138,12 @@ only to its tenant graphs and use a separate read-only identity for reports.
 Run the example in a disposable tenant.
 
 ```sh
-revision=$(bws run -- node registry/cli.mjs publish registry/example.json | jq -er .revision)
-bws run -- node registry/cli.mjs report "$revision" applications CVE-2021-44228
-bws run -- node registry/cli.mjs report "$revision" licenses
-bws run -- node registry/cli.mjs report "$revision" rejected
-bws run -- node registry/cli.mjs report "$revision" rebuilds DEMO-BASE
-bws run -- node registry/cli.mjs report "$revision" suppliers
+revision=$(node registry/cli.mjs publish registry/example.json | jq -er .revision)
+node registry/cli.mjs report "$revision" applications CVE-2021-44228
+node registry/cli.mjs report "$revision" licenses
+node registry/cli.mjs report "$revision" rejected
+node registry/cli.mjs report "$revision" rebuilds DEMO-BASE
+node registry/cli.mjs report "$revision" suppliers
 ```
 
 Instance administrators can also call
@@ -531,7 +532,7 @@ Configure [IndentiaDB](#run-arsenal-on-indentiadb) first. Pin a backend image bu
 ```bash
 git clone https://github.com/IndentiaPlatform/arsenal
 cd arsenal
-bws run -- docker compose up -d
+docker compose up -d
 ```
 
 [`docker-compose.yml`](docker-compose.yml) starts the backend, scanners and web UI. The IndentiaDB endpoint must already be reachable from the containers.

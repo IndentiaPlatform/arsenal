@@ -25,7 +25,7 @@ curl -fsS -H "Authorization: Bearer ci-bot:$ARSENAL_KEY" \
   https://registry.example.org/api/v1/me
 ```
 
-Inject the key with `bws run` rather than typing it into a shell history.
+Inject the key from your secret manager rather than typing it into your shell history.
 
 ### Sessions
 

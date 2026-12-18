@@ -110,7 +110,7 @@ export function effectiveGrants(sources) {
 }
 
 // Only the operator CLI can create accounts or elevate an identity.
-// API keys are independent high-entropy BWS secrets. Bind the verifier
+// API keys are independent high-entropy secrets. Bind the verifier
 // to the tenant and login. Rotation or disabling invalidates it immediately.
 function verifier(db, name, token) {
   check(

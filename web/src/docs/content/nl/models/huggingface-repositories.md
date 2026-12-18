@@ -32,7 +32,7 @@ Laat de client naar de repository wijzen, inclusief `/huggingface/` en de reposi
 
 ```sh
 export HF_ENDPOINT=https://arsenal.example.com/huggingface/hf-remote
-bws run -- hf download sentence-transformers/all-MiniLM-L6-v2
+hf download sentence-transformers/all-MiniLM-L6-v2
 ```
 
 `HF_TOKEN` moet een Arsenal-API-token bevatten, geen token van huggingface.co. Een token met leesrechten is genoeg. Voor een openbare repository mag je hem leeg laten.
@@ -53,7 +53,7 @@ local_dir = snapshot_download("sentence-transformers/all-MiniLM-L6-v2", revision
 De commit-API van de Hub is niet beschikbaar, dus `upload_file`, `upload_folder` en `create_commit` werken hier niet. Upload bestanden één voor één via de eigen route van Arsenal, met de bestandsnaam in de header `X-Filename`:
 
 ```sh
-bws run -- sh -c 'curl -fS -X POST \
+sh -c 'curl -fS -X POST \
   -H "Authorization: Bearer $ARSENAL_TOKEN" \
   -H "X-Filename: config.json" \
   --data-binary @config.json \

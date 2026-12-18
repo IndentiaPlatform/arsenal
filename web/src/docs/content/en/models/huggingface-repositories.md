@@ -32,7 +32,7 @@ Point the client at the repository, including `/huggingface/` and the repository
 
 ```sh
 export HF_ENDPOINT=https://arsenal.example.com/huggingface/hf-remote
-bws run -- hf download sentence-transformers/all-MiniLM-L6-v2
+hf download sentence-transformers/all-MiniLM-L6-v2
 ```
 
 `HF_TOKEN` must hold an Arsenal API token, not a token from huggingface.co. A token with read access is enough. For a public repository you can leave it unset.
@@ -53,7 +53,7 @@ local_dir = snapshot_download("sentence-transformers/all-MiniLM-L6-v2", revision
 The Hub's commit API is not available, so `upload_file`, `upload_folder` and `create_commit` do not work here. Upload one file at a time with Arsenal's own route, naming the file in the `X-Filename` header:
 
 ```sh
-bws run -- sh -c 'curl -fS -X POST \
+sh -c 'curl -fS -X POST \
   -H "Authorization: Bearer $ARSENAL_TOKEN" \
   -H "X-Filename: config.json" \
   --data-binary @config.json \

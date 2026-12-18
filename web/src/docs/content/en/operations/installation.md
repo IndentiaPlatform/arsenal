@@ -56,7 +56,7 @@ For an existing catalog imported from the legacy backend, also set `ARSENAL_CATA
 Generate a random key of at least 32 bytes as unpadded base64url and pass it only to this command as `ARSENAL_ACCOUNT_KEY`:
 
 ```sh
-bws run -- node registry/cli.mjs account admin operator
+node registry/cli.mjs account admin operator
 ```
 
 Keep `ARSENAL_ACCOUNT_KEY` out of the API and worker environments. More accounts: [Accounts and grants](/docs/administration/accounts-and-access).
@@ -66,8 +66,8 @@ Keep `ARSENAL_ACCOUNT_KEY` out of the API and worker environments. More accounts
 Run them as separate long-lived services, for example with systemd:
 
 ```sh
-bws run -- ./bin/arsenal-indentiadb
-bws run -- node registry/cli.mjs worker
+./bin/arsenal-indentiadb
+node registry/cli.mjs worker
 ```
 
 The API prints `Arsenal IndentiaDB listening on http://127.0.0.1:8080` and listens on loopback only. The standalone API shuts down gracefully on SIGINT (Ctrl+C); configure your service manager to stop it with SIGINT. The worker finishes its current job on SIGINT or SIGTERM.

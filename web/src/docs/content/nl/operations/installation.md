@@ -56,7 +56,7 @@ Heb je een bestaande catalogus uit de legacy-backend geïmporteerd, zet dan ook 
 Genereer een willekeurige sleutel van minstens 32 bytes als base64url zonder opvulling en geef die alleen aan dit commando mee als `ARSENAL_ACCOUNT_KEY`:
 
 ```sh
-bws run -- node registry/cli.mjs account admin operator
+node registry/cli.mjs account admin operator
 ```
 
 Houd `ARSENAL_ACCOUNT_KEY` buiten de omgeving van de API en de worker. Meer accounts: [Accounts en rechten](/docs/administration/accounts-and-access).
@@ -66,8 +66,8 @@ Houd `ARSENAL_ACCOUNT_KEY` buiten de omgeving van de API en de worker. Meer acco
 Draai ze als aparte, langlopende services, bijvoorbeeld met systemd:
 
 ```sh
-bws run -- ./bin/arsenal-indentiadb
-bws run -- node registry/cli.mjs worker
+./bin/arsenal-indentiadb
+node registry/cli.mjs worker
 ```
 
 De API meldt `Arsenal IndentiaDB listening on http://127.0.0.1:8080` en luistert alleen op loopback. De losse API stopt netjes bij SIGINT (Ctrl+C); stel je servicemanager zo in dat hij met SIGINT stopt. De worker maakt bij SIGINT of SIGTERM eerst de lopende taak af.

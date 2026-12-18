@@ -30,7 +30,7 @@ The test environment spins up:
 |---------|------|-------------|
 | OpenLDAP | 3389 | LDAP authentication |
 | Keycloak | 8180 | OIDC and SAML IdP |
-| IndentiaDB | external | A dedicated tenant, configured via BWS |
+| IndentiaDB | external | A dedicated tenant, credentials from the environment |
 | Backend | 8080 | Artifact Keeper API |
 
 ## Test Users

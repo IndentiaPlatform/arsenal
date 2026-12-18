@@ -32,7 +32,7 @@ The CLI reads the key from the `ARSENAL_ACCOUNT_KEY` environment variable, never
 
 ### CLI commands
 
-Run every command with the same `ARSENAL_TENANT`, `INDENTIADB_URL` and `INDENTIADB_TOKEN` as the server. Inject secrets through your secret manager, for example `bws run -- ...`.
+Run every command with the same `ARSENAL_TENANT`, `INDENTIADB_URL` and `INDENTIADB_TOKEN` as the server. Inject secrets through your secret manager, so they never land in a file or your shell history.
 
 | Command | What it does |
 | --- | --- |

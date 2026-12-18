@@ -67,13 +67,13 @@ These scripts use Playwright and loopback fixtures only.
 
 `E2E_BROWSER_CHANNEL` picks the browser channel Playwright starts.
 
-> **Note:** `node scripts/probe-routes.mjs` sends real requests, including writes, to every route the web client knows. Only run it against a disposable server, and inject `AK_URL` and `AK_TOKEN` with `bws run`.
+> **Note:** `node scripts/probe-routes.mjs` sends real requests, including writes, to every route the web client knows. Only run it against a disposable server, and inject `AK_URL` and `AK_TOKEN` from your secret manager.
 
 ## IndentiaDB runtime checks
 
 ```sh
 cargo test --locked -p arsenal-indentiadb
-bws run -- node --test registry/*.test.mjs
+node --test registry/*.test.mjs
 ```
 
 The Node tests run offline by default. Set these variables to include more:
@@ -83,7 +83,7 @@ The Node tests run offline by default. Set these variables to include more:
 | `ARSENAL_TEST_DB` | Integration tests against a disposable IndentiaDB on loopback. They write synthetic data to random tenants. |
 | `ARSENAL_NATIVE_BIN` | The cross-runtime test against the compiled Rust binary (absolute path). |
 | `ARSENAL_TRIVY_BIN`, `ARSENAL_TRIVY_CACHE` | Real offline scans. |
-| `ARSENAL_TEST_AUTH_DB`, `ARSENAL_TENANT`, `ARSENAL_TEST_OTHER_TENANT`, `ARSENAL_TEST_WRITER`, `ARSENAL_TEST_READER`, `ARSENAL_TEST_OTHER` | The tenant isolation test in `registry/graph.test.mjs`, against an IndentiaDB with authentication and tenant scoping turned on. Inject the credentials with `bws run`. |
+| `ARSENAL_TEST_AUTH_DB`, `ARSENAL_TENANT`, `ARSENAL_TEST_OTHER_TENANT`, `ARSENAL_TEST_WRITER`, `ARSENAL_TEST_READER`, `ARSENAL_TEST_OTHER` | The tenant isolation test in `registry/graph.test.mjs`, against an IndentiaDB with authentication and tenant scoping turned on. Inject the credentials from your secret manager. |
 
 Throw the test instance away afterwards.
 

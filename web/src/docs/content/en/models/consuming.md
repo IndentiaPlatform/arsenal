@@ -30,11 +30,11 @@ The review panel of a released snapshot shows the exact commands. They look like
 
 ```sh
 export HF_ENDPOINT=https://arsenal.example.com/huggingface/models
-bws run -- hf download team/model --revision 0123456789abcdef0123456789abcdef01234567
+hf download team/model --revision 0123456789abcdef0123456789abcdef01234567
 ```
 
 - `HF_ENDPOINT` is the Arsenal address plus `/huggingface/` and the repository key, without a trailing slash.
-- `HF_TOKEN` must hold your Arsenal login and API key as `login:key`, not a token from another hub. Inject it from your secrets manager when the command runs, as `bws run` does above.
+- `HF_TOKEN` must hold your Arsenal login and API key as `login:key`, not a token from another hub. Inject it from your secrets manager when the command runs.
 - Prefer the exact commit over `main`. `main` moves when an administrator releases a newer version, and becomes unavailable when its target is revoked.
 
 Libraries built on the Hugging Face Hub library, such as `transformers`, read the same variables.

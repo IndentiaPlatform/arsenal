@@ -13,7 +13,7 @@ The **Jobs** page at `/admin/jobs` lists the background work of the IndentiaDB r
 The API only records a job. A separate **worker** process picks it up:
 
 ```sh
-bws run -- node registry/cli.mjs worker
+node registry/cli.mjs worker
 ```
 
 Run at least one worker with the same tenant, catalog revision, IndentiaDB endpoint and blob directory as the API. Without a worker, jobs stay `pending`. The worker can also process a single job and exit with `node registry/cli.mjs work`. See [Installation](/docs/operations/installation).

@@ -30,11 +30,11 @@ Het beoordelingspaneel van een vrijgegeven versie toont de exacte commando's. Vo
 
 ```sh
 export HF_ENDPOINT=https://arsenal.example.com/huggingface/models
-bws run -- hf download team/model --revision 0123456789abcdef0123456789abcdef01234567
+hf download team/model --revision 0123456789abcdef0123456789abcdef01234567
 ```
 
 - `HF_ENDPOINT` is het adres van Arsenal plus `/huggingface/` en de repositorysleutel, zonder slash aan het eind.
-- `HF_TOKEN` bevat je Arsenal-login en API-sleutel als `login:sleutel`, niet een token van een andere hub. Laat hem bij het uitvoeren uit je secretsmanager invullen, zoals `bws run` hierboven doet.
+- `HF_TOKEN` bevat je Arsenal-login en API-sleutel als `login:sleutel`, niet een token van een andere hub. Laat hem bij het uitvoeren uit je secretsmanager invullen.
 - Gebruik liever de exacte commit dan `main`. `main` verschuift als een beheerder een nieuwere versie vrijgeeft, en is niet beschikbaar als de versie waar hij naar wees is ingetrokken.
 
 Bibliotheken die op de Hugging Face Hub-bibliotheek zijn gebouwd, zoals `transformers`, lezen dezelfde variabelen.

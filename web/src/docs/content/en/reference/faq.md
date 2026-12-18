@@ -29,7 +29,7 @@ Open **My access** at `/profile`. It shows your role and the grants you have per
 Use your account name as user and your account key as password:
 
 ```sh
-bws run -- sh -c 'printf %s "$ARSENAL_KEY" | docker login registry.example.org -u ci-bot --password-stdin'
+sh -c 'printf %s "$ARSENAL_KEY" | docker login registry.example.org -u ci-bot --password-stdin'
 ```
 
 Image names are `registry.example.org/{organization}/{repository}:{tag}`. See [Containers](/docs/containers/index).

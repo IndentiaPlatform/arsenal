@@ -37,7 +37,7 @@ message if either of these is missing:
 node scripts/indentiadb/registry-e2e.mjs --with-engine cargo nextest run --workspace --lib --test-threads 8
 ```
 
-When enabling tests in the pre-push hook, provide `INDENTIADB_URL`, `ARSENAL_TENANT` and a scoped `INDENTIADB_TOKEN` through BWS.
+When enabling tests in the pre-push hook, provide `INDENTIADB_URL`, `ARSENAL_TENANT` and a scoped `INDENTIADB_TOKEN` from your secret manager.
 
 The npm scan-on-proxy regression tests in `handlers-1` skip locally when npm
 is unavailable. CI uses Node.js 22 with npm 10.9.9 and sets

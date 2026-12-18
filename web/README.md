@@ -52,7 +52,7 @@ Other HTTPS OpenID Connect issuers can use the generic template.
 2. On the legacy compatibility backend, sign in as an administrator. Go to **Administration →
    Identity providers → Add provider**. Select a template, enter the name,
    issuer and client ID, and keep PKCE enabled. For a confidential client
-   configure `client_secret_post` at the IdP and supply the secret from BWS.
+   configure `client_secret_post` at the IdP and supply the secret from your secret manager.
    For a public client select **Public client with PKCE**. Saving that choice
    on an existing provider clears any old secret. Leaving the secret blank
    on a normal edit preserves existing credentials.
@@ -69,8 +69,8 @@ The legacy compatibility backend can alternatively reconcile an environment-mana
 provider on startup. See [server bootstrap](../backend/src/services/oidc_env_bootstrap.rs).
 Keep that deployment configuration authoritative for the selected provider.
 Never put credentials into `VITE_*`, committed files or plaintext dotenv files.
-Store secrets in BWS, use only `bws://<SECRET_ID>` references locally and
-inject them into the backend process.
+Keep secrets in a secret manager and inject them into the backend process
+at startup.
 
 ### Native registry sign-in
 
@@ -85,13 +85,13 @@ export OIDC_ISSUER=https://sso.example.org/realms/engineering
 export OIDC_CLIENT_ID=arsenal
 export OIDC_PKCE_ENABLED=true
 export ARSENAL_OIDC_BINDINGS='{"https://sso.example.org/realms/engineering":{"subject-from-idp":"reader"}}'
-bws run -- ../target/release/arsenal-indentiadb
+../target/release/arsenal-indentiadb
 ```
 
 Keep the tenant, blob root and database settings from the [native setup](../README.md#run-arsenal-on-indentiadb).
 For ZITADEL change the name, issuer and the matching bindings key to the Stack
 issuer. Use the actual subject for that application. For confidential clients
-inject `OIDC_CLIENT_SECRET` with BWS. The default method is
+inject `OIDC_CLIENT_SECRET` from your secret manager. The default method is
 `client_secret_basic`. Set `OIDC_TOKEN_AUTH_METHOD=client_secret_post` if
 required. Public clients must explicitly opt into PKCE. The native flow always
 uses S256. A custom CA bundle can be supplied through `ARSENAL_OIDC_CA_FILE`.
@@ -201,10 +201,10 @@ paths against the [server manifest](src/api/backend-routes.json) and an
 explicit list of [source-checked additions](src/api/source-routes.json).
 Unserved operations are gated in production. Refresh the manifest only on
 a disposable, isolated server. The probe sends mutating requests. Inject
-`AK_URL` and `AK_TOKEN` for that server through BWS.
+`AK_URL` and `AK_TOKEN` for that server from your secret manager.
 
 ```sh
 ROUTES_CALLS_OUT=/tmp/web-calls.txt pnpm exec vitest run src/api/routes.guard.test.ts
-bws run -- node scripts/probe-routes.mjs /tmp/web-calls.txt
+node scripts/probe-routes.mjs /tmp/web-calls.txt
 node scripts/inventory.mjs
 ```

@@ -18,15 +18,15 @@ This page applies to the native backend only. On the compatibility backend, see 
 
 ## Configure the client
 
-Keep the values in your environment, with the token as a reference to your secrets manager:
+Keep the values in your environment. Load the token from your secrets manager instead of writing it to a file:
 
 ```sh
 HF_ENDPOINT=https://arsenal.example.com/huggingface/models
 HF_HUB_DISABLE_XET=1
-HF_TOKEN=bws://<SECRET_ID>
+HF_TOKEN=<login>:<api-key>
 ```
 
-`HF_TOKEN` resolves to your Arsenal login and API key as `login:key`.
+`HF_TOKEN` holds your Arsenal login and API key as `login:key`.
 
 ## Upload a folder
 
@@ -46,7 +46,7 @@ print(result.oid)
 Run it with the secrets injected:
 
 ```sh
-bws run -- python upload.py
+python upload.py
 ```
 
 The printed value is the commit of the new snapshot.

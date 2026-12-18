@@ -29,7 +29,7 @@ Open **Mijn toegang** op `/profile`. Daar zie je je rol en je rechten per reposi
 Gebruik je accountnaam als gebruiker en je accountsleutel als wachtwoord:
 
 ```sh
-bws run -- sh -c 'printf %s "$ARSENAL_KEY" | docker login registry.example.org -u ci-bot --password-stdin'
+sh -c 'printf %s "$ARSENAL_KEY" | docker login registry.example.org -u ci-bot --password-stdin'
 ```
 
 Imagenamen zien eruit als `registry.example.org/{organisatie}/{repository}:{tag}`. Zie [Containers](/docs/containers/index).

@@ -50,9 +50,9 @@ S3-stored content, package-format metadata, policy history, replication state, o
 
 ```sh
 umask 077
-bws run -- psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
-catalog=$(bws run -- node registry/cli.mjs migrate source.jsonl /mnt/arsenal/storage | jq -er .revision)
-bws run -- node registry/cli.mjs find "$catalog" libs demo
+psql -X -qAt -v ON_ERROR_STOP=1 -f registry/export.sql > source.jsonl
+catalog=$(node registry/cli.mjs migrate source.jsonl /mnt/arsenal/storage | jq -er .revision)
+node registry/cli.mjs find "$catalog" libs demo
 ```
 
 The complete procedure, including inherited group grants and scan handling, is in `docs/indentiadb.md` in the repository.

@@ -67,13 +67,13 @@ Deze scripts gebruiken Playwright en alleen testdata op loopback.
 
 `E2E_BROWSER_CHANNEL` kiest het browserkanaal dat Playwright start.
 
-> **Let op:** `node scripts/probe-routes.mjs` stuurt echte verzoeken, ook schrijfacties, naar elke route die de webclient kent. Draai het alleen tegen een wegwerpserver en geef `AK_URL` en `AK_TOKEN` mee via `bws run`.
+> **Let op:** `node scripts/probe-routes.mjs` stuurt echte verzoeken, ook schrijfacties, naar elke route die de webclient kent. Draai het alleen tegen een wegwerpserver en geef `AK_URL` en `AK_TOKEN` mee via je secretsmanager.
 
 ## Controles voor de IndentiaDB-runtime
 
 ```sh
 cargo test --locked -p arsenal-indentiadb
-bws run -- node --test registry/*.test.mjs
+node --test registry/*.test.mjs
 ```
 
 De Node-tests draaien standaard offline. Met deze variabelen test je meer:
@@ -83,7 +83,7 @@ De Node-tests draaien standaard offline. Met deze variabelen test je meer:
 | `ARSENAL_TEST_DB` | Integratietests tegen een wegwerp-IndentiaDB op loopback. Ze schrijven synthetische data naar willekeurige tenants. |
 | `ARSENAL_NATIVE_BIN` | De test over beide runtimes heen, tegen het gecompileerde Rust-binary (absoluut pad). |
 | `ARSENAL_TRIVY_BIN`, `ARSENAL_TRIVY_CACHE` | Echte offline scans. |
-| `ARSENAL_TEST_AUTH_DB`, `ARSENAL_TENANT`, `ARSENAL_TEST_OTHER_TENANT`, `ARSENAL_TEST_WRITER`, `ARSENAL_TEST_READER`, `ARSENAL_TEST_OTHER` | De test op tenantscheiding in `registry/graph.test.mjs`, tegen een IndentiaDB met authenticatie en tenantafbakening aan. Geef de inloggegevens mee via `bws run`. |
+| `ARSENAL_TEST_AUTH_DB`, `ARSENAL_TENANT`, `ARSENAL_TEST_OTHER_TENANT`, `ARSENAL_TEST_WRITER`, `ARSENAL_TEST_READER`, `ARSENAL_TEST_OTHER` | De test op tenantscheiding in `registry/graph.test.mjs`, tegen een IndentiaDB met authenticatie en tenantafbakening aan. Geef de inloggegevens mee via je secretsmanager. |
 
 Gooi de testinstantie daarna weg.
 

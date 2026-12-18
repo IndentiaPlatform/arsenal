@@ -2,7 +2,7 @@
 # Start the local development stack.
 #
 # Usage:
-#   bws run -- ./scripts/dev.sh start|stop|reset|setup
+#   ./scripts/dev.sh start|stop|reset|setup
 # Reset only removes the local Compose volumes. It never erases a remote tenant.
 
 set -euo pipefail

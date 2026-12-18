@@ -13,7 +13,7 @@ De pagina **Taken** op `/admin/jobs` toont het achtergrondwerk van de IndentiaDB
 De API legt een taak alleen vast. Een apart **worker**-proces pakt hem op:
 
 ```sh
-bws run -- node registry/cli.mjs worker
+node registry/cli.mjs worker
 ```
 
 Draai minstens één worker met dezelfde tenant, catalogusrevisie, IndentiaDB-endpoint en blobmap als de API. Zonder worker blijven taken op `pending` staan. Met `node registry/cli.mjs work` verwerkt de worker één taak en stopt dan. Zie [Installatie](/docs/operations/installation).

@@ -145,7 +145,7 @@ export function TotpEnrollmentForm({
         <Alert role="status">
           <AlertTitle>2FA enabled — save your backup codes</AlertTitle>
           <AlertDescription>
-            Store these one-time recovery codes in a safe place (e.g. Bitwarden). They are shown once.
+            Store these one-time recovery codes in a safe place (e.g. a password manager). They are shown once.
           </AlertDescription>
         </Alert>
         <pre className="rounded-md border bg-muted p-3 font-mono text-xs leading-relaxed select-all">

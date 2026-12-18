@@ -11,9 +11,9 @@ Set `INDENTIADB_URL` to an HTTPS origin serving `/sparql` and `/update`.
 Plain HTTP is accepted only on an explicit loopback IP. Use a dedicated
 `ARSENAL_TENANT` (lowercase letters, digits and hyphens, at most 63 characters,
 no leading hyphen). Give the service a tenant-scoped read/write token through
-BWS as `INDENTIADB_TOKEN`. Do not give end users direct graph access. Registry
+your secret manager as `INDENTIADB_TOKEN`. Do not give end users direct graph access. Registry
 history can include password hashes, encrypted secrets and deleted records.
-Keep keys such as `JWT_SECRET`, SSO and migration encryption keys in BWS.
+Keep keys such as `JWT_SECRET`, SSO and migration encryption keys in a secret manager.
 Retain existing keys during a move. Bootstrap a fresh installation with
 `ADMIN_PASSWORD`.
 
@@ -76,7 +76,7 @@ the IndentiaDB tenant at the same write boundary.
    untouched recovery copy. Do not start the new backend before import.
 3. Build the target and the one-time importer. On the source host only, use
    the existing read-only database client with source connection variables
-   supplied by BWS. The generated query uses a consistent read-only snapshot.
+   supplied from your secret manager. The generated query uses a consistent read-only snapshot.
    The destination binary never connects to the source.
 
 ```sh
@@ -86,7 +86,7 @@ umask 077
 set -eo pipefail
 snapshot=$(mktemp "${TMPDIR:-/tmp}/arsenal.XXXXXXXX")
 ./target/release/arsenal-import --export-query |
-  bws run -- psql -X -qAt -v ON_ERROR_STOP=1 > "$snapshot"
+  psql -X -qAt -v ON_ERROR_STOP=1 > "$snapshot"
 ```
 
 4. Treat the export as sensitive. Use encrypted storage and transfer and
@@ -96,8 +96,8 @@ snapshot=$(mktemp "${TMPDIR:-/tmp}/arsenal.XXXXXXXX")
 ```sh
 export ARSENAL_TENANT=arsenal-rehearsal
 export INDENTIADB_URL=https://indentiadb.example.org
-bws run -- ./target/release/arsenal-import --new-tenant "$ARSENAL_TENANT" < "$snapshot"
-bws run -- ./target/release/arsenal
+./target/release/arsenal-import --new-tenant "$ARSENAL_TENANT" < "$snapshot"
+./target/release/arsenal
 ```
 
 5. Compare the reported count with the export. The importer validates column
@@ -185,7 +185,7 @@ revisions. Apply a retention and backup policy that accounts for this.
 
 Before the freeze, choose a private artifact and record its ID, path, byte
 length, SHA-256, repository, owner and a reader with an existing grant.
-Include a user without the grant and a pending job. Keep credentials in BWS.
+Include a user without the grant and a pending job. Keep credentials in a secret manager.
 Use an isolated copy of the object store. Disable external side effects
 such as mail and webhook delivery during rehearsal.
 

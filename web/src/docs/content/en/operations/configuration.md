@@ -8,7 +8,7 @@ order: 3
 
 The IndentiaDB runtime is configured only through environment variables. They are read at start-up; change them and restart the process. The server refuses to start when a required value is missing or invalid, and exits with an error.
 
-Inject secrets (tokens, client secrets, keys) through your secret manager, for example `bws run -- ...`. Never put them in the web build, a committed file or a command-line argument.
+Inject secrets (tokens, client secrets, keys) through your secret manager. Never put them in the web build, a committed file or a command-line argument.
 
 ## Native API
 
@@ -49,7 +49,7 @@ Details in [Models](/docs/models/index).
 | `ARSENAL_MODEL_STORAGE` | `filesystem` | `filesystem` keeps model bytes in the blob directory; `seaweedfs` uses an S3 bucket. |
 | `ARSENAL_SEAWEEDFS_ENDPOINT` | required for `seaweedfs` | S3 origin without bucket or path. HTTPS, or HTTP on loopback. |
 | `ARSENAL_SEAWEEDFS_BUCKET` | required for `seaweedfs` | Bucket name. |
-| `ARSENAL_SEAWEEDFS_ACCESS_KEY` | required for `seaweedfs` | Secret. A value still starting with `bws://` is rejected. |
+| `ARSENAL_SEAWEEDFS_ACCESS_KEY` | required for `seaweedfs` | Secret. |
 | `ARSENAL_SEAWEEDFS_SECRET_KEY` | required for `seaweedfs` | Secret. |
 | `ARSENAL_SEAWEEDFS_REGION` | `us-east-1` | Region sent to the S3 API. |
 | `ARSENAL_MODEL_PUBLIC_URL` | unset | Canonical public origin, without `/huggingface`. Required for uploads from Hugging Face clients. |
