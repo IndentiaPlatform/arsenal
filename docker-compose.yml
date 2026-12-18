@@ -32,14 +32,16 @@
 
 services:
   # ---------------------------------------------------------------------------
-  # IndentiaDB (registry state, search and jobs) - evaluation trial
+  # IndentiaDB (registry state, search and jobs)
   # ---------------------------------------------------------------------------
   # Arsenal accepts plain HTTP to IndentiaDB only on a loopback address, so the
   # backend joins this container's network namespace (network_mode below) and
   # reaches it at http://127.0.0.1:7001. The `backend` alias lets Caddy reach
   # the backend at backend:8080 on the compose network. No port is published.
   indentiadb:
-    image: ghcr.io/indentiaplatform/indentiadb-trial:${INDENTIADB_TRIAL_VERSION:-latest}
+    # Pinned to one IndentiaDB build by commit. Override with INDENTIADB_IMAGE,
+    # for example to pull it from a mirror inside an air-gapped enclave.
+    image: ${INDENTIADB_IMAGE:-ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9}
     container_name: arsenal-indentiadb
     environment:
       # Credentials for IndentiaDB's own admin interfaces. Arsenal does not use

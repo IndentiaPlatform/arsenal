@@ -28,7 +28,7 @@ Indentia in 2026, which is the notice required by the Apache License, Version
 2.0, section 4(b).
 
 External runtime container images referenced by docker-compose.yml — including
-`ghcr.io/indentiaplatform/indentiadb-trial` and commercial IndentiaDB builds —
+`ghcr.io/indentiaplatform/indentiadb` and other IndentiaDB builds —
 are separate products distributed under their own terms and are NOT licensed
 under the Apache License, Version 2.0.
 

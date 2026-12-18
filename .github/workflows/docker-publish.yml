@@ -169,9 +169,9 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  BACKEND_IMAGE: ${{ github.repository }}-backend
-  OPENSCAP_IMAGE: ${{ github.repository }}-openscap
-  SCANNER_ADAPTER_IMAGE: ${{ github.repository }}-scanner-adapter
+  BACKEND_IMAGE: indentiaplatform/arsenal-backend
+  OPENSCAP_IMAGE: indentiaplatform/arsenal-openscap
+  SCANNER_ADAPTER_IMAGE: indentiaplatform/arsenal-scanner-adapter
   DOCKERHUB_BACKEND: artifactkeeper/backend
   DOCKERHUB_OPENSCAP: artifactkeeper/openscap
   DOCKERHUB_SCANNER_ADAPTER: artifactkeeper/scanner-adapter

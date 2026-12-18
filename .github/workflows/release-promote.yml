@@ -95,9 +95,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BACKEND_IMAGE: ghcr.io/${{ github.repository }}-backend
-  OPENSCAP_IMAGE: ghcr.io/${{ github.repository }}-openscap
-  ADAPTER_IMAGE: ghcr.io/${{ github.repository }}-scanner-adapter
+  BACKEND_IMAGE: ghcr.io/indentiaplatform/arsenal-backend
+  OPENSCAP_IMAGE: ghcr.io/indentiaplatform/arsenal-openscap
+  ADAPTER_IMAGE: ghcr.io/indentiaplatform/arsenal-scanner-adapter
 
 jobs:
   promote:

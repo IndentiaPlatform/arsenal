@@ -246,6 +246,14 @@ pub(crate) fn is_token_revoked(revoked_at: Option<DateTime<Utc>>) -> bool {
     revoked_at.is_some()
 }
 
+/// Whether `scopes` hold the `*` / `admin` wildcard that grants every scope.
+///
+/// The one place the wildcard policy lives (#1316); `scopes_grant_access`
+/// and the token-ceiling intersection both go through it.
+pub(crate) fn has_admin_wildcard(scopes: &[String]) -> bool {
+    scopes.iter().any(|s| s == "*") || scopes.contains(&"admin".to_string())
+}
+
 /// Check if a set of scopes grants access for a required scope.
 ///
 /// A held scope satisfies the requirement iff one of:
@@ -266,9 +274,7 @@ pub(crate) fn scopes_grant_access(scopes: &[String], required_scope: &str) -> bo
     // `*` / `admin` wildcard policy, in the #1316-canonical form (the
     // `check-no-legacy-admin-scope.sh` gate forbids `.any(...)` closures that
     // compare against "admin" and `== "*"` / `== "admin"` on one line).
-    let has_admin_wildcard =
-        scopes.iter().any(|s| s == "*") || scopes.contains(&"admin".to_string());
-    if scopes.iter().any(|s| s == required_scope) || has_admin_wildcard {
+    if scopes.iter().any(|s| s == required_scope) || has_admin_wildcard(scopes) {
         return true;
     }
     // Bare-parent satisfaction: held `write` covers required `write:artifacts`.

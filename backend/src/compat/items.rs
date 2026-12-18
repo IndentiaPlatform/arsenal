@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
+use crate::services::token_service::scopes_grant_access;
 
 use super::aql::eval::{self, FolderProps, Item};
 use super::error::ArtifactoryError;
@@ -137,11 +138,13 @@ fn read_sections(
         let Some(s) = t.sections.get("repo").filter(|s| !s.whole_repository()) else {
             continue;
         };
-        let reads = s
+        let actions: Vec<String> = s
             .actions_of(users, groups)
             .iter()
             .filter_map(|a| native_action(a))
-            .any(|a| a == "read" || a == "admin");
+            .map(str::to_owned)
+            .collect();
+        let reads = scopes_grant_access(&actions, "read");
         if !reads {
             continue;
         }

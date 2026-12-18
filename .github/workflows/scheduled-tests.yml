@@ -365,7 +365,7 @@ jobs:
           push: false
           load: true
           tags: arsenal-backend:test
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}-backend:buildcache-amd64
+          cache-from: type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-amd64
           build-args: |
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci

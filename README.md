@@ -23,11 +23,11 @@ that are not published for your version are built from the checkout, which
 takes 20 to 40 minutes the first time. See [the quick start](#rust-distribution-quick-start)
 for details and the production checklist.
 
-> **IndentiaDB trial.** The bundled database is the public
-> `ghcr.io/indentiaplatform/indentiadb-trial` image. Each trial build stops
-> working on the expiry date baked into it; the container logs that date at
-> start. Use it for evaluation, and point Arsenal at a licensed IndentiaDB for
-> production.
+> **IndentiaDB.** The bundled database is
+> `ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9`, pinned by commit so
+> every `docker compose up` runs the same build. If the package is not public
+> for your account, run `docker login ghcr.io` first. Set `INDENTIADB_IMAGE` to
+> use another build or a mirror.
 
 ## Rust distribution highlights
 
@@ -50,6 +50,23 @@ its checks. The stock compose stack serves it from the `web` service. It support
 [provider setup](web/README.md#connect-an-identity-provider) for Keycloak,
 ZITADEL and other issuers. The [coverage notes](web/spec/DELIVERY.md)
 describe the workflows available on each backend.
+
+### Sign-in page modes
+
+With an OpenID Connect or SAML provider configured, an administrator picks how
+`/login` behaves under **Administration › Identity providers › Sign-in page**:
+
+| Mode | What users see at `/login` |
+| --- | --- |
+| `form` (default) | The username and password form, plus a button per SSO provider |
+| `sso` | Only the single sign-on buttons; the password form is hidden |
+| `sso_redirect` | No sign-in page: the browser goes straight to the chosen provider |
+
+`/login?local` always shows the full password form, so an administrator can
+still sign in when the identity provider is down. After signing out, users see
+the SSO button instead of being redirected straight back. The setting is
+`login_page` in `PATCH /api/v1/admin/settings/system`, and every change is
+audited. It falls back to `form` while no SSO provider is enabled.
 
 ## Run Arsenal on IndentiaDB
 
@@ -559,7 +576,7 @@ docker compose up -d
 
 | Service | What it runs |
 | --- | --- |
-| `indentiadb` | IndentiaDB trial (`ghcr.io/indentiaplatform/indentiadb-trial`) |
+| `indentiadb` | IndentiaDB (`ghcr.io/indentiaplatform/indentiadb`, pinned by commit; override with `INDENTIADB_IMAGE`) |
 | `backend` | The `arsenal` API, sharing IndentiaDB's network namespace so it reaches the database over loopback |
 | `trivy`, `openscap` | Vulnerability and compliance scanners |
 | `web` | Caddy serving the web UI and routing the API and package formats to the backend, on ports 30080 and 30443 |
@@ -578,10 +595,10 @@ without cloning, run the [quickstart installer](scripts/install.sh):
 
 Before production:
 
-- Replace the trial with a licensed IndentiaDB. Set `INDENTIADB_URL` (HTTPS),
-  `ARSENAL_TENANT` and `INDENTIADB_TOKEN`, remove the `indentiadb` service and
-  the backend's `network_mode`, and give the backend its own network alias
-  `backend`.
+- Run IndentiaDB as a managed cluster rather than the single bundled container.
+  Set `INDENTIADB_URL` (HTTPS), `ARSENAL_TENANT` and `INDENTIADB_TOKEN`, remove
+  the `indentiadb` service and the backend's `network_mode`, and give the
+  backend its own network alias `backend`.
 - Set `SITE_ADDRESS` and `AK_EXTERNAL_URL` to your domain so Caddy obtains a
   certificate.
 - Supply `JWT_SECRET`, `AK_WEBHOOK_SECRET_KEY` and `ADMIN_PASSWORD` from your
@@ -602,8 +619,6 @@ it describes:
 - **[MCP registry](docs/mcp-registry.md)** — Host an MCP server catalog for VS Code, Copilot and `mcp-publisher`; every package a server runs resolves to an Arsenal repository and is gated like any other artifact
 - **[Hugging Face proxy](docs/huggingface.md)** — Proxy and cache huggingface.co for `huggingface_hub` / `hf download` via `HF_ENDPOINT`
 - **[Bazel module registries](docs/bazel.md)** — `--registry=` setup, and how a hosted module name hides the upstream versions in a virtual repository
-- **[Air-gapped deployments](docs/air-gapped.md)**: Seed-then-disconnect, low-side/high-side peer replication, offline Remote and scanner settings, the background jobs that reach out, and a verification checklist
-- **[Proxy cache freshness](docs/proxy-cache-freshness.md)** — How mutable metadata and immutable artifacts expire on different schedules, and why an upstream yank surfaces as a resolution failure while the artifact still serves
 
 ## Project Structure
 
@@ -759,8 +774,8 @@ under the MIT License; the retained upstream text is in [LICENSE-MIT](LICENSE-MI
 attributions.
 
 The Apache License 2.0 applies only to the source code in this repository. External container images
-referenced by `docker-compose.yml` — including `ghcr.io/indentiaplatform/indentiadb-trial` and
-commercial IndentiaDB builds — are distributed under their own terms and are not licensed under
+referenced by `docker-compose.yml` — including `ghcr.io/indentiaplatform/indentiadb` and
+other IndentiaDB builds — are distributed under their own terms and are not licensed under
 Apache-2.0.
 
 ---

@@ -154,7 +154,7 @@ registry you already have inside the enclave.
 
 | Service | Image in `docker-compose.yml` |
 | --- | --- |
-| `indentiadb` | `ghcr.io/indentiaplatform/indentiadb-trial` (evaluation only; use your licensed IndentiaDB in an enclave) |
+| `indentiadb` | `ghcr.io/indentiaplatform/indentiadb` (pinned by commit; set `INDENTIADB_IMAGE` to your mirror) |
 | `backend` | `ghcr.io/indentiaplatform/arsenal-backend` |
 | `web` | `ghcr.io/indentiaplatform/arsenal-web` (Caddy with the web UI) |
 | `openscap` | `ghcr.io/indentiaplatform/arsenal-openscap` |

@@ -57,6 +57,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::AppError;
 use crate::services::auth_service::{AuthService, TokenPair};
+use crate::services::token_service::has_admin_wildcard;
 
 use super::auth::{CompatPrincipal, CredentialRejected, AUTH_REQUIRED, BAD_CREDENTIALS};
 use super::error::{AccessError, ArtifactoryError};
@@ -393,7 +394,7 @@ pub fn group_ceiling(rows: &[(Uuid, Vec<String>)]) -> (Vec<String>, Vec<Uuid>) {
 }
 
 fn wildcard(scopes: &[String]) -> bool {
-    scopes.iter().any(|s| s == "*" || s == "admin")
+    has_admin_wildcard(scopes)
 }
 
 /// Intersect two action ceilings (`None` = unrestricted).
