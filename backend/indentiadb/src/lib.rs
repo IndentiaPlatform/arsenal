@@ -4,6 +4,7 @@ mod db;
 mod files;
 mod jobs;
 mod models;
+mod oci;
 mod oidc;
 mod search;
 mod session;
@@ -122,6 +123,9 @@ pub async fn serve(
         .parse::<u16>()?;
     let routes = Router::new()
         .merge(models::router())
+        .route("/api/v1/containers", get(oci::overview).post(oci::update))
+        .route("/api/v1/containers/evidence", get(oci::evidence))
+        .route("/api/v1/containers/manifest", get(oci::manifest))
         .route(
             "/api/v1/me",
             get(|Extension(user): Extension<Identity>| async move { Json(user) }),
@@ -149,6 +153,7 @@ pub async fn serve(
         )
         .route_layer(middleware::from_fn_with_state(db.clone(), authorize))
         .merge(models::ticket_router())
+        .merge(oci::routes())
         .route("/api/v1/auth/login", post(session::login))
         .route("/api/v1/auth/logout", post(session::logout))
         .route("/api/v1/auth/refresh", post(session::refresh))

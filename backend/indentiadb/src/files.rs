@@ -61,7 +61,7 @@ pub(super) fn blob(db: &Db, hash: &str) -> ApiResult<std::path::PathBuf> {
     }
     Ok(db.root.join(&db.tenant).join(&hash[..2]).join(hash))
 }
-async fn resolve(db: &Db, repo: &str, path: &str) -> ApiResult<(Option<String>, Value)> {
+pub(super) async fn resolve(db: &Db, repo: &str, path: &str) -> ApiResult<(Option<String>, Value)> {
     let key = format!("{repo}/{path}");
     let ns = &db.ns;
     let live = db

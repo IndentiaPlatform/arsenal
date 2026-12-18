@@ -230,8 +230,13 @@ kbd {
 .ar-rail:not([data-expanded="true"]) span {
   display: none;
 }
+/* Expanded, the rail grows to its longest label ("Identiteitsproviders",
+   "Containerrepositories") up to a cap; past the cap a label wraps onto a
+   second line at a hyphenation point for the page language (<html lang>). */
 .ar-rail[data-expanded="true"] {
-  width: 172px;
+  width: max-content;
+  min-width: 172px;
+  max-width: 240px;
 }
 .ar-rail[data-expanded="true"] :is(a, button) {
   display: flex;
@@ -243,7 +248,12 @@ kbd {
   gap: 10px;
   text-align: left;
   font-size: 13px;
-  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+.ar-rail[data-expanded="true"] span {
+  min-width: 0;
+  hyphens: auto;
+  overflow-wrap: break-word;
 }
 .ar-rail .ar-rail-fold {
   margin-top: auto;
@@ -251,10 +261,12 @@ kbd {
 .ar-drawer .ar-nav {
   flex-shrink: 1;
   min-width: 0;
-  overflow-wrap: anywhere;
+  hyphens: auto;
+  overflow-wrap: break-word;
 }
 .ar-drawer .ar-rail[data-expanded="true"] {
-  width: min(45vw, 172px);
+  min-width: 0;
+  max-width: min(48vw, 240px);
 }
 .ar-rail svg {
   flex: none;
@@ -498,6 +510,10 @@ kbd {
   border: 1px solid var(--input);
   border-radius: 6px;
   background: var(--background);
+}
+/* Keep room for NativeSelect's chevron; plain selects get theirs from @indentia/ui. */
+.ar-form [data-slot="native-select"] {
+  padding-inline-end: 2.25rem;
 }
 .ar-form [role="alert"] {
   color: var(--destructive);

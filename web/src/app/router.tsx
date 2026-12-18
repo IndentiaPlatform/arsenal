@@ -4,9 +4,9 @@ import { AdminRoute } from "./AdminRoute";
 import { AuthGate } from "./AuthGate";
 import { Shell } from "./Shell";
 import { SpaLinks } from "./SpaLinks";
-import { lazy, type ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { SYSTEM_CONFIG, type Call } from "../api/served";
-import { NotServed, Served } from "../components/State";
+import { Loading, NotServed, Served } from "../components/State";
 import { LoginPage } from "../pages/LoginPage";
 import { AuthCallbackPage } from "../pages/AuthCallbackPage";
 import { LogoutPage } from "../pages/LogoutPage";
@@ -15,6 +15,7 @@ import { SearchPage } from "../pages/SearchPage";
 import { NotFoundPage } from "../pages/NotFoundPage";
 
 // Load feature modules when their routes are visited.
+const DocsPage = lazy(() => import("../docs/DocsPage").then((m) => ({ default: m.DocsPage })));
 const ProvidersPage = lazy(() => import("../identity/ProvidersPage").then((m) => ({ default: m.ProvidersPage })));
 const ScanningPage = lazy(() => import("../scanning/ScanningPage").then((m) => ({ default: m.ScanningPage })));
 const GovernancePage = lazy(() => import("../governance/GovernancePage").then((m) => ({ default: m.GovernancePage })));
@@ -191,6 +192,15 @@ export const routes: RouteObject[] = [
   { path: "/callback", element: <AuthCallbackPage /> },
   { path: "/auth/callback", element: <AuthCallbackPage /> },
   { path: "/logout", element: <LogoutPage /> },
+  // Documentation: public, outside the sign-in gate and the shell (works for every runtime).
+  {
+    path: "/docs/*",
+    element: (
+      <Suspense fallback={<Loading />}>
+        <DocsPage />
+      </Suspense>
+    ),
+  },
   {
     element: <AppLayout />,
     children: [

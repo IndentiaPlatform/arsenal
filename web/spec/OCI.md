@@ -24,3 +24,20 @@ and the [OCI Distribution specification](https://github.com/opencontainers/distr
 | Distribution | Authorize clients per repository, verify hashes and manifest dependencies, support resumable layer transport, tags and multi-platform indexes. |
 | Operations | Track pruning, quotas, mirror rules, event notifications, robot access, scanning and SBOM evidence, signing, replication and garbage collection separately. No inferred security approval. |
 | Checks | Use a real isolated IndentiaDB tenant. Exercise an OCI client, access denials and browser workflows on desktop and phone. Document optional services and unsupported behavior. |
+
+## Not provided by this runtime
+
+The workspace lists these on the Builds page and in repository settings, so an
+absent control never reads as a passed check.
+
+- Dockerfile builds: a build packages one reviewed file as a scratch layer. No
+  Dockerfile, shell or user command executes.
+- Build triggers: no VCS provider, webhook or CI trigger starts a build.
+- Vulnerability scanning: no scanner runs. Tags show only inventory evidence
+  published for a digest.
+- Signing: signatures are stored as ordinary artifacts and never verified.
+- Geo-replication: blobs live in one storage location. Mirroring copies between
+  repositories of this registry only.
+- Garbage collection: retention removes tags. Unreferenced blobs stay and count
+  towards storage.
+- External notifications: notifications appear in the browser only.

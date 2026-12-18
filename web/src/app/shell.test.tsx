@@ -38,7 +38,9 @@ describe("nav model", () => {
     expect(appPathFor("/admin/settings?project=a", origin, routes)).toBe("/admin/settings?project=a");
     expect(appPathFor("/tokens", origin, routes)).toBe("/tokens");
     expect(appPathFor("https://elsewhere.example/tokens", origin, routes)).toBeNull();
-    expect(appPathFor("/docs/handbook", origin, routes)).toBeNull();
+    expect(appPathFor("/handbook/intro", origin, routes)).toBeNull();
+    // The in-app documentation is one of our pages.
+    expect(appPathFor("/docs/concepts/index#top", origin, routes)).toBe("/docs/concepts/index#top");
   });
 });
 

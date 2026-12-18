@@ -258,7 +258,7 @@ try {
       return;
     }
     if (local && pathname.startsWith("/realms/dev/")) return issueRequest(req, res);
-    if (/^\/(api|artifactory|huggingface)\//.test(pathname)) {
+    if (/^\/(api|v2|artifactory|huggingface)\//.test(pathname)) {
       const proxy = http.request(backend + req.url, { method: req.method, headers: req.headers }, (reply) => {
         res.writeHead(reply.statusCode, reply.headers);
         reply.pipe(res);

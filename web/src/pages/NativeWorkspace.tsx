@@ -12,7 +12,7 @@ import { ModelsPage } from "../models/ModelsPage";
 import { allows, registry, myGrants } from "../api/native";
 import { ConfirmAction } from "../components/ConfirmAction";
 import type { ArtifactSearchInfo } from "../api/types";
-import { useState } from "react";
+import { lazy, useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Link, useLocation } from "react-router";
 import { Button } from "@indentia/ui/primitives/button";
@@ -22,6 +22,7 @@ import { artifactory, artifactoryPaths, auth, buildUrl } from "../api";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
 
+const Containers = lazy(() => import("../containers/Containers").then((m) => ({ default: m.Containers })));
 function NativeIdentity() {
   const nl = useI18n().locale === "nl";
   const providers = useQuery({ queryKey: ["sso-providers"], queryFn: ({ signal }) => auth.ssoProviders(signal) });
@@ -431,6 +432,7 @@ function ReaderCatalog() {
 export function NativeWorkspace({ admin }: { admin: boolean }) {
   const { pathname, search } = useLocation();
   const nl = useI18n().locale === "nl";
+  if (/^\/(organizations|containers|container-builds|usage-logs)(\/|$)/.test(pathname)) return <Containers />;
   if (admin && pathname === "/admin/oidc") return <NativeIdentity />;
   if (admin && pathname === "/admin/supply-chain") return <SupplyChain />;
   if (admin && pathname === "/admin/jobs") return <Jobs />;

@@ -1589,7 +1589,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 | [L-bc0254bc92](api-endpoints.jsonl#L606) | POST /worker/api/v1/workers | No exact client match |
 | [L-a7c33694dc](api-endpoints.jsonl#L682) | PUT /worker/api/v1/workers | No exact client match |
 
-## Client calls verified against route declarations only (46)
+## Client calls verified against route declarations only (50)
 
 - `DELETE /api/v1/admin/sso/oidc/:p`
 - `DELETE /api/v1/security/findings/:p/acknowledge`
@@ -1599,6 +1599,9 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 - `DELETE /xray/api/v2/policies/:p`
 - `DELETE /xray/api/v2/watches/:p`
 - `GET /api/v1/admin/sso/oidc`
+- `GET /api/v1/containers`
+- `GET /api/v1/containers/evidence`
+- `GET /api/v1/containers/manifest`
 - `GET /api/v1/curation/packages`
 - `GET /api/v1/jobs`
 - `GET /api/v1/jobs/:p`
@@ -1617,6 +1620,7 @@ Generated with `node scripts/inventory.mjs`. These are reference requirements, i
 - `PATCH /api/v1/admin/sso/oidc/:p/toggle`
 - `POST /api/v1/admin/sso/oidc`
 - `POST /api/v1/admin/sso/oidc/:p/groups`
+- `POST /api/v1/containers`
 - `POST /api/v1/curation/packages/:p/approve`
 - `POST /api/v1/curation/packages/:p/block`
 - `POST /api/v1/jobs`

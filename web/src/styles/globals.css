@@ -7,10 +7,18 @@
 
 /* Collect utilities used inside the shared components as well. */
 @source "../../node_modules/@indentia/ui/dist/primitives";
-@source "../../node_modules/@indentia/ui/dist/ops/{data,forms,shell,kpi,agentic}";
+@source "../../node_modules/@indentia/ui/dist/ops/{data,forms,shell,kpi,agentic,charts}";
 @source "../../node_modules/@indentia/ui/dist/components/file-browser";
 
 @layer base {
+  /* Tailwind v4 defaults `border` to currentColor; use the theme line colour
+   * so plain inputs and selects do not draw a white border in dark mode. */
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    border-color: var(--color-border, currentColor);
+  }
   :root {
     color-scheme: light dark;
     --font-display: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;

@@ -1,10 +1,10 @@
 Arsenal
 Copyright 2026 Indentia
 
-Arsenal is a fork of Artifact Keeper.
+Arsenal contains code derived from Artifact Keeper.
 
   Artifact Keeper — https://github.com/artifact-keeper/artifact-keeper
-  Forked from commit 17323002 (2026-11-20)
+  Derived from commit 17323002 (2026-11-20)
   Copyright (c) 2026 Brandon Geraci
   Licensed under the MIT License (see LICENSE-MIT)
 

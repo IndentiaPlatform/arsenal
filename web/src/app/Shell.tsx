@@ -8,11 +8,16 @@ import {
   Boxes,
   Box,
   BookOpen,
+  CircleHelp,
   Braces,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
   CircleUserRound,
+  Building2,
+  Container,
+  Hammer,
+  ScrollText,
   CloudCog,
   CodeXml,
   Cpu,
@@ -69,6 +74,7 @@ import { useProjectScope, withScope } from "./scope";
 import { SetMeUpDialog } from "../setmeup/SetMeUpDialog";
 import { Loading } from "../components/State";
 import { Attribution, Brand } from "./Brand";
+import { docsPathFor } from "../docs/help";
 
 const NativeWorkspace = lazy(() => import("../pages/NativeWorkspace").then((m) => ({ default: m.NativeWorkspace })));
 const icons: Record<string, LucideIcon> = {
@@ -148,6 +154,8 @@ function persist(name: string, value: string) {
   }
 }
 
+const matchesNative = (url: string, path: string) =>
+  url === path || (["/organizations", "/containers"].includes(path) && url.startsWith(path + "/"));
 function registryPages(isAdmin: boolean, { t, locale }: ReturnType<typeof useI18n>) {
   const nl = locale === "nl";
   return [
@@ -157,6 +165,10 @@ function registryPages(isAdmin: boolean, { t, locale }: ReturnType<typeof useI18
       icon: Cpu,
       label: isAdmin ? t("nav.models") : nl ? "Modelcatalogus" : "Model catalog",
     },
+    { path: "/organizations", icon: Building2, label: nl ? "Organisaties" : "Organizations" },
+    { path: "/containers", icon: Container, label: nl ? "Containerrepositories" : "Container repositories" },
+    { path: "/container-builds", icon: Hammer, label: "Builds" },
+    { path: "/usage-logs", icon: ScrollText, label: nl ? "Gebruikslog" : "Usage logs" },
     ...(isAdmin
       ? [
           { path: "/admin/supply-chain", icon: ShieldCheck, label: nl ? "Toeleveringsketen" : "Supply chain" },
@@ -208,6 +220,12 @@ function Navigation({
       <span>{nl ? "Inklappen" : "Collapse"}</span>
     </button>
   );
+  const docsLink = (
+    <Link to="/docs" title={t("nav.docs")} aria-label={t("nav.docs")} onClick={close}>
+      <BookOpen />
+      <span>{t("nav.docs")}</span>
+    </Link>
+  );
   if (native) {
     const destinations = registryPages(isAdmin, i18n);
     return (
@@ -219,29 +237,33 @@ function Navigation({
               to={path}
               aria-label={label}
               title={label}
-              aria-current={path === pathname ? "page" : undefined}
+              aria-current={matchesNative(pathname, path) ? "page" : undefined}
               onClick={close}
             >
               <Icon />
               <span>{label}</span>
             </Link>
           ))}
+          {docsLink}
           {toggleRail}
         </nav>
         <nav className="ar-nav" aria-label={t("nav.sidebar")}>
           {[
             destinations.slice(0, 2),
-            destinations.slice(2, -1).filter((d) => d.path !== "/admin/oidc"),
+            destinations.slice(2, 6),
+            destinations.slice(6, -1).filter((d) => d.path !== "/admin/oidc"),
             destinations.filter((d) => ["/profile", "/admin/oidc"].includes(d.path)),
           ].map(
             (group, i) =>
               group.length > 0 && (
                 <div key={i}>
-                  <strong>{["Registry", nl ? "Operaties" : "Operations", nl ? "Identiteit" : "Identity"][i]}</strong>
+                  <strong>
+                    {["Registry", "Containers", nl ? "Operaties" : "Operations", nl ? "Identiteit" : "Identity"][i]}
+                  </strong>
                   {group.map(({ path, icon: Icon, label }) => (
                     <button
                       key={path}
-                      aria-current={pathname === path ? "page" : undefined}
+                      aria-current={matchesNative(pathname, path) ? "page" : undefined}
                       onClick={() => {
                         navigate(path);
                         close();
@@ -312,6 +334,7 @@ function Navigation({
             <span>{t("nav.admin.services")}</span>
           </Link>
         )}
+        {docsLink}
         {toggleRail}
       </nav>
       <nav className="ar-nav" aria-label={t("nav.sidebar")}>
@@ -384,7 +407,7 @@ export function Shell() {
     .flatMap((s) => s.items)
     .find((i) => i.id === current?.id);
   const title = native
-    ? (registryPages(isAdmin, i18n).find((d) => d.path === pathname)?.label ??
+    ? (registryPages(isAdmin, i18n).find((d) => matchesNative(pathname, d.path))?.label ??
       (pathname === "/models"
         ? t("nav.models")
         : /^(\/artifacts|\/repositories|\/search)(\/|$)/.test(pathname)
@@ -485,6 +508,14 @@ export function Shell() {
           )}
         </div>
         <div className="ar-tools">
+          <Link
+            className="ar-icon"
+            to={docsPathFor(pathname)}
+            title={t("docs.help")}
+            aria-label={t("docs.help")}
+          >
+            <CircleHelp />
+          </Link>
           <button
             className="ar-icon"
             aria-label={nl ? "English" : "Nederlands"}

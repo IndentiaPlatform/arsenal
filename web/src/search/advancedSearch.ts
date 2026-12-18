@@ -74,7 +74,8 @@ export function parseAdvanced(params: URLSearchParams): AdvancedQuery | undefine
 /** The URL for a search: the advanced criteria replace the name query, page 1. */
 export function advancedParams(query: AdvancedQuery | undefined, base: URLSearchParams): URLSearchParams {
   const next = new URLSearchParams(base);
-  for (const k of [...ADVANCED_PARAMS, "q", "page"]) next.delete(k);
+  // `nl` is a natural-language question (NaturalSearch.tsx): advanced criteria replace it too.
+  for (const k of [...ADVANCED_PARAMS, "q", "page", "nl"]) next.delete(k);
   next.set("type", "artifacts");
   if (!query) return next;
   next.set("adv", query.kind);
