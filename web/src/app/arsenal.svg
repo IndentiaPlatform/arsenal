@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Arsenal">
+  <defs>
+    <linearGradient id="tide" x1="0" y1=".35" x2="1" y2=".6">
+      <stop stop-color="#00b792"/>
+      <stop offset=".46" stop-color="#13b2b9"/>
+      <stop offset="1" stop-color="#3987ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tide)" fill-rule="evenodd" d="
+    M64 6 C57 6 54 9 51 15 L5 105
+    C0 115 13 123 19 113 L21 109
+    C39 126 89 126 107 109 L109 113
+    C115 123 128 115 123 105 L77 15
+    C74 9 71 6 64 6Z
+    M64 25 a9 9 0 1 1 0 18 a9 9 0 1 1 0-18Z
+    M48 52 Q64 48 80 52 L86 64
+    C78 72 50 72 42 64Z
+    M38 73 C49 83 79 83 90 73 L95 83
+    C81 94 47 94 33 83Z
+    M29 92 C45 106 83 106 99 92 L103 101
+    C87 116 41 116 25 101Z"/>
+</svg>

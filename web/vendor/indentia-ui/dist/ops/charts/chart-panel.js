@@ -1,0 +1,7 @@
+import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { cn } from "../../lib/utils.js";
+import { Skeleton } from "../../primitives/skeleton.js";
+export function ChartPanel({ title, subtitle, toolbar, loading = false, empty = false, emptyMessage = "No data", className, contentClassName, children, }) {
+    return (_jsxs("section", { "aria-label": title, className: cn("rounded-md border border-border bg-card text-card-foreground", className), children: [_jsxs("header", { className: "flex items-start justify-between gap-3 px-4 pb-2 pt-3", children: [_jsxs("div", { className: "min-w-0", children: [_jsx("h3", { className: "truncate text-xs font-semibold uppercase tracking-wider", children: title }), subtitle ? (_jsx("p", { className: "mt-0.5 truncate text-[11px] text-muted-foreground", children: subtitle })) : null] }), toolbar ? (_jsx("div", { className: "flex shrink-0 items-center gap-1.5", children: toolbar })) : null] }), _jsx("div", { className: cn("px-4 pb-4", contentClassName), children: loading ? (_jsxs("div", { className: "space-y-2", "aria-busy": "true", children: [_jsx(Skeleton, { className: "h-40 w-full" }), _jsx(Skeleton, { className: "h-3 w-1/3" })] })) : empty ? (_jsx("div", { className: "flex h-40 items-center justify-center text-xs text-muted-foreground", children: emptyMessage })) : (children) })] }));
+}
+//# sourceMappingURL=chart-panel.js.map

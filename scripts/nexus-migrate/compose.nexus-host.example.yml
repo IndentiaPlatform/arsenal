@@ -1,0 +1,35 @@
+# Arsenal in place of a Nexus container behind an existing reverse proxy (docker compose).
+#
+# The service is called `nexus` and listens where Nexus did (8081 HTTP, the docker
+# connectors on their httpPort), so a reverse proxy with `upstream nexus { server nexus:8081; }`
+# and `server nexus:8082` needs no change. Bring it up next to Nexus first under another
+# service name and port, run nexus_migrate.py, verify, then swap the names; switching back
+# is the same swap. Pin images by digest; the values below are placeholders.
+services:
+  nexus:  # Arsenal, under the name the proxy already uses
+    image: ${ARSENAL_BACKEND_IMAGE:?quay.example.com/arsenal/arsenal-backend@sha256:...}
+    restart: unless-stopped
+    environment:
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set a disposable tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set the tenant token}"
+      JWT_SECRET: ${ARSENAL_JWT_SECRET:?}
+      ADMIN_PASSWORD: ${ARSENAL_ADMIN_PASSWORD:?}   # first boot only; nexus_migrate.py sets the Nexus one
+      ENVIRONMENT: production
+      BIND_ADDRESS: 0.0.0.0:8081                     # the Nexus HTTP port
+      GRPC_BIND_IP: 127.0.0.1
+      METRICS_BIND_IP: 127.0.0.1
+      STORAGE_BACKEND: filesystem
+      STORAGE_PATH: /data/storage
+      BACKUP_PATH: /data/backups
+      SCAN_WORKSPACE_PATH: /data/scan-workspace
+      RUST_LOG: info
+      LOG_ANSI: never
+      # Nexus answers 404 at the host root's /.well-known/terraform.json (each terraform
+      # repository has its own); Artifactory serves one there. Pick the Nexus behaviour.
+      TERRAFORM_HOST_DISCOVERY: none
+    # docker connectors bind <BIND_ADDRESS ip>:<docker.httpPort> of each repository
+    # (5000 and 8082 here), inside the compose network like Nexus's did
+    volumes:
+      - /opt/arsenal/data:/data
+    # the image's own HEALTHCHECK (`arsenal healthcheck`, GET /health) applies

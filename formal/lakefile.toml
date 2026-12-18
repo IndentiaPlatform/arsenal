@@ -1,0 +1,10 @@
+name = "arsenal-formal"
+version = "0.1.0"
+defaultTargets = ["Arsenal", "ak-oracle"]
+
+[[lean_lib]]
+name = "Arsenal"
+
+[[lean_exe]]
+name = "ak-oracle"
+root = "Oracle"

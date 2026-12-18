@@ -1,0 +1,7 @@
+import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { cn } from "../../lib/utils.js";
+/** Consistent title and action hierarchy for operational screens. */
+export function PageHeading({ title, description, icon, actions, className }) {
+    return _jsxs("header", { "data-slot": "page-heading", className: cn("flex flex-col items-start justify-between gap-4 border-b border-border pb-5 sm:flex-row sm:flex-wrap", className), children: [_jsxs("div", { className: "flex w-full min-w-0 items-start gap-3 sm:w-auto sm:flex-[1_1_18rem]", children: [icon ? _jsx("span", { "aria-hidden": "true", className: "mt-0.5 flex size-10 shrink-0 items-center justify-center rounded-xl border border-border bg-card text-primary [&_svg]:size-5", children: icon }) : null, _jsxs("div", { className: "min-w-0", children: [_jsx("h1", { className: "break-words font-display text-2xl font-semibold tracking-tight sm:text-3xl", children: title }), description ? _jsx("p", { className: "mt-1.5 max-w-3xl text-sm leading-relaxed text-muted-foreground", children: description }) : null] })] }), actions ? _jsx("div", { className: "flex flex-wrap items-center gap-2", children: actions }) : null] });
+}
+//# sourceMappingURL=page-heading.js.map

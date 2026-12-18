@@ -1,0 +1,61 @@
+# OIDC Bootstrap E2E Test
+# Tests that OIDC env vars are bootstrapped into the database on startup.
+# Uses SKIP_ADMIN_PROVISIONING=true to verify the chicken-and-egg fix.
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.7.3
+    container_name: oidc-boot-keycloak
+    environment:
+      # Renamed in Keycloak 26.0 (see sso-e2e/docker-compose.yml).
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+      # KC_HOSTNAME_STRICT_HTTPS was removed in the 26.x hostname v2 rework;
+      # an unrecognised option aborts `start-dev` at startup.
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: "xforwarded"
+    command: start-dev
+    ports:
+      - "8180:8080"
+
+  backend:
+    image: ak-test-oidc:local
+    container_name: oidc-boot-backend
+    depends_on:
+      keycloak:
+        condition: service_started
+    user: root
+    volumes:
+      - backend_data:/data
+    environment:
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
+      JWT_SECRET: test-jwt-secret-for-oidc-bootstrap-testing
+      STORAGE_PATH: /data/storage
+      PLUGINS_ENABLED: "false"
+      RUST_LOG: info,arsenal_backend=debug
+
+      # Key: SKIP admin provisioning to test the bootstrap path
+      SKIP_ADMIN_PROVISIONING: "true"
+
+      # OIDC env vars that should be bootstrapped into oidc_configs table
+      OIDC_NAME: Test Keycloak OIDC
+      OIDC_ISSUER: http://keycloak:8080/realms/artifact-keeper
+      OIDC_CLIENT_ID: artifact-keeper
+      OIDC_CLIENT_SECRET: artifact-keeper-secret
+      OIDC_REDIRECT_URI: http://localhost:8080/api/v1/auth/sso/oidc/default/callback
+      OIDC_GROUPS_CLAIM: roles
+      OIDC_SCOPES: "openid email profile"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  backend_data:

@@ -1,0 +1,217 @@
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
+import { describe, expect, it } from "vitest";
+import { server } from "../mocks/server";
+import { state } from "../mocks/handlers";
+import { renderApp } from "../test/render";
+import {
+  artifactHits,
+  packageHits,
+  parseSearchType,
+  searchHref,
+  storageUriToItem,
+  wildcardMatcher,
+  wildcardRegExp,
+} from "./model";
+import { pushRecent, readRecent, RECENT_KEY, RECENT_MAX } from "./recent";
+
+const header = async () => (await screen.findAllByRole("banner", {}, { timeout: 3000 }))[0];
+
+describe("search model", () => {
+  it("matches wildcards case-insensitively and escapes regex characters", () => {
+    expect(wildcardMatcher("EXA*le")("my-example.jar")).toBe(true);
+    expect(wildcardMatcher("a?c")("xabcx")).toBe(true);
+    expect(wildcardMatcher("a.c")("abc")).toBe(false);
+    expect(wildcardRegExp("*.jar", true).test("x.jar")).toBe(true);
+    expect(wildcardRegExp("*.jar", true).test("x.jar.sha1")).toBe(false);
+  });
+
+  it("maps storage URIs to tree routes", () => {
+    expect(storageUriToItem("http://h/artifactory/api/storage/libs/com/a%20b.jar")).toEqual({ repo: "libs", path: "com/a b.jar" });
+    expect(storageUriToItem("http://h/other")).toBeNull();
+    expect(artifactHits(["/artifactory/api/storage/libs/com/a.jar", "nope"])).toEqual([
+      { id: "artifacts:libs/com/a.jar", type: "artifacts", label: "a.jar", detail: "libs/com/a.jar", to: "/artifacts/libs/com/a.jar" },
+    ]);
+  });
+
+  it("collapses the files of one package into one hit", () => {
+    const hits = packageHits("requ", ["requests/2.0/requests-2.0.whl", "requests/2.0/requests-2.0.tar.gz", "other/x"]);
+    expect(hits).toEqual([{ id: "packages:requests", type: "packages", label: "requests", detail: "2", to: "/packages?q=requests" }]);
+  });
+
+  it("parses types and builds result URLs with the project scope", () => {
+    expect(parseSearchType("builds")).toBe("builds");
+    expect(parseSearchType("bogus")).toBe("artifacts");
+    expect(searchHref("builds", " x ", "alpha")).toBe("/search?type=builds&q=x&project=alpha");
+  });
+
+  it("keeps a bounded, de-duplicated recent list and ignores junk", () => {
+    for (let i = 0; i < RECENT_MAX + 2; i++) pushRecent({ kind: "query", type: "builds", label: `q${i}`, to: `/search?q=${i}` });
+    pushRecent({ kind: "query", type: "builds", label: "q3", to: "/search?q=3" });
+    const list = readRecent();
+    expect(list).toHaveLength(RECENT_MAX);
+    expect(list[0].label).toBe("q3");
+    expect(list.filter((e) => e.to === "/search?q=3")).toHaveLength(1);
+    localStorage.setItem(RECENT_KEY, JSON.stringify([{ kind: "item", type: "x", label: "a", to: "/a" }, { to: "//evil" }]));
+    expect(readRecent()).toEqual([]);
+    localStorage.setItem(RECENT_KEY, "{not json");
+    expect(readRecent()).toEqual([]);
+  });
+});
+
+describe("header search", () => {
+  it("opens the result page on Enter and lists artifacts linked to the tree", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/");
+    const box = await within(await header()).findByRole("textbox", { name: "Search Artifacts…" });
+    await user.type(box, "example{Enter}");
+    expect(router.state.location.pathname).toBe("/search");
+    expect(router.state.location.search).toBe("?type=artifacts&q=example");
+    const results = await screen.findByRole("region", { name: "Search results" });
+    const link = within(results).getByRole("link", { name: "example-1.0.jar" });
+    expect(link).toHaveAttribute("href", "/artifacts/libs-release-local/com/example-1.0.jar");
+    expect(within(results).getByRole("link", { name: "example-1.0.pom" })).toBeInTheDocument();
+    expect(screen.getByText("2 results")).toBeInTheDocument();
+  });
+
+  it("searches the picked type within the header project scope", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/?project=alpha");
+    await user.selectOptions(await within(await header()).findByRole("combobox", { name: "Search in" }), "builds");
+    await user.type(within(await header()).getByRole("textbox", { name: "Search Builds…" }), "arsenal");
+    await user.click(within(await header()).getByRole("button", { name: "Search" }));
+    expect(router.state.location.search).toBe("?type=builds&q=arsenal&project=alpha");
+    const table = await screen.findByRole("table", { name: "Search results" });
+    expect(within(table).getByRole("link", { name: "arsenal-backend" })).toHaveAttribute("href", "/builds/arsenal-backend?project=alpha");
+    expect(within(table).queryByText("arsenal-web")).not.toBeInTheDocument();
+  });
+
+  it("does not search for an empty query", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/");
+    await user.type(await within(await header()).findByRole("textbox", { name: "Search Artifacts…" }), "   {Enter}");
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  it("is offered to non-admins too", async () => {
+    state.isAdmin = false;
+    renderApp("/");
+    expect(await within(await header()).findByRole("search")).toBeInTheDocument();
+  });
+});
+
+describe("search page", () => {
+  it("prompts for a query when none is given", async () => {
+    renderApp("/search");
+    expect(await screen.findByText("What are you looking for?")).toBeInTheDocument();
+  });
+
+  it("shows the empty state when nothing matches", async () => {
+    renderApp("/search?type=releaseBundles&q=zzz");
+    expect(await screen.findByText("No results")).toBeInTheDocument();
+    expect(screen.getByText("Nothing matches “zzz” in Release bundles.")).toBeInTheDocument();
+  });
+
+  it("lists release bundles (v2) and packages", async () => {
+    const { unmount } = renderApp("/search?type=releaseBundles&q=arsenal");
+    const table = await screen.findByRole("table", { name: "Search results" });
+    expect(within(table).getByRole("link", { name: "arsenal-release" })).toHaveAttribute("href", "/release-bundles/arsenal-release");
+    expect(within(table).getByText("1.2.0")).toBeInTheDocument();
+    unmount();
+    renderApp("/search?type=packages&q=requests");
+    const pkgs = await screen.findByRole("table", { name: "Search results" });
+    expect(within(pkgs).getByRole("link", { name: "requests" })).toHaveAttribute("href", "/packages?q=requests");
+  });
+
+  it("shows the error and retries", async () => {
+    let calls = 0;
+    server.use(
+      http.get("*/artifactory/api/build", () => {
+        calls += 1;
+        return calls === 1
+          ? HttpResponse.json({ errors: [{ status: 500, message: "Build index offline" }] }, { status: 500 })
+          : HttpResponse.json({ builds: [{ uri: "/nightly" }] });
+      }),
+    );
+    const user = userEvent.setup();
+    renderApp("/search?type=builds&q=night");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Build index offline");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "nightly" })).toBeInTheDocument();
+  });
+
+  it("re-runs from the page form with labelled controls", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/search?type=artifacts&q=example");
+    const form = await screen.findByRole("search", { name: "Search" });
+    await user.selectOptions(within(form).getByLabelText("Search in"), "builds");
+    const input = within(form).getByLabelText("Search for");
+    await user.clear(input);
+    await user.type(input, "nightly{Enter}");
+    expect(router.state.location.search).toBe("?type=builds&q=nightly");
+    expect(await screen.findByRole("link", { name: "nightly" })).toBeInTheDocument();
+    // The header follows the result page.
+    expect(within(await header()).getByRole("textbox", { name: "Search Builds…" })).toHaveValue("nightly");
+  });
+
+  it("renders Dutch strings", async () => {
+    renderApp("/search", "nl");
+    expect(await screen.findByText("Waar zoekt u naar?")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Zoeken" })).toBeInTheDocument();
+  });
+});
+
+describe("command palette", () => {
+  it("opens with Ctrl+K, shows live results and remembers the opened item", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/");
+    await within(await header()).findByRole("search");
+    await user.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog", { name: "Search Arsenal" });
+    expect(within(dialog).getByText("No recent searches yet.")).toBeInTheDocument();
+
+    await user.type(within(dialog).getByRole("combobox", { name: "Search everything…" }), "arsenal");
+    expect(within(dialog).getByText("Search Artifacts for “arsenal”")).toBeInTheDocument();
+    const option = await within(dialog).findByRole("option", { name: /arsenal-web/ });
+    expect(await within(dialog).findByRole("option", { name: /arsenal-release/ })).toBeInTheDocument();
+    await user.click(option);
+    expect(router.state.location.pathname).toBe("/builds/arsenal-web");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await user.keyboard("{Meta>}k{/Meta}");
+    const again = await screen.findByRole("dialog");
+    expect(within(again).getByRole("option", { name: /arsenal-web/ })).toBeInTheDocument();
+    await user.click(within(again).getByRole("option", { name: "Clear recent" }));
+    expect(within(again).getByText("No recent searches yet.")).toBeInTheDocument();
+  });
+
+  it("runs the full search with Enter and reports a failing type", async () => {
+    server.use(
+      http.get("*/lifecycle/api/v2/release_bundle/names", () =>
+        HttpResponse.json({ errors: [{ status: 503, message: "Lifecycle unavailable" }] }, { status: 503 }),
+      ),
+    );
+    const user = userEvent.setup();
+    const { router } = renderApp("/");
+    await within(await header()).findByRole("search");
+    await user.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByRole("combobox"), "ex");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Release bundles could not be searched: Lifecycle unavailable");
+    await user.keyboard("{Enter}");
+    expect(router.state.location.search).toBe("?type=artifacts&q=ex");
+  });
+
+  it("asks for two characters before searching", async () => {
+    const user = userEvent.setup();
+    renderApp("/");
+    await within(await header()).findByRole("search");
+    await user.keyboard("{Control>}k{/Control}");
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByRole("combobox"), "e");
+    expect(within(dialog).getByText("Type at least two characters.")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});

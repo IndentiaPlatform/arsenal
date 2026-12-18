@@ -1,0 +1,2 @@
+export { WorkbenchRail, type WorkbenchRailBrand, type WorkbenchRailItem, type WorkbenchRailItemRenderContext, type WorkbenchRailProps, type WorkbenchRailToggleRenderContext, type WorkbenchRailUser, } from "../cinematic/core/workbench-rail.js";
+//# sourceMappingURL=workbench-rail.d.ts.map

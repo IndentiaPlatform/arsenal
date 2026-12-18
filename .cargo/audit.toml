@@ -1,0 +1,107 @@
+# Configuration for cargo-audit
+# See https://github.com/rustsec/rustsec/tree/main/cargo-audit
+
+[advisories]
+# List of advisory IDs to ignore
+ignore = [
+    # rsa 0.9.10 - Marvin Attack timing sidechannel
+    # Review the remaining RSA callers when upgrading their dependencies.
+    # 1. An attacker to have network access to the server
+    # 2. Ability to measure timing differences with high precision
+    # 3. The server to be using RSA for authentication
+    # Risk is low for our use case as we don't use MySQL or RSA authentication.
+    "RUSTSEC-2023-0071",
+
+    # wasmtime advisories from the 2026-04-09 batch (RUSTSEC-2026-0086,
+    # 0088, 0089, 0094, 0095, 0096) are resolved by the wasmtime 24 -> 36.0.7
+    # upgrade tracked in issue #691. No wasmtime ignores needed.
+
+    # rand unsoundness: aliased mutable references when both `log` and
+    # `thread_rng` features are enabled and a custom logger reentrantly calls
+    # rand::rng() during reseed. Reaches us only via transitive deps
+    # (totp-rs, quinn-proto, object_store) that pin pre-fix rand versions
+    # (0.8.5, 0.9.2, 0.10.0; fixed in 0.8.6 / 0.9.3 / 0.10.1). We do not
+    # enable the `log` feature on `rand`, and our loggers do not call
+    # rand::rng(), so the unsound code path is unreachable from artifact-keeper.
+    # Re-evaluate once upstream deps bump their rand pins.
+    "RUSTSEC-2026-0097",
+
+    # zip extraction batch (RUSTSEC-2026-0367: SUID/SGID bits preserved on
+    # extraction; -0368: ZipArchive::extract creates symlinks pointing outside
+    # the destination; -0369: extract() applies Unix permissions through
+    # symlinks; -0429: extract() aborts the process on a symlink entry with a
+    # large declared size; all fixed in zip >= 9.0.0). Our DIRECT zip
+    # dependency and the one rattler_package_streaming pulls are both 9.x
+    # (#4705), and the backend never calls extract(): it reads entries by
+    # index and writes with ZipWriter. The ONLY remaining pre-9 instance is
+    # zip 2.4.2, a BUILD-dependency of utoipa-swagger-ui 8.1.0 (`cargo tree -i
+    # zip@2.4.2 -e normal` prints nothing): its build.rs unpacks the
+    # swagger-ui distribution vendored inside the crate with its own by_index
+    # loop and never calls extract(), at build time, and nothing from it is
+    # linked into the shipped binary. No utoipa-swagger-ui release depends on
+    # zip 9 yet (10.0.1 still requires ^8.6 and needs utoipa 6), so it cannot
+    # be upgraded out today. Remove these four once utoipa-swagger-ui builds
+    # with zip 9 or the backend moves to utoipa 6 (#4705, #5162).
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    # Same zip 2.4.2 build dependency: RUSTSEC-2026-0545 needs an AES-encrypted
+    # entry read with a password, and 2.4.2 is built without its `aes-crypto`
+    # feature. RUSTSEC-2026-0548 is in the streaming reader (ZipStreamReader,
+    # read_zipfile_from_stream), and the swagger-ui build.rs only uses
+    # ZipArchive::by_index. The backend's own zip 9.x has both fixes. Remove
+    # together with the four above (#6156).
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+
+    # crypto-bigint timing variability (RUSTSEC-2026-0387, patched only in
+    # >= 0.7.6). The 0.7.x copy (via kryptering under bergshamra) is on 0.7.6.
+    # The other copy, 0.5.5, comes from elliptic-curve 0.13, which pgp 0.14
+    # and bergshamra 0.5 both require, and the 0.5 line has no patched
+    # release. Even the latest pgp (0.21) still requires elliptic-curve 0.13,
+    # so no update removes it today. Exposure is low: the signing keys the
+    # backend generates are RSA or Ed25519, which do not use this crate, and
+    # bergshamra only verifies SAML signatures with IdP public keys.
+    # cargo-audit ignores by id, so this also covers the 0.7.x copy: keep it
+    # at >= 0.7.6. Remove once `cargo tree -i crypto-bigint@0.5.5` prints
+    # nothing (#4940).
+    "RUSTSEC-2026-0387",
+    # zstd / zstd-safe advisories of 2026-10-16 (RUSTSEC-2026-0391 zstd,
+    # -0398 and -0403 zstd-safe; patched in zstd >= 0.14.3 and zstd-safe >=
+    # 8.2.0). Every copy the backend reaches at run time is on the patched
+    # line: the direct zstd dependency, zip, async-compression and
+    # rattler_package_streaming (0.27.16) all use zstd 0.14.3 / zstd-safe
+    # 8.2.0. The ONLY pre-fix copy left, zstd 0.13.3 with zstd-safe 7.2.4,
+    # comes from wasmtime-internal-cache, which wasmtime's default `cache`
+    # feature links. That crate only runs when an Engine is built from a
+    # Config with a compilation cache configured, and wasm_runtime.rs never
+    # configures one, so its zstd calls are unreachable. No wasmtime release
+    # (through 50.0.0) requires zstd 0.14 yet. Remove these three once
+    # `cargo tree -i zstd@0.13.3` prints nothing.
+    "RUSTSEC-2026-0391",
+    "RUSTSEC-2026-0398",
+    "RUSTSEC-2026-0403",
+
+    # wasmtime batch of 2026-11-16. 0566, 0569 and 0571 are fixed by the bump to
+    # 36.0.21 (#6273). The two below have no fix on the 36.x line (patched only
+    # in >= 48.0.9 / 49.0.6 / 50.0.2), and neither is reachable here. The
+    # upstream GHSAs scope them to versions after ours: 0573 affects >= 47.0.0,
+    # 0567 affects >= 39.0.0. The RustSec entries carry no `unaffected` range,
+    # so cargo-audit flags 36.0.21 anyway. Our engine config is also outside
+    # both triggers (only one Config, WasmRuntime::new in wasm_runtime.rs):
+    # - RUSTSEC-2026-0573 (GHSA-wvgq-g5hf-6gm6): guest abort through a GC heap
+    #   whose reservation isn't a multiple of the page size. It needs the Wasm
+    #   GC proposal (off by default before 47.0.0, and we never call wasm_gc)
+    #   plus gc_heap_may_move(false) or memory_may_move(false) with a
+    #   non-page-multiple gc_heap_reservation or memory_reservation. We set
+    #   none of these.
+    # - RUSTSEC-2026-0567 (GHSA-2674-w29h-wqvj): guest abort through
+    #   memory.atomic.wait/notify when the crate is built WITHOUT its `threads`
+    #   cargo feature but the threads proposal is turned on through
+    #   Config::wasm_features. We keep wasmtime's default features, so
+    #   `threads` is compiled in, and we call wasm_threads(false).
+    # Remove both when wasmtime moves to a patched major (>= 48.0.9).
+    "RUSTSEC-2026-0573",
+    "RUSTSEC-2026-0567",
+]

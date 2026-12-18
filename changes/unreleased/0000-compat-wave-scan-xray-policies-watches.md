@@ -1,0 +1,5 @@
+---
+section: Added
+issues: [#0000]
+---
+- **An Xray-compatible policy, watch and webhook API under `/xray/api`** (#0000). `/xray/api/v1/system/{ping,version,liveness,readiness}` answer without credentials (version `3.159.7`, revision `arsenal-<sha>`), so `jf` and the Terraform provider no longer stop at the version check. Security, licence and operational-risk policies are served over one store through the v1 and v2 APIs, with the original's validation texts and the v1 legacy view. v2 watches cover repository, build and project resources and their `ticket_generation` defaults, and v1 watch reads are served. Xray webhooks are stored with an encrypted password. Policies assigned to a watch refuse deletion, and `?projectKey=` checks the project role (`READ_|MANAGE_POLICIES_*`, `READ_|MANAGE_WATCHES`, now also accepted by the Access role API). Watch changes are written to the Xray audit log. Unknown `/xray` paths answer `404 page not found` instead of `501`. New tables are `compat_xr_*` (migrations 1250-1299).

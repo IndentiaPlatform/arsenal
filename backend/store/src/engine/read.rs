@@ -1,0 +1,905 @@
+use super::*;
+use std::ops::ControlFlow;
+type Batch = (Context, Vec<Context>);
+#[derive(Default)]
+struct Aggregates {
+    depth: usize,
+    group: bool,
+    windows: Vec<(String, Function, WindowSpec)>,
+}
+impl Visitor for Aggregates {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        if self.depth == 0
+            && let Expr::Function(f) = e
+        {
+            if let Some(WindowType::WindowSpec(w)) = &f.over {
+                self.windows.push((f.to_string(), f.clone(), w.clone()))
+            } else {
+                self.group |= eval::aggregate(f)
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn references(query: &Query, table: &str) -> bool {
+    visit_relations(query, |r| {
+        if name(r) == table {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+fn by(a: &[Cell], b: &[Cell], order: &[OrderByExpr]) -> Ordering {
+    for ((x, y), o) in a.iter().zip(b).zip(order) {
+        let asc = o.options.asc.unwrap_or(true);
+        let nulls = o.options.nulls_first.unwrap_or(!asc);
+        let cmp = if x.null() || y.null() {
+            if nulls {
+                x.cmp_value(y)
+            } else {
+                y.cmp_value(x)
+            }
+        } else if asc {
+            x.cmp_value(y)
+        } else {
+            y.cmp_value(x)
+        };
+        if cmp != Ordering::Equal {
+            return cmp;
+        }
+    }
+    Ordering::Equal
+}
+fn item_expr(p: &SelectItem) -> Option<&Expr> {
+    match p {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    }
+}
+fn wildcard<'a>(c: &'a Context, p: &SelectItem) -> Result<Vec<&'a Binding>> {
+    let alias = match p {
+        SelectItem::QualifiedWildcard(qual, _) => {
+            Some(name(qual).trim_end_matches(".*").to_string())
+        }
+        SelectItem::Wildcard(_) => None,
+        _ => return Err(invalid("unsupported select item")),
+    };
+    let list = c.bindings[c.outer..]
+        .iter()
+        .filter(|b| alias.as_ref().is_none_or(|a| b.alias == *a))
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        return Err(invalid(format!("missing wildcard source {p}")));
+    }
+    Ok(list)
+}
+pub(super) fn headings(c: &Context, p: &[SelectItem]) -> Result<Names> {
+    let mut names = vec![];
+    for item in p {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => names.push(alias.value.clone()),
+            SelectItem::UnnamedExpr(Expr::Identifier(k)) => names.push(k.value.clone()),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => {
+                names.push(ids.last().unwrap().value.clone())
+            }
+            SelectItem::UnnamedExpr(e) => names.push(e.to_string()),
+            _ => {
+                for b in wildcard(c, item)? {
+                    names.extend(b.names.iter().cloned())
+                }
+            }
+        }
+    }
+    Ok(Arc::new(names))
+}
+fn rename(rel: &mut Relation, alias: &TableAlias) -> Result<()> {
+    if !alias.columns.is_empty() {
+        if alias.columns.len() != rel.names.len() {
+            return Err(invalid("alias arity"));
+        }
+        rel.names = Arc::new(
+            alias
+                .columns
+                .iter()
+                .map(|col| col.name.value.clone())
+                .collect(),
+        );
+    }
+    Ok(())
+}
+pub(super) fn tuple_key(v: &[Cell]) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(invalid)
+}
+fn unique(rows: &mut Vec<Data>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut result = vec![];
+    for row in rows.drain(..) {
+        if seen.insert(tuple_key(&row)?) {
+            result.push(row)
+        }
+    }
+    *rows = result;
+    Ok(())
+}
+impl Engine {
+    pub(super) fn query(&mut self, q: &Query, outer: &Context) -> Result<Relation> {
+        let mut prior = vec![];
+        if let Some(with) = &q.with {
+            for c in &with.cte_tables {
+                let k = name(&c.alias.name);
+                prior.push((k.clone(), self.ctes.remove(&k)));
+                let value = if with.recursive
+                    && references(&c.query, &k)
+                    && let SetExpr::SetOperation {
+                        left,
+                        right,
+                        op: SetOperator::Union,
+                        set_quantifier,
+                        ..
+                    } = c.query.body.as_ref()
+                {
+                    let mut value = self.set(left, outer, &[])?;
+                    rename(&mut value, &c.alias)?;
+                    let mut frontier = value.clone();
+                    for _ in 0..65536 {
+                        if frontier.rows.is_empty() {
+                            break;
+                        }
+                        self.ctes.insert(k.clone(), frontier);
+                        frontier = self.set(right, outer, &[])?;
+                        rename(&mut frontier, &c.alias)?;
+                        if *set_quantifier != SetQuantifier::All {
+                            unique(&mut frontier.rows)?;
+                            frontier.rows.retain(|row| !value.rows.contains(row));
+                        }
+                        value.rows.extend(frontier.rows.iter().cloned());
+                    }
+                    if !frontier.rows.is_empty() {
+                        return Err(invalid("registry traversal depth exceeded"));
+                    }
+                    value
+                } else {
+                    let mut rel = self.query(&c.query, outer)?;
+                    rename(&mut rel, &c.alias)?;
+                    rel
+                };
+                self.ctes.insert(k, value);
+            }
+        }
+        let order = match q.order_by.as_ref().map(|o| &o.kind) {
+            Some(OrderByKind::Expressions(es)) => es.as_slice(),
+            None => &[],
+            _ => return Err(invalid("order by all")),
+        };
+        let mut result = self.set(&q.body, outer, order)?;
+        if let Some(limit) = &q.limit_clause {
+            let LimitClause::LimitOffset { limit, offset, .. } = limit else {
+                return Err(invalid("unsupported limit"));
+            };
+            let offset = offset
+                .as_ref()
+                .map(|o| self.eval(outer, &o.value))
+                .transpose()?
+                .filter(|v| !v.null())
+                .map(|v| usize::decode(&v))
+                .transpose()?
+                .unwrap_or(0);
+            let count = limit
+                .as_ref()
+                .map(|e| self.eval(outer, e))
+                .transpose()?
+                .filter(|x| !x.null())
+                .map(|x| usize::decode(&x))
+                .transpose()?
+                .unwrap_or(usize::MAX);
+            result.rows = result.rows.into_iter().skip(offset).take(count).collect();
+        }
+        for (k, v) in prior.into_iter().rev() {
+            if let Some(v) = v {
+                self.ctes.insert(k, v);
+            } else {
+                self.ctes.remove(&k);
+            }
+        }
+        Ok(result)
+    }
+    fn set(&mut self, set: &SetExpr, c: &Context, order: &[OrderByExpr]) -> Result<Relation> {
+        match set {
+            SetExpr::Query(q) => self.query(q, c),
+            SetExpr::Select(s) => self.select(s, c, order),
+            SetExpr::Values(v) => {
+                let mut result = Relation::default();
+                for r in &v.rows {
+                    let data = self.values(c, &r.content)?;
+                    if result.names.is_empty() {
+                        result.names =
+                            Arc::new((1..=data.len()).map(|i| format!("column{i}")).collect())
+                    }
+                    result.rows.push(Arc::new(data))
+                }
+                Ok(result)
+            }
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) => self.statement(s, c),
+            SetExpr::SetOperation {
+                left,
+                right,
+                op,
+                set_quantifier,
+            } => {
+                let mut a = self.set(left, c, &[])?;
+                let mut b = self.set(right, c, &[])?;
+                match op {
+                    SetOperator::Union => a.rows.append(&mut b.rows),
+                    SetOperator::Except => a.rows.retain(|r| !b.rows.contains(r)),
+                    SetOperator::Intersect => a.rows.retain(|r| b.rows.contains(r)),
+                    _ => return Err(invalid("set operator")),
+                }
+                if *set_quantifier != SetQuantifier::All {
+                    unique(&mut a.rows)?
+                }
+                if !order.is_empty() {
+                    let mut pairs = vec![];
+                    for row in a.rows {
+                        let mut current = c.child();
+                        current.bindings.push(Binding {
+                            alias: String::new(),
+                            names: a.names.clone(),
+                            row: row.clone(),
+                            id: None,
+                        });
+                        pairs.push((self.order_keys(&current, order, Some(&row))?, row));
+                    }
+                    pairs.sort_by(|x, y| by(&x.0, &y.0, order));
+                    a.rows = pairs.into_iter().map(|p| p.1).collect();
+                }
+                Ok(a)
+            }
+            _ => Err(invalid("unsupported set expression")),
+        }
+    }
+    fn source(
+        &mut self,
+        src: &TableFactor,
+        c: &Context,
+        condition: Option<&Expr>,
+    ) -> Result<Batch> {
+        let mut ids = vec![];
+        let (base, alias, mut r) = match src {
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => return self.join((c.clone(), vec![c.clone()]), table_with_joins, None),
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => ("".into(), alias, self.query(subquery, c)?),
+            TableFactor::Table {
+                name: object,
+                args,
+                alias,
+                ..
+            } => {
+                let key = name(object);
+                let rel = if let Some(args) = args {
+                    let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = args.args.first()
+                    else {
+                        return Err(invalid("table argument"));
+                    };
+                    let value = self.eval(c, expr)?;
+                    self.table_fn(&key, value)?
+                } else if let Some(v) = self.ctes.get(&key) {
+                    v.clone()
+                } else if key == "registry_catalog" {
+                    CAT.metadata.clone()
+                } else if let Some(q) = CAT.views.get(&key) {
+                    self.query(q, &Context::default())?
+                } else {
+                    if let Some(expr) = condition
+                        && let Some(matches) = self.lookup(
+                            &key,
+                            &alias
+                                .as_ref()
+                                .map_or_else(|| key.clone(), |a| name(&a.name)),
+                            expr,
+                            c,
+                        )?
+                    {
+                        ids = matches;
+                        let rows = self.state.rows(&key)?;
+                        Relation {
+                            names: CAT.tables[&key].fields.clone(),
+                            rows: ids.iter().map(|id| rows[id].clone()).collect(),
+                            changes: 0,
+                        }
+                    } else {
+                        let rows = self.state.rows(&key)?;
+                        ids.extend(rows.keys().copied());
+                        Relation {
+                            names: CAT.tables[&key].fields.clone(),
+                            rows: rows.values().cloned().collect(),
+                            changes: 0,
+                        }
+                    }
+                };
+                (key, alias, rel)
+            }
+            _ => return Err(invalid(format!("unsupported relation {src}"))),
+        };
+        if let Some(a) = alias {
+            rename(&mut r, a)?
+        }
+        let alias = alias.as_ref().map_or(base, |a| name(&a.name));
+        let mut shape = c.clone();
+        shape.bindings.push(Binding::null(&alias, r.names.clone()));
+        let rows = r
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let mut ctx = c.clone();
+                ctx.bindings.push(Binding {
+                    alias: alias.clone(),
+                    names: r.names.clone(),
+                    row,
+                    id: ids.get(i).copied(),
+                });
+                ctx
+            })
+            .collect();
+        Ok((shape, rows))
+    }
+    fn table_fn(&self, k: &str, v: Cell) -> Result<Relation> {
+        let mut rows = vec![];
+        let fields = match k {
+            "json_each" => {
+                let j = scalar::json_value(&v)?;
+                match j {
+                    serde_json::Value::Object(map) => {
+                        for (k, v) in map {
+                            rows.push(vec![k.encode(), scalar::json_cell(&v)])
+                        }
+                    }
+                    serde_json::Value::Array(a) => {
+                        for (i, v) in a.iter().enumerate() {
+                            rows.push(vec![i.encode(), scalar::json_cell(v)])
+                        }
+                    }
+                    _ if !v.null() => rows.push(vec![Cell::Null, scalar::json_cell(&j)]),
+                    _ => {}
+                }
+                vec!["key", "value"]
+            }
+            "registry_columns" => {
+                if !v.null()
+                    && let Some(t) = CAT.tables.get(&v.text()?)
+                {
+                    for field in t.fields.iter() {
+                        let pk = t
+                            .keys
+                            .iter()
+                            .find(|k| k.primary)
+                            .and_then(|k| k.columns.iter().position(|e| name(e) == *field))
+                            .map_or(0, |i| i + 1);
+                        rows.push(vec![field.encode(), pk.encode()])
+                    }
+                }
+                vec!["name", "pk"]
+            }
+            "registry_references" => {
+                if !v.null()
+                    && let Some(t) = CAT.tables.get(&v.text()?)
+                {
+                    for (i, key) in t.refs.iter().enumerate() {
+                        for (j, f) in key.columns.iter().enumerate() {
+                            rows.push(vec![
+                                i.encode(),
+                                j.encode(),
+                                f.value.encode(),
+                                name(&key.foreign_table).encode(),
+                            ])
+                        }
+                    }
+                }
+                vec!["id", "seq", "from", "table"]
+            }
+            _ => return Err(invalid(format!("unknown table function {k}"))),
+        };
+        Ok(Relation {
+            names: Arc::new(fields.into_iter().map(String::from).collect()),
+            rows: rows.into_iter().map(Arc::new).collect(),
+            changes: 0,
+        })
+    }
+    fn join(
+        &mut self,
+        mut batch: Batch,
+        table: &TableWithJoins,
+        filter: Option<&Expr>,
+    ) -> Result<Batch> {
+        for (src, op) in std::iter::once((&table.relation, None)).chain(
+            table
+                .joins
+                .iter()
+                .map(|j| (&j.relation, Some(&j.join_operator))),
+        ) {
+            use JoinOperator::*;
+            let left = matches!(op, Some(Left(_) | LeftOuter(_)));
+            let constraint = match op {
+                Some(Join(c) | Inner(c) | Left(c) | LeftOuter(c) | CrossJoin(c)) => Some(c),
+                None => None,
+                _ => return Err(invalid("unsupported join")),
+            };
+            let mut result = vec![];
+            let mut shape = None;
+            for ctx in batch.1 {
+                let (empty, candidates) = self.source(
+                    src,
+                    &ctx,
+                    match constraint {
+                        Some(JoinConstraint::On(e)) => Some(e),
+                        None if table.joins.is_empty() => filter,
+                        _ => None,
+                    },
+                )?;
+                let mut found = false;
+                for row in candidates {
+                    let ok = match constraint {
+                        Some(JoinConstraint::On(e)) => self.eval(&row, e)?.truth(),
+                        Some(JoinConstraint::Using(keys)) => {
+                            let mut ok = true;
+                            for key in keys {
+                                let k = name(key);
+                                ok &= ctx.resolve(None, &k)?.same(&row.resolve(None, &k)?)
+                            }
+                            ok
+                        }
+                        None | Some(JoinConstraint::None) => true,
+                        _ => return Err(invalid("unsupported join condition")),
+                    };
+                    if ok {
+                        found = true;
+                        result.push(row)
+                    }
+                }
+                if !found && left {
+                    result.push(empty.clone())
+                }
+                if shape.is_none() {
+                    shape = Some(empty)
+                }
+            }
+            let shape = if let Some(s) = shape {
+                s
+            } else {
+                self.source(src, &batch.0, None)?.0
+            };
+            batch = (shape, result)
+        }
+        Ok(batch)
+    }
+    pub(super) fn join_tables(&mut self, c: &Context, tables: &[TableWithJoins]) -> Result<Batch> {
+        let mut b = (c.clone(), vec![c.clone()]);
+        for t in tables {
+            b = self.join(b, t, None)?
+        }
+        Ok(b)
+    }
+    pub(super) fn project(&mut self, c: &Context, p: &[SelectItem]) -> Result<Data> {
+        let mut values = vec![];
+        for item in p {
+            if let Some(e) = item_expr(item) {
+                values.push(self.eval(c, e)?)
+            } else {
+                for b in wildcard(c, item)? {
+                    values.extend(b.row.iter().cloned())
+                }
+            }
+        }
+        Ok(Arc::new(values))
+    }
+    fn order_keys(
+        &mut self,
+        c: &Context,
+        order: &[OrderByExpr],
+        row: Option<&Data>,
+    ) -> Result<Vec<Cell>> {
+        order
+            .iter()
+            .map(|o| {
+                if let Some(row) = row
+                    && let Expr::Value(v) = &o.expr
+                    && let Value::Number(n, _) = &v.value
+                    && let Ok(i) = n.parse::<usize>()
+                {
+                    return row
+                        .get(i.wrapping_sub(1))
+                        .cloned()
+                        .ok_or_else(|| invalid("order column"));
+                }
+                self.eval(c, &o.expr)
+            })
+            .collect()
+    }
+    fn select(&mut self, s: &Select, outer: &Context, order: &[OrderByExpr]) -> Result<Relation> {
+        let (shape, rows) = if let [src] = s.from.as_slice() {
+            self.join(
+                (outer.child(), vec![outer.child()]),
+                src,
+                s.selection.as_ref(),
+            )?
+        } else {
+            self.join_tables(&outer.child(), &s.from)?
+        };
+        let names = headings(&shape, &s.projection)?;
+        let mut filtered = vec![];
+        for c in rows {
+            if self.condition(&c, s.selection.as_ref())? {
+                filtered.push(c)
+            }
+        }
+        let mut ag = Aggregates::default();
+        let _ = s.projection.visit(&mut ag);
+        let GroupByExpr::Expressions(groups, _) = &s.group_by else {
+            return Err(invalid("group by all"));
+        };
+        if ag.group || !groups.is_empty() || s.having.is_some() {
+            let mut buckets: BTreeMap<Vec<u8>, Vec<Context>> = BTreeMap::new();
+            if groups.is_empty() {
+                buckets.insert(tuple_key(&[])?, vec![]);
+            }
+            for c in filtered {
+                let mut key = vec![];
+                for g in groups {
+                    let expr = match g {
+                        Expr::Value(v) => v
+                            .to_string()
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| s.projection.get(n.wrapping_sub(1)))
+                            .and_then(item_expr)
+                            .unwrap_or(g),
+                        Expr::Identifier(id) => s
+                            .projection
+                            .iter()
+                            .find_map(|p| {
+                                if let SelectItem::ExprWithAlias { alias, expr } = p
+                                    && alias.value == id.value
+                                {
+                                    Some(expr)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(g),
+                        _ => g,
+                    };
+                    key.push(self.eval(&c, expr)?);
+                }
+                buckets.entry(tuple_key(&key)?).or_default().push(c)
+            }
+            filtered = vec![];
+            for rows in buckets.into_values() {
+                let mut c = rows.first().unwrap_or(&shape).clone();
+                c.group = Some(Arc::new(rows));
+                if self.condition(&c, s.having.as_ref())? {
+                    filtered.push(c)
+                }
+            }
+        }
+        for (label, f, spec) in ag.windows {
+            self.window(&mut filtered, &label, &f, &spec)?
+        }
+        let mut result = vec![];
+        for mut c in filtered {
+            let row = self.project(&c, &s.projection)?;
+            let key = if order.is_empty() {
+                vec![]
+            } else {
+                c.bindings.push(Binding {
+                    alias: "".into(),
+                    names: names.clone(),
+                    row: row.clone(),
+                    id: None,
+                });
+                self.order_keys(&c, order, Some(&row))?
+            };
+            result.push((key, row));
+        }
+        if !order.is_empty() {
+            result.sort_by(|x, y| by(&x.0, &y.0, order))
+        }
+        let mut rows = result.into_iter().map(|r| r.1).collect();
+        if s.distinct.is_some() {
+            unique(&mut rows)?
+        }
+        Ok(Relation {
+            names,
+            rows,
+            changes: 0,
+        })
+    }
+    /// Evaluate one window function over `rows`, storing each row's value
+    /// under `label`. Ranking functions number the ordered partition;
+    /// aggregates use SQL's default frame: the whole partition without
+    /// ORDER BY, else every row up to and including the current row's peers.
+    fn window(
+        &mut self,
+        rows: &mut [Context],
+        label: &str,
+        f: &Function,
+        spec: &WindowSpec,
+    ) -> Result<()> {
+        if spec.window_frame.is_some() {
+            return Err(invalid(format!("unsupported window frame in {f}")));
+        }
+        let key = name(&f.name);
+        let input = eval::args(f)?;
+        let ranking = matches!(key.as_str(), "row_number" | "rank" | "dense_rank");
+        if !ranking && !eval::aggregate(f) {
+            return Err(invalid(format!("unsupported window function {f}")));
+        }
+        let mut buckets = BTreeMap::new();
+        for (i, c) in rows.iter().enumerate() {
+            let key = tuple_key(&self.values(c, &spec.partition_by)?)?;
+            buckets
+                .entry(key)
+                .or_insert_with(Vec::new)
+                .push((i, self.order_keys(c, &spec.order_by, None)?));
+        }
+        for mut bucket in buckets.into_values() {
+            bucket.sort_by(|a, b| by(&a.1, &b.1, &spec.order_by));
+            // Index one past the last peer of each row (rows whose ORDER BY
+            // keys compare equal share a frame end and a rank).
+            let mut ends = vec![bucket.len(); bucket.len()];
+            let mut starts = vec![0; bucket.len()];
+            let mut dense = vec![1; bucket.len()];
+            let mut start = 0;
+            for n in 1..=bucket.len() {
+                if n == bucket.len()
+                    || by(&bucket[n - 1].1, &bucket[n].1, &spec.order_by) != Ordering::Equal
+                {
+                    let level = if start == 0 { 1 } else { dense[start - 1] + 1 };
+                    for m in start..n {
+                        ends[m] = n;
+                        starts[m] = start;
+                        dense[m] = level;
+                    }
+                    start = n;
+                }
+            }
+            let members: Vec<Context> = bucket.iter().map(|(i, _)| rows[*i].clone()).collect();
+            let mut cache: Option<(usize, Cell)> = None;
+            for (n, (i, _)) in bucket.iter().enumerate() {
+                let value = match key.as_str() {
+                    "row_number" => ((n + 1) as i64).encode(),
+                    "rank" => ((starts[n] + 1) as i64).encode(),
+                    "dense_rank" => (dense[n] as i64).encode(),
+                    _ => {
+                        let end = if spec.order_by.is_empty() {
+                            members.len()
+                        } else {
+                            ends[n]
+                        };
+                        match &cache {
+                            Some((e, v)) if *e == end => v.clone(),
+                            _ => {
+                                let frame = Context {
+                                    group: Some(Arc::new(members[..end].to_vec())),
+                                    ..rows[*i].clone()
+                                };
+                                let v = self.aggregate(&frame, f, &key, &input)?;
+                                cache = Some((end, v.clone()));
+                                v
+                            }
+                        }
+                    }
+                };
+                rows[*i].rank.insert(label.to_owned(), value);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn aggregate(
+        &mut self,
+        c: &Context,
+        f: &Function,
+        key: &str,
+        input: &[&Expr],
+    ) -> Result<Cell> {
+        let group = c
+            .group
+            .as_ref()
+            .ok_or_else(|| invalid("aggregate without group"))?;
+        let FunctionArguments::List(args) = &f.args else {
+            return Err(invalid("aggregate arguments"));
+        };
+        let order = args
+            .clauses
+            .iter()
+            .find_map(|cl| match cl {
+                FunctionArgumentClause::OrderBy(order) => Some(order.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut pairs = vec![];
+        let mut seen = BTreeSet::new();
+        for row in group.iter() {
+            if !self.condition(row, f.filter.as_deref())? {
+                continue;
+            }
+            let values = input
+                .iter()
+                .map(|e| self.eval(row, e))
+                .collect::<Result<Vec<_>>>()?;
+            if matches!(args.duplicate_treatment, Some(DuplicateTreatment::Distinct))
+                && !seen.insert(tuple_key(&values)?)
+            {
+                continue;
+            }
+            if !key.starts_with("json_") && values.first().is_some_and(Cell::null) {
+                continue;
+            }
+            pairs.push((self.order_keys(row, order, None)?, values))
+        }
+        if !order.is_empty() {
+            pairs.sort_by(|x, y| by(&x.0, &y.0, order))
+        }
+        if key == "count" {
+            return Ok(pairs.len().encode());
+        }
+        if key == "json_group_array" {
+            return Ok(serde_json::Value::Array(
+                pairs
+                    .iter()
+                    .map(|p| scalar::arg(&p.1[0], input[0]))
+                    .collect::<Result<_>>()?,
+            )
+            .to_string()
+            .encode());
+        }
+        if key == "json_group_object" {
+            let mut obj = serde_json::Map::new();
+            for (_, v) in pairs {
+                obj.insert(v[0].text()?, scalar::arg(&v[1], input[1])?);
+            }
+            return Ok(serde_json::Value::Object(obj).to_string().encode());
+        }
+        if pairs.is_empty() {
+            return Ok(Cell::Null);
+        }
+        let mut sum = if matches!(key, "min" | "max") {
+            pairs[0].1[0].clone()
+        } else {
+            0.encode()
+        };
+        for (_, row) in &pairs {
+            let v = &row[0];
+            match key {
+                "max" | "min" => {
+                    if v.cmp_value(&sum)
+                        == if key == "max" {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    {
+                        sum = v.clone()
+                    }
+                }
+                "sum" | "avg" => sum = eval::binary(sum, &BinaryOperator::Plus, v.clone())?,
+                _ => return Err(invalid("aggregate")),
+            }
+        }
+
+        if key == "avg" {
+            sum = (sum.number()? / pairs.len() as f64).encode()
+        }
+        Ok(sum)
+    }
+}
+
+// Resolve simple equality terms against already-bound relations. The full
+// predicate is still evaluated for the candidate, including all ACL filters.
+fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<&'a Expr> {
+    fn bound(e: &Expr, alias: &str) -> bool {
+        match e {
+            Expr::Value(_) => true,
+            Expr::CompoundIdentifier(ids) => {
+                ids.len() == 2 && !ids[0].value.eq_ignore_ascii_case(alias)
+            }
+            Expr::Nested(e) => bound(e, alias),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::StringConcat,
+                right,
+            } => bound(left, alias) && bound(right, alias),
+            _ => false,
+        }
+    }
+    match filter {
+        Expr::Nested(e) => equality(e, alias, col),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => equality(left, alias, col).or_else(|| equality(right, alias, col)),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            for (a, b) in [(left, right), (right, left)] {
+                if let Expr::CompoundIdentifier(ids) = a.as_ref()
+                    && ids.len() == 2
+                    && ids[0].value.eq_ignore_ascii_case(alias)
+                    && ids[1].value.eq_ignore_ascii_case(col)
+                    && bound(b, alias)
+                {
+                    return Some(b);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+impl Engine {
+    fn lookup(
+        &mut self,
+        table: &str,
+        alias: &str,
+        filter: &Expr,
+        c: &Context,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(t) = CAT.tables.get(table) else {
+            return Ok(None);
+        };
+        for (i, key) in t.keys.iter().enumerate() {
+            if key.filter.is_some() {
+                continue;
+            }
+            let Some(args) = key
+                .columns
+                .iter()
+                .map(|e| {
+                    if let Expr::Identifier(id) = e {
+                        equality(filter, alias, &id.value)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let values = args
+                .iter()
+                .map(|arg| self.eval(c, arg))
+                .collect::<Result<Vec<_>>>()?;
+            // Numeric comparisons permit cross-type equality. Only use the index
+            // for exact text keys so the optimization cannot exclude a valid match.
+            if !values.iter().all(|v| matches!(v, Cell::Text(_))) {
+                continue;
+            }
+            self.build_keys(table)?;
+            return Ok(Some(
+                self.keys[table][i]
+                    .get(&tuple_key(&values)?)
+                    .copied()
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+        Ok(None)
+    }
+}

@@ -1,0 +1,74 @@
+services:
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.backend
+    image: migration-e2e-backend:local
+    container_name: migration-e2e-backend
+    # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
+    # ONCE in ../../.env.test and nowhere else (#3490). NOT for deployment.
+    env_file:
+      - ../../.env.test
+    environment:
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
+      STORAGE_PATH: /data/storage
+      BACKUP_PATH: /data/backups
+      PLUGINS_DIR: /data/plugins
+      JWT_SECRET: migration-e2e-test-secret
+      RUST_LOG: info,arsenal_backend=debug
+      ENVIRONMENT: development
+      MIGRATION_ENCRYPTION_KEY: e2e-test-key
+      HOST: 0.0.0.0
+      PORT: 8080
+    ports:
+      - "18080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - backend-storage:/data/storage
+      - backend-backups:/data/backups
+      - backend-plugins:/data/plugins
+
+  artifactory:
+    image: releases-docker.jfrog.io/jfrog/artifactory-oss:latest
+    container_name: migration-e2e-artifactory
+    ports:
+      - "18081:8081"
+      - "18082:8082"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8082/router/api/v1/system/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    volumes:
+      - artifactory-data:/var/opt/jfrog/artifactory
+
+  nexus:
+    image: sonatype/nexus3:latest
+    container_name: migration-e2e-nexus
+    ports:
+      - "18083:8081"
+    environment:
+      INSTALL4J_ADD_VM_PARAMS: "-Xms512m -Xmx1200m -XX:MaxDirectMemorySize=1g -Dnexus.security.anticsrftoken.enabled=false"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/service/rest/v1/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+    volumes:
+      - nexus-data:/nexus-data
+
+volumes:
+  artifactory-data:
+  nexus-data:
+  backend-storage:
+  backend-backups:
+  backend-plugins:

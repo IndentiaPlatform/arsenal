@@ -1,0 +1,1360 @@
+[
+  {
+    "name": "repo-01",
+    "url": "https://nexus.example.com/repository/repo-01",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-docker-lastdownloaded-60d"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": true,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "REGISTRY",
+      "indexUrl": null,
+      "cacheForeignLayers": true,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://gcr.example.com",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-02",
+    "url": "https://nexus.example.com/repository/repo-02",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": null,
+    "apt": {
+      "distribution": "jammy",
+      "flat": false,
+      "enforceDistribution": false
+    },
+    "aptSigning": null,
+    "proxy": {
+      "remoteUrl": "https://packages.microsoft.com/ubuntu/22.04",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "apt",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-03",
+    "url": "https://nexus.example.com/repository/repo-03",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-nuget-lastdownloaded-60d"
+      ]
+    },
+    "proxy": {
+      "remoteUrl": "https://api.nuget.org/v3/index.json",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": false,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "nugetProxy": {
+      "queryCacheItemMaxAge": 3600,
+      "nugetVersion": "V3",
+      "symbolServerUrl": null,
+      "allowAnonymousSymbolAccess": true
+    },
+    "format": "nuget",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-04",
+    "url": "https://nexus.example.com/repository/repo-04",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "component": {
+      "proprietaryComponents": false
+    },
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "hosted"
+  },
+  {
+    "name": "repo-05",
+    "url": "https://nexus.example.com/repository/repo-05",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "group": {
+      "memberNames": [
+        "repo-29",
+        "repo-27",
+        "repo-25",
+        "repo-34",
+        "repo-30",
+        "repo-12",
+        "repo-31",
+        "repo-01"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": false,
+      "httpPort": 8082,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "format": "docker",
+    "type": "group"
+  },
+  {
+    "name": "repo-06",
+    "url": "https://nexus.example.com/repository/repo-06",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-apt-lastdownloaded-60d"
+      ]
+    },
+    "apt": {
+      "distribution": "/",
+      "flat": true,
+      "enforceDistribution": null
+    },
+    "aptSigning": null,
+    "proxy": {
+      "remoteUrl": "https://download.vendor.example.com/compute/cuda/repos/debian12/x86_64",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "apt",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-07",
+    "format": "pypi",
+    "url": "https://nexus.example.com/repository/repo-07",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "group": {
+      "memberNames": [
+        "repo-23",
+        "repo-32"
+      ]
+    },
+    "type": "group"
+  },
+  {
+    "name": "repo-08",
+    "url": "https://nexus.example.com/repository/repo-08",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-apt-lastdownloaded-60d"
+      ]
+    },
+    "apt": {
+      "distribution": "bookworm-security",
+      "flat": false,
+      "enforceDistribution": false
+    },
+    "aptSigning": null,
+    "proxy": {
+      "remoteUrl": "https://deb.debian.org/debian-security",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 15,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 5
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": 2,
+        "userAgentSuffix": null,
+        "timeout": 60,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "apt",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-09",
+    "format": "npm",
+    "url": "https://nexus.example.com/repository/repo-09",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "component": {
+      "proprietaryComponents": false
+    },
+    "type": "hosted"
+  },
+  {
+    "name": "repo-10",
+    "url": "https://nexus.example.com/repository/repo-10",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": null,
+    "proxy": {
+      "remoteUrl": "https://index.crates.io/",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "cargo": {
+      "requireAuthentication": "<redacted>"
+    },
+    "format": "cargo",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-11",
+    "url": "https://nexus.example.com/repository/repo-11",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "component": {
+      "proprietaryComponents": false
+    },
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "hosted"
+  },
+  {
+    "name": "repo-12",
+    "url": "https://nexus.example.com/repository/repo-12",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-docker-lastdownloaded-60d"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": true,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "REGISTRY",
+      "indexUrl": null,
+      "cacheForeignLayers": true,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://registry.vendor.example.com",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-13",
+    "url": "https://nexus.example.com/repository/repo-13",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-npm-lastdownloaded-60d"
+      ]
+    },
+    "proxy": {
+      "remoteUrl": "https://registry.npmjs.org",
+      "contentMaxAge": -1,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "npm": {
+      "removeQuarantinedVersions": false
+    },
+    "format": "npm",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-14",
+    "url": "https://nexus.example.com/repository/repo-14",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "maven": {
+      "versionPolicy": "SNAPSHOT",
+      "layoutPolicy": "STRICT",
+      "contentDisposition": "INLINE"
+    },
+    "component": {
+      "proprietaryComponents": false
+    },
+    "format": "maven2",
+    "type": "hosted"
+  },
+  {
+    "name": "repo-15",
+    "url": "https://nexus.example.com/repository/repo-15",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-maven2-lastdownloaded-60d"
+      ]
+    },
+    "proxy": {
+      "remoteUrl": "https://repo1.maven.org/maven2/",
+      "contentMaxAge": -1,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": false,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "maven": {
+      "versionPolicy": "RELEASE",
+      "layoutPolicy": "PERMISSIVE",
+      "contentDisposition": "INLINE"
+    },
+    "format": "maven2",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-16",
+    "format": "nuget",
+    "url": "https://nexus.example.com/repository/repo-16",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "group": {
+      "memberNames": [
+        "repo-18",
+        "repo-03"
+      ]
+    },
+    "type": "group"
+  },
+  {
+    "name": "repo-17",
+    "url": "https://nexus.example.com/repository/repo-17",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "proxy": {
+      "remoteUrl": "https://static.rust-lang.org",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-18",
+    "format": "nuget",
+    "url": "https://nexus.example.com/repository/repo-18",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "component": {
+      "proprietaryComponents": false
+    },
+    "type": "hosted"
+  },
+  {
+    "name": "repo-19",
+    "url": "https://nexus.example.com/repository/repo-19",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-raw-lastdownloaded-60d"
+      ]
+    },
+    "proxy": {
+      "remoteUrl": "https://github.com",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-20",
+    "url": "https://nexus.example.com/repository/repo-20",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-raw-lastdownloaded-60d"
+      ]
+    },
+    "proxy": {
+      "remoteUrl": "https://models.example.com",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": 120,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-21",
+    "format": "helm",
+    "url": "https://nexus.example.com/repository/repo-21",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": null,
+    "proxy": {
+      "remoteUrl": "https://charts.vendor.example.com",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "type": "proxy"
+  },
+  {
+    "name": "repo-22",
+    "url": "https://nexus.example.com/repository/repo-22",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-apt-lastdownloaded-60d"
+      ]
+    },
+    "apt": {
+      "distribution": "bookworm",
+      "flat": false,
+      "enforceDistribution": null
+    },
+    "aptSigning": null,
+    "proxy": {
+      "remoteUrl": "http://deb.debian.org/debian",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "apt",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-23",
+    "format": "pypi",
+    "url": "https://nexus.example.com/repository/repo-23",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "component": {
+      "proprietaryComponents": false
+    },
+    "type": "hosted"
+  },
+  {
+    "name": "repo-24",
+    "url": "https://nexus.example.com/repository/repo-24",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW_ONCE"
+    },
+    "cleanup": null,
+    "maven": {
+      "versionPolicy": "RELEASE",
+      "layoutPolicy": "STRICT",
+      "contentDisposition": "INLINE"
+    },
+    "component": {
+      "proprietaryComponents": false
+    },
+    "format": "maven2",
+    "type": "hosted"
+  },
+  {
+    "name": "repo-25",
+    "url": "https://nexus.example.com/repository/repo-25",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-docker-lastdownloaded-60d"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": false,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "HUB",
+      "indexUrl": null,
+      "cacheForeignLayers": false,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://registry-1.docker.io",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-26",
+    "url": "https://nexus.example.com/repository/repo-26",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "proxy": {
+      "remoteUrl": "https://github.com/microsoft/onnxruntime/releases/download",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 60
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-27",
+    "url": "https://nexus.example.com/repository/repo-27",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-docker-lastdownloaded-60d"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": false,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "REGISTRY",
+      "indexUrl": null,
+      "cacheForeignLayers": null,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://quay.io",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-28",
+    "url": "https://nexus.example.com/repository/repo-28",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "proxy": {
+      "remoteUrl": "https://packages.vendor.example.com/os/",
+      "contentMaxAge": 60,
+      "metadataMaxAge": 60,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 5
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": 0,
+        "userAgentSuffix": null,
+        "timeout": 30,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "raw": {
+      "contentDisposition": "ATTACHMENT"
+    },
+    "format": "raw",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-29",
+    "url": "https://nexus.example.com/repository/repo-29",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW",
+      "latestPolicy": false
+    },
+    "cleanup": null,
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": true,
+      "httpPort": 5000,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "component": {
+      "proprietaryComponents": false
+    },
+    "format": "docker",
+    "type": "hosted"
+  },
+  {
+    "name": "repo-30",
+    "url": "https://nexus.example.com/repository/repo-30",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": true,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "REGISTRY",
+      "indexUrl": null,
+      "cacheForeignLayers": true,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://mcr.microsoft.com",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-31",
+    "url": "https://nexus.example.com/repository/repo-31",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-docker-lastdownloaded-60d"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": true,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "REGISTRY",
+      "indexUrl": null,
+      "cacheForeignLayers": true,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://registry.k8s.io",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-32",
+    "url": "https://nexus.example.com/repository/repo-32",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-pypi-lastdownloaded-60d"
+      ]
+    },
+    "proxy": {
+      "remoteUrl": "https://pypi.org/",
+      "contentMaxAge": -1,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": false,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "pypi": {
+      "suffix": "/simple",
+      "removeQuarantinedVersions": false
+    },
+    "format": "pypi",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-33",
+    "format": "maven2",
+    "url": "https://nexus.example.com/repository/repo-33",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": false
+    },
+    "group": {
+      "memberNames": [
+        "repo-24",
+        "repo-14",
+        "repo-15"
+      ]
+    },
+    "type": "group"
+  },
+  {
+    "name": "repo-34",
+    "url": "https://nexus.example.com/repository/repo-34",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": {
+      "policyNames": [
+        "proxy-docker-lastdownloaded-60d"
+      ]
+    },
+    "docker": {
+      "v1Enabled": false,
+      "forceBasicAuth": true,
+      "httpPort": null,
+      "httpsPort": null,
+      "subdomain": null,
+      "pathEnabled": null
+    },
+    "dockerProxy": {
+      "indexType": "REGISTRY",
+      "indexUrl": null,
+      "cacheForeignLayers": true,
+      "foreignLayerUrlWhitelist": [],
+      "ecrAuth": null,
+      "layerDownloadTimeoutMinutes": null
+    },
+    "proxy": {
+      "remoteUrl": "https://ghcr.io",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "docker",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-35",
+    "url": "https://nexus.example.com/repository/repo-35",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true
+    },
+    "cleanup": null,
+    "apt": {
+      "distribution": "jammy",
+      "flat": false,
+      "enforceDistribution": false
+    },
+    "aptSigning": null,
+    "proxy": {
+      "remoteUrl": "http://archive.ubuntu.com/ubuntu",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 1440,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 1440
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": null,
+        "userAgentSuffix": null,
+        "timeout": null,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": false
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "format": "apt",
+    "type": "proxy"
+  },
+  {
+    "name": "repo-36",
+    "url": "https://nexus.example.com/repository/repo-36",
+    "online": true,
+    "storage": {
+      "blobStoreName": "default",
+      "strictContentTypeValidation": true,
+      "writePolicy": "ALLOW"
+    },
+    "cleanup": null,
+    "proxy": {
+      "remoteUrl": "https://registry.example.com/",
+      "contentMaxAge": 1440,
+      "metadataMaxAge": 15,
+      "preserveEncodedCharacters": false
+    },
+    "negativeCache": {
+      "enabled": true,
+      "timeToLive": 5
+    },
+    "httpClient": {
+      "blocked": false,
+      "autoBlock": true,
+      "connection": {
+        "retries": 0,
+        "userAgentSuffix": null,
+        "timeout": 60,
+        "enableCircularRedirects": false,
+        "enableCookies": false,
+        "useTrustStore": true
+      },
+      "authentication": "<redacted>"
+    },
+    "routingRuleName": null,
+    "npm": {
+      "removeQuarantinedVersions": false
+    },
+    "format": "npm",
+    "type": "proxy"
+  }
+]

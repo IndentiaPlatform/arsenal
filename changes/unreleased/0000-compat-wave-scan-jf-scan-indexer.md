@@ -1,0 +1,5 @@
+---
+section: Added
+issues: [#0000]
+---
+- **`jf scan` and `jf docker scan` work against the Xray API with our own indexer** (#0000). `GET /xray/api/v1/indexer-resources/download/<os>/<arch>` serves a clean-room POSIX shell script in place of JFrog's indexer binary, which cannot be redistributed. It speaks the same command line (`version`, `graph <file> --temp-dir <dir>`). It reads npm tarballs, Python wheels, Maven jars and `docker-archive`/`oci-archive` image tarballs (Alpine `apk` and Debian/Ubuntu `dpkg` package databases), and skips other files. The server matches an image's Alpine and Debian packages against OSV's distro data. For an end-of-life Alpine branch it also checks later branches, because the branch's own security database stops at end of life. Findings print in every `--format`, and `--watches` with a `fail_build` rule exits 3. The client needs `sh`, `tar`, `awk`, `sed` and a SHA-256 tool. Windows gets `404`, and nested archives, language packages inside images and RPM databases are not read yet.

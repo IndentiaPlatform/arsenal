@@ -1,0 +1,23 @@
+# Arsenal web UI behind Caddy.
+#
+# Builds the static web app from web/ (with the vendored @indentia/ui subset in
+# web/vendor/indentia-ui, so no private package is needed) and serves it with
+# Caddy. The same Caddy instance proxies the API and the package-format
+# prefixes to the backend, using docker/Caddyfile.
+#
+#   docker build -f docker/Dockerfile.web -t arsenal-web .
+
+FROM docker.io/library/node:22-alpine AS build
+WORKDIR /src
+RUN corepack enable
+# vite.config.ts reads the product version from the workspace manifest.
+COPY Cargo.toml ./
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/
+COPY web/vendor web/vendor
+RUN cd web && pnpm install --frozen-lockfile
+COPY web web
+RUN cd web && VITE_STACK=0 VITE_MOCK=0 VITE_SHOW_UNSERVED=0 VITE_API_BASE= ARSENAL_BASE_PATH=/ pnpm build
+
+FROM docker.io/library/caddy:2.10.2-alpine
+COPY --from=build /src/web/dist /srv
+COPY docker/Caddyfile /etc/caddy/Caddyfile

@@ -1,0 +1,227 @@
+{
+  "name": "@indentia/ui",
+  "version": "0.21.0",
+  "description": "Subset of @indentia/ui used by the Arsenal web app. Generated; do not edit.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./components/file-upload": {
+      "types": "./dist/components/file-upload.d.ts",
+      "import": "./dist/components/file-upload.js",
+      "default": "./dist/components/file-upload.js"
+    },
+    "./file-browser": {
+      "types": "./dist/components/file-browser/index.d.ts",
+      "import": "./dist/components/file-browser/index.js",
+      "default": "./dist/components/file-browser/index.js"
+    },
+    "./ops/agentic": {
+      "types": "./dist/ops/agentic/index.d.ts",
+      "import": "./dist/ops/agentic/index.js",
+      "default": "./dist/ops/agentic/index.js"
+    },
+    "./ops/charts/chart-panel": {
+      "types": "./dist/ops/charts/chart-panel.d.ts",
+      "import": "./dist/ops/charts/chart-panel.js",
+      "default": "./dist/ops/charts/chart-panel.js"
+    },
+    "./ops/data": {
+      "types": "./dist/ops/data/index.d.ts",
+      "import": "./dist/ops/data/index.js",
+      "default": "./dist/ops/data/index.js"
+    },
+    "./ops/forms": {
+      "types": "./dist/ops/forms/index.d.ts",
+      "import": "./dist/ops/forms/index.js",
+      "default": "./dist/ops/forms/index.js"
+    },
+    "./ops/kpi": {
+      "types": "./dist/ops/kpi/index.d.ts",
+      "import": "./dist/ops/kpi/index.js",
+      "default": "./dist/ops/kpi/index.js"
+    },
+    "./ops/shell": {
+      "types": "./dist/ops/shell/index.d.ts",
+      "import": "./dist/ops/shell/index.js",
+      "default": "./dist/ops/shell/index.js"
+    },
+    "./primitives/alert": {
+      "types": "./dist/primitives/alert.d.ts",
+      "import": "./dist/primitives/alert.js",
+      "default": "./dist/primitives/alert.js"
+    },
+    "./primitives/alert-dialog": {
+      "types": "./dist/primitives/alert-dialog.d.ts",
+      "import": "./dist/primitives/alert-dialog.js",
+      "default": "./dist/primitives/alert-dialog.js"
+    },
+    "./primitives/badge": {
+      "types": "./dist/primitives/badge.d.ts",
+      "import": "./dist/primitives/badge.js",
+      "default": "./dist/primitives/badge.js"
+    },
+    "./primitives/button": {
+      "types": "./dist/primitives/button.d.ts",
+      "import": "./dist/primitives/button.js",
+      "default": "./dist/primitives/button.js"
+    },
+    "./primitives/card": {
+      "types": "./dist/primitives/card.d.ts",
+      "import": "./dist/primitives/card.js",
+      "default": "./dist/primitives/card.js"
+    },
+    "./primitives/checkbox": {
+      "types": "./dist/primitives/checkbox.d.ts",
+      "import": "./dist/primitives/checkbox.js",
+      "default": "./dist/primitives/checkbox.js"
+    },
+    "./primitives/collapsible": {
+      "types": "./dist/primitives/collapsible.d.ts",
+      "import": "./dist/primitives/collapsible.js",
+      "default": "./dist/primitives/collapsible.js"
+    },
+    "./primitives/combobox": {
+      "types": "./dist/primitives/combobox.d.ts",
+      "import": "./dist/primitives/combobox.js",
+      "default": "./dist/primitives/combobox.js"
+    },
+    "./primitives/command": {
+      "types": "./dist/primitives/command.d.ts",
+      "import": "./dist/primitives/command.js",
+      "default": "./dist/primitives/command.js"
+    },
+    "./primitives/dialog": {
+      "types": "./dist/primitives/dialog.d.ts",
+      "import": "./dist/primitives/dialog.js",
+      "default": "./dist/primitives/dialog.js"
+    },
+    "./primitives/dropdown-menu": {
+      "types": "./dist/primitives/dropdown-menu.d.ts",
+      "import": "./dist/primitives/dropdown-menu.js",
+      "default": "./dist/primitives/dropdown-menu.js"
+    },
+    "./primitives/empty": {
+      "types": "./dist/primitives/empty.d.ts",
+      "import": "./dist/primitives/empty.js",
+      "default": "./dist/primitives/empty.js"
+    },
+    "./primitives/field": {
+      "types": "./dist/primitives/field.d.ts",
+      "import": "./dist/primitives/field.js",
+      "default": "./dist/primitives/field.js"
+    },
+    "./primitives/input": {
+      "types": "./dist/primitives/input.d.ts",
+      "import": "./dist/primitives/input.js",
+      "default": "./dist/primitives/input.js"
+    },
+    "./primitives/item": {
+      "types": "./dist/primitives/item.d.ts",
+      "import": "./dist/primitives/item.js",
+      "default": "./dist/primitives/item.js"
+    },
+    "./primitives/kbd": {
+      "types": "./dist/primitives/kbd.d.ts",
+      "import": "./dist/primitives/kbd.js",
+      "default": "./dist/primitives/kbd.js"
+    },
+    "./primitives/label": {
+      "types": "./dist/primitives/label.d.ts",
+      "import": "./dist/primitives/label.js",
+      "default": "./dist/primitives/label.js"
+    },
+    "./primitives/native-select": {
+      "types": "./dist/primitives/native-select.d.ts",
+      "import": "./dist/primitives/native-select.js",
+      "default": "./dist/primitives/native-select.js"
+    },
+    "./primitives/pagination": {
+      "types": "./dist/primitives/pagination.d.ts",
+      "import": "./dist/primitives/pagination.js",
+      "default": "./dist/primitives/pagination.js"
+    },
+    "./primitives/radio-group": {
+      "types": "./dist/primitives/radio-group.d.ts",
+      "import": "./dist/primitives/radio-group.js",
+      "default": "./dist/primitives/radio-group.js"
+    },
+    "./primitives/scroll-area": {
+      "types": "./dist/primitives/scroll-area.d.ts",
+      "import": "./dist/primitives/scroll-area.js",
+      "default": "./dist/primitives/scroll-area.js"
+    },
+    "./primitives/sheet": {
+      "types": "./dist/primitives/sheet.d.ts",
+      "import": "./dist/primitives/sheet.js",
+      "default": "./dist/primitives/sheet.js"
+    },
+    "./primitives/spinner": {
+      "types": "./dist/primitives/spinner.d.ts",
+      "import": "./dist/primitives/spinner.js",
+      "default": "./dist/primitives/spinner.js"
+    },
+    "./primitives/switch": {
+      "types": "./dist/primitives/switch.d.ts",
+      "import": "./dist/primitives/switch.js",
+      "default": "./dist/primitives/switch.js"
+    },
+    "./primitives/table": {
+      "types": "./dist/primitives/table.d.ts",
+      "import": "./dist/primitives/table.js",
+      "default": "./dist/primitives/table.js"
+    },
+    "./primitives/tabs": {
+      "types": "./dist/primitives/tabs.d.ts",
+      "import": "./dist/primitives/tabs.js",
+      "default": "./dist/primitives/tabs.js"
+    },
+    "./primitives/textarea": {
+      "types": "./dist/primitives/textarea.d.ts",
+      "import": "./dist/primitives/textarea.js",
+      "default": "./dist/primitives/textarea.js"
+    },
+    "./primitives/toggle": {
+      "types": "./dist/primitives/toggle.d.ts",
+      "import": "./dist/primitives/toggle.js",
+      "default": "./dist/primitives/toggle.js"
+    },
+    "./primitives/toggle-group": {
+      "types": "./dist/primitives/toggle-group.d.ts",
+      "import": "./dist/primitives/toggle-group.js",
+      "default": "./dist/primitives/toggle-group.js"
+    },
+    "./primitives/tooltip": {
+      "types": "./dist/primitives/tooltip.d.ts",
+      "import": "./dist/primitives/tooltip.js",
+      "default": "./dist/primitives/tooltip.js"
+    },
+    "./styles.css": "./dist/styles.css",
+    "./tokens.css": "./dist/tokens.css",
+    "./tw-theme.css": "./dist/tw-theme.css"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.1.0",
+    "@tanstack/react-table": "^8.20.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cmdk": "^1.1.0",
+    "lucide-react": "^0.544.0",
+    "radix-ui": "^1.8.1",
+    "react-dropzone": "^14.4.1",
+    "react-resizable-panels": "^4.0.0",
+    "tailwind-merge": "^3.7.0"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
