@@ -1839,7 +1839,8 @@ pub(crate) enum CandidateWalk {
     /// A candidate passed every gate; `all` is every version of the server
     /// (for the `isLatest` computation).
     Served {
-        row: VersionRow,
+        // Boxed: a `VersionRow` dwarfs the other variants.
+        row: Box<VersionRow>,
         all: Vec<VersionRow>,
     },
     /// Every candidate is held: the first refusal for `audience` (or the
@@ -1886,7 +1887,7 @@ pub(crate) async fn walk_candidates(
         match decide_row(ctx, row, include_deleted, audience, instance).await {
             ServeDecision::Serve => {
                 return Ok(CandidateWalk::Served {
-                    row: row.clone(),
+                    row: Box::new(row.clone()),
                     all: rows,
                 })
             }

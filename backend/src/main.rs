@@ -112,7 +112,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Required by rustls 0.23+ when multiple providers (ring, aws-lc-rs)
     // are compiled in via transitive dependencies (object_store, reqwest).
     // Without this, IRSA/STS credential fetches panic at startup.
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls CryptoProvider");
 

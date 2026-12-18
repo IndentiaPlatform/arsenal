@@ -204,7 +204,7 @@ impl ServerCertVerifier for AcceptAny {
 /// Handshake with `host:port` and return the leaf certificate (DER).
 /// Blocking: run on the blocking pool.
 fn fetch_leaf(host: &str, port: u16, settings: &ssrf::SsrfSettings) -> Option<Vec<u8>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .ok()?
