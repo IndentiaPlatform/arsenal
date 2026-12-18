@@ -141,7 +141,7 @@ fn read_sections(
             .actions_of(users, groups)
             .iter()
             .filter_map(|a| native_action(a))
-            .any(|a| a == "read" || a == "admin");
+            .any(|a| matches!(a, "read" | "admin"));
         if !reads {
             continue;
         }

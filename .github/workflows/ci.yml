@@ -1000,6 +1000,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install IndentiaDB test engine
+        timeout-minutes: 3
+        run: bash scripts/indentiadb/install-test-engine.sh
+        env:
+          INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
+
       # rust-toolchain.toml pins the compiler; this installs exactly that
       # version plus llvm-tools (llvm-profdata / llvm-cov for cargo-llvm-cov).
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -1075,8 +1081,6 @@ jobs:
 
       - name: Check durable transactions, competing workers and offline import
         if: matrix.shard == 'handlers-1'
-        env:
-          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
         run: |
           node scripts/indentiadb/registry-e2e.mjs --with-engine \
             cargo test --locked -p arsenal-store --lib --features test-support durable_registry -- --ignored
@@ -1178,7 +1182,6 @@ jobs:
         id: unit
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           # External-tool tests must not skip in the legs that install
           # their required tools.
@@ -1303,6 +1306,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install IndentiaDB test engine
+        timeout-minutes: 3
+        run: bash scripts/indentiadb/install-test-engine.sh
+        env:
+          INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
+
       # rust-toolchain.toml pins the compiler (#3551); this installs exactly
       # that version, and the next step proves it is the one in force.
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -1420,7 +1429,6 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
@@ -1578,8 +1586,6 @@ jobs:
       # Each run starts its own engine, then cold-restarts both processes.
       - name: Verify the registry import and authenticated search with and without the index
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
-        env:
-          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
         run: |
           test -x target/debug/arsenal
           cargo build --locked -p arsenal-store --bin arsenal-import
@@ -1600,7 +1606,6 @@ jobs:
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
@@ -1682,7 +1687,6 @@ jobs:
         if: ${{ !cancelled() && steps.integration-build.outcome == 'success' }}
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
-          IG_BIN: ${{ vars.INDENTIADB_TEST_BINARY }}
           AK_TESTS_REQUIRE_DB: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
@@ -3403,10 +3407,11 @@ jobs:
   # container-chain note there). It still runs on every push whose paths
   # match, and a failure there still turns that push run red.
   #
-  # Pull requests: only when the PR changes something under docker/ (the
-  # `docker` filter) or carries the label `ci:image` (read by the `changes`
-  # job). A backend-only PR no longer pays the ~25 min image build and its
-  # hosted slot; `main` builds and smoke-tests every merged commit instead.
+  # Pull requests: only when a backend image input changes (the `backend`
+  # filter) or the PR carries `ci:image` (read by the `changes` job). Changes
+  # to the web, worker or proxy images do not rebuild the unrelated backend.
+  # `main` still builds and smoke-tests every commit that changes a backend
+  # image input.
   #
   # Merge groups: never. Nothing in the chain is a required context, and the
   # queue should spend its slots on the checks it waits for.
@@ -3430,6 +3435,8 @@ jobs:
           filters: |
             backend:
               - 'docker/Dockerfile.backend'
+              - 'docker/curl-sbom.sh'
+              - 'docker/keys/curl-daniel-stenberg.gpg'
               - 'backend/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -3478,11 +3485,11 @@ jobs:
     # ceiling wastes the whole build.
     timeout-minutes: 90
     needs: [changes, detect-changes]
-    # Pushes: the backend filter, as always. Pull requests: a docker/ change
-    # or the `ci:image` label (see detect-changes). `!cancelled()` plus an
+    # Pushes and pull requests: backend image inputs (the `backend` filter),
+    # or the `ci:image` label on a pull request. `!cancelled()` plus an
     # explicit detect-changes result so a failed `changes` job (it only
     # supplies the label) cannot skip the push build.
-    if: ${{ !cancelled() && needs.detect-changes.result == 'success' && ((github.event_name != 'pull_request' && needs.detect-changes.outputs.backend == 'true') || (github.event_name == 'pull_request' && (needs.detect-changes.outputs.docker == 'true' || needs.changes.outputs.ci_image == 'true'))) }}
+    if: ${{ !cancelled() && needs.detect-changes.result == 'success' && (needs.detect-changes.outputs.backend == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.ci_image == 'true')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

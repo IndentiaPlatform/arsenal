@@ -393,7 +393,7 @@ pub fn group_ceiling(rows: &[(Uuid, Vec<String>)]) -> (Vec<String>, Vec<Uuid>) {
 }
 
 fn wildcard(scopes: &[String]) -> bool {
-    scopes.iter().any(|s| s == "*" || s == "admin")
+    crate::services::token_service::scopes_grant_access(scopes, "admin")
 }
 
 /// Intersect two action ceilings (`None` = unrestricted).
