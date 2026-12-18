@@ -1,4 +1,4 @@
-//! NuGet package metadata as Nexus renders it (N6.6, REQ-NEXUS-FMT-A-080..085):
+//! NuGet package metadata as the compatibility layer renders it (N6.6, REQ-NEXUS-FMT-A-080..085):
 //! the pure half of [`super::nuget_hosted`].
 //!
 //! - [`Nuspec`]: the fields of a package's `.nuspec` the documents carry.
@@ -15,7 +15,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-/// `$metadata` exactly as Nexus serves it.
+/// `$metadata` for the NuGet V2 OData feed served by the compatibility layer.
 pub const ODATA_METADATA: &str = include_str!("nuget_metadata.xml");
 
 /// The text of a search term that is too short.

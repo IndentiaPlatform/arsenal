@@ -596,7 +596,7 @@
       {
         "id": "useTrustStore",
         "type": "checkbox",
-        "label": "Use the Nexus Repository truststore",
+        "label": "Use the server truststore",
         "helpText": "Configure use the nexus repository truststore.",
         "required": false,
         "disabled": false,

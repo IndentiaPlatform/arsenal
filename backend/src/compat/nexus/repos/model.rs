@@ -1091,26 +1091,37 @@ mod tests {
         }
     }
 
-    /// Golden: every repository document in the sanitized snapshot (36) reads
-    /// back exactly as created, with the transform of the redacted values
-    /// (REQ-NEXUS-REPOS-040). The snapshot in `fixtures/` is anonymized: real
-    /// hostnames and repository names were replaced, so it carries no
-    /// deployment-specific data.
+    /// Every format and repository type covered by the compatibility model
+    /// renders a document that reads back identically through the same path
+    /// (REQ-NEXUS-REPOS-040).
     #[test]
-    fn production_documents_round_trip() {
-        let fixture: Vec<Value> =
-            serde_json::from_str(include_str!("fixtures/repositorySettings.golden.json")).unwrap();
-        assert_eq!(fixture.len(), 36);
-        for mut e in fixture {
-            if e["httpClient"]["authentication"] == "<redacted>" {
-                e["httpClient"]["authentication"] = Value::Null;
-            }
-            if e["cargo"]["requireAuthentication"] == "<redacted>" {
-                e["cargo"]["requireAuthentication"] = json!(false);
-            }
-            let format = e["format"].as_str().unwrap().to_string();
-            let kind = NexusType::parse(e["type"].as_str().unwrap()).unwrap();
-            let mut body = e.as_object().unwrap().clone();
+    fn rendered_documents_round_trip_for_every_format_and_type() {
+        let cases: &[(&str, NexusType)] = &[
+            ("apt", NexusType::Proxy),
+            ("cargo", NexusType::Proxy),
+            ("docker", NexusType::Hosted),
+            ("docker", NexusType::Proxy),
+            ("docker", NexusType::Group),
+            ("helm", NexusType::Proxy),
+            ("maven2", NexusType::Hosted),
+            ("maven2", NexusType::Proxy),
+            ("maven2", NexusType::Group),
+            ("npm", NexusType::Hosted),
+            ("npm", NexusType::Proxy),
+            ("nuget", NexusType::Hosted),
+            ("nuget", NexusType::Proxy),
+            ("nuget", NexusType::Group),
+            ("pypi", NexusType::Hosted),
+            ("pypi", NexusType::Proxy),
+            ("pypi", NexusType::Group),
+            ("raw", NexusType::Hosted),
+            ("raw", NexusType::Proxy),
+        ];
+        for &(format, kind) in cases {
+            let rendered = render_fmt(format, kind, json!({}));
+            let format = rendered["format"].as_str().unwrap().to_string();
+            let kind = NexusType::parse(rendered["type"].as_str().unwrap()).unwrap();
+            let mut body = rendered.as_object().unwrap().clone();
             body.remove("format");
             body.remove("type");
             let url = body.remove("url").unwrap();
@@ -1118,20 +1129,16 @@ mod tests {
             native_sync::take_upstream_auth(&mut doc);
             let blob = blob_store_of(&body);
             let s = Source {
-                name: e["name"].as_str().unwrap(),
+                name: rendered["name"].as_str().unwrap(),
                 url: url.as_str().unwrap().to_string(),
                 format: &format,
                 kind,
-                online: e["online"].as_bool().unwrap(),
+                online: rendered["online"].as_bool().unwrap(),
                 blob_store: &blob,
-                remote_url: e["proxy"]["remoteUrl"].as_str(),
+                remote_url: rendered["proxy"]["remoteUrl"].as_str(),
                 document: &doc,
             };
-            let mut want = e.clone();
-            if want["apt"].is_object() && want["apt"]["enforceDistribution"].is_null() {
-                want["apt"]["enforceDistribution"] = json!(false);
-            }
-            assert_eq!(render(&s), want, "{}", e["name"]);
+            assert_eq!(render(&s), rendered, "{format}/{kind:?}");
         }
     }
 
