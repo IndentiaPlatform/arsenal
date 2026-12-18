@@ -93,7 +93,7 @@ fn labels_list_response(labels: Vec<PeerInstanceLabel>) -> PeerLabelsListRespons
 }
 
 /// Fire-and-forget sync policy re-evaluation for a peer.
-async fn trigger_peer_policy_evaluation(db: &sqlx::PgPool, peer_id: Uuid) {
+async fn trigger_peer_policy_evaluation(db: &arsenal_store::StorePool, peer_id: Uuid) {
     let svc = SyncPolicyService::new(db.clone());
     if let Err(e) = svc.evaluate_for_peer(peer_id).await {
         tracing::warn!(
@@ -483,18 +483,18 @@ mod tests {
     //   * non-admin (cross-tenant) -> 403
     //   * owner-admin              -> 200 (and the write actually persists)
     //
-    // Runtime-skips when no `DATABASE_URL` is set (NOT `#[ignore]`), mirroring
+    // Runtime-skips when no `INDENTIADB_URL` is set (NOT `#[ignore]`), mirroring
     // the in-`src` DB-test pattern used elsewhere in this crate.
     // -----------------------------------------------------------------------
     mod authz_db {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::api::middleware::auth::AuthExtension;
+        use arsenal_store::StorePool;
         use axum::http::StatusCode;
-        use sqlx::PgPool;
         use uuid::Uuid;
 
         /// Insert a peer instance via the real service and return its id.
-        async fn make_peer(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_peer(pool: &StorePool, tag: &str) -> Uuid {
             tdh::register_test_peer(pool, "labels-authz", tag).await
         }
 
@@ -562,8 +562,8 @@ mod tests {
             tdh::make_auth(Uuid::new_v4(), username)
         }
 
-        async fn label_count(pool: &PgPool, peer_id: Uuid) -> i64 {
-            sqlx::query_scalar::<_, i64>(
+        async fn label_count(pool: &StorePool, peer_id: Uuid) -> i64 {
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM peer_instance_labels WHERE peer_instance_id = $1",
             )
             .bind(peer_id)
@@ -654,7 +654,7 @@ mod tests {
             );
 
             // cleanup
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -683,7 +683,7 @@ mod tests {
             );
             assert_eq!(label_count(&pool, peer_id).await, 0);
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -727,7 +727,7 @@ mod tests {
                 "admin add should persist the label"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -766,7 +766,7 @@ mod tests {
                 "the rejected delete must not have removed the label"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -803,7 +803,7 @@ mod tests {
                 "admin delete should remove the label"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;

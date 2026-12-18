@@ -10,10 +10,10 @@
 //!     served stale;
 //!   * past the window the failure surfaces instead of a stale body.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test proxy_stale_if_error_tests
 //! ```
 
@@ -24,10 +24,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Extension;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wiremock::matchers::method;
@@ -43,9 +43,9 @@ use arsenal_backend::services::storage_service::{FilesystemBackend, StorageServi
 const CACHE_TTL_SECS: i64 = 1;
 const GRACE_SECS: i64 = 2;
 
-fn build_state(pool: PgPool, storage_path: &str) -> (SharedState, Arc<ProxyService>) {
+fn build_state(pool: StorePool, storage_path: &str) -> (SharedState, Arc<ProxyService>) {
     let config = Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -71,14 +71,14 @@ fn build_state(pool: PgPool, storage_path: &str) -> (SharedState, Arc<ProxyServi
 }
 
 async fn insert_repo(
-    pool: &PgPool,
+    pool: &StorePool,
     prefix: &str,
     repo_type: &str,
     upstream_url: Option<&str>,
 ) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("{prefix}-{}", &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public)
          VALUES ($1, $2, $2, $3, $4::repository_type, 'rubygems'::repository_format, $5, true)",
     )
@@ -93,19 +93,21 @@ async fn insert_repo(
     (id, key)
 }
 
-async fn set_config(pool: &PgPool, repo_id: Uuid, key: &str, value: i64) {
-    sqlx::query("INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)")
-        .bind(repo_id)
-        .bind(key)
-        .bind(value.to_string())
-        .execute(pool)
-        .await
-        .expect("insert repository_config");
+async fn set_config(pool: &StorePool, repo_id: Uuid, key: &str, value: i64) {
+    arsenal_store::query(
+        "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
+    )
+    .bind(repo_id)
+    .bind(key)
+    .bind(value.to_string())
+    .execute(pool)
+    .await
+    .expect("insert repository_config");
 }
 
-async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
+async fn cleanup(pool: &StorePool, ids: &[Uuid]) {
     for id in ids {
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -113,7 +115,7 @@ async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn stale_member_is_marked_within_grace_and_fails_after_it() {
     let upstream = common::upstream_mock::admitted_mock_server().await;
     Mock::given(method("GET"))
@@ -129,14 +131,14 @@ async fn stale_member_is_marked_within_grace_and_fails_after_it() {
         .mount(&upstream)
         .await;
 
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let storage_path = format!("/tmp/stale-if-error-ut-{}", Uuid::new_v4());
     std::fs::create_dir_all(&storage_path).unwrap();
     let (remote_id, _) = insert_repo(&pool, "gems-remote", "remote", Some(&upstream.uri())).await;
     let (virtual_id, virtual_key) = insert_repo(&pool, "gems-virtual", "virtual", None).await;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) VALUES ($1, $2, 1)",
     )
     .bind(virtual_id)

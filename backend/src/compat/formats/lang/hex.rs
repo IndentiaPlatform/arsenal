@@ -246,7 +246,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         metadata["name"].as_str().unwrap_or_default().to_string(),
         metadata["version"].as_str().unwrap_or_default().to_string(),
     );
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -260,7 +260,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
     let Some((artifact_id,)) = row else {
         return Err(format!("{path} is not stored"));
     };
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'hex', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET format = 'hex', metadata = $2",
@@ -297,7 +297,7 @@ pub struct Row {
 type RowTuple = (String, Option<String>, DateTime<Utc>, Option<String>, Value);
 
 async fn rows(state: &SharedState, repo_id: Uuid) -> Result<Vec<Row>, String> {
-    let rows: Vec<RowTuple> = sqlx::query_as(
+    let rows: Vec<RowTuple> = arsenal_store::query_as(
         "SELECT a.name, a.version, a.created_at, btrim(a.checksum_sha256::text), m.metadata \
              FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.is_deleted = false AND m.format = 'hex' \
@@ -428,7 +428,7 @@ impl FormatHooks for HexHooks {
         if !hosted(&repo.rclass) {
             return Ok(());
         }
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE 'tarballs/%.tar' \

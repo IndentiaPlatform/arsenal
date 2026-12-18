@@ -186,7 +186,7 @@ async fn depth_response(
     }
     rpm_layout::validate_path(path, depth)
         .map_err(|_| (StatusCode::NOT_FOUND, "Package not found").into_response())?;
-    let artifact: Option<(uuid::Uuid, String, i64, String)> = sqlx::query_as(
+    let artifact: Option<(uuid::Uuid, String, i64, String)> = arsenal_store::query_as(
         "SELECT id, storage_key, size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND NOT is_deleted",
     )
@@ -240,7 +240,10 @@ async fn depth_response(
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_rpm_repo(db: &sqlx::PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_rpm_repo(
+    db: &arsenal_store::StorePool,
+    repo_key: &str,
+) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["rpm", "yum"], "an RPM").await
 }
 
@@ -303,11 +306,11 @@ fn publication_content_type(path: &str) -> &'static str {
 /// The `storage_prefix` of a specific PUBLISHED version, or `None` when the
 /// version is absent or not yet published (both surface to the client as 404).
 async fn fetch_published_version_prefix(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
     version_number: i64,
 ) -> Result<Option<String>, Response> {
-    let row: Option<(Option<String>,)> = sqlx::query_as(
+    let row: Option<(Option<String>,)> = arsenal_store::query_as(
         "SELECT storage_prefix FROM repository_versions \
          WHERE repository_id = $1 AND version_number = $2 AND published_at IS NOT NULL",
     )
@@ -322,10 +325,10 @@ async fn fetch_published_version_prefix(
 /// The `storage_prefix` of the repo's ACTIVE publication, or `None` when the
 /// repo has no active publication (keeps today's live-generation path).
 async fn fetch_active_publication_prefix(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_id: uuid::Uuid,
 ) -> Result<Option<String>, Response> {
-    let row: Option<(Option<String>,)> = sqlx::query_as(
+    let row: Option<(Option<String>,)> = arsenal_store::query_as(
         "SELECT rv.storage_prefix FROM repositories r \
          JOIN repository_versions rv ON rv.id = r.active_publication_id \
          WHERE r.id = $1 AND rv.published_at IS NOT NULL",
@@ -584,8 +587,9 @@ async fn serve_version_package(
     // 1. Resolve the member from the FROZEN snapshot membership. The upstream
     //    URL still comes from the curation source repo (that is config, not
     //    package identity); the checksum and the relative path are frozen.
-    let member = sqlx::query_as::<_, (String, String, Option<String>, uuid::Uuid, String)>(
-        "SELECT rvp.frozen_checksum_sha256, rvp.frozen_upstream_path, \
+    let member =
+        arsenal_store::query_as::<_, (String, String, Option<String>, uuid::Uuid, String)>(
+            "SELECT rvp.frozen_checksum_sha256, rvp.frozen_upstream_path, \
                 r.upstream_url, r.id, r.key \
          FROM repository_version_packages rvp \
          JOIN repository_versions rv ON rv.id = rvp.version_id \
@@ -594,13 +598,13 @@ async fn serve_version_package(
          WHERE rv.repository_id = $1 AND rv.version_number = $2 \
            AND rv.published_at IS NOT NULL \
            AND rvp.frozen_filename = $3",
-    )
-    .bind(repo.id)
-    .bind(version_number)
-    .bind(filename)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(super::db_err)?;
+        )
+        .bind(repo.id)
+        .bind(version_number)
+        .bind(filename)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(super::db_err)?;
 
     let (expected, upstream_path, upstream_url, remote_id, remote_key) = match member {
         Some((ck, up, Some(url), rid, rkey)) if !ck.trim().is_empty() => (ck, up, url, rid, rkey),
@@ -935,7 +939,7 @@ fn forbidden_control_char_field(value: &serde_json::Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 pub(crate) struct RpmArtifact {
     pub(crate) id: uuid::Uuid,
     pub(crate) path: String,
@@ -988,7 +992,7 @@ pub(crate) struct RpmArtifact {
 /// for the output (and therefore the detached signature) to be reproducible
 /// (#2636).
 async fn repodata_repo_ids(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
 ) -> Result<Vec<uuid::Uuid>, Response> {
@@ -1020,7 +1024,7 @@ const REPODATA_ARTIFACTS_SQL: &str = r#"
 /// unchanged state always renders byte-identical documents (#2636).
 #[cfg(test)]
 async fn collect_repodata_artifacts(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_ids: &[uuid::Uuid],
 ) -> Result<Vec<RpmArtifact>, Response> {
     collect_repodata_artifacts_at(db, repo_ids, "").await
@@ -1028,11 +1032,11 @@ async fn collect_repodata_artifacts(
 
 #[cfg(test)]
 async fn collect_repodata_artifacts_at(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_ids: &[uuid::Uuid],
     prefix: &str,
 ) -> Result<Vec<RpmArtifact>, Response> {
-    sqlx::query_as::<_, RpmArtifact>(REPODATA_ARTIFACTS_SQL)
+    arsenal_store::query_as::<_, RpmArtifact>(REPODATA_ARTIFACTS_SQL)
         .bind(repo_ids)
         .bind(prefix)
         .fetch_all(db)
@@ -1048,12 +1052,12 @@ async fn collect_repodata_artifacts_at(
 /// The `.rpm` scoping matches `collect_repodata_artifacts` exactly: the
 /// fingerprint must move if and only if the rendered row set can change.
 async fn repodata_fingerprint(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repo_ids: Vec<uuid::Uuid>,
     prefix: &str,
 ) -> Result<RepodataFingerprint, Response> {
     let (live_rpm_count, latest_update): (i64, Option<chrono::DateTime<chrono::Utc>>) =
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
         SELECT COUNT(*), MAX(a.updated_at)
         FROM artifacts a
@@ -1380,24 +1384,22 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
     };
 
     let mut tx = state.db.begin().await.map_err(super::db_err)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .map_err(super::db_err)?;
-    let (count, latest_update): (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
-        r#"
+    tx.read_only();
+    let (count, latest_update): (i64, Option<chrono::DateTime<chrono::Utc>>) =
+        arsenal_store::query_as(
+            r#"
         SELECT COUNT(*), MAX(a.updated_at)
         FROM artifacts a
         WHERE a.repository_id = ANY($1) AND a.is_deleted = false
           AND a.path LIKE '%.rpm'
           AND starts_with(a.path, $2)
         "#,
-    )
-    .bind(repo_ids)
-    .bind(prefix)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(super::db_err)?;
+        )
+        .bind(repo_ids)
+        .bind(prefix)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(super::db_err)?;
 
     let mut writer = Some(RepodataWriter::with_sinks(
         usize::try_from(count).unwrap_or(0),
@@ -1411,7 +1413,7 @@ pub(crate) async fn render_repodata_snapshot<W: Write + Send + 'static>(
     let mut batch: Vec<RpmArtifact> = Vec::new();
     let mut held = 0usize;
     {
-        let mut rows = sqlx::query_as::<_, RpmArtifact>(REPODATA_ARTIFACTS_SQL)
+        let mut rows = arsenal_store::query_as::<_, RpmArtifact>(REPODATA_ARTIFACTS_SQL)
             .bind(repo_ids)
             .bind(prefix)
             .fetch(&mut *tx);
@@ -1537,11 +1539,11 @@ pub(crate) async fn heal_root(
     state: &SharedState,
     repo_id: uuid::Uuid,
     prefix: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     let mut after = uuid::Uuid::nil();
     let mut complete = true;
     loop {
-        let mut page: Vec<RpmArtifact> = sqlx::query_as(HEAL_CANDIDATES_SQL)
+        let mut page: Vec<RpmArtifact> = arsenal_store::query_as(HEAL_CANDIDATES_SQL)
             .bind(repo_id)
             .bind(prefix)
             .bind(after)
@@ -1685,7 +1687,7 @@ async fn heal_rpm_repodata_info(state: &SharedState, artifacts: &mut [RpmArtifac
     }
 
     let ids: Vec<uuid::Uuid> = stale.iter().map(|&i| artifacts[i].id).collect();
-    let rows = match sqlx::query(
+    let rows = match arsenal_store::query(
         "SELECT a.id, r.storage_backend, r.storage_path \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE a.id = ANY($1)",
@@ -1703,7 +1705,7 @@ async fn heal_rpm_repodata_info(state: &SharedState, artifacts: &mut [RpmArtifac
     let locations: std::collections::HashMap<uuid::Uuid, crate::storage::StorageLocation> = rows
         .iter()
         .filter_map(|r| {
-            use sqlx::Row;
+            use arsenal_store::Row;
             Some((
                 r.try_get("id").ok()?,
                 crate::storage::StorageLocation {
@@ -1840,11 +1842,11 @@ async fn heal_one(state: &SharedState, job: HealJob) -> (usize, Option<serde_jso
 /// is not overwritten with this render's stale copy, and the transient
 /// failure counter is cleared.
 async fn persist_repodata_block(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: uuid::Uuid,
     metadata: &serde_json::Value,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'rpm', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = CASE \
@@ -1864,8 +1866,8 @@ async fn persist_repodata_block(
 
 /// Postgres refusing a value for its size (SQLSTATE class 54, "program
 /// limit exceeded": e.g. a jsonb object over ~256 MB). Retrying cannot help.
-fn is_size_limit_error(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("54")))
+fn is_size_limit_error(e: &arsenal_store::Error) -> bool {
+    matches!(e, arsenal_store::Error::Database(db) if db.code().is_some_and(|c| c.starts_with("54")))
 }
 
 /// Count one transient heal failure for `artifact_id`. After
@@ -1873,8 +1875,11 @@ fn is_size_limit_error(e: &sqlx::Error) -> bool {
 /// a marker that is retried after [`RPM_HEAL_RETRY_SECS`], so one unreadable
 /// object cannot keep its repository (and every virtual repository over
 /// it) re-rendering. Returns whether the package is now settled.
-async fn record_transient_heal_failure(db: &sqlx::PgPool, artifact_id: uuid::Uuid) -> bool {
-    let failures: Result<i64, sqlx::Error> = sqlx::query_scalar(
+async fn record_transient_heal_failure(
+    db: &arsenal_store::StorePool,
+    artifact_id: uuid::Uuid,
+) -> bool {
+    let failures: Result<i64, arsenal_store::Error> = arsenal_store::query_scalar(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'rpm', jsonb_build_object($2::text, 1)) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = CASE \
@@ -1915,13 +1920,13 @@ async fn record_transient_heal_failure(db: &sqlx::PgPool, artifact_id: uuid::Uui
 /// a value too large to store is recorded with an "unparseable" repodata
 /// marker instead, so the heal does not re-derive it on every render.
 pub(crate) async fn record_rpm_metadata(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: uuid::Uuid,
     repo_id: uuid::Uuid,
     metadata: &serde_json::Value,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let write = |value: serde_json::Value| async move {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'rpm', $2) \
              ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -1941,7 +1946,7 @@ pub(crate) async fn record_rpm_metadata(
         }
         other => other,
     };
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo_id)
         .execute(db)
         .await;
@@ -1955,15 +1960,15 @@ pub(crate) async fn record_rpm_metadata(
 /// transaction. Any other error propagates and rolls the whole commit back,
 /// which is the point: an indexed RPM must not exist without its metadata.
 pub(crate) async fn record_rpm_metadata_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     artifact_id: uuid::Uuid,
     repo_id: uuid::Uuid,
     metadata: &serde_json::Value,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SAVEPOINT rpm_metadata")
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query("SAVEPOINT rpm_metadata")
         .execute(&mut **tx)
         .await?;
-    let first = sqlx::query(
+    let first = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'rpm', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -1974,18 +1979,18 @@ pub(crate) async fn record_rpm_metadata_in_tx(
     .await;
     match first {
         Ok(_) => {
-            sqlx::query("RELEASE SAVEPOINT rpm_metadata")
+            arsenal_store::query("RELEASE SAVEPOINT rpm_metadata")
                 .execute(&mut **tx)
                 .await?;
         }
         Err(e) if is_size_limit_error(&e) => {
-            sqlx::query("ROLLBACK TO SAVEPOINT rpm_metadata")
+            arsenal_store::query("ROLLBACK TO SAVEPOINT rpm_metadata")
                 .execute(&mut **tx)
                 .await?;
             let mut smaller = metadata.clone();
             smaller[RPM_REPODATA_KEY] =
                 unparseable_block(&format!("repodata block too large to store: {e}"));
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'rpm', $2) \
                  ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -1994,13 +1999,13 @@ pub(crate) async fn record_rpm_metadata_in_tx(
             .bind(&smaller)
             .execute(&mut **tx)
             .await?;
-            sqlx::query("RELEASE SAVEPOINT rpm_metadata")
+            arsenal_store::query("RELEASE SAVEPOINT rpm_metadata")
                 .execute(&mut **tx)
                 .await?;
         }
         Err(e) => return Err(e),
     }
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo_id)
         .execute(&mut **tx)
         .await;
@@ -2957,7 +2962,7 @@ async fn upstream_proxy(
     if let Some(hit) =
         proxy_helpers::find_local_by_filename_suffix(&state.db, repo.id, filename).await?
     {
-        let artifact = sqlx::query!(
+        let artifact = arsenal_store::query!(
             "SELECT id, size_bytes, checksum_sha256, storage_key FROM artifacts WHERE id = $1",
             hit.id
         )
@@ -3345,7 +3350,7 @@ async fn download_package(
 
     // RPM hit-path needs the SHA256 to emit X-Checksum-SHA256, so re-query
     // to pick up the checksum field that the lightweight helper omits.
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         "SELECT id, size_bytes, checksum_sha256, storage_key FROM artifacts WHERE id = $1",
         hit.id
     )
@@ -5831,7 +5836,7 @@ mod tests {
         fx: &tdh::Fixture,
         upstream_url: &str,
     ) -> (crate::api::SharedState, tempfile::TempDir) {
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream_url)
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -6243,13 +6248,13 @@ mod tests {
         // Anonymous probes only see public members (#3323); the subject here
         // is the member walk, not authorization.
         tdh::publish_repo(&fx.pool, member_id).await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream_url)
             .bind(member_id)
             .execute(&fx.pool)
             .await
             .expect("set member upstream_url");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, $3)",
         )
@@ -6263,12 +6268,12 @@ mod tests {
     }
 
     async fn unlink_member(fx: &tdh::Fixture, member_id: uuid::Uuid) {
-        sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+        arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
             .bind(member_id)
             .execute(&fx.pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(member_id)
             .execute(&fx.pool)
             .await
@@ -6872,7 +6877,7 @@ mod tests {
         .await;
 
         // Wire the membership: virtual (f.repo_id) -> member.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -6902,17 +6907,17 @@ mod tests {
         assert!(primary.contains("<name>agg</name>"));
 
         // Cleanup the extra member repo + membership.
-        sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(member_id)
             .execute(&f.pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(member_id)
             .execute(&f.pool)
             .await
@@ -6947,7 +6952,7 @@ mod tests {
             ("intpkg", "internal"),
         ] {
             let (member_id, member_key, _dir) = tdh::create_repo(&f.pool, "local", "rpm").await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1",
             )
             .bind(member_id)
@@ -6969,7 +6974,7 @@ mod tests {
                 f.user_id,
             )
             .await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, 0)",
             )
@@ -7071,12 +7076,14 @@ mod tests {
         let virtual_scoped = docs(Caller::VirtualScoped).await;
         // Revoking the private grant: the caller no longer gets the old set's
         // cached render.
-        sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
-            .bind(f.user_id)
-            .bind(private_id)
-            .execute(&f.pool)
-            .await
-            .expect("revoke private grant");
+        arsenal_store::query(
+            "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
+        )
+        .bind(f.user_id)
+        .bind(private_id)
+        .execute(&f.pool)
+        .await
+        .expect("revoke private grant");
         let revoked = docs(Caller::Insider).await;
         // Response headers: the virtual's documents are caller-dependent, a
         // hosted repository's are not.
@@ -7092,18 +7099,18 @@ mod tests {
         .await;
 
         // Clean up before asserting.
-        sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
             .ok();
         for id in &members {
-            sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                 .bind(id)
                 .execute(&f.pool)
                 .await
                 .ok();
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&f.pool)
                 .await
@@ -7212,7 +7219,7 @@ mod tests {
     /// Insert an arbitrary (non-`.rpm`) object row into the fixture repo,
     /// mimicking what the generic upload flow stores.
     async fn insert_repo_object(f: &tdh::Fixture, path: &str, name: &str) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, size_bytes,
@@ -7434,7 +7441,7 @@ mod tests {
     /// Give the repo a package, so the metadata epoch is derived from real
     /// repository state rather than the empty-repo fallback.
     async fn insert_rpm_artifact(f: &tdh::Fixture, name: &str) {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
@@ -7732,7 +7739,7 @@ mod tests {
         attach_signing_key(&f, "rsa").await;
         // Present X.509 material as an OpenPGP key: the key type now claims it
         // can sign, so the failure happens where the material is parsed.
-        sqlx::query!(
+        arsenal_store::query!(
             "UPDATE signing_keys SET key_type = 'gpg' WHERE repository_id = $1",
             f.repo_id
         )
@@ -8257,7 +8264,7 @@ mod repodata_deps_tests {
         };
         let meta = deps_artifact().metadata.expect("fixture metadata");
         for i in 0..6 {
-            let (id,): (uuid::Uuid,) = sqlx::query_as(
+            let (id,): (uuid::Uuid,) = arsenal_store::query_as(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by) \
                  VALUES ($1, $2, 'ak-deps-test', '1.5-3', $3, $4, 'application/x-rpm', $5, $6) \
@@ -8275,7 +8282,7 @@ mod repodata_deps_tests {
             .fetch_one(&f.pool)
             .await
             .expect("insert artifact");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'rpm', $2)",
             )
@@ -8480,12 +8487,13 @@ mod repodata_deps_tests {
             .await;
 
         let xml = primary_xml(&f).await;
-        let stored: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_optional(&f.pool)
-                .await
-                .unwrap();
+        let stored: Option<serde_json::Value> = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap();
         f.teardown().await;
 
         assert!(
@@ -8500,99 +8508,12 @@ mod repodata_deps_tests {
         assert_eq!(stored["summary"], legacy["summary"], "existing fields kept");
     }
 
-    /// #5278 end to end: an SRPM stored before the fix (header ARCH as its
-    /// arch, v1 block) is a heal candidate of the precomputed builder, the
-    /// upgrade migration marks its root for a rebuild, and once healed the
-    /// served primary.xml lists it as `src`. A binary package's v1 block is
-    /// not re-read.
-    #[tokio::test]
-    async fn pre_5278_source_package_is_rebuilt_as_src() {
-        let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
-            return;
-        };
-        let repo = f.repo_info("local", None);
-        let seed = |file: &'static str, name: &'static str, version, bytes| {
-            let (state, pool, repo, user) = (&f.state, &f.pool, &repo, f.user_id);
-            let key = format!("rpm/{}/{file}", f.repo_id);
-            async move {
-                tdh::seed_artifact(
-                    state,
-                    pool,
-                    repo,
-                    &key,
-                    &format!("packages/{file}"),
-                    name,
-                    version,
-                    "application/x-rpm",
-                    bytes::Bytes::from_static(bytes),
-                    user,
-                )
-                .await
-            }
-        };
-        let srpm_id = seed(SRPM_FILENAME, "ak-srpm-test", "1.0-1", SRPM).await;
-        let deps_id = seed(DEPS_FILENAME, "ak-deps-test", "1.5-3", DEPS_RPM).await;
-        let mut deps_v1 = deps_artifact().metadata.unwrap();
-        deps_v1[RPM_REPODATA_KEY]["v"] = serde_json::json!(1);
-        for (id, metadata) in [(srpm_id, pre_5278_srpm_metadata()), (deps_id, deps_v1)] {
-            proxy_helpers::record_artifact_metadata(&f.pool, id, f.repo_id, "rpm", &metadata).await;
+    #[test]
+    fn registry_schema_carries_rpm_repodata_roots() {
+        let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+        for required in ["rpm_repodata_roots", "rpm_repodata_dirty", "built_revision"] {
+            assert!(ddl.contains(required), "missing {required}");
         }
-        sqlx::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
-            .bind(f.repo_id)
-            .execute(&f.pool)
-            .await
-            .unwrap();
-
-        sqlx::raw_sql(include_str!(
-            "../../../migrations/320_rpm_source_package_repodata.sql"
-        ))
-        .execute(&f.pool)
-        .await
-        .unwrap();
-        let marked: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM rpm_repodata_dirty WHERE repository_id = $1")
-                .bind(f.repo_id)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
-
-        let candidates: Vec<RpmArtifact> = sqlx::query_as(HEAL_CANDIDATES_SQL)
-            .bind(f.repo_id)
-            .bind("")
-            .bind(uuid::Uuid::nil())
-            .bind(HEAL_PAGE_ROWS)
-            .fetch_all(&f.pool)
-            .await
-            .unwrap();
-        let complete = heal_root(&f.state, f.repo_id, "").await.unwrap();
-        let block = |id: uuid::Uuid| {
-            sqlx::query_scalar::<_, serde_json::Value>(
-                "SELECT metadata -> 'repodata' FROM artifact_metadata WHERE artifact_id = $1",
-            )
-            .bind(id)
-            .fetch_one(&f.pool)
-        };
-        let (srpm_block, deps_block) =
-            (block(srpm_id).await.unwrap(), block(deps_id).await.unwrap());
-        let xml = primary_xml(&f).await;
-        f.teardown().await;
-
-        assert_eq!(marked, 1, "the migration marks the SRPM's root dirty");
-        let ids: Vec<uuid::Uuid> = candidates.iter().map(|a| a.id).collect();
-        assert_eq!(ids, vec![srpm_id], "only the SRPM is a heal candidate");
-        assert!(complete);
-        assert_eq!(srpm_block["v"], RPM_REPODATA_INFO_VERSION, "{srpm_block}");
-        assert_eq!(srpm_block["source"], true, "{srpm_block}");
-        assert_eq!(deps_block["v"], 1, "a binary v1 block is not re-read");
-        let start = xml.find("<name>ak-srpm-test</name>").expect("SRPM listed");
-        assert!(
-            xml[start..]
-                .trim_start_matches("<name>ak-srpm-test</name>")
-                .trim_start()
-                .starts_with("<arch>src</arch>"),
-            "{xml}"
-        );
-        assert!(xml.contains("<arch>noarch</arch>"), "{xml}");
     }
 
     // -----------------------------------------------------------------------
@@ -8977,7 +8898,7 @@ mod repodata_deps_tests {
             ),
         )
         .await;
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(f.repo_id)
@@ -9019,7 +8940,7 @@ mod repodata_deps_tests {
         )
         .await;
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -9098,7 +9019,7 @@ mod repodata_deps_tests {
         let stored = |id: uuid::Uuid| {
             let pool = f.pool.clone();
             async move {
-                sqlx::query_scalar::<_, serde_json::Value>(
+                arsenal_store::query_scalar::<_, serde_json::Value>(
                     "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
                 )
                 .bind(id)

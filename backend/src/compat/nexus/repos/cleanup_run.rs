@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -21,7 +22,6 @@ use axum::{
 };
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -84,7 +84,7 @@ pub fn parse_request(body: &[u8]) -> NexusResult<RunRequest> {
 }
 
 /// One run record.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct RunRecord {
     pub id: Uuid,
     pub repository: String,
@@ -143,17 +143,17 @@ pub fn component_count(format: &str, assets: &[&Candidate]) -> i64 {
 /// The criteria of the named policy, or of every policy assigned to the
 /// repository. `None` when a named policy does not exist.
 async fn policies_for(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     policy: Option<&str>,
-) -> sqlx::Result<Option<Vec<Criteria>>> {
+) -> arsenal_store::Result<Option<Vec<Criteria>>> {
     let docs: Vec<Value> = match policy {
         Some(name) => match cleanup::load(db, name).await? {
             Some(p) => vec![p.criteria],
             None => return Ok(None),
         },
         None => {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT p.criteria FROM nexus_cleanup_policies p \
              JOIN lifecycle_policy_repositories a ON a.policy_id = p.lifecycle_policy_id \
              WHERE a.repository_id = $1 ORDER BY p.name",
@@ -170,8 +170,8 @@ async fn policies_for(
     ))
 }
 
-async fn insert(db: &PgPool, r: &RunRecord) -> sqlx::Result<()> {
-    sqlx::query(
+async fn insert(db: &StorePool, r: &RunRecord) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO nexus_cleanup_runs (id, repository, policy, status, components_deleted, \
          component_count, duration_ms, error, dry_run) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
@@ -189,8 +189,8 @@ async fn insert(db: &PgPool, r: &RunRecord) -> sqlx::Result<()> {
     .map(|_| ())
 }
 
-async fn finish(db: &PgPool, r: &RunRecord) -> sqlx::Result<()> {
-    sqlx::query(
+async fn finish(db: &StorePool, r: &RunRecord) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "UPDATE nexus_cleanup_runs SET status = $2, components_deleted = $3, \
          component_count = $4, duration_ms = $5, error = $6 WHERE id = $1",
     )
@@ -318,7 +318,7 @@ async fn get_run(
     let Ok(id) = Uuid::parse_str(&id) else {
         return NexusError::siesta(StatusCode::NOT_FOUND).into_response();
     };
-    let found = sqlx::query_as::<_, RunRecord>(
+    let found = arsenal_store::query_as::<_, RunRecord>(
         "SELECT id, repository, policy, status, components_deleted, component_count, \
          duration_ms, error, dry_run FROM nexus_cleanup_runs WHERE id = $1",
     )

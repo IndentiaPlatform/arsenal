@@ -21,9 +21,9 @@
 //! follow this same `handlers/<format>_proxy.rs` pattern rather than
 //! piling format-specific logic into `proxy_helpers.rs`.
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{
@@ -149,7 +149,7 @@ fn is_maven_primary_path_given_not_secondary(path: &str) -> bool {
 /// path extension via `content_type_for_path` on the outer request
 /// path.
 pub(crate) async fn maven_local_fetch_storage_fallback(
-    db: &PgPool,
+    db: &StorePool,
     state: &AppState,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -246,7 +246,7 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
     // committed between two separate queries can't be observed inconsistently
     // (which would let the quarantine check be skipped).
     if is_primary {
-        let own = sqlx::query_as::<
+        let own = arsenal_store::query_as::<
             _,
             (
                 Uuid,
@@ -321,7 +321,7 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
         _ => return Err((StatusCode::NOT_FOUND, "Artifact not found").into_response()),
     };
     let sibling_like = format!("{}/", super::escape_like_literal(gav_dir)) + "%";
-    let primary = sqlx::query_as::<_, LocalArtifactRow>(
+    let primary = arsenal_store::query_as::<_, LocalArtifactRow>(
         "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until \
          FROM artifacts \
          WHERE repository_id = $1 \
@@ -582,13 +582,18 @@ mod tests {
         assert_eq!(maven_gav_directory("/foo.pom"), Some(""));
     }
 
-    // ── DB-backed integration tests (no_op without DATABASE_URL) ───
+    // ── DB-backed integration tests (no_op without INDENTIADB_URL) ───
 
     /// Stand up a fresh local-maven repo plus an AppState rooted at the
     /// same storage dir. Matches the helper-fixture shape used elsewhere
     /// in `proxy_helpers::mod tests`.
-    async fn maven_fixture() -> Option<(sqlx::PgPool, crate::api::SharedState, Uuid, RepoInfo, Uuid)>
-    {
+    async fn maven_fixture() -> Option<(
+        arsenal_store::StorePool,
+        crate::api::SharedState,
+        Uuid,
+        RepoInfo,
+        Uuid,
+    )> {
         let pool = db_helpers::try_pool().await?;
         let (user_id, _username) = db_helpers::create_user(&pool).await;
         let (repo_id, _, storage_dir) = db_helpers::create_repo(&pool, "local", "maven").await;
@@ -612,7 +617,7 @@ mod tests {
     }
 
     async fn insert_primary_jar(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         user_id: Uuid,
         path: &str,
@@ -771,7 +776,7 @@ mod tests {
                 .expect("positive control: companion must serve with no scan policy");
         let before_bytes = before.collect().await.expect("collect companion bytes");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -788,7 +793,7 @@ mod tests {
                 .err()
                 .map(|resp| resp.status());
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -866,7 +871,7 @@ mod tests {
         )
         .await
         .expect("put zip");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW())",
@@ -890,7 +895,7 @@ mod tests {
         };
 
         let before = fetch(jar_path).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -902,11 +907,11 @@ mod tests {
         .expect("insert block_unscanned policy");
         let blocked = fetch(jar_path).await;
         let zip_while_blocked = fetch(zip_path).await;
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM scan_results WHERE artifact_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE artifact_id = $1")
             .bind(zip_id)
             .execute(&pool)
             .await;
@@ -1023,7 +1028,7 @@ mod tests {
             &format!("maven/{}", jar_path),
         )
         .await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(jar_id)
             .execute(&pool)
             .await
@@ -1091,7 +1096,7 @@ mod tests {
             "maven/com/example/qfoo/1.0/qfoo-1.0.jar",
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NULL WHERE id = $1",
         )
@@ -1167,7 +1172,7 @@ mod tests {
         let location = repo.storage_location();
         let mut seen = Vec::new();
         for source in ["scan_policy", "admin"] {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = 'quarantined', \
                  quarantine_until = NULL, quarantine_source = $2 WHERE id = $1",
             )
@@ -1222,7 +1227,7 @@ mod tests {
             "maven/com/example/cfoo/1.0/cfoo-1.0.jar",
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NULL WHERE id = $1",
         )
@@ -1288,7 +1293,7 @@ mod tests {
             "maven/com/example/qclf/1.0/qclf-1.0.jar",
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NULL WHERE id = $1",
         )
@@ -1353,7 +1358,7 @@ mod tests {
             "maven/com/example/dfoo/1.0/dfoo-1.0.jar",
         )
         .await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(primary_id)
             .execute(&pool)
             .await

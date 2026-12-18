@@ -37,8 +37,8 @@
 //! through these helpers nor carries a `NO-QUOTA-ADMISSION:` comment saying
 //! why the row is not a publish.
 
+use arsenal_store::{Graph, StorePool, Transaction};
 use axum::response::{IntoResponse, Response};
-use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::api::handlers::error_helpers::map_db_err;
@@ -69,7 +69,11 @@ pub enum PublishAt<'a> {
 }
 
 /// Bytes of the live, hosted rows of `repo_id` at `at`.
-async fn live_bytes_at(db: &PgPool, repo_id: Uuid, at: PublishAt<'_>) -> sqlx::Result<i64> {
+async fn live_bytes_at(
+    db: &StorePool,
+    repo_id: Uuid,
+    at: PublishAt<'_>,
+) -> arsenal_store::Result<i64> {
     let (sql, key) = match at {
         PublishAt::Path(path) => (
             "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
@@ -86,7 +90,7 @@ async fn live_bytes_at(db: &PgPool, repo_id: Uuid, at: PublishAt<'_>) -> sqlx::R
             storage_key,
         ),
     };
-    sqlx::query_scalar(sql)
+    arsenal_store::query_scalar(sql)
         .bind(repo_id)
         .bind(key)
         .fetch_one(db)
@@ -100,7 +104,7 @@ async fn live_bytes_at(db: &PgPool, repo_id: Uuid, at: PublishAt<'_>) -> sqlx::R
 /// that adds nothing always passes. For callers that report errors as text (a
 /// background finalizer); handlers use [`preflight_publish_quota`].
 pub async fn preflight_quota_denial(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     at: PublishAt<'_>,
     size_bytes: i64,
@@ -126,7 +130,7 @@ pub async fn preflight_quota_denial(
 /// written (and before any soft-deleted row at the path is purged).
 #[allow(clippy::result_large_err)]
 pub async fn preflight_publish_quota(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     at: PublishAt<'_>,
     size_bytes: i64,
@@ -141,8 +145,8 @@ pub async fn preflight_publish_quota(
 /// `size_bytes` write to `path` inside `tx`, or `None` when it fits. The
 /// text-error form of [`admit_publish_in_tx`].
 pub async fn locked_quota_denial(
-    tx: &mut Transaction<'_, Postgres>,
-    db: &PgPool,
+    tx: &mut Transaction<'_, Graph>,
+    db: &StorePool,
     repo_id: Uuid,
     path: &str,
     size_bytes: i64,
@@ -159,8 +163,8 @@ pub async fn locked_quota_denial(
 /// its size delta.
 #[allow(clippy::result_large_err)]
 pub async fn admit_publish_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    db: &PgPool,
+    tx: &mut Transaction<'_, Graph>,
+    db: &StorePool,
     repo_id: Uuid,
     path: &str,
     size_bytes: i64,
@@ -177,11 +181,11 @@ pub async fn admit_publish_in_tx(
 /// rolls the admission back with it.
 #[allow(clippy::result_large_err)]
 pub async fn begin_admitted_publish(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     path: &str,
     size_bytes: i64,
-) -> Result<Transaction<'static, Postgres>, Response> {
+) -> Result<Transaction<'static, Graph>, Response> {
     let mut tx = db.begin().await.map_err(map_db_err)?;
     admit_publish_in_tx(&mut tx, db, repo_id, path, size_bytes).await?;
     Ok(tx)
@@ -208,8 +212,8 @@ pub(crate) fn oci_blob_charge(already_held: bool, size_bytes: i64) -> i64 {
 /// serialize and the second sees the first's committed row instead of being
 /// charged the blob a second time.
 pub async fn locked_oci_blob_denial(
-    tx: &mut Transaction<'_, Postgres>,
-    db: &PgPool,
+    tx: &mut Transaction<'_, Graph>,
+    db: &StorePool,
     repo_id: Uuid,
     digest: &str,
     size_bytes: i64,
@@ -218,12 +222,13 @@ pub async fn locked_oci_blob_denial(
     // check_quota_locked nets nothing out.
     let path = format!("oci-blob:{digest}");
     locked_quota_denial(tx, db, repo_id, &path, 0).await?;
-    let held: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2")
-            .bind(repo_id)
-            .bind(digest)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let held: Option<i32> = arsenal_store::query_scalar(
+        "SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .fetch_optional(&mut **tx)
+    .await?;
     let charge = oci_blob_charge(held.is_some(), size_bytes);
     locked_quota_denial(tx, db, repo_id, &path, charge).await
 }
@@ -263,8 +268,8 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    async fn insert_row(tx: &mut Transaction<'_, Postgres>, repo_id: Uuid, path: &str, size: i64) {
-        sqlx::query(
+    async fn insert_row(tx: &mut Transaction<'_, Graph>, repo_id: Uuid, path: &str, size: i64) {
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'q', '1', $3, $4, 'application/octet-stream', $5)",
@@ -289,7 +294,7 @@ mod tests {
             return;
         };
         let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET quota_bytes = 100 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 100 WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -357,7 +362,7 @@ mod tests {
         insert_row(&mut tx, repo_id, "a.bin", 60).await;
         tx.commit().await.unwrap();
         let digest = format!("sha256:{}", "de".repeat(32));
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
              VALUES ($1, $2, 10, $3)",
         )
@@ -368,7 +373,7 @@ mod tests {
         .await
         .unwrap();
         // The quota is lowered below what the repository already holds.
-        sqlx::query("UPDATE repositories SET quota_bytes = 50 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 50 WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -404,7 +409,7 @@ mod tests {
         );
         drop(tx);
 
-        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -421,7 +426,7 @@ mod tests {
             return;
         };
         let project_key = format!("q4422-{}", Uuid::new_v4().simple());
-        let project_id: Uuid = sqlx::query_scalar(
+        let project_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO projects (key, name, quota_bytes) VALUES ($1, $1, 100) RETURNING id",
         )
         .bind(&project_key)
@@ -430,7 +435,7 @@ mod tests {
         .expect("project");
         let (a, _, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
         let (b, _, dir_b) = tdh::create_repo(&pool, "local", "docker").await;
-        sqlx::query("UPDATE repositories SET project_id = $1 WHERE id = ANY($2)")
+        arsenal_store::query("UPDATE repositories SET project_id = $1 WHERE id = ANY($2)")
             .bind(project_id)
             .bind(vec![a, b])
             .execute(&pool)
@@ -469,7 +474,7 @@ mod tests {
             None,
             "20 bytes fit"
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
              VALUES ($1, $2, 20, $3)",
         )
@@ -491,14 +496,14 @@ mod tests {
         );
         drop(tx);
 
-        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1")
             .bind(b)
             .execute(&pool)
             .await
             .unwrap();
         tdh::cleanup_member_repo(&pool, a, &dir_a).await;
         tdh::cleanup_member_repo(&pool, b, &dir_b).await;
-        sqlx::query("DELETE FROM projects WHERE id = $1")
+        arsenal_store::query("DELETE FROM projects WHERE id = $1")
             .bind(project_id)
             .execute(&pool)
             .await

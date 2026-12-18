@@ -12,6 +12,7 @@
 //!   would look subscriptions up through [`store::matching`]-style queries on
 //!   `compat_lc_event_subscriptions` (REQ-LIFECYCLE-058, UNVALIDATED).
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -20,7 +21,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 
 use super::error::EvidenceError;
 use crate::api::SharedState;
@@ -206,26 +206,28 @@ pub fn parse(body: &[u8]) -> Result<Subscription, EvidenceError> {
 pub mod store {
     use super::*;
 
-    fn db_err(e: sqlx::Error) -> EvidenceError {
+    fn db_err(e: arsenal_store::Error) -> EvidenceError {
         tracing::error!("compat event subscriptions: {e}");
         EvidenceError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
     }
 
-    pub async fn project_exists(db: &PgPool, key: &str) -> Result<bool, EvidenceError> {
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)")
-            .bind(key)
-            .fetch_one(db)
-            .await
-            .map_err(db_err)
+    pub async fn project_exists(db: &StorePool, key: &str) -> Result<bool, EvidenceError> {
+        arsenal_store::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE key = $1)",
+        )
+        .bind(key)
+        .fetch_one(db)
+        .await
+        .map_err(db_err)
     }
 
     /// Insert; `false` when the key is taken.
     pub async fn insert(
-        db: &PgPool,
+        db: &StorePool,
         s: &Subscription,
         created_by: &str,
     ) -> Result<bool, EvidenceError> {
-        let r = sqlx::query(
+        let r = arsenal_store::query(
             "INSERT INTO compat_lc_event_subscriptions \
              (key, domain, event_types, criteria, project_key, enabled, url, document, created_by) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (key) DO NOTHING",
@@ -245,8 +247,8 @@ pub mod store {
         Ok(r.rows_affected() == 1)
     }
 
-    pub async fn document(db: &PgPool, key: &str) -> Result<Option<Value>, EvidenceError> {
-        sqlx::query_scalar::<_, Value>(
+    pub async fn document(db: &StorePool, key: &str) -> Result<Option<Value>, EvidenceError> {
+        arsenal_store::query_scalar::<_, Value>(
             "SELECT document FROM compat_lc_event_subscriptions WHERE key = $1",
         )
         .bind(key)
@@ -255,8 +257,8 @@ pub mod store {
         .map_err(db_err)
     }
 
-    pub async fn delete(db: &PgPool, key: &str) -> Result<bool, EvidenceError> {
-        let r = sqlx::query("DELETE FROM compat_lc_event_subscriptions WHERE key = $1")
+    pub async fn delete(db: &StorePool, key: &str) -> Result<bool, EvidenceError> {
+        let r = arsenal_store::query("DELETE FROM compat_lc_event_subscriptions WHERE key = $1")
             .bind(key)
             .execute(db)
             .await
@@ -267,11 +269,11 @@ pub mod store {
     /// The enabled subscriptions of a domain listening for `event_type`:
     /// the lookup the (future) delivery hook uses.
     pub async fn matching(
-        db: &PgPool,
+        db: &StorePool,
         domain: &str,
         event_type: &str,
     ) -> Result<Vec<Value>, EvidenceError> {
-        sqlx::query_scalar::<_, Value>(
+        arsenal_store::query_scalar::<_, Value>(
             "SELECT document FROM compat_lc_event_subscriptions \
              WHERE enabled AND domain = $1 AND $2 = ANY(event_types) ORDER BY key",
         )

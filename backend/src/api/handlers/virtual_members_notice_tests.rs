@@ -40,7 +40,7 @@ mod tests {
         dir: std::path::PathBuf,
     }
 
-    async fn repo(pool: &sqlx::PgPool, repo_type: &str) -> Repo {
+    async fn repo(pool: &arsenal_store::StorePool, repo_type: &str) -> Repo {
         let (id, key, dir) = tdh::create_repo(pool, repo_type, "maven").await;
         Repo { id, key, dir }
     }
@@ -52,7 +52,7 @@ mod tests {
     }
 
     struct Rig {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         state: SharedState,
         virt: Repo,
         empty: Repo,
@@ -64,7 +64,7 @@ mod tests {
     }
 
     impl Rig {
-        async fn new(pool: sqlx::PgPool) -> Self {
+        async fn new(pool: arsenal_store::StorePool) -> Self {
             let virt = repo(&pool, "virtual").await;
             let empty = repo(&pool, "virtual").await;
             let hosted = repo(&pool, "local").await;
@@ -72,12 +72,14 @@ mod tests {
 
             let (reader, _) = tdh::create_user(&pool).await;
             let (group, _) = tdh::create_group(&pool).await;
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(reader)
-                .bind(group)
-                .execute(&pool)
-                .await
-                .expect("add reader to the group");
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(reader)
+            .bind(group)
+            .execute(&pool)
+            .await
+            .expect("add reader to the group");
             for r in [&virt, &empty] {
                 tdh::grant_permission(&pool, "group", group, "repository", r.id, &["read"]).await;
             }
@@ -166,23 +168,25 @@ mod tests {
         }
 
         async fn cleanup(self) {
-            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
                 .bind(self.reader)
                 .execute(&self.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(self.group)
                 .execute(&self.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
                 .bind(self.group)
                 .execute(&self.pool)
                 .await;
             for r in [&self.virt, &self.empty, &self.hosted] {
-                let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
-                    .bind(r.id)
-                    .execute(&self.pool)
-                    .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1",
+                )
+                .bind(r.id)
+                .execute(&self.pool)
+                .await;
                 tdh::cleanup_member_repo(&self.pool, r.id, &r.dir).await;
             }
             tdh::cleanup_user(&self.pool, self.reader).await;

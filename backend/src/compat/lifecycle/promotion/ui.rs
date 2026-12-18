@@ -8,6 +8,7 @@
 //! - `POST latest_released_versions {"release_bundle_names"}` lists the
 //!   newest released version of each name (`400` without the list).
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -17,7 +18,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -27,7 +27,7 @@ use crate::compat::lifecycle::bundles::{model::decode_segment, query, read::Read
 use crate::compat::lifecycle::repo::BUNDLE_REPO;
 use crate::error::AppError;
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -111,12 +111,12 @@ struct FullPath {
 
 /// The sha256 of the version's file `(type, path)`.
 async fn file_sha256(
-    db: &PgPool,
+    db: &StorePool,
     bundle_id: Uuid,
     package_type: &str,
     path: &str,
 ) -> Result<Option<String>, AppError> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT sha256 FROM compat_lc_bundle_artifacts WHERE bundle_id = $1 \
          AND lower(package_type) = lower($2) AND trim(leading '/' from source_path) = $3 \
          ORDER BY position LIMIT 1",
@@ -132,12 +132,12 @@ async fn file_sha256(
 /// The `<repo>/<path>` copies of `path` that completed promotions of the
 /// version into `stage` placed.
 async fn stage_copies(
-    db: &PgPool,
+    db: &StorePool,
     bundle_id: Uuid,
     stage: &str,
     path: &str,
 ) -> Result<Vec<String>, AppError> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT DISTINCT f.repository_key || '/' || f.path FROM compat_lc_promoted_files f \
          JOIN compat_lc_promotions p ON p.id = f.promotion_id \
          WHERE p.bundle_id = $1 AND p.status = 'COMPLETED' \
@@ -205,11 +205,11 @@ pub fn parse_names(body: &[u8]) -> Result<Vec<String>, ArtifactoryError> {
 /// The newest released version of each name in `repo_key`, as
 /// `(name, version)`, in name order.
 async fn latest_released(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
     names: &[String],
 ) -> Result<Vec<(String, String)>, AppError> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT DISTINCT ON (name) name, version FROM compat_lc_bundles \
          WHERE repository_key = $1 AND name = ANY($2) AND deleted_at IS NULL \
            AND release_status = 'RELEASED' \

@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -349,8 +349,8 @@ pub fn status_after_scan(has_findings: bool) -> QuarantineState {
 /// returns exactly what is stored for the repository (`None` when a key is
 /// unset or unparseable) so the repository API can echo the configured policy
 /// back to clients (#1770 B).
-pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> (Option<bool>, Option<i64>) {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+pub async fn repo_settings(db: &StorePool, repository_id: Uuid) -> (Option<bool>, Option<i64>) {
+    let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
         "SELECT key, value FROM repository_config \
          WHERE repository_id = $1 AND key IN ('quarantine_enabled', 'quarantine_duration_minutes')",
     )
@@ -394,7 +394,7 @@ pub fn globally_enabled() -> bool {
 /// Resolve the effective quarantine config for a repository.
 ///
 /// Checks `repository_config` first, then falls back to env vars, then defaults.
-pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfig {
+pub async fn resolve_config(db: &StorePool, repository_id: Uuid) -> QuarantineConfig {
     let global_enabled = globally_enabled();
     let global_duration: i64 = std::env::var("QUARANTINE_DURATION_MINUTES")
         .ok()
@@ -433,13 +433,13 @@ pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfi
 ///
 /// `source` is recorded in `quarantine_source` (#4510) in the same statement.
 pub async fn set_quarantine(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     status: &str,
     until: Option<DateTime<Utc>>,
     source: HoldSource,
 ) -> Result<bool> {
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = $2, quarantine_until = $3, \
                               quarantine_source = $4 \
          WHERE id = $1 AND is_deleted = false \
@@ -469,7 +469,7 @@ pub async fn set_quarantine(
 /// transient error never fails an otherwise-successful upload. No-op when
 /// quarantine is disabled for the repository (the default), keeping existing
 /// deployments backwards-compatible.
-pub async fn apply_upload_hold(db: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
+pub async fn apply_upload_hold(db: &StorePool, repository_id: Uuid, artifact_id: Uuid) {
     let config = resolve_config(db, repository_id).await;
     if !should_quarantine(&config) {
         return;
@@ -513,7 +513,7 @@ pub async fn apply_upload_hold(db: &PgPool, repository_id: Uuid, artifact_id: Uu
 /// handlers) can be reached from those cache flows, so this guard scopes the
 /// hold to hosted (`Local`/`Staging`) repositories. Best-effort like
 /// [`apply_upload_hold`].
-pub async fn apply_upload_hold_hosted(db: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
+pub async fn apply_upload_hold_hosted(db: &StorePool, repository_id: Uuid, artifact_id: Uuid) {
     if repo_is_hosted(db, repository_id).await {
         apply_upload_hold(db, repository_id, artifact_id).await;
     }
@@ -525,9 +525,9 @@ pub async fn apply_upload_hold_hosted(db: &PgPool, repository_id: Uuid, artifact
 /// transient lookup error never double-holds a proxy cache insert. Uses a
 /// runtime query (not the compile-time-checked macro) so the guard needs no
 /// prepared-query metadata.
-async fn repo_is_hosted(db: &PgPool, repository_id: Uuid) -> bool {
+async fn repo_is_hosted(db: &StorePool, repository_id: Uuid) -> bool {
     let repo_type: Option<String> =
-        sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
             .bind(repository_id)
             .fetch_optional(db)
             .await
@@ -545,8 +545,8 @@ async fn repo_is_hosted(db: &PgPool, repository_id: Uuid) -> bool {
 /// setting during startup is worse than a loud warning. Returns the
 /// repository keys it warned about so the audit is assertable in tests; a
 /// read failure yields an empty list rather than failing startup.
-pub async fn warn_unsupported_virtual_quarantine(db: &PgPool) -> Vec<String> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+pub async fn warn_unsupported_virtual_quarantine(db: &StorePool) -> Vec<String> {
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT r.key, r.repo_type::text \
          FROM repositories r \
          JOIN repository_config c ON c.repository_id = r.id \
@@ -584,7 +584,7 @@ pub async fn warn_unsupported_virtual_quarantine(db: &PgPool) -> Vec<String> {
 /// is the one stored, rather than whatever the earlier quarantine recorded) and
 /// ignored on a release, which clears the reason outright.
 pub async fn transition(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     new_status: QuarantineState,
     reason: Option<&str>,
@@ -605,7 +605,7 @@ pub async fn transition(
     // is over); reject keeps it so the reason remains visible for the
     // rejected artifact.
     let result = if matches!(new_status, QuarantineState::Released) {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
              quarantine_reason = NULL, quarantine_source = NULL \
              WHERE id = $1 AND quarantine_status = 'quarantined'",
@@ -615,7 +615,7 @@ pub async fn transition(
         .execute(db)
         .await
     } else {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
              quarantine_reason = COALESCE($3, quarantine_reason) \
              WHERE id = $1 AND quarantine_status = 'quarantined'",
@@ -642,7 +642,7 @@ pub async fn transition(
 /// moved to another image before the write, the old image's row is rejected
 /// (it must itself be quarantined, as for any rejection), never the new one.
 pub async fn reject_bound(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     reason: Option<&str>,
     expected_digest: Option<&str>,
@@ -660,7 +660,7 @@ pub async fn reject_bound(
         "rejected",
         not_quarantined,
         |id, seen| async move {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = 'rejected', quarantine_until = NULL, \
              quarantine_reason = COALESCE($2, quarantine_reason) \
              WHERE id = $1 AND quarantine_status = 'quarantined' \
@@ -685,7 +685,7 @@ pub async fn reject_bound(
 /// digest (which must itself be quarantined), never on the tag row, so a
 /// release decided for D1 cannot clear a newer hold on D2.
 pub async fn release_bound(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     expected_digest: Option<&str>,
 ) -> Result<HoldOutcome> {
@@ -703,7 +703,7 @@ pub async fn release_bound(
         false,
         not_quarantined,
         |id, seen| async move {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
                  quarantine_reason = NULL, quarantine_source = NULL \
                  WHERE id = $1 AND quarantine_status = 'quarantined' \
@@ -729,7 +729,7 @@ pub async fn release_bound(
 /// administrator's) are never released here, including one set since that
 /// evaluation. Returns whether a hold was released, and audits it.
 pub async fn release_cleared_scan_policy_hold(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     actor: Option<Uuid>,
     released_by: &str,
@@ -742,13 +742,13 @@ pub async fn release_cleared_scan_policy_hold(
 /// of an OCI image whose tag moved meanwhile cannot release the new image's
 /// hold. `None` releases unbound.
 pub async fn release_cleared_scan_policy_hold_bound(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     actor: Option<Uuid>,
     released_by: &str,
     seen: Option<&str>,
 ) -> Result<bool> {
-    let released = sqlx::query(
+    let released = arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
              quarantine_reason = NULL, quarantine_source = NULL \
          WHERE id = $1 AND quarantine_status = 'quarantined' \
@@ -800,7 +800,7 @@ pub fn admin_quarantine_allowed(current: Option<&str>) -> bool {
 /// clears `quarantine_until`, making the hold unconditional, and refreshes the
 /// reason.
 pub async fn quarantine_now(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     reason: Option<String>,
 ) -> Result<&'static str> {
@@ -833,7 +833,7 @@ pub struct MovedHold {
 /// `expected_digest` (`sha256:<hex>`) when given, else the checksum of a live
 /// OCI manifest row as read now. `None` (no binding) for any other row.
 async fn hold_binding(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     expected_digest: Option<&str>,
 ) -> Result<Option<String>> {
@@ -861,7 +861,7 @@ async fn hold_binding(
 ///
 /// [`hold_target`]: crate::services::oci_manifests::hold_target
 async fn bound_hold_write<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     seen: Option<String>,
     status: &'static str,
@@ -880,7 +880,7 @@ where
 ///
 /// [`hold_target_with`]: crate::services::oci_manifests::hold_target_with
 async fn bound_write<F, Fut>(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     seen: Option<String>,
     status: &'static str,
@@ -948,7 +948,7 @@ where
 /// image is quarantined (through a row of its digest) and the new one is
 /// left alone; [`HoldOutcome::moved`] names both digests.
 pub async fn quarantine_now_bound(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     reason: Option<String>,
     expected_digest: Option<&str>,
@@ -979,7 +979,7 @@ pub async fn quarantine_now_bound(
         |id, seen| {
             let reason = reason.clone();
             async move {
-                sqlx::query(
+                arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
                  quarantine_reason = $2, quarantine_source = 'admin' \
                  WHERE id = $1 AND is_deleted = false \
@@ -1006,17 +1006,17 @@ pub async fn quarantine_now_bound(
 /// [`get_status`] and [`check_artifact_download`] so the identical SELECT is
 /// expressed once.
 async fn fetch_quarantine_fields(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<Option<(Option<String>, Option<DateTime<Utc>>, Option<String>)>> {
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct Row {
         quarantine_status: Option<String>,
         quarantine_until: Option<DateTime<Utc>>,
         quarantine_reason: Option<String>,
     }
 
-    let row = sqlx::query_as::<_, Row>(
+    let row = arsenal_store::query_as::<_, Row>(
         "SELECT quarantine_status, quarantine_until, quarantine_reason \
          FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
@@ -1034,17 +1034,17 @@ async fn fetch_quarantine_fields(
 /// gate to a single read on the hot download path. Returns `Ok(None)` when no
 /// matching (non-deleted) row exists, so an absent artifact stays a no-op.
 async fn fetch_quarantine_fields_with_repo(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<Option<(Option<String>, Option<DateTime<Utc>>, Uuid)>> {
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct Row {
         quarantine_status: Option<String>,
         quarantine_until: Option<DateTime<Utc>>,
         repository_id: Uuid,
     }
 
-    let row = sqlx::query_as::<_, Row>(
+    let row = arsenal_store::query_as::<_, Row>(
         "SELECT quarantine_status, quarantine_until, repository_id \
          FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
@@ -1058,7 +1058,7 @@ async fn fetch_quarantine_fields_with_repo(
 
 /// Fetch the current quarantine status and expiry for an artifact.
 pub async fn get_status(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<(Option<String>, Option<DateTime<Utc>>)> {
     let (status, until, _reason) = fetch_quarantine_fields(db, artifact_id)
@@ -1082,8 +1082,11 @@ pub struct QuarantineStatusRow {
 /// Includes `quarantine_reason`: this is the authenticated, visibility-checked
 /// read path, and is deliberately the *only* place the reason is disclosed (see
 /// [`check_download_allowed`]).
-pub async fn get_status_with_repo(db: &PgPool, artifact_id: Uuid) -> Result<QuarantineStatusRow> {
-    #[derive(sqlx::FromRow)]
+pub async fn get_status_with_repo(
+    db: &StorePool,
+    artifact_id: Uuid,
+) -> Result<QuarantineStatusRow> {
+    #[derive(arsenal_store::FromRow)]
     struct Row {
         quarantine_status: Option<String>,
         quarantine_until: Option<DateTime<Utc>>,
@@ -1091,7 +1094,7 @@ pub async fn get_status_with_repo(db: &PgPool, artifact_id: Uuid) -> Result<Quar
         repository_id: Uuid,
     }
 
-    let row = sqlx::query_as::<_, Row>(
+    let row = arsenal_store::query_as::<_, Row>(
         "SELECT quarantine_status, quarantine_until, quarantine_reason, repository_id \
          FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
@@ -1120,7 +1123,7 @@ pub async fn get_status_with_repo(db: &PgPool, artifact_id: Uuid) -> Result<Quar
 /// no enabled scan policy are unaffected: `PolicyService::evaluate_artifact`
 /// no-ops to `allowed` when no policy matches, so today's behavior is preserved
 /// for operators who have not opted in.
-pub async fn check_artifact_download(db: &PgPool, artifact_id: Uuid) -> Result<()> {
+pub async fn check_artifact_download(db: &StorePool, artifact_id: Uuid) -> Result<()> {
     enforce_download_gate(db, artifact_id).await
 }
 
@@ -1150,7 +1153,7 @@ pub async fn check_artifact_download(db: &PgPool, artifact_id: Uuid) -> Result<(
 /// a no-op `Ok(())`, exactly as the pre-#2954 quarantine-only check was, and
 /// when no enabled scan policy matches the repo the policy evaluation returns
 /// `allowed` — so a repo without a scan policy sees NO change.
-pub async fn enforce_download_gate(db: &PgPool, artifact_id: Uuid) -> Result<()> {
+pub async fn enforce_download_gate(db: &StorePool, artifact_id: Uuid) -> Result<()> {
     let Some((status, until, repository_id)) =
         fetch_quarantine_fields_with_repo(db, artifact_id).await?
     else {
@@ -1189,7 +1192,7 @@ pub struct GateRow<'a> {
 /// the scan-policy half, evaluated only when an enabled policy applies to the
 /// row's repository (one statement per repository).
 pub async fn enforce_download_gate_rows(
-    db: &PgPool,
+    db: &StorePool,
     rows: &[GateRow<'_>],
 ) -> std::result::Result<(), (Uuid, AppError)> {
     let now = Utc::now();
@@ -1223,8 +1226,8 @@ pub async fn enforce_download_gate_rows(
 /// Whether any enabled scan policy (repository-specific or global) applies to
 /// `repository_id`: the predicate `PolicyService::evaluate_artifact` loads its
 /// policies with.
-async fn scan_policy_applies(db: &PgPool, repository_id: Uuid) -> Result<bool> {
-    sqlx::query_scalar(SCAN_POLICY_APPLIES_SQL)
+async fn scan_policy_applies(db: &StorePool, repository_id: Uuid) -> Result<bool> {
+    arsenal_store::query_scalar(SCAN_POLICY_APPLIES_SQL)
         .bind(repository_id)
         .fetch_one(db)
         .await
@@ -1242,7 +1245,7 @@ const SCAN_POLICY_APPLIES_SQL: &str = "SELECT EXISTS (SELECT 1 FROM scan_policie
 /// runs. A failed read or evaluation keeps the 409: the artifact is refused
 /// either way, only the label would differ.
 pub async fn refine_hold_refusal(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     repository_id: Uuid,
     refusal: AppError,
@@ -1250,7 +1253,7 @@ pub async fn refine_hold_refusal(
     if !matches!(refusal, AppError::Conflict(_)) {
         return refusal;
     }
-    let row: Option<(Option<String>, Option<DateTime<Utc>>)> = match sqlx::query_as(
+    let row: Option<(Option<String>, Option<DateTime<Utc>>)> = match arsenal_store::query_as(
         "SELECT quarantine_source, quarantine_until FROM artifacts WHERE id = $1",
     )
     .bind(artifact_id)
@@ -1310,7 +1313,10 @@ pub struct DownloadGateRow<'a> {
 /// scan-policy gate. Skipping the policy evaluation when no enabled policy
 /// applies is exactly what `evaluate_artifact` does itself (it answers
 /// `allowed` for an empty policy set), only without the round trip.
-pub async fn enforce_download_gate_for_row(db: &PgPool, row: &DownloadGateRow<'_>) -> Result<()> {
+pub async fn enforce_download_gate_for_row(
+    db: &StorePool,
+    row: &DownloadGateRow<'_>,
+) -> Result<()> {
     if let Err(e) = check_download_allowed(row.quarantine_status, row.quarantine_until, Utc::now())
     {
         return Err(refine_hold_refusal(db, row.artifact_id, row.repository_id, e).await);
@@ -1339,7 +1345,7 @@ pub async fn enforce_download_gate_for_row(db: &PgPool, row: &DownloadGateRow<'_
 /// artifact row, and `local_lookup_artifact` passes the `repository_id` its own
 /// `WHERE` clause matched on.
 pub async fn enforce_scan_policy_gate(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     repository_id: Uuid,
 ) -> Result<()> {
@@ -1420,7 +1426,7 @@ static LISTING_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// Whether an enabled scan policy applies to `repository_id`, cached for
 /// [`LISTING_POLICY_PRESENCE_TTL`] when `cached`.
-async fn listing_policy_applies(db: &PgPool, repository_id: Uuid, cached: bool) -> Result<bool> {
+async fn listing_policy_applies(db: &StorePool, repository_id: Uuid, cached: bool) -> Result<bool> {
     let presence = listing_policy_presence_cache();
     if cached {
         if let Some(v) = presence.get(&repository_id).await {
@@ -1440,7 +1446,7 @@ async fn listing_policy_applies(db: &PgPool, repository_id: Uuid, cached: bool) 
 /// value that changes every [`LISTING_DECISION_TTL`] and on every
 /// [`invalidate_listing_decisions`] in this process, because a scan or a
 /// policy edit can move a decision with no catalog write.
-pub async fn listing_policy_epoch(db: &PgPool, repository_id: Uuid) -> Result<Option<u64>> {
+pub async fn listing_policy_epoch(db: &StorePool, repository_id: Uuid) -> Result<Option<u64>> {
     if !listing_policy_applies(db, repository_id, true).await? {
         return Ok(None);
     }
@@ -1470,7 +1476,7 @@ pub async fn listing_policy_epoch(db: &PgPool, repository_id: Uuid) -> Result<Op
 /// stays authoritative. An evaluation that fails is treated as a refusal
 /// (the package is left out of the listing), matching the fail-closed gate.
 pub async fn listing_refusals(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     candidates: &[ListingCandidate<'_>],
 ) -> Result<std::collections::HashSet<Uuid>> {
@@ -1483,7 +1489,7 @@ pub async fn listing_refusals(
 /// decision a minute behind a scan that just completed would hand out a
 /// refused recipe.
 pub async fn listing_refusals_fresh(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     candidates: &[ListingCandidate<'_>],
 ) -> Result<std::collections::HashSet<Uuid>> {
@@ -1491,7 +1497,7 @@ pub async fn listing_refusals_fresh(
 }
 
 async fn listing_refusals_with(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     candidates: &[ListingCandidate<'_>],
     cached: bool,
@@ -2162,7 +2168,7 @@ mod tests {
         assert!(cached_repo_settings(id).is_none());
     }
 
-    // DATABASE_URL-gated: covers resolve_config's cache-miss (query + populate)
+    // INDENTIADB_URL-gated: covers resolve_config's cache-miss (query + populate)
     // and cache-hit paths, plus invalidation. The fixture repo has no override
     // in the DB, so a cached duration of 15 can only come from the cache.
     #[tokio::test]
@@ -2293,14 +2299,14 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // apply_upload_hold / apply_upload_hold_hosted (DB-backed; no-op without
-    // DATABASE_URL). These cover the consolidated upload-time hold: it marks a
+    // INDENTIADB_URL). These cover the consolidated upload-time hold: it marks a
     // freshly-uploaded artifact quarantined when the repo has quarantine
     // enabled, is a no-op when disabled, and is skipped for non-hosted (proxy)
     // repositories so a cache insert is never double-held.
     // -----------------------------------------------------------------------
 
-    async fn enable_quarantine(pool: &PgPool, repo_id: Uuid, minutes: i64) {
-        sqlx::query(
+    async fn enable_quarantine(pool: &StorePool, repo_id: Uuid, minutes: i64) {
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, $2, $3), ($1, $4, $5)",
         )
@@ -2417,7 +2423,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // enforce_download_gate (#2954): quarantine THEN scan policy at the shared
-    // download choke point. DB-backed; no-op without DATABASE_URL.
+    // download choke point. DB-backed; no-op without INDENTIADB_URL.
     // -----------------------------------------------------------------------
 
     #[tokio::test]
@@ -2445,7 +2451,7 @@ mod tests {
         let clean = enforce_download_gate(&fx.pool, aid).await;
 
         // Quarantined (unexpired hold): 409 Conflict BEFORE any policy logic.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
                  quarantine_until = NOW() + INTERVAL '1 hour' WHERE id = $1",
         )
@@ -2456,7 +2462,7 @@ mod tests {
         let quarantined = enforce_download_gate(&fx.pool, aid).await;
 
         // Rejected: 403.
-        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
             .bind(aid)
             .execute(&fx.pool)
             .await
@@ -2488,7 +2494,7 @@ mod tests {
         // artifact has no completed scan, so the policy evaluation disallows
         // and the download gate must 403 — the exact false affordance #2954
         // closes (scan policy previously only ran on the promotion gate).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'high', true, true, true)",
@@ -2501,7 +2507,7 @@ mod tests {
 
         let result = enforce_download_gate(&fx.pool, aid).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -2524,7 +2530,7 @@ mod tests {
     /// set only for `completed` rows, mirroring the production writers.
     #[cfg(test)]
     async fn seed_scan(
-        pool: &PgPool,
+        pool: &StorePool,
         artifact_id: Uuid,
         repo_id: Uuid,
         scan_type: &str,
@@ -2533,7 +2539,7 @@ mod tests {
         age_seconds: i64,
     ) -> Uuid {
         let scan_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
@@ -2582,7 +2588,7 @@ mod tests {
 
         // block_unscanned / block_on_fail are OFF so max_severity is provably
         // the only gate that can produce the block.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', false, false, true)",
@@ -2602,7 +2608,7 @@ mod tests {
 
             // Older completed scan carrying a real, unacknowledged critical.
             let scan_id = seed_scan(&fx.pool, aid, fx.repo_id, "grype", "completed", 1, 7200).await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_findings \
                  (scan_result_id, artifact_id, severity, title, cve_id, source, is_acknowledged) \
                  VALUES ($1, $2, 'critical', 'seeded critical', 'CVE-3138-0001', 'test', false)",
@@ -2645,7 +2651,7 @@ mod tests {
         .await;
         let clean = enforce_download_gate(&fx.pool, clean_aid).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -2677,7 +2683,7 @@ mod tests {
         let Some(fx) = Fixture::setup("local", "maven").await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', false, false, true)",
@@ -2692,7 +2698,7 @@ mod tests {
         // Findings landed, then the scanner died: the janitor reaped the row
         // from `running` to `failed`. No completed row exists for this artifact.
         let scan_id = seed_scan(&fx.pool, aid, fx.repo_id, "grype", "failed", 0, 3600).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings \
              (scan_result_id, artifact_id, severity, title, cve_id, source, is_acknowledged) \
              VALUES ($1, $2, 'critical', 'finding from crashed scan', 'CVE-3138-0002', 'test', false)",
@@ -2705,7 +2711,7 @@ mod tests {
 
         let result = enforce_download_gate(&fx.pool, aid).await;
 
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -2779,16 +2785,16 @@ mod hold_source_4510_tests {
         .await
     }
 
-    async fn source_of(pool: &PgPool, id: Uuid) -> Option<String> {
-        sqlx::query_scalar("SELECT quarantine_source FROM artifacts WHERE id = $1")
+    async fn source_of(pool: &StorePool, id: Uuid) -> Option<String> {
+        arsenal_store::query_scalar("SELECT quarantine_source FROM artifacts WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
             .expect("read quarantine_source")
     }
 
-    async fn hold(pool: &PgPool, id: Uuid, source: Option<&str>) {
-        sqlx::query(
+    async fn hold(pool: &StorePool, id: Uuid, source: Option<&str>) {
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = 'held', quarantine_source = $2 WHERE id = $1",
         )
@@ -2799,8 +2805,8 @@ mod hold_source_4510_tests {
         .expect("hold the artifact");
     }
 
-    async fn block_unscanned_policy(pool: &PgPool, repo_id: Uuid) {
-        sqlx::query(
+    async fn block_unscanned_policy(pool: &StorePool, repo_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -2829,7 +2835,7 @@ mod hold_source_4510_tests {
         };
         let upload = seed(&fx, "s/upload-1.0.bin").await;
         let admin = seed(&fx, "s/admin-1.0.bin").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'quarantine_enabled', 'true'), ($1, 'quarantine_duration_minutes', '60')",
         )
@@ -2871,7 +2877,7 @@ mod hold_source_4510_tests {
         hold(&fx.pool, policy_hold, Some("scan_policy")).await;
         hold(&fx.pool, admin_hold, Some("admin")).await;
         hold(&fx.pool, unknown_hold, None).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', \
              quarantine_until = NOW() + INTERVAL '1 hour', quarantine_source = 'upload' \
              WHERE id = $1",
@@ -2900,7 +2906,7 @@ mod hold_source_4510_tests {
             },
         )
         .await;
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -2948,7 +2954,7 @@ mod listing_refusals_4288_tests {
         let clean = seed(&fx, "linux-64/clean-1.0-0.conda").await;
         let unscanned = seed(&fx, "linux-64/unscanned-1.0-0.conda").await;
         let held = seed(&fx, "linux-64/held-1.0-0.conda").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW())",
@@ -2981,7 +2987,7 @@ mod listing_refusals_4288_tests {
         let no_policy = listing_refusals(&fx.pool, fx.repo_id, &candidates(Some("quarantined")))
             .await
             .expect("no policy");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -2997,7 +3003,7 @@ mod listing_refusals_4288_tests {
             .expect("with policy");
         // Cached: removing the policy does not move the decision until the
         // caches are invalidated (or expire).
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -3012,7 +3018,7 @@ mod listing_refusals_4288_tests {
         let after = listing_refusals(&fx.pool, fx.repo_id, &candidates(None))
             .await
             .expect("after");
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -3048,7 +3054,7 @@ mod listing_refusals_4288_tests {
             .create_scan_result(scanned, fx.repo_id, "dependency")
             .await
             .expect("running scan");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -3088,7 +3094,7 @@ mod listing_refusals_4288_tests {
         let after_scan = listing_refusals(&fx.pool, fx.repo_id, &candidates)
             .await
             .expect("after scan");
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -3102,7 +3108,7 @@ mod listing_refusals_4288_tests {
         let after_label = listing_refusals(&fx.pool, fx.repo_id, &candidates)
             .await
             .expect("after label");
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;

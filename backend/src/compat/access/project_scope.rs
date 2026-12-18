@@ -19,6 +19,7 @@
 //! the global ones. Routes are admin-only (`CompatAdmin`) like the rest of
 //! the project API; delegation to project admins is not done.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -28,7 +29,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::Value;
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatAdmin;
@@ -47,12 +47,12 @@ use super::roles::{
 
 type AccessResult<T> = Result<T, AccessError>;
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
 /// The scope of project `key` (`404` "Could not find project").
-async fn project_scope(db: &PgPool, key: &str) -> AccessResult<RoleScope> {
+async fn project_scope(db: &StorePool, key: &str) -> AccessResult<RoleScope> {
     Ok(RoleScope::Project(existing_project(db, key).await?.id))
 }
 
@@ -96,7 +96,7 @@ pub fn global_role_refusal(global: Option<&Role>, project_key: &str) -> Option<A
 /// `400` when `name` is a global role, else passes the project-scope error
 /// (`404`) through.
 async fn refine_missing(
-    db: &PgPool,
+    db: &StorePool,
     key: &str,
     name: &str,
     err: AccessError,
@@ -206,7 +206,7 @@ pub async fn delete_project_role(
     if let Err(e) = delete_role(&state.db, scope, &name).await {
         return Err(refine_missing(&state.db, &key, &name, e).await?);
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_ax_project_members \
          SET roles = array_remove(roles, $2), updated_at = now() \
          WHERE project_id = $1 AND $2 = ANY(roles)",

@@ -1,8 +1,8 @@
 //! `GET|PUT /beta/data-store` (REQ-NEXUS-SYSTEM-027).
 //!
-//! Nexus reports the one data store it runs on. The fork runs on the
-//! PostgreSQL database of `DATABASE_URL`, reported as a `jdbc` store named
-//! `nexus` with the password left out. Switching stores is not supported:
+//! The Nexus-compatible response identifies the IndentiaDB SPARQL endpoint
+//! in the existing `jdbcUrl` field. Credentials and query parameters are omitted.
+//! Switching stores is not supported:
 //! a PUT that repeats the current configuration is a 204 no-op, any other
 //! change the 400 star Nexus answers for a change it will not apply.
 
@@ -56,40 +56,20 @@ struct DataStoreUpdate {
     advanced: Option<String>,
 }
 
-/// The fork's database as a Nexus data store: `postgres://u:p@h:5432/db?x=y`
-/// becomes `jdbc:postgresql://h:5432/db?x=y` with username `u`; credentials
-/// in the query (`password=`) are dropped.
+/// Preserve the Nexus field names, without exposing service credentials.
 fn describe(database_url: &str, max_connections: u32) -> DataStoreXo {
-    let (jdbc_url, username) = match url::Url::parse(database_url) {
-        Ok(u) => {
-            let mut s = format!("jdbc:postgresql://{}", u.host_str().unwrap_or("localhost"));
-            if let Some(p) = u.port() {
-                s.push_str(&format!(":{p}"));
-            }
-            s.push_str(u.path());
-            let query: Vec<String> = u
-                .query_pairs()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("password"))
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            if !query.is_empty() {
-                s.push('?');
-                s.push_str(&query.join("&"));
-            }
-            let user = (!u.username().is_empty())
-                .then(|| urlencoding::decode(u.username()).map(|c| c.into_owned()))
-                .and_then(Result::ok);
-            (s, user)
-        }
-        Err(_) => ("jdbc:postgresql://localhost/".to_string(), None),
-    };
+    let jdbc_url = url::Url::parse(database_url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| format!("{}/sparql", u.origin().ascii_serialization()))
+        .unwrap_or_default();
     DataStoreXo {
         source: "local".into(),
-        kind: "jdbc".into(),
+        kind: "indentiadb".into(),
         name: "nexus".into(),
         jdbc_url,
-        username,
-        schema: Some("public".into()),
+        username: None,
+        schema: None,
         advanced: Some(format!("maximumPoolSize={max_connections}")),
     }
 }
@@ -140,10 +120,7 @@ mod tests {
     use super::*;
 
     fn cur() -> DataStoreXo {
-        describe(
-            "postgresql://registry:s3cret@db.local:5432/artifact_registry?sslmode=require&password=x",
-            50,
-        )
+        describe("https://registry:s3cret@db.local:7080/?password=x", 50)
     }
 
     fn same_as(c: &DataStoreXo) -> DataStoreUpdate {
@@ -161,11 +138,8 @@ mod tests {
     #[test]
     fn describes_without_password() {
         let c = cur();
-        assert_eq!(
-            c.jdbc_url,
-            "jdbc:postgresql://db.local:5432/artifact_registry?sslmode=require"
-        );
-        assert_eq!(c.username.as_deref(), Some("registry"));
+        assert_eq!(c.jdbc_url, "https://db.local:7080/sparql");
+        assert_eq!(c.username.as_deref(), None);
         let body = serde_json::to_value(&c).unwrap();
         assert!(!body.to_string().contains("s3cret"));
         let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
@@ -174,15 +148,15 @@ mod tests {
             keys,
             ["advanced", "jdbcUrl", "name", "schema", "source", "type", "username"]
         );
-        assert_eq!(body["type"], "jdbc");
+        assert_eq!(body["type"], "indentiadb");
         assert_eq!(body["source"], "local");
         assert_eq!(body["name"], "nexus");
     }
 
     #[test]
-    fn unparsable_url_still_reports_jdbc() {
+    fn unparsable_url_never_advertises_a_database() {
         let c = describe("not a url", 10);
-        assert!(c.jdbc_url.starts_with("jdbc:"));
+        assert!(c.jdbc_url.is_empty());
         assert_eq!(c.username, None);
     }
 

@@ -5,16 +5,16 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::services::repository_label_service::LabelEntry;
 
 /// A label attached to an artifact.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, arsenal_store::FromRow)]
 pub struct ArtifactLabel {
     pub id: Uuid,
     pub artifact_id: Uuid,
@@ -33,17 +33,17 @@ fn label_changed() {
 
 /// Service for managing artifact labels.
 pub struct ArtifactLabelService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl ArtifactLabelService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Get all labels for an artifact, ordered by key.
     pub async fn get_labels(&self, artifact_id: Uuid) -> Result<Vec<ArtifactLabel>> {
-        let labels: Vec<ArtifactLabel> = sqlx::query_as(
+        let labels: Vec<ArtifactLabel> = arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, label_key, label_value, created_at
             FROM artifact_labels
@@ -67,14 +67,14 @@ impl ArtifactLabelService {
     ) -> Result<Vec<ArtifactLabel>> {
         let mut tx = self.db.begin().await?;
 
-        sqlx::query("DELETE FROM artifact_labels WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM artifact_labels WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         for label in labels {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifact_labels (artifact_id, label_key, label_value)
                 VALUES ($1, $2, $3)
@@ -101,7 +101,7 @@ impl ArtifactLabelService {
         key: &str,
         value: &str,
     ) -> Result<ArtifactLabel> {
-        let label: ArtifactLabel = sqlx::query_as(
+        let label: ArtifactLabel = arsenal_store::query_as(
             r#"
             INSERT INTO artifact_labels (artifact_id, label_key, label_value)
             VALUES ($1, $2, $3)
@@ -122,13 +122,14 @@ impl ArtifactLabelService {
 
     /// Remove a label by key. Returns true if a label was deleted.
     pub async fn remove_label(&self, artifact_id: Uuid, key: &str) -> Result<bool> {
-        let result =
-            sqlx::query("DELETE FROM artifact_labels WHERE artifact_id = $1 AND label_key = $2")
-                .bind(artifact_id)
-                .bind(key)
-                .execute(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let result = arsenal_store::query(
+            "DELETE FROM artifact_labels WHERE artifact_id = $1 AND label_key = $2",
+        )
+        .bind(artifact_id)
+        .bind(key)
+        .execute(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         if result.rows_affected() > 0 {
             label_changed();
@@ -146,13 +147,15 @@ impl ArtifactLabelService {
 
         for selector in selectors {
             let ids: Vec<Uuid> = if selector.value.is_empty() {
-                sqlx::query_scalar("SELECT artifact_id FROM artifact_labels WHERE label_key = $1")
-                    .bind(&selector.key)
-                    .fetch_all(&self.db)
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?
+                arsenal_store::query_scalar(
+                    "SELECT artifact_id FROM artifact_labels WHERE label_key = $1",
+                )
+                .bind(&selector.key)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?
             } else {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT artifact_id FROM artifact_labels WHERE label_key = $1 AND label_value = $2",
                 )
                 .bind(&selector.key)
@@ -180,7 +183,7 @@ impl ArtifactLabelService {
             return Ok(HashMap::new());
         }
 
-        let labels: Vec<ArtifactLabel> = sqlx::query_as(
+        let labels: Vec<ArtifactLabel> = arsenal_store::query_as(
             r#"
             SELECT id, artifact_id, label_key, label_value, created_at
             FROM artifact_labels
@@ -267,7 +270,7 @@ mod tests {
 
     #[test]
     fn test_service_new_compiles() {
-        fn _assert_constructor_exists(_db: sqlx::PgPool) {
+        fn _assert_constructor_exists(_db: arsenal_store::StorePool) {
             let _svc = ArtifactLabelService::new(_db);
         }
     }

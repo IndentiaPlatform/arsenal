@@ -180,7 +180,7 @@ impl BlastRadiusTarget {
 /// `scan_findings` rows for the same CVE (one per affected component), and a
 /// naive join would multiply every download count by the number of findings.
 fn push_affected_artifacts(
-    builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    builder: &mut arsenal_store::QueryBuilder<arsenal_store::Graph>,
     target: &BlastRadiusTarget,
 ) {
     builder.push("(SELECT DISTINCT artifact_id FROM scan_findings WHERE ");
@@ -198,7 +198,7 @@ fn push_affected_artifacts(
 /// Append the optional `downloaded_at` window to a query that has already
 /// opened its WHERE clause.
 fn push_download_window(
-    builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    builder: &mut arsenal_store::QueryBuilder<arsenal_store::Graph>,
     from: Option<chrono::DateTime<chrono::Utc>>,
     to: Option<chrono::DateTime<chrono::Utc>>,
 ) {
@@ -233,7 +233,7 @@ pub struct BlastRadiusTargetInfo {
 }
 
 /// Aggregate exposure counts, scoped to the requested download window.
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct BlastRadiusSummary {
     /// Affected artifacts with at least one download in the window.
     pub affected_artifact_count: i64,
@@ -251,7 +251,7 @@ pub struct BlastRadiusSummary {
 
 /// Internal row shape for the summary aggregate. `bool_or` yields NULL over
 /// an empty set, so the anonymous flag decodes as an option first.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct SummaryRow {
     affected_artifact_count: i64,
     affected_repo_count: i64,
@@ -277,7 +277,7 @@ pub struct AffectedRepo {
 
 /// Internal row shape for the affected-repos query; `access_scope` is
 /// classified in Rust from `is_public` + `has_acl_rules`.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct AffectedRepoRow {
     repository_id: Uuid,
     repository_key: String,
@@ -286,7 +286,7 @@ struct AffectedRepoRow {
 }
 
 /// One downloader (or the anonymous bucket) of an affected artifact.
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct BlastDownloader {
     /// `None` groups all anonymous downloads.
     pub user_id: Option<Uuid>,
@@ -358,7 +358,7 @@ impl ProxyBlastRadius {
 
 /// Internal row shape for the proxy aggregate; `bool_or` is NULL over an empty
 /// set, exactly as in [`SummaryRow`].
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ProxySummaryRow {
     affected_digest_count: i64,
     affected_repo_count: i64,
@@ -400,7 +400,7 @@ fn require_admin(auth: &AuthExtension) -> Result<()> {
     }
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -419,7 +419,7 @@ fn db_err(e: sqlx::Error) -> AppError {
 /// anyone pulled it inside the window, matching how `affected_repos` is
 /// reported for hosted content.
 async fn proxy_blast_radius(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     target: &BlastRadiusTarget,
     from: Option<chrono::DateTime<chrono::Utc>>,
     to: Option<chrono::DateTime<chrono::Utc>>,
@@ -442,7 +442,7 @@ async fn proxy_blast_radius(
     // WITHOUT the download window, as before: a digest sitting in a cache is
     // exposure whether or not anyone pulled it inside the window. Only the
     // download figures are windowed.
-    let mut builder = sqlx::QueryBuilder::new(
+    let mut builder = arsenal_store::QueryBuilder::new(
         "WITH pf AS (SELECT DISTINCT checksum_sha256 FROM proxy_scan_findings WHERE cve_id = ",
     );
     builder.push_bind(cve_id.as_str());
@@ -502,7 +502,7 @@ async fn proxy_blast_radius(
 
 /// Shared blast-radius core for the CVE and artifact endpoints.
 async fn blast_radius_core(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     target: BlastRadiusTarget,
     query: &BlastRadiusQuery,
 ) -> Result<BlastRadiusResponse> {
@@ -512,7 +512,7 @@ async fn blast_radius_core(
 
     // Aggregate exposure counts over the (deduped artifacts × downloads)
     // join. Single bounded aggregate; acceptable for an admin-only report.
-    let mut summary_builder = sqlx::QueryBuilder::new(
+    let mut summary_builder = arsenal_store::QueryBuilder::new(
         "SELECT COUNT(DISTINCT f.artifact_id) AS affected_artifact_count, \
          COUNT(DISTINCT a.repository_id) AS affected_repo_count, \
          COUNT(DISTINCT d.user_id) AS downloader_user_count, \
@@ -535,7 +535,7 @@ async fn blast_radius_core(
     // Pagination total: distinct downloader principals (NULL user_id — the
     // anonymous bucket — is one DISTINCT group, matching the page query).
     let mut total_builder =
-        sqlx::QueryBuilder::new("SELECT COUNT(*) FROM (SELECT DISTINCT d.user_id FROM ");
+        arsenal_store::QueryBuilder::new("SELECT COUNT(*) FROM (SELECT DISTINCT d.user_id FROM ");
     push_affected_artifacts(&mut total_builder, &target);
     total_builder.push(" JOIN download_statistics d ON d.artifact_id = f.artifact_id WHERE TRUE");
     push_download_window(&mut total_builder, from, to);
@@ -547,7 +547,7 @@ async fn blast_radius_core(
         .map_err(db_err)?;
 
     // One page of downloaders, collapsed per principal, most recent first.
-    let mut page_builder = sqlx::QueryBuilder::new(format!(
+    let mut page_builder = arsenal_store::QueryBuilder::new(format!(
         "SELECT d.user_id, u.username, COUNT(*) AS download_count, \
          COUNT(DISTINCT d.ip_address) AS distinct_ip_count, \
          MIN(d.downloaded_at) AS first_download, \
@@ -576,7 +576,7 @@ async fn blast_radius_core(
 
     // Every repository containing an affected artifact — independent of the
     // download window, so admins see exposure even before the first pull.
-    let mut repos_builder = sqlx::QueryBuilder::new(
+    let mut repos_builder = arsenal_store::QueryBuilder::new(
         "SELECT DISTINCT a.repository_id, r.key AS repository_key, r.visibility, \
          EXISTS(SELECT 1 FROM permissions p WHERE p.target_type = 'repository' \
          AND p.target_id = a.repository_id) AS has_acl_rules FROM ",
@@ -780,7 +780,7 @@ pub struct RepoExposure {
 }
 
 /// One principal that can read an affected artifact but has not downloaded it.
-#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct AccessibleUser {
     pub user_id: Uuid,
     pub username: String,
@@ -794,7 +794,7 @@ pub struct AccessibleUser {
 }
 
 /// Internal row shape for the accessible-users page query.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct AccessibleUserRow {
     user_id: Uuid,
     username: String,
@@ -828,8 +828,8 @@ struct RepoMeta {
 
 /// Load the repo's key, public flag, and whether any repository-scoped ACL row
 /// exists (mirrors phase-1 `classify_access_scope`'s repository-only EXISTS).
-async fn load_repo_meta(db: &sqlx::PgPool, repo_id: Uuid) -> Result<Option<RepoMeta>> {
-    let row = sqlx::query_as::<
+async fn load_repo_meta(db: &arsenal_store::StorePool, repo_id: Uuid) -> Result<Option<RepoMeta>> {
+    let row = arsenal_store::query_as::<
         _,
         (
             String,
@@ -859,7 +859,7 @@ async fn load_repo_meta(db: &sqlx::PgPool, repo_id: Uuid) -> Result<Option<RepoM
 /// artifact or the required `repository_id` query param); `affected_sql` binds
 /// its own `$2` target value, supplied via `bind_target`.
 async fn accessible_users_core(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     target: BlastRadiusTarget,
     repo_id: Uuid,
     affected_sql: &str,
@@ -901,7 +901,9 @@ async fn accessible_users_core(
 
     // (1) COUNT over the predicate for pagination + everyone-threshold.
     let count_sql = format!("SELECT COUNT(*) FROM users u WHERE {predicate}");
-    let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*count_sql)).bind(repo_id);
+    let mut count_q =
+        arsenal_store::query_scalar::<_, i64>(arsenal_store::AssertSqlSafe(&*count_sql))
+            .bind(repo_id);
     count_q = bind_target(count_q, &target);
     let accessible_count: i64 = count_q.fetch_one(db).await.map_err(db_err)?;
 
@@ -912,10 +914,11 @@ async fn accessible_users_core(
     // both appear in the list), so both must be counted here too. Excluding
     // service accounts from only the denominator would trip the 90% collapse
     // early.
-    let active_user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_active")
-        .fetch_one(db)
-        .await
-        .map_err(db_err)?;
+    let active_user_count: i64 =
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM users WHERE is_active")
+            .fetch_one(db)
+            .await
+            .map_err(db_err)?;
 
     let exposure = classify_exposure(&access_scope, accessible_count, active_user_count);
     if exposure != "enumerable" {
@@ -943,7 +946,8 @@ async fn accessible_users_core(
         predicate = predicate,
     );
     let mut page_q =
-        sqlx::query_as::<_, AccessibleUserRow>(sqlx::AssertSqlSafe(&*page_sql)).bind(repo_id);
+        arsenal_store::query_as::<_, AccessibleUserRow>(arsenal_store::AssertSqlSafe(&*page_sql))
+            .bind(repo_id);
     page_q = bind_target_as(page_q, &target);
     let rows: Vec<AccessibleUserRow> = page_q
         .bind(limit)
@@ -975,9 +979,19 @@ async fn accessible_users_core(
 
 /// Bind the `$2` affected-set target value onto a `query_scalar` builder.
 fn bind_target<'a>(
-    q: sqlx::query::QueryScalar<'a, sqlx::Postgres, i64, sqlx::postgres::PgArguments>,
+    q: arsenal_store::query::QueryScalar<
+        'a,
+        arsenal_store::Graph,
+        i64,
+        arsenal_store::driver::Arguments,
+    >,
     target: &'a BlastRadiusTarget,
-) -> sqlx::query::QueryScalar<'a, sqlx::Postgres, i64, sqlx::postgres::PgArguments> {
+) -> arsenal_store::query::QueryScalar<
+    'a,
+    arsenal_store::Graph,
+    i64,
+    arsenal_store::driver::Arguments,
+> {
     match target {
         BlastRadiusTarget::Cve(cve_id) => q.bind(cve_id.clone()),
         BlastRadiusTarget::Artifact(artifact_id) => q.bind(*artifact_id),
@@ -986,9 +1000,19 @@ fn bind_target<'a>(
 
 /// Bind the `$2` affected-set target value onto a `query_as` builder.
 fn bind_target_as<'a>(
-    q: sqlx::query::QueryAs<'a, sqlx::Postgres, AccessibleUserRow, sqlx::postgres::PgArguments>,
+    q: arsenal_store::query::QueryAs<
+        'a,
+        arsenal_store::Graph,
+        AccessibleUserRow,
+        arsenal_store::driver::Arguments,
+    >,
     target: &'a BlastRadiusTarget,
-) -> sqlx::query::QueryAs<'a, sqlx::Postgres, AccessibleUserRow, sqlx::postgres::PgArguments> {
+) -> arsenal_store::query::QueryAs<
+    'a,
+    arsenal_store::Graph,
+    AccessibleUserRow,
+    arsenal_store::driver::Arguments,
+> {
     match target {
         BlastRadiusTarget::Cve(cve_id) => q.bind(cve_id.clone()),
         BlastRadiusTarget::Artifact(artifact_id) => q.bind(*artifact_id),
@@ -1049,7 +1073,7 @@ pub async fn cve_accessible_users(
 
     // The CVE must actually flag an artifact in this repository — otherwise the
     // enumeration would leak an unrelated repo's access graph.
-    let affects: bool = sqlx::query_scalar(
+    let affects: bool = arsenal_store::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM scan_findings sf \
          JOIN artifacts a ON a.id = sf.artifact_id \
          WHERE sf.cve_id = $1 AND a.repository_id = $2)",
@@ -1103,7 +1127,7 @@ pub async fn artifact_accessible_users(
 ) -> Result<Json<AccessibleUsersResponse>> {
     require_admin(&auth)?;
     let repo_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
             .bind(artifact_id)
             .fetch_optional(&state.db)
             .await
@@ -1605,15 +1629,19 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // DB-backed tests — skip cleanly without DATABASE_URL (CI coverage job
+    // DB-backed tests — skip cleanly without INDENTIADB_URL (CI coverage job
     // provides Postgres + migrations).
     // -----------------------------------------------------------------------
 
     use crate::api::handlers::test_db_helpers as tdh;
 
     /// Insert one artifact version into `repo_id`, returning its id.
-    async fn seed_artifact_version(pool: &sqlx::PgPool, repo_id: Uuid, version: &str) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_artifact_version(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        version: &str,
+    ) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'blast-radius', $3, 4, $4, 'application/octet-stream', $2) \
@@ -1630,8 +1658,13 @@ mod tests {
 
     /// Attach a completed scan result + one finding for `cve_id` to the
     /// artifact, in a single statement.
-    async fn seed_cve_finding(pool: &sqlx::PgPool, repo_id: Uuid, artifact_id: Uuid, cve_id: &str) {
-        sqlx::query(
+    async fn seed_cve_finding(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        artifact_id: Uuid,
+        cve_id: &str,
+    ) {
+        arsenal_store::query(
             "WITH sr AS ( \
                 INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                     findings_count, started_at, completed_at) \
@@ -1651,12 +1684,12 @@ mod tests {
 
     /// Record one download of `artifact_id` (user `None` = anonymous).
     async fn seed_download(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         user_id: Option<Uuid>,
         ip: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO download_statistics (artifact_id, user_id, ip_address, \
              user_agent, downloaded_at) VALUES ($1, $2, $3, 'blast-test/1.0', NOW())",
         )
@@ -1673,9 +1706,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Cache one proxy path at `digest` in `repo_id`, returning the catalog id.
-    async fn seed_proxy_cache_row(pool: &sqlx::PgPool, repo_id: Uuid, digest: &str) -> Uuid {
+    async fn seed_proxy_cache_row(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        digest: &str,
+    ) -> Uuid {
         let path = format!("simple/blast/{}.whl", Uuid::new_v4());
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, \
              metadata_key, size_bytes, checksum_sha256) \
              VALUES ($1, $2, $3, $4, 16, $5) RETURNING id",
@@ -1704,7 +1741,7 @@ mod tests {
         let (user1, _n1) = tdh::create_user(&pool).await;
         let (repo, _key, _dir) = tdh::create_repo(&pool, "remote", "pypi").await;
         let cache_id = seed_proxy_cache_row(&pool, repo, &digest).await;
-        let (path, storage_key, metadata_key): (String, String, String) = sqlx::query_as(
+        let (path, storage_key, metadata_key): (String, String, String) = arsenal_store::query_as(
             "SELECT path, storage_key, metadata_key FROM proxy_cache_artifacts WHERE id = $1",
         )
         .bind(cache_id)
@@ -1743,7 +1780,7 @@ mod tests {
         }
 
         // Remediation: purge the compromised entry.
-        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE id = $1")
+        arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE id = $1")
             .bind(cache_id)
             .execute(&pool)
             .await
@@ -1756,7 +1793,7 @@ mod tests {
         )
         .await
         .expect("cve blast radius");
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
@@ -1813,7 +1850,7 @@ mod tests {
             .await
             .expect("record proxy finding");
         for user in [Some(user1), None] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO proxy_download_statistics (proxy_cache_id, user_id, \
                  ip_address, user_agent) VALUES ($1, $2, '203.0.113.9', 'blast/1.0')",
             )
@@ -1899,7 +1936,7 @@ mod tests {
         assert_eq!(unknown.proxy_exposure.coverage, PROXY_COVERAGE_INCLUDED);
         assert_eq!(unknown.proxy_exposure.affected_digest_count, 0);
 
-        let _ = sqlx::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await;
@@ -2043,14 +2080,14 @@ mod tests {
         let (user_id, _name) = tdh::create_user(&pool).await;
         // Public repo.
         let (repo_pub, key_pub, _d1) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_pub)
             .execute(&pool)
             .await
             .expect("mark public");
         // Private repo with an explicit ACL row.
         let (repo_acl, key_acl, _d2) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions (principal_type, principal_id, target_type, \
              target_id, actions) VALUES ('user', $1, 'repository', $2, '{read}')",
         )
@@ -2081,7 +2118,7 @@ mod tests {
         assert_eq!(scope_of(&key_pub).as_deref(), Some("public"));
         assert_eq!(scope_of(&key_acl).as_deref(), Some("restricted_acl"));
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(repo_acl)
             .execute(&pool)
             .await;
@@ -2091,7 +2128,7 @@ mod tests {
             "DELETE FROM artifacts WHERE repository_id = $1",
             "DELETE FROM repositories WHERE id = $1",
         ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(q))
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(q))
                 .bind(repo_acl)
                 .execute(&pool)
                 .await;
@@ -2148,21 +2185,25 @@ mod tests {
     // Phase 2 (#2386): accessible-but-not-downloaded enumeration.
     // -----------------------------------------------------------------------
 
-    async fn seed_group_grant(pool: &sqlx::PgPool, repo_id: Uuid, member: Uuid) -> Uuid {
+    async fn seed_group_grant(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        member: Uuid,
+    ) -> Uuid {
         let group_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
             .bind(group_id)
             .bind(format!("ph-grp-{group_id}"))
             .execute(pool)
             .await
             .expect("insert group");
-        sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
             .bind(member)
             .bind(group_id)
             .execute(pool)
             .await
             .expect("insert group member");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions (principal_type, principal_id, target_type, \
              target_id, actions) VALUES ('group', $1, 'repository', $2, '{read}')",
         )
@@ -2196,7 +2237,7 @@ mod tests {
         let (u_role, _n) = tdh::create_user(&pool).await;
         tdh::grant_repo_access(&pool, repo_id, u_role).await; // role (repo-scoped)
         let (u_global, _n) = tdh::create_user(&pool).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) \
              SELECT $1, r.id, NULL FROM roles r WHERE r.name = 'reader'",
         )
@@ -2205,7 +2246,7 @@ mod tests {
         .await
         .expect("global role"); // role (global NULL)
         let (u_admin, _n) = tdh::create_user(&pool).await;
-        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET is_admin = true WHERE id = $1")
             .bind(u_admin)
             .execute(&pool)
             .await
@@ -2325,7 +2366,7 @@ mod tests {
 
         // A public repo target -> exposure everyone, empty list, total null.
         let (repo_pub, _kp, _dp) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_pub)
             .execute(&pool)
             .await
@@ -2349,12 +2390,14 @@ mod tests {
         assert_eq!(pub_resp.total, None);
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1 OR principal_id = $2")
-            .bind(repo_id)
-            .bind(group_id)
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query(
+            "DELETE FROM permissions WHERE target_id = $1 OR principal_id = $2",
+        )
+        .bind(repo_id)
+        .bind(group_id)
+        .execute(&pool)
+        .await;
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
@@ -2367,11 +2410,11 @@ mod tests {
                 "DELETE FROM artifacts WHERE repository_id = $1",
                 "DELETE FROM repositories WHERE id = $1",
             ] {
-                let _ = sqlx::query(sqlx::AssertSqlSafe(q)).bind(repo).execute(&pool).await;
+                let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(q)).bind(repo).execute(&pool).await;
             }
         }
         for u in [u_direct, u_group, u_role, u_global, u_admin, u_dl, u_none] {
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                 .bind(u)
                 .execute(&pool)
                 .await;
@@ -2478,7 +2521,7 @@ mod tests {
                 "DELETE FROM artifacts WHERE repository_id = $1",
                 "DELETE FROM repositories WHERE id = $1",
             ] {
-                let _ = sqlx::query(sqlx::AssertSqlSafe(q)).bind(repo).execute(&pool).await;
+                let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(q)).bind(repo).execute(&pool).await;
             }
         }
         for u in [xspan, ydl] {

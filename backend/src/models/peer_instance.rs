@@ -1,13 +1,13 @@
 //! Peer instance model for distributed caching.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// Peer instance status enum.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
-#[sqlx(type_name = "instance_status", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, arsenal_store::Type)]
+#[store(type_name = "instance_status", rename_all = "lowercase")]
 pub enum InstanceStatus {
     Online,
     Offline,

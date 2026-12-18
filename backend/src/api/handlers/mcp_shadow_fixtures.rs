@@ -259,8 +259,8 @@ fn publish_request(
     }
 }
 
-async fn live_artifact_ids(pool: &sqlx::PgPool, repo_id: Uuid) -> Vec<Uuid> {
-    sqlx::query_scalar(
+async fn live_artifact_ids(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Vec<Uuid> {
+    arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false ORDER BY id",
     )
     .bind(repo_id)
@@ -314,13 +314,13 @@ pub(crate) async fn publish_native(
 
 /// `(name, version, path)` as stored for `ids`, in `ids` order.
 pub(crate) async fn artifact_columns(
-    pool: &sqlx::PgPool,
+    pool: &arsenal_store::StorePool,
     ids: &[Uuid],
 ) -> Vec<(String, Option<String>, String)> {
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         out.push(
-            sqlx::query_as("SELECT name, version, path FROM artifacts WHERE id = $1")
+            arsenal_store::query_as("SELECT name, version, path FROM artifacts WHERE id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -506,12 +506,14 @@ pub(crate) async fn mock_upstream(
         })
         .mount(&server)
         .await;
-    sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
-        .bind(server.uri())
-        .bind(remote_id)
-        .execute(&fx.pool)
-        .await
-        .expect("point remote at mock upstream");
+    arsenal_store::query(
+        "UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2",
+    )
+    .bind(server.uri())
+    .bind(remote_id)
+    .execute(&fx.pool)
+    .await
+    .expect("point remote at mock upstream");
     let cache = tempfile::tempdir().expect("proxy cache dir");
     let cache_path = cache.path().to_str().expect("utf-8 cache path");
     let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_path);

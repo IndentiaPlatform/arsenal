@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tokio::sync::broadcast;
 use tracing::instrument;
 
@@ -56,7 +56,7 @@ struct EmailSubscriptionRow {
 /// EventBus is dropped).
 pub fn start_dispatcher(
     event_bus: Arc<EventBus>,
-    db: PgPool,
+    db: StorePool,
     smtp_service: Option<Arc<SmtpService>>,
 ) {
     let rate_limiter = Arc::new(EmailRateLimiter::from_env());
@@ -116,7 +116,7 @@ pub fn start_dispatcher(
     )
 )]
 async fn dispatch_event(
-    db: &PgPool,
+    db: &StorePool,
     smtp_service: &Option<Arc<SmtpService>>,
     rate_limiter: &EmailRateLimiter,
     event: &DomainEvent,
@@ -127,7 +127,7 @@ async fn dispatch_event(
     // Compile-time-checked query against the `.sqlx` offline cache (#1171).
     // Drift between this projection and the schema is caught at build
     // time rather than at runtime when the first event fires.
-    let subscriptions = sqlx::query_as!(
+    let subscriptions = arsenal_store::query_as!(
         EmailSubscriptionRow,
         r#"
         SELECT id AS "id!: uuid::Uuid", recipients AS "recipients!: Vec<String>"

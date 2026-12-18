@@ -6,28 +6,13 @@
 # service name and port, run nexus_migrate.py, verify, then swap the names; switching back
 # is the same swap. Pin images by digest; the values below are placeholders.
 services:
-  arsenal-db:
-    image: ${ARSENAL_POSTGRES_IMAGE:?postgres 16+ image}
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: arsenal
-      POSTGRES_PASSWORD: ${ARSENAL_DB_PASSWORD:?}
-      POSTGRES_DB: arsenal
-    volumes:
-      - /opt/arsenal/pg:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U arsenal -d arsenal"]
-      interval: 10s
-      retries: 30
-
   nexus:  # Arsenal, under the name the proxy already uses
     image: ${ARSENAL_BACKEND_IMAGE:?quay.example.com/arsenal/arsenal-backend@sha256:...}
     restart: unless-stopped
-    depends_on:
-      arsenal-db:
-        condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://arsenal:${ARSENAL_DB_PASSWORD}@arsenal-db:5432/arsenal
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set a disposable tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set the tenant token}"
       JWT_SECRET: ${ARSENAL_JWT_SECRET:?}
       ADMIN_PASSWORD: ${ARSENAL_ADMIN_PASSWORD:?}   # first boot only; nexus_migrate.py sets the Nexus one
       ENVIRONMENT: production

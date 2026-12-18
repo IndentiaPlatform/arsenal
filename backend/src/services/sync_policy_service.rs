@@ -5,9 +5,9 @@
 //! name patterns, and explicit IDs to match repositories and peers, then
 //! upsert the corresponding `peer_repo_subscriptions` rows.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -35,8 +35,8 @@ pub struct SyncPolicy {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Row type for sqlx::query_as — maps directly to the sync_policies table columns.
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// Row type for arsenal_store::query_as — maps directly to the sync_policies table columns.
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct SyncPolicyRow {
     id: Uuid,
     name: String,
@@ -327,14 +327,14 @@ fn validate_replication_mode(mode: &str) -> Result<()> {
 // Row helpers for query_as
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct PeerRow {
     id: Uuid,
     name: String,
     region: Option<String>,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct SubscriptionRow {
     peer_instance_id: Uuid,
     repository_id: Uuid,
@@ -347,11 +347,11 @@ struct SubscriptionRow {
 
 /// Service for managing sync policies and evaluating them into subscriptions.
 pub struct SyncPolicyService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl SyncPolicyService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -371,7 +371,7 @@ impl SyncPolicyService {
         let artifact_filter_json = serde_json::to_value(&req.artifact_filter)
             .map_err(|e| AppError::Validation(format!("Invalid artifact_filter: {e}")))?;
 
-        let row: SyncPolicyRow = sqlx::query_as(
+        let row: SyncPolicyRow = arsenal_store::query_as(
             r#"
             INSERT INTO sync_policies (name, description, enabled, repo_selector, peer_selector,
                                        replication_mode, priority, artifact_filter, precedence)
@@ -411,7 +411,7 @@ impl SyncPolicyService {
 
     /// Get a sync policy by ID.
     pub async fn get_policy(&self, id: Uuid) -> Result<SyncPolicy> {
-        let row: SyncPolicyRow = sqlx::query_as(
+        let row: SyncPolicyRow = arsenal_store::query_as(
             r#"
             SELECT id, name, description, enabled, repo_selector, peer_selector,
                    replication_mode, priority, artifact_filter, precedence, created_at, updated_at
@@ -430,7 +430,7 @@ impl SyncPolicyService {
 
     /// List all sync policies ordered by precedence.
     pub async fn list_policies(&self) -> Result<Vec<SyncPolicy>> {
-        let rows: Vec<SyncPolicyRow> = sqlx::query_as(
+        let rows: Vec<SyncPolicyRow> = arsenal_store::query_as(
             r#"
             SELECT id, name, description, enabled, repo_selector, peer_selector,
                    replication_mode, priority, artifact_filter, precedence, created_at, updated_at
@@ -480,7 +480,7 @@ impl SyncPolicyService {
             None => existing.artifact_filter,
         };
 
-        let row: SyncPolicyRow = sqlx::query_as(
+        let row: SyncPolicyRow = arsenal_store::query_as(
             r#"
             UPDATE sync_policies
             SET name = $2, description = $3, enabled = $4, repo_selector = $5,
@@ -522,13 +522,13 @@ impl SyncPolicyService {
     /// Delete a sync policy and remove all policy-generated subscriptions.
     pub async fn delete_policy(&self, id: Uuid) -> Result<()> {
         // First remove subscriptions created by this policy
-        sqlx::query("DELETE FROM peer_repo_subscriptions WHERE policy_id = $1")
+        arsenal_store::query("DELETE FROM peer_repo_subscriptions WHERE policy_id = $1")
             .bind(id)
             .execute(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let result = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+        let result = arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
             .bind(id)
             .execute(&self.db)
             .await
@@ -543,7 +543,7 @@ impl SyncPolicyService {
 
     /// Enable or disable a sync policy.
     pub async fn toggle_policy(&self, id: Uuid, enabled: bool) -> Result<SyncPolicy> {
-        let row: SyncPolicyRow = sqlx::query_as(
+        let row: SyncPolicyRow = arsenal_store::query_as(
             r#"
             UPDATE sync_policies
             SET enabled = $2, updated_at = NOW()
@@ -602,7 +602,7 @@ impl SyncPolicyService {
         }
 
         // Get existing policy-managed subscriptions
-        let existing: Vec<SubscriptionRow> = sqlx::query_as(
+        let existing: Vec<SubscriptionRow> = arsenal_store::query_as(
             r#"
             SELECT peer_instance_id, repository_id, policy_id
             FROM peer_repo_subscriptions
@@ -621,7 +621,7 @@ impl SyncPolicyService {
         for sub in &existing {
             let key = (sub.peer_instance_id, sub.repository_id);
             if !desired.contains_key(&key) {
-                sqlx::query(
+                arsenal_store::query(
                     "DELETE FROM peer_repo_subscriptions WHERE peer_instance_id = $1 AND repository_id = $2 AND policy_id IS NOT NULL",
                 )
                 .bind(sub.peer_instance_id)
@@ -652,7 +652,7 @@ impl SyncPolicyService {
             match existing_set.get(&(*peer_id, *repo_id)) {
                 Some(Some(existing_policy_id)) if existing_policy_id == policy_id => {
                     // Already exists with the same policy -- update replication mode just in case
-                    sqlx::query(
+                    arsenal_store::query(
                         r#"
                         UPDATE peer_repo_subscriptions
                         SET replication_mode = $3::replication_mode, sync_enabled = true
@@ -670,7 +670,7 @@ impl SyncPolicyService {
                 }
                 Some(_) => {
                     // Exists but with a different policy -- update policy_id
-                    sqlx::query(
+                    arsenal_store::query(
                         r#"
                         UPDATE peer_repo_subscriptions
                         SET policy_id = $3, replication_mode = $4::replication_mode, sync_enabled = true
@@ -690,7 +690,7 @@ impl SyncPolicyService {
                     // New subscription -- insert. Use ON CONFLICT to handle the case where
                     // a manual subscription already exists for this (peer, repo) pair.
                     // We only create a new one if there is no existing subscription at all.
-                    let result = sqlx::query(
+                    let result = arsenal_store::query(
                         r#"
                         INSERT INTO peer_repo_subscriptions
                             (peer_instance_id, repository_id, sync_enabled, replication_mode, policy_id)
@@ -780,7 +780,7 @@ impl SyncPolicyService {
         }
 
         // Remove stale policy-managed subscriptions for this repo
-        let existing: Vec<SubscriptionRow> = sqlx::query_as(
+        let existing: Vec<SubscriptionRow> = arsenal_store::query_as(
             r#"
             SELECT peer_instance_id, repository_id, policy_id
             FROM peer_repo_subscriptions
@@ -794,7 +794,7 @@ impl SyncPolicyService {
 
         for sub in &existing {
             if !desired.contains_key(&sub.peer_instance_id) {
-                sqlx::query(
+                arsenal_store::query(
                     "DELETE FROM peer_repo_subscriptions WHERE peer_instance_id = $1 AND repository_id = $2 AND policy_id IS NOT NULL",
                 )
                 .bind(sub.peer_instance_id)
@@ -813,7 +813,7 @@ impl SyncPolicyService {
                 .map(|p| p.replication_mode.as_str())
                 .unwrap_or("push");
 
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 r#"
                 INSERT INTO peer_repo_subscriptions
                     (peer_instance_id, repository_id, sync_enabled, replication_mode, policy_id)
@@ -847,7 +847,7 @@ impl SyncPolicyService {
     /// and the artifact's tags, then queues push or delete tasks accordingly.
     pub async fn evaluate_for_artifact(&self, artifact_id: Uuid) -> Result<()> {
         // 1. Look up the artifact
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct ArtifactRow {
             repository_id: Uuid,
             path: String,
@@ -855,7 +855,7 @@ impl SyncPolicyService {
             created_at: DateTime<Utc>,
         }
 
-        let artifact: ArtifactRow = sqlx::query_as(
+        let artifact: ArtifactRow = arsenal_store::query_as(
             "SELECT repository_id, path, size_bytes, created_at FROM artifacts WHERE id = $1 AND is_deleted = false",
         )
         .bind(artifact_id)
@@ -919,11 +919,12 @@ impl SyncPolicyService {
         // keeps (or gets) the artifact, and a disabled or pull one is left
         // alone. Without this, every manually subscribed peer that held the
         // artifact got a delete on the first label write.
-        let manual_subscriptions: Vec<(Uuid, bool)> = sqlx::query_as(MANUAL_SUBSCRIPTIONS_SQL)
-            .bind(artifact.repository_id)
-            .fetch_all(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let manual_subscriptions: Vec<(Uuid, bool)> =
+            arsenal_store::query_as(MANUAL_SUBSCRIPTIONS_SQL)
+                .bind(artifact.repository_id)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         let desired_peers = merge_manual_subscriptions(desired_peers, &manual_subscriptions);
         let governed_by_manual = |peer_id: &Uuid| {
             manual_subscriptions
@@ -932,7 +933,7 @@ impl SyncPolicyService {
         };
 
         // 6. Find peers that previously completed a push for this artifact
-        let synced_peers: Vec<Uuid> = sqlx::query_scalar(
+        let synced_peers: Vec<Uuid> = arsenal_store::query_scalar(
             r#"
             SELECT DISTINCT peer_instance_id FROM sync_tasks
             WHERE artifact_id = $1 AND task_type = 'push' AND status = 'completed'
@@ -949,7 +950,7 @@ impl SyncPolicyService {
                 continue;
             }
             // Cancel any pending delete for this peer+artifact
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 r#"
                 UPDATE sync_tasks SET status = 'cancelled'
                 WHERE peer_instance_id = $1 AND artifact_id = $2
@@ -962,7 +963,7 @@ impl SyncPolicyService {
             .await;
 
             // Queue push
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 r#"
                 INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority, task_type)
                 VALUES ($1, $2, 0, 'push')
@@ -992,7 +993,7 @@ impl SyncPolicyService {
                 continue;
             }
             // Cancel any pending push for this peer+artifact
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 r#"
                 UPDATE sync_tasks SET status = 'cancelled'
                 WHERE peer_instance_id = $1 AND artifact_id = $2
@@ -1005,7 +1006,7 @@ impl SyncPolicyService {
             .await;
 
             // Queue delete, addressed so it survives a purge of the row (#5624)
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 r#"
                 INSERT INTO sync_tasks (
                     peer_instance_id, artifact_id, priority, task_type,
@@ -1070,7 +1071,7 @@ impl SyncPolicyService {
         }
 
         // Remove stale policy-managed subscriptions for this peer
-        let existing: Vec<SubscriptionRow> = sqlx::query_as(
+        let existing: Vec<SubscriptionRow> = arsenal_store::query_as(
             r#"
             SELECT peer_instance_id, repository_id, policy_id
             FROM peer_repo_subscriptions
@@ -1084,7 +1085,7 @@ impl SyncPolicyService {
 
         for sub in &existing {
             if !desired.contains_key(&sub.repository_id) {
-                sqlx::query(
+                arsenal_store::query(
                     "DELETE FROM peer_repo_subscriptions WHERE peer_instance_id = $1 AND repository_id = $2 AND policy_id IS NOT NULL",
                 )
                 .bind(peer_id)
@@ -1103,7 +1104,7 @@ impl SyncPolicyService {
                 .map(|p| p.replication_mode.as_str())
                 .unwrap_or("push");
 
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 r#"
                 INSERT INTO peer_repo_subscriptions
                     (peer_instance_id, repository_id, sync_enabled, replication_mode, policy_id)
@@ -1145,7 +1146,7 @@ impl SyncPolicyService {
             return Ok(0);
         }
 
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct ArtifactRow {
             id: Uuid,
             path: String,
@@ -1162,7 +1163,7 @@ impl SyncPolicyService {
                 .and_then(|p| serde_json::from_value(p.artifact_filter.clone()).ok())
                 .unwrap_or_default();
 
-            let artifacts: Vec<ArtifactRow> = sqlx::query_as(
+            let artifacts: Vec<ArtifactRow> = arsenal_store::query_as(
                 r#"
                 SELECT id, path, size_bytes, created_at
                 FROM artifacts
@@ -1204,7 +1205,7 @@ impl SyncPolicyService {
                 ) {
                     continue;
                 }
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     r#"
                     INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority)
                     VALUES ($1, $2, $3)
@@ -1238,7 +1239,7 @@ impl SyncPolicyService {
 
     /// List only enabled policies ordered by precedence.
     async fn list_enabled_policies(&self) -> Result<Vec<SyncPolicy>> {
-        let rows: Vec<SyncPolicyRow> = sqlx::query_as(
+        let rows: Vec<SyncPolicyRow> = arsenal_store::query_as(
             r#"
             SELECT id, name, description, enabled, repo_selector, peer_selector,
                    replication_mode, priority, artifact_filter, precedence, created_at, updated_at
@@ -1264,7 +1265,7 @@ impl SyncPolicyService {
     async fn resolve_peers(&self, selector: &PeerSelector) -> Result<Vec<PeerRow>> {
         // Explicit peer IDs
         if !selector.match_peers.is_empty() {
-            let peers: Vec<PeerRow> = sqlx::query_as(
+            let peers: Vec<PeerRow> = arsenal_store::query_as(
                 r#"
                 SELECT id, name, region
                 FROM peer_instances
@@ -1280,7 +1281,7 @@ impl SyncPolicyService {
 
         // Match all non-local peers
         if selector.all {
-            let peers: Vec<PeerRow> = sqlx::query_as(
+            let peers: Vec<PeerRow> = arsenal_store::query_as(
                 "SELECT id, name, region FROM peer_instances WHERE is_local = false ORDER BY name",
             )
             .fetch_all(&self.db)
@@ -1291,7 +1292,7 @@ impl SyncPolicyService {
 
         // Match by region
         if let Some(region) = &selector.match_region {
-            let peers: Vec<PeerRow> = sqlx::query_as(
+            let peers: Vec<PeerRow> = arsenal_store::query_as(
                 r#"
                 SELECT id, name, region
                 FROM peer_instances
@@ -1330,7 +1331,7 @@ impl SyncPolicyService {
                 return Ok(vec![]);
             }
 
-            let peers: Vec<PeerRow> = sqlx::query_as(
+            let peers: Vec<PeerRow> = arsenal_store::query_as(
                 r#"
                 SELECT id, name, region
                 FROM peer_instances
@@ -2442,7 +2443,7 @@ mod tests {
 
     #[test]
     fn test_service_constructor_compiles() {
-        fn _assert_constructor_exists(_db: sqlx::PgPool) {
+        fn _assert_constructor_exists(_db: arsenal_store::StorePool) {
             let _svc = SyncPolicyService::new(_db);
         }
     }

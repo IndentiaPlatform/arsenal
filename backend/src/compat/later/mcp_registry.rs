@@ -494,7 +494,7 @@ pub async fn serve(state: &SharedState, req: Request) -> Response {
 
 async fn list(state: &SharedState) -> Response {
     let rows: Result<Vec<(Value,)>, _> =
-        sqlx::query_as("SELECT spec FROM compat_lt_mcp_servers ORDER BY name")
+        arsenal_store::query_as("SELECT spec FROM compat_lt_mcp_servers ORDER BY name")
             .fetch_all(&state.db)
             .await;
     match rows {
@@ -517,7 +517,7 @@ fn not_registered(name: &str) -> Response {
 
 async fn one(state: &SharedState, name: &str) -> Response {
     let row: Result<Option<Value>, _> =
-        sqlx::query_scalar("SELECT spec FROM compat_lt_mcp_servers WHERE name = $1")
+        arsenal_store::query_scalar("SELECT spec FROM compat_lt_mcp_servers WHERE name = $1")
             .bind(name)
             .fetch_optional(&state.db)
             .await;
@@ -529,7 +529,7 @@ async fn one(state: &SharedState, name: &str) -> Response {
 }
 
 async fn remove(state: &SharedState, name: &str) -> Response {
-    match sqlx::query("DELETE FROM compat_lt_mcp_servers WHERE name = $1")
+    match arsenal_store::query("DELETE FROM compat_lt_mcp_servers WHERE name = $1")
         .bind(name)
         .execute(&state.db)
         .await
@@ -552,7 +552,7 @@ async fn register(state: &SharedState, user: &AuthExtension, body: &Value) -> Re
         Ok(v) => v,
         Err(r) => return r.into_response(),
     };
-    let inserted = sqlx::query(
+    let inserted = arsenal_store::query(
         "INSERT INTO compat_lt_mcp_servers (name, kind, project_key, spec, created_by) \
          VALUES ($1, $2, $3, $4, $5) ON CONFLICT (name) DO NOTHING",
     )
@@ -581,8 +581,8 @@ async fn artifact(
     state: &SharedState,
     repo_id: uuid::Uuid,
     path: &str,
-) -> sqlx::Result<Option<(String, i64)>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Option<(String, i64)>> {
+    arsenal_store::query_as(
         "SELECT storage_key, size_bytes FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND NOT is_deleted",
     )
@@ -603,7 +603,7 @@ fn not_found(full: &str) -> Refusal {
 /// The database half of a local registration.
 async fn local(state: &SharedState, body: &Value) -> Result<Registration, Refusal> {
     let req = validate_local(body)?;
-    let internal_err = |e: sqlx::Error| {
+    let internal_err = |e: arsenal_store::Error| {
         tracing::warn!("mcp registry: {e}");
         refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -611,7 +611,7 @@ async fn local(state: &SharedState, body: &Value) -> Result<Registration, Refusa
             "Internal error",
         )
     };
-    let repo: Option<(uuid::Uuid, String)> = sqlx::query_as(
+    let repo: Option<(uuid::Uuid, String)> = arsenal_store::query_as(
         "SELECT r.id, COALESCE(c.rclass, r.repo_type::text) FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.key = $1 AND r.key NOT LIKE '~deleting~%'",

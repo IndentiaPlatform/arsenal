@@ -183,7 +183,7 @@ fn empty(status: StatusCode) -> Response {
     resp
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -375,7 +375,7 @@ async fn verify(ctx: &Ctx<'_>, oid: &str, request: Request) -> Response {
 
 // ----------------------------------------------------------------- hosted ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     #[allow(dead_code)]
     id: Uuid,
@@ -383,8 +383,12 @@ struct Row {
     storage_key: String,
 }
 
-async fn row(db: &sqlx::PgPool, repository_id: Uuid, oid: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+async fn row(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    oid: &str,
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT id, size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )

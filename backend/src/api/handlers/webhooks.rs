@@ -140,7 +140,7 @@ pub fn redact_header_values(headers: Option<serde_json::Value>) -> Option<serde_
 /// binds for admins too -- `search::intersect_token_scope` narrows the admin
 /// "no filter" case exactly the same way (#1803).
 ///
-/// Pure so the confinement invariant is regression-testable without Postgres;
+/// Pure so the confinement invariant is regression-testable without Graph;
 /// the SQL conjunct in [`list_webhooks`] is its set-shaped twin.
 pub fn webhook_within_token_scope(token_scope: &AccessScope, repository_id: Option<Uuid>) -> bool {
     match repository_id {
@@ -197,8 +197,8 @@ async fn authorize_webhook_access(
     auth: &AuthExtension,
     id: Uuid,
 ) -> Result<()> {
-    use sqlx::Row;
-    let row = sqlx::query("SELECT created_by, repository_id FROM webhooks WHERE id = $1")
+    use arsenal_store::Row;
+    let row = arsenal_store::query("SELECT created_by, repository_id FROM webhooks WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -523,7 +523,7 @@ pub async fn list_webhooks(
     let per_page = query.per_page.unwrap_or(20).min(100);
     let offset = ((page - 1) * per_page) as i64;
 
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     // Scope the listing to webhooks the caller is authorized to see. Admins
     // see everything their credential's repository scope reaches (the `$6`
@@ -617,7 +617,7 @@ pub async fn list_webhooks(
         )
     }
 
-    let webhooks = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+    let webhooks = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
         r#"
         SELECT id, name, url, events, is_enabled, repository_id, headers,
                payload_template, event_schema_version, signing_mode, secret_digest,
@@ -643,7 +643,7 @@ pub async fn list_webhooks(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let total_row = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+    let total_row = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
         r#"
         SELECT COUNT(*) as count
         FROM webhooks
@@ -679,7 +679,7 @@ pub async fn list_webhooks(
                 headers: redact_header_values(w.get("headers")),
                 payload_template: PayloadTemplate::from_str_lossy(&tpl),
                 event_schema_version: w.get("event_schema_version"),
-                signing_mode: SigningMode::from_stored(w.get("signing_mode")),
+                signing_mode: SigningMode::from_stored(&w.get::<String, _>("signing_mode")),
                 secret_digest: w.get("secret_digest"),
                 secret_rotation_active: prev_expires
                     .map(|e| e > chrono::Utc::now())
@@ -767,10 +767,10 @@ pub async fn create_webhook(
             .map_err(signing_key_error_to_app)?;
     }
 
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     let template_str = payload.payload_template.to_string();
-    let webhook = sqlx::query(
+    let webhook = arsenal_store::query(
         r#"
         INSERT INTO webhooks
             (name, url, events, repository_id, headers, payload_template,
@@ -810,7 +810,7 @@ pub async fn create_webhook(
         headers: webhook.get("headers"),
         payload_template: PayloadTemplate::from_str_lossy(&tpl),
         event_schema_version: webhook.get("event_schema_version"),
-        signing_mode: SigningMode::from_stored(webhook.get("signing_mode")),
+        signing_mode: SigningMode::from_stored(&webhook.get::<String, _>("signing_mode")),
         secret_digest: webhook.get("secret_digest"),
         secret_rotation_active: prev_expires
             .map(|e| e > chrono::Utc::now())
@@ -1012,9 +1012,9 @@ pub async fn get_webhook(
     auth.require_scope("read:repositories")?;
     authorize_webhook_access(&state, &auth, id).await?;
 
-    use sqlx::Row;
+    use arsenal_store::Row;
 
-    let webhook = sqlx::query(
+    let webhook = arsenal_store::query(
         r#"
         SELECT id, name, url, events, is_enabled, repository_id, headers,
                payload_template, event_schema_version, signing_mode, secret_digest,
@@ -1042,7 +1042,7 @@ pub async fn get_webhook(
         headers: redact_header_values(webhook.get("headers")),
         payload_template: PayloadTemplate::from_str_lossy(&tpl),
         event_schema_version: webhook.get("event_schema_version"),
-        signing_mode: SigningMode::from_stored(webhook.get("signing_mode")),
+        signing_mode: SigningMode::from_stored(&webhook.get::<String, _>("signing_mode")),
         secret_digest: webhook.get("secret_digest"),
         secret_rotation_active: prev_expires
             .map(|e| e > chrono::Utc::now())
@@ -1078,14 +1078,15 @@ pub async fn delete_webhook(
     auth.require_admin()?;
 
     // Snapshot for the audit row before the row is gone (#4710).
-    let snapshot: Option<(String, String, Vec<String>, Option<Uuid>)> =
-        sqlx::query_as("SELECT name, url, events, repository_id FROM webhooks WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let snapshot: Option<(String, String, Vec<String>, Option<Uuid>)> = arsenal_store::query_as(
+        "SELECT name, url, events, repository_id FROM webhooks WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let result = sqlx::query!("DELETE FROM webhooks WHERE id = $1", id)
+    let result = arsenal_store::query!("DELETE FROM webhooks WHERE id = $1", id)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1130,15 +1131,16 @@ async fn audit_webhook_change(
     id: Uuid,
     extra: serde_json::Value,
 ) {
-    use sqlx::Row;
+    use arsenal_store::Row;
     // Best-effort snapshot; the webhook may already be gone (delete reads it
     // first and passes it in `extra`).
-    let row = sqlx::query("SELECT name, url, events, repository_id FROM webhooks WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    let row =
+        arsenal_store::query("SELECT name, url, events, repository_id FROM webhooks WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
     let mut details = match row {
         Some(row) => webhook_audit_snapshot(
             row.get("name"),
@@ -1176,7 +1178,7 @@ fn webhook_audit_snapshot(
 
 /// Set webhook enabled state, returning NotFound if the webhook does not exist.
 async fn set_webhook_enabled(state: &SharedState, id: Uuid, enabled: bool) -> Result<()> {
-    let result = sqlx::query("UPDATE webhooks SET is_enabled = $2 WHERE id = $1")
+    let result = arsenal_store::query("UPDATE webhooks SET is_enabled = $2 WHERE id = $1")
         .bind(id)
         .bind(enabled)
         .execute(&state.db)
@@ -1290,9 +1292,9 @@ pub async fn test_webhook(
     // action, not a read -> require admin (scope-aware via GHSA-vvc3).
     auth.require_admin()?;
 
-    use sqlx::Row;
+    use arsenal_store::Row;
 
-    let webhook = sqlx::query(
+    let webhook = arsenal_store::query(
         "SELECT url, headers, payload_template, event_schema_version \
          FROM webhooks WHERE id = $1",
     )
@@ -1435,7 +1437,7 @@ pub async fn list_deliveries(
 
     let success_filter = query.status.as_ref().map(|s| s == "success");
 
-    let deliveries = sqlx::query!(
+    let deliveries = arsenal_store::query!(
         r#"
         SELECT id, webhook_id, event, payload, response_status, response_body, success, attempts, delivered_at, created_at
         FROM webhook_deliveries
@@ -1454,7 +1456,7 @@ pub async fn list_deliveries(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let total = sqlx::query_scalar!(
+    let total = arsenal_store::query_scalar!(
         r#"
         SELECT COUNT(*) as "count!"
         FROM webhook_deliveries
@@ -1514,7 +1516,7 @@ pub async fn redeliver(
     auth.require_admin()?;
 
     // Get original delivery
-    let delivery = sqlx::query!(
+    let delivery = arsenal_store::query!(
         r#"
         SELECT id, webhook_id, event, payload
         FROM webhook_deliveries
@@ -1528,18 +1530,19 @@ pub async fn redeliver(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Delivery not found".to_string()))?;
 
-    // Get webhook details. Uses sqlx::query (not the macro) so we don't
+    // Get webhook details. Uses arsenal_store::query (not the macro) so we don't
     // need to regenerate the offline cache for the new
     // `event_schema_version` column added in migration 084. Signing-secret
     // material is loaded separately via `load_active_secrets`.
-    use sqlx::Row;
-    let webhook_row =
-        sqlx::query("SELECT url, headers, event_schema_version FROM webhooks WHERE id = $1")
-            .bind(webhook_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Webhook not found".to_string()))?;
+    use arsenal_store::Row;
+    let webhook_row = arsenal_store::query(
+        "SELECT url, headers, event_schema_version FROM webhooks WHERE id = $1",
+    )
+    .bind(webhook_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Webhook not found".to_string()))?;
 
     let webhook_url: String = webhook_row.get("url");
     let webhook_headers: Option<serde_json::Value> = webhook_row.get("headers");
@@ -1590,7 +1593,7 @@ pub async fn redeliver(
     };
 
     // Update delivery record
-    let updated = sqlx::query!(
+    let updated = arsenal_store::query!(
         r#"
         UPDATE webhook_deliveries
         SET
@@ -1714,7 +1717,7 @@ pub async fn rotate_webhook_secret(
     // is NULL (never rotated, or the cleanup job has already cleared it)
     // or already in the past. If the WHERE clause excludes the row we get
     // 0 rows updated and respond 409 with the active expiry timestamp.
-    let updated = sqlx::query_scalar::<_, Uuid>(
+    let updated = arsenal_store::query_scalar::<_, Uuid>(
         r#"
         UPDATE webhooks
         SET
@@ -1745,7 +1748,7 @@ pub async fn rotate_webhook_secret(
         // Either the row is missing or the rotation guard failed. Disambiguate
         // by reading the row's `secret_previous_expires_at` directly; the read
         // is cheap and the 409 body needs the active expiry timestamp anyway.
-        let active = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        let active = arsenal_store::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
             "SELECT secret_previous_expires_at FROM webhooks WHERE id = $1",
         )
         .bind(id)
@@ -1809,9 +1812,9 @@ pub async fn rotate_webhook_secret(
 ///
 /// Returns the number of rows updated. Safe to call from a scheduler tick.
 pub async fn cleanup_expired_previous_secrets(
-    db: &sqlx::PgPool,
-) -> std::result::Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+    db: &arsenal_store::StorePool,
+) -> std::result::Result<u64, arsenal_store::Error> {
+    let result = arsenal_store::query(
         r#"
         UPDATE webhooks
         SET secret_previous_encrypted  = NULL,
@@ -2115,12 +2118,12 @@ fn decide_active_secrets(
 /// Thin I/O wrapper around `decide_active_secrets`. See that function for
 /// the decision logic.
 async fn load_active_secrets(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     webhook_id: Uuid,
 ) -> std::result::Result<(Vec<String>, SigningMode), String> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         r#"
         SELECT secret_encrypted,
                secret_previous_encrypted,
@@ -2140,7 +2143,7 @@ async fn load_active_secrets(
         None => return Ok(Default::default()),
     };
 
-    let mode = SigningMode::from_stored(row.get("signing_mode"));
+    let mode = SigningMode::from_stored(&row.get::<String, _>("signing_mode"));
     let cur: Option<Vec<u8>> = row.get("secret_encrypted");
     let prev: Option<Vec<u8>> = row.get("secret_previous_encrypted");
     let exp: Option<chrono::DateTime<chrono::Utc>> = row.get("secret_previous_expires_at");
@@ -2203,7 +2206,7 @@ fn select_signing_material(
 /// unavailable the `v2=` token is omitted (logged), mirroring how an
 /// undecryptable HMAC secret leaves a delivery unsigned rather than
 /// blocking it.
-async fn load_delivery_signing(db: &sqlx::PgPool, webhook_id: Uuid) -> DeliverySigning {
+async fn load_delivery_signing(db: &arsenal_store::StorePool, webhook_id: Uuid) -> DeliverySigning {
     let (secrets, mode) = load_active_secrets(db, webhook_id)
         .await
         .unwrap_or_default();
@@ -2249,7 +2252,7 @@ const WEBHOOK_RETRY_CLAIM_TTL_SECS: f64 = 120.0;
 /// within a rank go to first attempts, then to the oldest due row. Rows come
 /// back in `next_retry_at` order, so per-webhook order is preserved.
 async fn claim_due_webhook_deliveries(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     limit: i64,
     claimed_by: &str,
     claim_ttl_secs: f64,
@@ -2264,7 +2267,7 @@ async fn claim_due_webhook_deliveries(
 /// given webhooks the batch is filled with the same round-robin ranking.
 #[cfg(test)]
 async fn claim_due_webhook_deliveries_for_webhooks(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     webhook_ids: &[Uuid],
     limit: i64,
     claimed_by: &str,
@@ -2283,18 +2286,18 @@ async fn claim_due_webhook_deliveries_for_webhooks(
 /// The claim query. `only_webhooks` is `None` on every production path; the
 /// same statement, ranking and locking serve the test-only restricted form.
 async fn claim_due_webhook_deliveries_of(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     limit: i64,
     claimed_by: &str,
     claim_ttl_secs: f64,
     only_webhooks: Option<Vec<Uuid>>,
 ) -> std::result::Result<Vec<Claimed<RetryDeliveryRow>>, String> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     // `FOR UPDATE` cannot share a query level with a window function, so the
     // ranking runs unlocked in `ranked` and `candidate` re-checks the due
     // predicate while locking (a row claimed concurrently is skipped).
-    let raw_rows = sqlx::query(
+    let raw_rows = arsenal_store::query(
         r#"
         WITH ranked AS (
             SELECT id,
@@ -2378,11 +2381,11 @@ async fn claim_due_webhook_deliveries_of(
 /// replica while earlier batch items were being processed) — the caller must
 /// then skip the send entirely, because the new owner will POST it.
 async fn extend_webhook_delivery_claim(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     delivery: &Claimed<RetryDeliveryRow>,
     claim_ttl_secs: f64,
 ) -> bool {
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         r#"
         UPDATE webhook_deliveries
         SET claim_expires_at = NOW() + make_interval(secs => $2)
@@ -2412,8 +2415,11 @@ async fn extend_webhook_delivery_claim(
 /// Mark a claimed delivery as dead (no further retries) without recording an
 /// attempt result: webhook deleted/disabled, URL failed validation, or the
 /// payload could not be serialized. Token-guarded like every other finalizer.
-async fn dead_letter_claimed_delivery(db: &sqlx::PgPool, delivery: &Claimed<RetryDeliveryRow>) {
-    let _ = sqlx::query(
+async fn dead_letter_claimed_delivery(
+    db: &arsenal_store::StorePool,
+    delivery: &Claimed<RetryDeliveryRow>,
+) {
+    let _ = arsenal_store::query(
         "UPDATE webhook_deliveries \
          SET next_retry_at = NULL, \
              claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL \
@@ -2430,9 +2436,11 @@ async fn dead_letter_claimed_delivery(db: &sqlx::PgPool, delivery: &Claimed<Retr
 /// Claims due rows (`next_retry_at <= NOW()`) with an atomic
 /// FOR UPDATE SKIP LOCKED batch — so concurrent replicas drain disjoint
 /// deliveries instead of each POSTing the same one — then attempts the HTTP
-/// POST and updates the delivery record by claim token. Uses `sqlx::query()`
+/// POST and updates the delivery record by claim token. Uses `arsenal_store::query()`
 /// (not the macro) because the new columns are not in the offline SQLx cache.
-pub async fn process_webhook_retries(db: &sqlx::PgPool) -> std::result::Result<(), String> {
+pub async fn process_webhook_retries(
+    db: &arsenal_store::StorePool,
+) -> std::result::Result<(), String> {
     let rows = claim_due_webhook_deliveries(
         db,
         50,
@@ -2469,7 +2477,7 @@ enum DeliveryStep {
 /// in order, one at a time. A slow or dead receiver therefore holds up only
 /// its own deliveries, not other webhooks' (#5661).
 async fn deliver_claimed_webhook_batch(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     rows: &[Claimed<RetryDeliveryRow>],
 ) -> std::result::Result<(), String> {
     use futures::StreamExt;
@@ -2531,7 +2539,7 @@ fn group_deliveries_by_webhook(
 /// unchanged), so they are retried on the next pass instead of each waiting
 /// out another timeout now.
 async fn deliver_webhook_lane(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     client: &reqwest::Client,
     lane: Vec<&Claimed<RetryDeliveryRow>>,
 ) -> std::result::Result<(), String> {
@@ -2561,13 +2569,16 @@ async fn deliver_webhook_lane(
 
 /// Drop this owner's claim on deliveries it will not send in this pass,
 /// without recording an attempt. Token-guarded per row.
-async fn release_unattempted_claims(db: &sqlx::PgPool, deliveries: &[&Claimed<RetryDeliveryRow>]) {
+async fn release_unattempted_claims(
+    db: &arsenal_store::StorePool,
+    deliveries: &[&Claimed<RetryDeliveryRow>],
+) {
     if deliveries.is_empty() {
         return;
     }
     let ids: Vec<Uuid> = deliveries.iter().map(|d| d.id).collect();
     let tokens: Vec<Uuid> = deliveries.iter().map(|d| d.claim_token()).collect();
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE webhook_deliveries d \
          SET claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL \
          FROM UNNEST($1::uuid[], $2::uuid[]) AS c(id, token) \
@@ -2585,23 +2596,24 @@ async fn release_unattempted_claims(db: &sqlx::PgPool, deliveries: &[&Claimed<Re
 
 /// Send one claimed delivery and record its outcome.
 async fn deliver_one_claimed_webhook(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     client: &reqwest::Client,
     delivery: &Claimed<RetryDeliveryRow>,
 ) -> std::result::Result<DeliveryStep, String> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
     // Look up the webhook URL and headers. Signing-secret material is
     // loaded separately via `load_active_secrets` so the retry path can
     // use the AES-GCM-decrypted secrets directly for HMAC. The legacy
     // bcrypt `secret_hash` cannot sign (irreversible) and is therefore
     // not read here.
-    let webhook_row =
-        sqlx::query("SELECT url, headers FROM webhooks WHERE id = $1 AND is_enabled = true")
-            .bind(delivery.webhook_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| format!("Failed to fetch webhook: {}", e))?;
+    let webhook_row = arsenal_store::query(
+        "SELECT url, headers FROM webhooks WHERE id = $1 AND is_enabled = true",
+    )
+    .bind(delivery.webhook_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("Failed to fetch webhook: {}", e))?;
 
     let webhook_row = match webhook_row {
         Some(w) => w,
@@ -2643,7 +2655,7 @@ async fn deliver_one_claimed_webhook(
     // the header is correct even when the delivery row was enqueued
     // before E4 landed. Cheap; one row, one column.
     let event_version: String =
-        sqlx::query_scalar("SELECT event_schema_version FROM webhooks WHERE id = $1")
+        arsenal_store::query_scalar("SELECT event_schema_version FROM webhooks WHERE id = $1")
             .bind(delivery.webhook_id)
             .fetch_optional(db)
             .await
@@ -2701,7 +2713,7 @@ async fn deliver_one_claimed_webhook(
 
     if outcome == RetryOutcome::Success {
         // Delivery succeeded
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             r#"
             UPDATE webhook_deliveries
             SET success = true,
@@ -2728,7 +2740,7 @@ async fn deliver_one_claimed_webhook(
         // Max attempts exhausted: dead letter. Token-guarded so a stale
         // owner cannot dead-letter (and auto-disable the webhook for) a
         // delivery that a new owner is still driving.
-        let dead_lettered = sqlx::query(
+        let dead_lettered = arsenal_store::query(
             r#"
             UPDATE webhook_deliveries
             SET response_status = $2,
@@ -2781,7 +2793,7 @@ async fn deliver_one_claimed_webhook(
     } else if let RetryOutcome::Retry { delay_secs } = outcome {
         // Schedule next retry, releasing the claim so any replica can
         // pick the delivery up once the backoff elapses.
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             r#"
             UPDATE webhook_deliveries
             SET response_status = $2,
@@ -3109,7 +3121,7 @@ mod tests {
         assert!(validate_webhook_url("http://backend/api").is_err());
         assert!(validate_webhook_url("http://postgres/").is_err());
         assert!(validate_webhook_url("http://redis/").is_err());
-        assert!(validate_webhook_url("http://opensearch/").is_err());
+        assert!(validate_webhook_url("http://indentiadb_search/").is_err());
         assert!(validate_webhook_url("http://trivy/").is_err());
     }
 
@@ -4133,7 +4145,7 @@ mod tests {
             other => panic!("expected Internal, got {other:?}"),
         }
         assert!(matches!(
-            signing_key_error_to_app(SigningKeyError::Database(sqlx::Error::RowNotFound)),
+            signing_key_error_to_app(SigningKeyError::Database(arsenal_store::Error::RowNotFound)),
             AppError::Database(_)
         ));
     }
@@ -4258,7 +4270,7 @@ mod tests {
     /// `SECRET_ENV_LOCK` is deliberately not taken: it is a std Mutex and
     /// would be held across `.await`; every writer sets the same value and
     /// nextest runs each test in its own process.
-    async fn instance_key_usable_with_test_key(pool: &sqlx::PgPool) -> bool {
+    async fn instance_key_usable_with_test_key(pool: &arsenal_store::StorePool) -> bool {
         set_test_secret_key();
         match crate::services::webhook_signing_keys::ensure_instance_key(pool).await {
             Ok(_) => true,
@@ -4477,14 +4489,14 @@ mod tests {
     // is unit-tested above; here we drive get/delete/enable/disable/test/
     // deliveries/redeliver/rotate plus list scoping and create-stamps-owner.
     //
-    // Each test runtime-skips (returns early) when `DATABASE_URL` is unset, so
+    // Each test runtime-skips (returns early) when `INDENTIADB_URL` is unset, so
     // they no-op locally without Postgres but RUN in CI (which seeds the DB).
     // -----------------------------------------------------------------------
     mod object_level_authz_tests {
         use super::super::*;
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::api::middleware::auth::AuthExtension;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use uuid::Uuid;
 
         /// Build an `AuthExtension` for a JWT-style (non-token) caller.
@@ -4502,10 +4514,10 @@ mod tests {
             }
         }
 
-        async fn create_user(pool: &PgPool, is_admin: bool) -> Uuid {
+        async fn create_user(pool: &StorePool, is_admin: bool) -> Uuid {
             let id = Uuid::new_v4();
             let username = format!("wh1942-{}", &id.to_string()[..8]);
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
                  VALUES ($1, $2, $3, 'x', 'local', $4, true)",
             )
@@ -4519,10 +4531,10 @@ mod tests {
             id
         }
 
-        async fn create_repo(pool: &PgPool) -> Uuid {
+        async fn create_repo(pool: &StorePool) -> Uuid {
             let id = Uuid::new_v4();
             let key = format!("wh1942-repo-{}", &id.to_string()[..8]);
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
                  VALUES ($1, $2, $2, '/tmp/wh1942', 'local', 'docker'::repository_format, false)",
             )
@@ -4536,12 +4548,13 @@ mod tests {
 
         /// Grant `user` access to `repo` via a per-repo role assignment (the
         /// same boundary `user_can_access_repo` consults).
-        async fn grant_repo_access(pool: &PgPool, user: Uuid, repo: Uuid) {
-            let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE name = 'developer'")
-                .fetch_one(pool)
-                .await
-                .expect("developer role must exist");
-            sqlx::query(
+        async fn grant_repo_access(pool: &StorePool, user: Uuid, repo: Uuid) {
+            let role_id: Uuid =
+                arsenal_store::query_scalar("SELECT id FROM roles WHERE name = 'developer'")
+                    .fetch_one(pool)
+                    .await
+                    .expect("developer role must exist");
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id, repository_id) \
                  VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             )
@@ -4556,12 +4569,12 @@ mod tests {
         /// Insert a webhook row directly. `created_by`/`repository_id` are the
         /// two ownership anchors the authz decision keys off; both may be NULL.
         async fn insert_webhook(
-            pool: &PgPool,
+            pool: &StorePool,
             created_by: Option<Uuid>,
             repository_id: Option<Uuid>,
         ) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO webhooks (id, name, url, events, is_enabled, repository_id, \
                                        payload_template, event_schema_version, created_by) \
                  VALUES ($1, $2, 'http://198.51.100.7/hook', ARRAY['artifact.created'], true, $3, \
@@ -4577,16 +4590,18 @@ mod tests {
             id
         }
 
-        async fn webhook_exists(pool: &PgPool, id: Uuid) -> bool {
-            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM webhooks WHERE id = $1)")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .unwrap()
+        async fn webhook_exists(pool: &StorePool, id: Uuid) -> bool {
+            arsenal_store::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM webhooks WHERE id = $1)",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
         }
 
-        async fn is_enabled(pool: &PgPool, id: Uuid) -> bool {
-            sqlx::query_scalar::<_, bool>("SELECT is_enabled FROM webhooks WHERE id = $1")
+        async fn is_enabled(pool: &StorePool, id: Uuid) -> bool {
+            arsenal_store::query_scalar::<_, bool>("SELECT is_enabled FROM webhooks WHERE id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -4603,15 +4618,15 @@ mod tests {
             matches!(r, Err(AppError::Authorization(_)))
         }
 
-        async fn cleanup(pool: &PgPool, repos: &[Uuid], users: &[Uuid]) {
+        async fn cleanup(pool: &StorePool, repos: &[Uuid], users: &[Uuid]) {
             for u in users {
-                sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+                arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                     .bind(u)
                     .execute(pool)
                     .await
                     .ok();
             }
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM webhooks WHERE created_by = ANY($1) OR repository_id = ANY($2)",
             )
             .bind(users)
@@ -4620,19 +4635,19 @@ mod tests {
             .await
             .ok();
             for r in repos {
-                sqlx::query("DELETE FROM webhooks WHERE repository_id = $1")
+                arsenal_store::query("DELETE FROM webhooks WHERE repository_id = $1")
                     .bind(r)
                     .execute(pool)
                     .await
                     .ok();
-                sqlx::query("DELETE FROM repositories WHERE id = $1")
+                arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(r)
                     .execute(pool)
                     .await
                     .ok();
             }
             for u in users {
-                sqlx::query("DELETE FROM users WHERE id = $1")
+                arsenal_store::query("DELETE FROM users WHERE id = $1")
                     .bind(u)
                     .execute(pool)
                     .await
@@ -4767,7 +4782,7 @@ mod tests {
             // A custom publish-only role (no `read` capability) for the
             // role-assignment arm: the tenant gate admitted it, READ must not.
             let role_name = format!("wh3901-pub-{}", &Uuid::new_v4().to_string()[..8]);
-            let role_id: Uuid = sqlx::query_scalar(
+            let role_id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO roles (name, description, permissions, is_system) \
                  VALUES ($1, 'publish-only test role', ARRAY['write']::TEXT[], false) RETURNING id",
             )
@@ -4775,7 +4790,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("insert publish-only role");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO role_assignments (user_id, role_id, repository_id) \
                  VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             )
@@ -4905,7 +4920,7 @@ mod tests {
             // and what they read has the custom header VALUES redacted
             // (#4265 follow-up): the receiver's bearer token is not a thing a
             // webhook read hands out.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE webhooks SET headers = '{\"Authorization\": \"Bearer receiver-secret\"}'::jsonb \
                  WHERE id = $1",
             )
@@ -4954,17 +4969,17 @@ mod tests {
                 "the owner must keep reading their own webhook"
             );
 
-            sqlx::query("DELETE FROM role_assignments WHERE role_id = $1")
+            arsenal_store::query("DELETE FROM role_assignments WHERE role_id = $1")
                 .bind(role_id)
                 .execute(&pool)
                 .await
                 .ok();
-            sqlx::query("DELETE FROM roles WHERE id = $1")
+            arsenal_store::query("DELETE FROM roles WHERE id = $1")
                 .bind(role_id)
                 .execute(&pool)
                 .await
                 .ok();
-            sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+            arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
                 .bind(repo)
                 .execute(&pool)
                 .await
@@ -5300,10 +5315,10 @@ mod tests {
 
         /// A webhook that already has a signing secret, so a rotation opens
         /// the overlap window and a second rotation answers 409.
-        async fn insert_signed_webhook(pool: &PgPool, repository_id: Option<Uuid>) -> Uuid {
+        async fn insert_signed_webhook(pool: &StorePool, repository_id: Option<Uuid>) -> Uuid {
             super::set_test_secret_key();
             let id = insert_webhook(pool, None, repository_id).await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE webhooks SET secret_encrypted = $2, secret_digest = 'whsec_...init' \
                  WHERE id = $1",
             )
@@ -5315,8 +5330,8 @@ mod tests {
             id
         }
 
-        async fn stored_digest(pool: &PgPool, id: Uuid) -> String {
-            sqlx::query_scalar("SELECT secret_digest FROM webhooks WHERE id = $1")
+        async fn stored_digest(pool: &StorePool, id: Uuid) -> String {
+            arsenal_store::query_scalar("SELECT secret_digest FROM webhooks WHERE id = $1")
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -5424,7 +5439,7 @@ mod tests {
             // It is the secret deliveries now sign with, not merely a string
             // that looks like one, and the digest identifies it.
             let stored: Vec<u8> =
-                sqlx::query_scalar("SELECT secret_encrypted FROM webhooks WHERE id = $1")
+                arsenal_store::query_scalar("SELECT secret_encrypted FROM webhooks WHERE id = $1")
                     .bind(wh)
                     .fetch_one(&pool)
                     .await
@@ -5473,7 +5488,7 @@ mod tests {
             assert_eq!(again, axum::http::StatusCode::CONFLICT);
             assert!(!again_body.contains(&secret), "409 replayed the secret");
             let stored: Vec<u8> =
-                sqlx::query_scalar("SELECT secret_encrypted FROM webhooks WHERE id = $1")
+                arsenal_store::query_scalar("SELECT secret_encrypted FROM webhooks WHERE id = $1")
                     .bind(wh)
                     .fetch_one(&pool)
                     .await
@@ -5498,7 +5513,7 @@ mod tests {
             );
             assert!(!logged.contains(&secret), "the secret reached a log line");
 
-            sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            arsenal_store::query("DELETE FROM webhooks WHERE id = $1")
                 .bind(wh)
                 .execute(&pool)
                 .await
@@ -5548,7 +5563,7 @@ mod tests {
             assert!(json["secret"].is_string(), "body: {body}");
 
             for wh in [global_wh, other_wh, in_scope_wh] {
-                sqlx::query("DELETE FROM webhooks WHERE id = $1")
+                arsenal_store::query("DELETE FROM webhooks WHERE id = $1")
                     .bind(wh)
                     .execute(&pool)
                     .await
@@ -5699,7 +5714,7 @@ mod tests {
         /// a role on, a webhook on each, and one instance-wide webhook the
         /// caller created.
         struct TokenScopeFixture {
-            pool: PgPool,
+            pool: StorePool,
             state: crate::api::SharedState,
             caller: Uuid,
             owner: Uuid,
@@ -5711,7 +5726,7 @@ mod tests {
         }
 
         impl TokenScopeFixture {
-            async fn setup(pool: PgPool) -> Self {
+            async fn setup(pool: StorePool) -> Self {
                 let caller = create_user(&pool, false).await;
                 let owner = create_user(&pool, false).await;
                 let in_scope_repo = create_repo(&pool).await;
@@ -5765,7 +5780,7 @@ mod tests {
             }
 
             async fn teardown(self) {
-                sqlx::query("DELETE FROM webhooks WHERE id = ANY($1)")
+                arsenal_store::query("DELETE FROM webhooks WHERE id = ANY($1)")
                     .bind(vec![self.in_scope_wh, self.out_of_scope_wh, self.global_wh])
                     .execute(&self.pool)
                     .await
@@ -5926,22 +5941,26 @@ mod tests {
 
         /// Add `user` to `group` (the `permissions` group principal is resolved
         /// through this table, not through `role_assignments`).
-        async fn add_group_member(pool: &PgPool, user: Uuid, group: Uuid) {
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(user)
-                .bind(group)
-                .execute(pool)
-                .await
-                .expect("add group member");
+        async fn add_group_member(pool: &StorePool, user: Uuid, group: Uuid) {
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(user)
+            .bind(group)
+            .execute(pool)
+            .await
+            .expect("add group member");
         }
 
-        async fn create_project(pool: &PgPool) -> Uuid {
+        async fn create_project(pool: &StorePool) -> Uuid {
             let key = format!("wh3702-proj-{}", &Uuid::new_v4().to_string()[..8]);
-            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
-                .bind(&key)
-                .fetch_one(pool)
-                .await
-                .expect("create project")
+            arsenal_store::query_scalar(
+                "INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id",
+            )
+            .bind(&key)
+            .fetch_one(pool)
+            .await
+            .expect("create project")
         }
 
         /// The webhook ids `GET /api/v1/webhooks` returns for a non-admin
@@ -5968,7 +5987,7 @@ mod tests {
 
         /// The repository READ gate's answer for the same principal. The
         /// listing's grant arm must never admit a repository this denies.
-        async fn read_gate(pool: &PgPool, repo: Uuid, user: Uuid) -> bool {
+        async fn read_gate(pool: &StorePool, repo: Uuid, user: Uuid) -> bool {
             crate::services::repository_service::RepositoryService::new(pool.clone())
                 .user_can_access_repo(
                     repo,
@@ -5982,21 +6001,21 @@ mod tests {
         /// `permissions` rows are keyed on a generic `target_id`, so deleting
         /// the repository/project does not remove them; each test that writes
         /// grants clears its own.
-        async fn delete_permissions_targeting(pool: &PgPool, targets: &[Uuid]) {
-            sqlx::query("DELETE FROM permissions WHERE target_id = ANY($1)")
+        async fn delete_permissions_targeting(pool: &StorePool, targets: &[Uuid]) {
+            arsenal_store::query("DELETE FROM permissions WHERE target_id = ANY($1)")
                 .bind(targets)
                 .execute(pool)
                 .await
                 .ok();
         }
 
-        async fn delete_groups(pool: &PgPool, groups: &[Uuid]) {
-            sqlx::query("DELETE FROM user_group_members WHERE group_id = ANY($1)")
+        async fn delete_groups(pool: &StorePool, groups: &[Uuid]) {
+            arsenal_store::query("DELETE FROM user_group_members WHERE group_id = ANY($1)")
                 .bind(groups)
                 .execute(pool)
                 .await
                 .ok();
-            sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+            arsenal_store::query("DELETE FROM groups WHERE id = ANY($1)")
                 .bind(groups)
                 .execute(pool)
                 .await
@@ -6008,7 +6027,7 @@ mod tests {
         /// The cases differ only in the grant written before listing, so the
         /// seed lives here rather than in each of them.
         struct GrantListFixture {
-            pool: PgPool,
+            pool: StorePool,
             state: crate::api::SharedState,
             repo: Uuid,
             owner: Uuid,
@@ -6017,7 +6036,7 @@ mod tests {
         }
 
         impl GrantListFixture {
-            async fn setup(pool: PgPool) -> Self {
+            async fn setup(pool: StorePool) -> Self {
                 let owner = create_user(&pool, false).await;
                 let caller = create_user(&pool, false).await;
                 // `create_repo` leaves `is_public` false, so only a grant can
@@ -6364,7 +6383,7 @@ mod tests {
             ] {
                 let project = create_project(&pool).await;
                 let repo = create_repo(&pool).await;
-                sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+                arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
                     .bind(repo)
                     .bind(project)
                     .execute(&pool)
@@ -6413,7 +6432,7 @@ mod tests {
             delete_permissions_targeting(&pool, &targets).await;
             delete_groups(&pool, &[group, foreign_group]).await;
             cleanup(&pool, &repos, &[caller, owner]).await;
-            sqlx::query("DELETE FROM projects WHERE id = ANY($1)")
+            arsenal_store::query("DELETE FROM projects WHERE id = ANY($1)")
                 .bind(&projects)
                 .execute(&pool)
                 .await
@@ -6467,7 +6486,7 @@ mod tests {
 
             let new_id = resp.0.webhook.id;
             let stored: Option<Uuid> =
-                sqlx::query_scalar("SELECT created_by FROM webhooks WHERE id = $1")
+                arsenal_store::query_scalar("SELECT created_by FROM webhooks WHERE id = $1")
                     .bind(new_id)
                     .fetch_one(&pool)
                     .await
@@ -6544,7 +6563,7 @@ mod tests {
                 rows.push(tdh::audit_row_eventually(&pool, id, action).await);
             }
             tdh::audit_count_eventually(&pool, id, "WEBHOOK_UPDATED", 2).await;
-            let updates: Vec<serde_json::Value> = sqlx::query_scalar(
+            let updates: Vec<serde_json::Value> = arsenal_store::query_scalar(
                 "SELECT details FROM audit_log WHERE resource_id = $1 \
                  AND action = 'WEBHOOK_UPDATED' ORDER BY created_at",
             )
@@ -6615,11 +6634,12 @@ mod tests {
             );
             assert!(msg.contains("artifact.uploaded"), "{msg}");
             assert!(msg.contains("artifact_uploaded"), "{msg}");
-            let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM webhooks WHERE name = $1")
-                .bind(&name)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            let stored: i64 =
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM webhooks WHERE name = $1")
+                    .bind(&name)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             assert_eq!(stored, 0, "a rejected create must not store a webhook");
 
             let created = create_webhook(
@@ -6631,7 +6651,7 @@ mod tests {
             .expect("the emitted event name is accepted");
             assert_eq!(created.0.webhook.events, vec!["artifact_uploaded"]);
 
-            let _ = sqlx::query("DELETE FROM webhooks WHERE name = $1")
+            let _ = arsenal_store::query("DELETE FROM webhooks WHERE name = $1")
                 .bind(&name)
                 .execute(&pool)
                 .await;
@@ -6668,7 +6688,7 @@ mod tests {
 
             // Nothing must have been written.
             let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM webhooks WHERE created_by = $1")
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM webhooks WHERE created_by = $1")
                     .bind(creator)
                     .fetch_one(&pool)
                     .await
@@ -6699,21 +6719,21 @@ mod tests {
             super::set_test_secret_key();
             let id = insert_webhook(&pool, None, None).await;
             let ct = super::encrypt_test_secret("whsec_current");
-            sqlx::query("UPDATE webhooks SET secret_encrypted = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE webhooks SET secret_encrypted = $2 WHERE id = $1")
                 .bind(id)
                 .bind(&ct)
                 .execute(&pool)
                 .await
                 .unwrap();
             let mode: String =
-                sqlx::query_scalar("SELECT signing_mode FROM webhooks WHERE id = $1")
+                arsenal_store::query_scalar("SELECT signing_mode FROM webhooks WHERE id = $1")
                     .bind(id)
                     .fetch_one(&pool)
                     .await
                     .unwrap();
 
             let signing = load_delivery_signing(&pool, id).await;
-            sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            arsenal_store::query("DELETE FROM webhooks WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -6789,7 +6809,7 @@ mod tests {
                 .await
                 .expect("jwks again");
 
-            sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            arsenal_store::query("DELETE FROM webhooks WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await
@@ -6831,16 +6851,16 @@ mod tests {
     }
 
     // =======================================================================
-    // Retry-delivery claims (Tier-2: no-op without DATABASE_URL)
+    // Retry-delivery claims (Tier-2: no-op without INDENTIADB_URL)
     // =======================================================================
 
     mod retry_claim_tests {
         use super::*;
         use crate::api::handlers::test_db_helpers as tdh;
 
-        async fn insert_claim_test_webhook(pool: &sqlx::PgPool) -> Uuid {
+        async fn insert_claim_test_webhook(pool: &arsenal_store::StorePool) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO webhooks (id, name, url, events, is_enabled) \
                  VALUES ($1, $2, 'http://198.51.100.7/hook', ARRAY['artifact.created'], true)",
             )
@@ -6852,8 +6872,8 @@ mod tests {
             id
         }
 
-        async fn insert_due_delivery(pool: &sqlx::PgPool, webhook_id: Uuid) -> Uuid {
-            sqlx::query_scalar(
+        async fn insert_due_delivery(pool: &arsenal_store::StorePool, webhook_id: Uuid) -> Uuid {
+            arsenal_store::query_scalar(
                 "INSERT INTO webhook_deliveries \
                      (webhook_id, event, payload, success, attempts, max_attempts, next_retry_at) \
                  VALUES ($1, 'artifact.created', '{}'::jsonb, false, 1, 5, \
@@ -6866,19 +6886,22 @@ mod tests {
             .expect("insert delivery")
         }
 
-        async fn cleanup_claim_test(pool: &sqlx::PgPool, webhook_id: Uuid) {
-            let _ = sqlx::query("DELETE FROM webhook_deliveries WHERE webhook_id = $1")
+        async fn cleanup_claim_test(pool: &arsenal_store::StorePool, webhook_id: Uuid) {
+            let _ = arsenal_store::query("DELETE FROM webhook_deliveries WHERE webhook_id = $1")
                 .bind(webhook_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM webhooks WHERE id = $1")
                 .bind(webhook_id)
                 .execute(pool)
                 .await;
         }
 
-        async fn release_test_claim(pool: &sqlx::PgPool, delivery: &Claimed<RetryDeliveryRow>) {
-            let _ = sqlx::query(
+        async fn release_test_claim(
+            pool: &arsenal_store::StorePool,
+            delivery: &Claimed<RetryDeliveryRow>,
+        ) {
+            let _ = arsenal_store::query(
                 "UPDATE webhook_deliveries \
                  SET claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL \
                  WHERE id = $1 AND claim_token = $2",
@@ -6890,7 +6913,7 @@ mod tests {
         }
 
         async fn release_foreign_test_claims(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             deliveries: &[Claimed<RetryDeliveryRow>],
             fixture_delivery_id: Uuid,
         ) {
@@ -6902,7 +6925,7 @@ mod tests {
         }
 
         async fn claim_fixture_delivery(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             fixture_delivery_id: Uuid,
             claimed_by: &str,
             claim_ttl_secs: f64,
@@ -6911,12 +6934,13 @@ mod tests {
             // takes every webhook's first due row before any second, so with
             // 50 or more other webhooks' rows due on the shared database the
             // instance-wide batch can skip the fixture on every pass.
-            let webhook_id: Uuid =
-                sqlx::query_scalar("SELECT webhook_id FROM webhook_deliveries WHERE id = $1")
-                    .bind(fixture_delivery_id)
-                    .fetch_one(pool)
-                    .await
-                    .expect("fixture delivery webhook");
+            let webhook_id: Uuid = arsenal_store::query_scalar(
+                "SELECT webhook_id FROM webhook_deliveries WHERE id = $1",
+            )
+            .bind(fixture_delivery_id)
+            .fetch_one(pool)
+            .await
+            .expect("fixture delivery webhook");
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(750);
 
             loop {
@@ -6942,7 +6966,7 @@ mod tests {
 
                 if tokio::time::Instant::now() >= deadline {
                     let row: Option<(Option<String>, Option<chrono::DateTime<chrono::Utc>>)> =
-                        sqlx::query_as(
+                        arsenal_store::query_as(
                             "SELECT claimed_by, claim_expires_at \
                              FROM webhook_deliveries WHERE id = $1",
                         )
@@ -6985,7 +7009,7 @@ mod tests {
                 .await;
 
             let webhook_id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO webhooks (id, name, url, events, is_enabled, signing_mode) \
                  VALUES ($1, $2, $3, ARRAY['artifact.created'], true, 'asymmetric')",
             )
@@ -7004,7 +7028,7 @@ mod tests {
 
             let received = server.received_requests().await.expect("recording on");
             let success: bool =
-                sqlx::query_scalar("SELECT success FROM webhook_deliveries WHERE id = $1")
+                arsenal_store::query_scalar("SELECT success FROM webhook_deliveries WHERE id = $1")
                     .bind(delivery_id)
                     .fetch_one(&pool)
                     .await
@@ -7105,12 +7129,13 @@ mod tests {
 
             // Nor can it dead-letter the row out from under the new owner.
             dead_letter_claimed_delivery(&pool, &stale_delivery).await;
-            let next_retry_at: Option<chrono::DateTime<chrono::Utc>> =
-                sqlx::query_scalar("SELECT next_retry_at FROM webhook_deliveries WHERE id = $1")
-                    .bind(delivery_id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("fetch delivery");
+            let next_retry_at: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
+                "SELECT next_retry_at FROM webhook_deliveries WHERE id = $1",
+            )
+            .bind(delivery_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch delivery");
             assert!(
                 next_retry_at.is_some(),
                 "stale owner must not dead-letter a re-claimed delivery"
@@ -7123,9 +7148,9 @@ mod tests {
         // Per-endpoint fairness (#5661, #5195)
         // -------------------------------------------------------------------
 
-        async fn insert_url_webhook(pool: &sqlx::PgPool, url: &str) -> Uuid {
+        async fn insert_url_webhook(pool: &arsenal_store::StorePool, url: &str) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO webhooks (id, name, url, events, is_enabled) \
                  VALUES ($1, $2, $3, ARRAY['artifact.created'], true)",
             )
@@ -7141,17 +7166,17 @@ mod tests {
         /// Insert `count` due deliveries for one webhook, `age_secs` overdue,
         /// each one second apart so their order is well defined.
         async fn insert_due_deliveries(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             webhook_id: Uuid,
             count: i32,
             age_secs: i32,
         ) -> Vec<Uuid> {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "INSERT INTO webhook_deliveries \
                      (webhook_id, event, payload, success, attempts, max_attempts, next_retry_at) \
                  SELECT $1, 'artifact.created', '{}'::jsonb, false, 1, 5, \
                         NOW() - make_interval(secs => ($3 - g)::double precision) \
-                 FROM generate_series(1, $2) AS g \
+                 FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT g + 1 FROM nums WHERE g < $2) SELECT g FROM nums) AS g \
                  ORDER BY g \
                  RETURNING id",
             )
@@ -7166,13 +7191,13 @@ mod tests {
         /// Claim until every fixture row is held by `claimed_by`, releasing
         /// rows that belong to other tests. Returned in claim order.
         async fn claim_fixture_deliveries(
-            pool: &sqlx::PgPool,
+            pool: &arsenal_store::StorePool,
             fixture_ids: &[Uuid],
             claimed_by: &str,
         ) -> Vec<Claimed<RetryDeliveryRow>> {
             // Restricted to the fixtures' webhooks (#5825), as in
             // `claim_fixture_delivery`.
-            let webhook_ids: Vec<Uuid> = sqlx::query_scalar(
+            let webhook_ids: Vec<Uuid> = arsenal_store::query_scalar(
                 "SELECT DISTINCT webhook_id FROM webhook_deliveries WHERE id = ANY($1)",
             )
             .bind(fixture_ids)
@@ -7313,7 +7338,7 @@ mod tests {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut delivered = 0i64;
             while tokio::time::Instant::now() < deadline {
-                delivered = sqlx::query_scalar(
+                delivered = arsenal_store::query_scalar(
                     "SELECT COUNT(*) FROM webhook_deliveries \
                      WHERE webhook_id = $1 AND success = true",
                 )
@@ -7366,7 +7391,7 @@ mod tests {
                 .expect("deliver claimed batch");
 
             let received = server.received_requests().await.expect("recording on");
-            let states: Vec<(Uuid, i32, bool, bool)> = sqlx::query_as(
+            let states: Vec<(Uuid, i32, bool, bool)> = arsenal_store::query_as(
                 "SELECT id, attempts, claim_token IS NULL, next_retry_at > NOW() \
                  FROM webhook_deliveries WHERE webhook_id = $1 ORDER BY next_retry_at",
             )

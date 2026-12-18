@@ -33,7 +33,7 @@ pub struct WebhookInput {
 }
 
 /// A stored webhook, as read back.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Webhook {
     pub id: Uuid,
     pub name: String,

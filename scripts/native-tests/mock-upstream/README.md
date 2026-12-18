@@ -144,7 +144,7 @@ the harness before trusting it.
 ### Observed on the `:dev` (main) backend image — 2026-06-04
 
 A manual run against `ghcr.io/indentiaplatform/arsenal-backend:dev`
-(postgres + dev backend + this mock, on a shared docker network):
+(IndentiaDB + dev backend + this mock, on a shared docker network):
 
 - **#1600 — reproduced RED.** The virtual `/simple/lonelydep/` index lists
   `lonelydep-2.3.0` but the wheel download through the virtual returns `404`

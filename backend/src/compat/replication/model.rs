@@ -61,7 +61,7 @@ pub struct IncludeBody {
 }
 
 /// A stored target (`compat_af_replications` row).
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Target {
     pub id: Uuid,
     pub repository_id: Uuid,

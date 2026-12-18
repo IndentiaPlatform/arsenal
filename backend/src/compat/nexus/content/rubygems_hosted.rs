@@ -130,7 +130,7 @@ pub(crate) async fn intercept(
 
 // ---------------------------------------------------------------- answers ----
 
-pub(super) fn db_error(e: sqlx::Error) -> Response {
+pub(super) fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -233,7 +233,7 @@ async fn sources(ctx: &Ctx<'_>) -> Option<Result<Vec<Source>, Response>> {
 }
 
 /// A `.gem` artifact row.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct Row {
     id: Uuid,
     size_bytes: i64,
@@ -252,8 +252,11 @@ struct Entry {
     source: Source,
 }
 
-async fn rows_of(db: &sqlx::PgPool, repository_id: Uuid) -> sqlx::Result<Vec<Row>> {
-    sqlx::query_as(
+async fn rows_of(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+) -> arsenal_store::Result<Vec<Row>> {
+    arsenal_store::query_as(
         "SELECT id, size_bytes, checksum_sha256, storage_key, created_at, updated_at \
          FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND lower(path) LIKE '%.gem' ORDER BY created_at",
@@ -286,7 +289,7 @@ async fn describe(state: &SharedState, source: &Source, rows: Vec<Row>) -> Vec<E
     }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let kept: HashMap<Uuid, (String, serde_json::Value, String)> =
-        sqlx::query_as::<_, (Uuid, String, serde_json::Value, String)>(
+        arsenal_store::query_as::<_, (Uuid, String, serde_json::Value, String)>(
             "SELECT artifact_id, sha256, spec, sha1 FROM nexus_rubygems_specs \
              WHERE artifact_id = ANY($1)",
         )
@@ -342,9 +345,15 @@ async fn read_stored(state: &SharedState, source: &Source, row: &Row) -> Option<
     Some((gem, sha1))
 }
 
-async fn keep(db: &sqlx::PgPool, artifact_id: Uuid, sha256: &str, gem: &Gem, sha1: &str) {
+async fn keep(
+    db: &arsenal_store::StorePool,
+    artifact_id: Uuid,
+    sha256: &str,
+    gem: &Gem,
+    sha1: &str,
+) {
     let spec = serde_json::to_value(gem).unwrap_or_default();
-    let r = sqlx::query(
+    let r = arsenal_store::query(
         "INSERT INTO nexus_rubygems_specs (artifact_id, sha256, spec, sha1) \
          VALUES ($1, $2, $3, $4) ON CONFLICT (artifact_id) DO UPDATE \
          SET sha256 = EXCLUDED.sha256, spec = EXCLUDED.spec, sha1 = EXCLUDED.sha1",
@@ -502,8 +511,12 @@ async fn serve_gem(state: &SharedState, e: &Entry, headers: &HeaderMap, head: bo
 // ------------------------------------------------------------------ writes ----
 
 /// The live native rows of the gem file `file` in `repository_id`.
-async fn rows_named(db: &sqlx::PgPool, repository_id: Uuid, file: &str) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+async fn rows_named(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    file: &str,
+) -> arsenal_store::Result<Vec<Uuid>> {
+    arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND (ltrim(path, '/') = $2 OR right(path, length($2) + 1) = '/' || $2)",
     )
@@ -597,7 +610,7 @@ async fn push(ctx: &Ctx<'_>, request: Request) -> Response {
         };
     }
     if let Ok(ids) = rows_named(&ctx.state.db, ctx.repo.repo.id, &file).await {
-        let sha256: Option<String> = sqlx::query_scalar(
+        let sha256: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts WHERE id = ANY($1) ORDER BY created_at DESC LIMIT 1",
         )
         .bind(&ids)

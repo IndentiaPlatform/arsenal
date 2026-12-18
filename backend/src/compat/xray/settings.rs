@@ -15,6 +15,7 @@
 //! `impactPathsPurger` has no route on the trial (router `404`) but the
 //! shipped binary serves it (REQ-XRAY-DATA-121), so it is served here.
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -22,7 +23,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::XrayError;
@@ -219,15 +219,15 @@ pub fn put_answer(setting: Setting, doc: &Value) -> Response {
     }
 }
 
-fn db_error(e: sqlx::Error) -> XrayError {
+fn db_error(e: arsenal_store::Error) -> XrayError {
     tracing::warn!(error = %e, "compat xray settings query failed");
     XrayError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 /// The current document: the stored value over the defaults.
-pub async fn load(db: &PgPool, setting: Setting) -> Result<Value, XrayError> {
+pub async fn load(db: &StorePool, setting: Setting) -> Result<Value, XrayError> {
     let stored: Option<Value> =
-        sqlx::query_scalar("SELECT value FROM compat_xr_settings WHERE name = $1")
+        arsenal_store::query_scalar("SELECT value FROM compat_xr_settings WHERE name = $1")
             .bind(setting.key())
             .fetch_optional(db)
             .await
@@ -239,8 +239,8 @@ pub async fn load(db: &PgPool, setting: Setting) -> Result<Value, XrayError> {
     })
 }
 
-async fn store(db: &PgPool, setting: Setting, doc: &Value) -> Result<(), XrayError> {
-    sqlx::query(
+async fn store(db: &StorePool, setting: Setting, doc: &Value) -> Result<(), XrayError> {
+    arsenal_store::query(
         "INSERT INTO compat_xr_settings (name, value) VALUES ($1, $2)
          ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
     )

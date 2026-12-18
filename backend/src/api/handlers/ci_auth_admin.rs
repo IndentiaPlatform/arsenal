@@ -526,9 +526,9 @@ mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
     use crate::api::middleware::auth::AuthExtension;
+    use arsenal_store::driver::PoolOptions;
     use axum::extract::{Extension, Path, State};
     use axum::Json;
-    use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
 
     fn auth_with_admin(is_admin: bool) -> AuthExtension {
@@ -559,8 +559,8 @@ mod tests {
     }
 
     fn non_admin_state_and_auth() -> (crate::api::SharedState, AuthExtension) {
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/artifact_keeper_test")
+        let pool = PoolOptions::new()
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool should build for auth-guard tests");
         let storage_path = std::env::temp_dir()
             .join(format!("ci-auth-admin-tests-{}", Uuid::new_v4()))
@@ -910,13 +910,13 @@ mod tests {
             .await
             .expect("admin should delete provider");
 
-        let active: bool = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        let active: bool = arsenal_store::query_scalar("SELECT is_active FROM users WHERE id = $1")
             .bind(account_id)
             .fetch_one(&pool)
             .await
             .expect("the account outlives its mapping");
         assert!(!active, "deleting the mapping deactivated its account");
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(account_id)
             .execute(&pool)
             .await;
@@ -1163,8 +1163,8 @@ mod tests {
         assert!(err.to_string().to_lowercase().contains("not found"));
     }
 
-    async fn binding_audit_rows(pool: &sqlx::PgPool, mapping_id: Uuid) -> i64 {
-        sqlx::query_scalar(
+    async fn binding_audit_rows(pool: &arsenal_store::StorePool, mapping_id: Uuid) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM audit_log \
              WHERE action = 'CI_OIDC_GROUP_BINDING_RECONCILED' \
                AND details->>'mapping_id' = $1",
@@ -1290,23 +1290,23 @@ mod tests {
 
         let svc = CiOidcService::new(pool.clone());
         svc.delete(provider.id).await.expect("delete provider");
-        let _ = sqlx::query("DELETE FROM audit_log WHERE details->>'mapping_id' = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE details->>'mapping_id' = $1")
             .bind(mapping.id.to_string())
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(vec![account_id, admin_id])
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
             .bind(group_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;

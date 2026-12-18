@@ -1394,7 +1394,7 @@ impl NpmPackumentCache {
 /// receiving replicas' invalidation generations, so their in-flight computes
 /// started before this write cannot re-install pre-write data.
 pub async fn invalidate_package_and_virtuals(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     cache: &NpmPackumentCache,
     repo_id: uuid::Uuid,
     repo_key: &str,
@@ -1418,7 +1418,7 @@ pub async fn invalidate_package_and_virtuals(
 /// ANCESTOR virtual, not only its direct parents (#3840). Failures degrade
 /// to an empty list: the member repo itself is still invalidated, and
 /// virtual entries age out through the TTL floor.
-pub async fn virtual_repo_keys(db: &sqlx::PgPool, repo_id: uuid::Uuid) -> Vec<String> {
+pub async fn virtual_repo_keys(db: &arsenal_store::StorePool, repo_id: uuid::Uuid) -> Vec<String> {
     crate::services::repository_service::RepositoryService::new(db.clone())
         .virtual_ancestor_keys(repo_id)
         .await
@@ -1967,7 +1967,7 @@ mod tests {
 
     // -- redis integration (env-gated) -----------------------------------------
     //
-    // Mirrors the `DATABASE_URL` skip pattern: these run only when
+    // Mirrors the `INDENTIADB_URL` skip pattern: these run only when
     // `NPM_PACKUMENT_CACHE_TEST_REDIS_URL` points at a disposable Redis.
 
     fn redis_integration_backend() -> Option<RedisPackumentCache> {

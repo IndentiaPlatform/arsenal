@@ -8,46 +8,33 @@
 //! threshold. Rows still inside the threshold and rows already in a terminal
 //! state must not be touched.
 //!
-//! Requires PostgreSQL with all migrations applied:
-//!
+//! Use a disposable IndentiaDB tenant. The janitor reaps the whole tenant.
 //! ```sh
-//! podman run -d --rm --name ak-test-pg -p 35432:5432 \
-//!     -e POSTGRES_PASSWORD=registry -e POSTGRES_USER=registry \
-//!     -e POSTGRES_DB=artifact_registry docker.io/library/postgres:16
-//! # apply backend/migrations/*.sql
-//! DATABASE_URL="postgres://registry:registry@localhost:35432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test stuck_scan_janitor_tests -- --ignored --test-threads=1
 //! ```
-//!
-//! **`--test-threads=1` is required**, not a suggestion: the audit-failure
-//! test installs a table-level CHECK constraint on `audit_log` for the
-//! duration of its run. Other tests in this file that emit `SCAN_REAPED`
-//! audit rows would be rejected by that constraint if they ran in parallel.
-//! The constraint is also globally visible to any other process connected
-//! to the same `audit_log` table — run this suite against a per-process DB
-//! (the `podman run` above creates one), not a shared CI database.
 #![cfg(test)]
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use std::time::Duration;
 use uuid::Uuid;
 
 use arsenal_backend::services::scan_result_service::ScanResultService;
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set; see module docstring for setup");
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set; see module docstring for setup");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to test database")
 }
 
 /// Insert a test repository, returning its id.
-async fn create_test_repo(pool: &PgPool) -> Uuid {
+async fn create_test_repo(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("stuck-scan-{}", id.as_simple());
     let storage_path = format!("/tmp/test-artifacts/{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format)
          VALUES ($1, $2, $2, $3, 'local', 'generic')",
     )
@@ -61,11 +48,11 @@ async fn create_test_repo(pool: &PgPool) -> Uuid {
 }
 
 /// Insert an artifact in the given repo, returning its id.
-async fn create_test_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
+async fn create_test_artifact(pool: &StorePool, repo_id: Uuid) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/pkg.tar.gz", id.as_simple());
     let checksum = format!("{:0>64}", id.as_simple());
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes,
             checksum_sha256, content_type, storage_key, is_deleted)
@@ -86,13 +73,13 @@ async fn create_test_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
 /// Insert a `running` scan_results row with a caller-controlled `started_at`.
 /// Returns the row id.
 async fn insert_running_scan(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     started_at: chrono::DateTime<chrono::Utc>,
 ) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (id, artifact_id, repository_id, scan_type,
             status, started_at)
@@ -109,9 +96,9 @@ async fn insert_running_scan(
     id
 }
 
-async fn fetch_status_and_error(pool: &PgPool, scan_id: Uuid) -> (String, Option<String>) {
+async fn fetch_status_and_error(pool: &StorePool, scan_id: Uuid) -> (String, Option<String>) {
     let row: (String, Option<String>) =
-        sqlx::query_as("SELECT status, error_message FROM scan_results WHERE id = $1")
+        arsenal_store::query_as("SELECT status, error_message FROM scan_results WHERE id = $1")
             .bind(scan_id)
             .fetch_one(pool)
             .await
@@ -119,14 +106,14 @@ async fn fetch_status_and_error(pool: &PgPool, scan_id: Uuid) -> (String, Option
     row
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM scan_findings WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM scan_findings WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)")
         .bind(repo_id)
         .execute(pool)
         .await;
     // Audit entries reference scan_results via resource_id but do not have a
     // FK, so we clean them up explicitly to keep test runs idempotent.
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         r#"
         DELETE FROM audit_log
         WHERE action = 'SCAN_REAPED'
@@ -136,15 +123,15 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
     .bind(repo_id)
     .execute(pool)
     .await;
-    let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
@@ -227,7 +214,7 @@ async fn test_cleanup_stuck_scans_leaves_fresh_running_rows_alone() {
     // Zero rows reaped must emit zero SCAN_REAPED audit entries — a regression
     // that fires an audit row on every tick (even with nothing to reap) would
     // flood operators' incident-investigation queries.
-    let count: (i64,) = sqlx::query_as(
+    let count: (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)
         FROM audit_log
@@ -259,7 +246,7 @@ async fn test_cleanup_stuck_scans_does_not_touch_terminal_rows() {
     // alone even though they predate the threshold.
     let old_started = chrono::Utc::now() - chrono::Duration::hours(2);
     let completed_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (id, artifact_id, repository_id, scan_type,
             status, started_at, completed_at)
@@ -275,7 +262,7 @@ async fn test_cleanup_stuck_scans_does_not_touch_terminal_rows() {
     .expect("insert completed scan");
 
     let preexisting_failed_id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (id, artifact_id, repository_id, scan_type,
             status, started_at, completed_at, error_message)
@@ -308,7 +295,7 @@ async fn test_cleanup_stuck_scans_does_not_touch_terminal_rows() {
 
     // Already-terminal rows must not produce SCAN_REAPED audit entries even
     // though they predate the threshold. Locks the WHERE filter semantics.
-    let count: (i64,) = sqlx::query_as(
+    let count: (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)
         FROM audit_log
@@ -393,7 +380,7 @@ async fn test_cleanup_stuck_scans_emits_audit_event_per_reaped_row() {
         Option<Uuid>,
         Option<Uuid>,
         Option<serde_json::Value>,
-    ) = sqlx::query_as(
+    ) = arsenal_store::query_as(
         r#"
         SELECT action, resource_type, resource_id, user_id, details
         FROM audit_log
@@ -458,7 +445,7 @@ async fn test_cleanup_stuck_scans_emits_audit_event_per_reaped_row() {
 
     // Sweep across all rows: exactly one SCAN_REAPED event was written for this
     // repository's scans (the fresh row must NOT have produced an audit entry).
-    let total: (i64,) = sqlx::query_as(
+    let total: (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)
         FROM audit_log
@@ -483,7 +470,7 @@ async fn test_cleanup_stuck_scans_emits_audit_event_per_reaped_row() {
         .await
         .expect("idempotent second pass should succeed");
     assert_eq!(again, 0u64, "second pass should reap zero rows");
-    let total_after: (i64,) = sqlx::query_as(
+    let total_after: (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)
         FROM audit_log
@@ -523,7 +510,7 @@ async fn test_cleanup_stuck_scans_emits_one_audit_event_per_row_batch() {
         .expect("janitor should succeed");
     assert_eq!(cleaned, 5u64);
 
-    let total: (i64,) = sqlx::query_as(
+    let total: (i64,) = arsenal_store::query_as(
         r#"
         SELECT COUNT(*)
         FROM audit_log
@@ -550,11 +537,7 @@ async fn test_cleanup_stuck_scans_emits_one_audit_event_per_row_batch() {
 // contract with a test that forces audit INSERTs to fail and verifies the
 // scan_results row is still transitioned to `failed`.
 //
-// Implementation: install a CHECK constraint that rejects SCAN_REAPED rows
-// for the duration of the test, then drop it unconditionally afterwards so
-// schema state does not leak to other tests. Requires --test-threads=1 (the
-// repo convention for #[ignore] integration tests), which the module docstring
-// already documents.
+// Inject the write failure only in the janitor client. Reads still use the real tenant.
 // =============================================================================
 
 #[tokio::test]
@@ -563,34 +546,12 @@ async fn test_cleanup_stuck_scans_reaps_row_even_when_audit_insert_fails() {
     let pool = connect_db().await;
     let repo_id = create_test_repo(&pool).await;
     let artifact_id = create_test_artifact(&pool, repo_id).await;
-    let svc = ScanResultService::new(pool.clone());
+    let svc = ScanResultService::new(pool.with_unavailable_tables(&["audit_log"], false));
 
     let stuck_started = chrono::Utc::now() - chrono::Duration::minutes(45);
     let stuck_id = insert_running_scan(&pool, artifact_id, repo_id, stuck_started).await;
 
-    // Self-heal from a prior aborted run (Ctrl+C, OOM, CI timeout between
-    // ADD and DROP would otherwise leave the constraint behind and break
-    // every subsequent run with `constraint ... already exists`).
-    let _ = sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT IF EXISTS test_block_scan_reaped")
-        .execute(&pool)
-        .await;
-
-    sqlx::query(
-        "ALTER TABLE audit_log \
-         ADD CONSTRAINT test_block_scan_reaped \
-         CHECK (action <> 'SCAN_REAPED') NOT VALID",
-    )
-    .execute(&pool)
-    .await
-    .expect("install CHECK constraint");
-
     let result = svc.cleanup_stuck_scans(Duration::from_secs(30 * 60)).await;
-
-    // Always drop the constraint, even if the assertion below fails, so the
-    // schema does not leak to subsequent tests in the same DB.
-    let _ = sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT test_block_scan_reaped")
-        .execute(&pool)
-        .await;
 
     let cleaned = result.expect("reap must succeed even when audit INSERT is rejected");
     assert_eq!(cleaned, 1, "the stuck row must still be reaped");
@@ -609,9 +570,9 @@ async fn test_cleanup_stuck_scans_reaps_row_even_when_audit_insert_fails() {
         error
     );
 
-    // No audit entry exists for this scan — the CHECK rejected the INSERT,
+    // No audit entry exists for this scan — the client rejected the INSERT,
     // and the janitor swallowed the error at warn level instead of rolling back.
-    let count: (i64,) = sqlx::query_as(
+    let count: (i64,) = arsenal_store::query_as(
         "SELECT COUNT(*) FROM audit_log WHERE action = 'SCAN_REAPED' AND resource_id = $1",
     )
     .bind(stuck_id)
@@ -620,7 +581,7 @@ async fn test_cleanup_stuck_scans_reaps_row_even_when_audit_insert_fails() {
     .expect("count audit entries");
     assert_eq!(
         count.0, 0,
-        "no audit entry expected when the INSERT was rejected by the CHECK constraint"
+        "no audit entry expected when the INSERT was rejected by the client"
     );
 
     cleanup(&pool, repo_id).await;

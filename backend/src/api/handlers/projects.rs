@@ -19,6 +19,7 @@
 //! so the authorization gate runs BEFORE deserialization, and every mutation
 //! of the `permissions` table invalidates the permission cache.
 
+use arsenal_store::FromRow;
 use axum::{
     body::Bytes,
     extract::{Extension, Path, State},
@@ -26,7 +27,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -299,12 +299,13 @@ pub(crate) async fn validate_repo_key_project_prefix(
     assigned: Uuid,
     name_projects: bool,
 ) -> Result<()> {
-    let claimed: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, key FROM projects WHERE left($1, length(key) + 1) = key || '-'")
-            .bind(repo_key)
-            .fetch_all(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let claimed: Vec<(Uuid, String)> = arsenal_store::query_as(
+        "SELECT id, key FROM projects WHERE left($1, length(key) + 1) = key || '-'",
+    )
+    .bind(repo_key)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     check_repo_key_project_prefix(repo_key, assigned, &claimed, name_projects)
 }
 
@@ -392,7 +393,7 @@ pub async fn list_projects(
     let auth = require_auth(auth)?;
     auth.require_admin()?;
 
-    let items: Vec<Project> = sqlx::query_as(
+    let items: Vec<Project> = arsenal_store::query_as(
         "SELECT id, key, name, description, quota_bytes, created_at, updated_at \
          FROM projects ORDER BY key",
     )
@@ -435,7 +436,7 @@ pub async fn create_project(
 
     validate_project_key(&payload.key)?;
 
-    let project: Project = sqlx::query_as(
+    let project: Project = arsenal_store::query_as(
         "INSERT INTO projects (key, name, description, quota_bytes) \
          VALUES ($1, $2, $3, $4) \
          RETURNING id, key, name, description, quota_bytes, created_at, updated_at",
@@ -482,7 +483,7 @@ pub async fn get_project(
     let auth = require_auth(auth)?;
     require_project_admin(&state, &auth, id).await?;
 
-    let project: Project = sqlx::query_as(
+    let project: Project = arsenal_store::query_as(
         "SELECT id, key, name, description, quota_bytes, created_at, updated_at \
          FROM projects WHERE id = $1",
     )
@@ -528,7 +529,7 @@ pub async fn update_project(
         auth.require_admin()?;
     }
 
-    let project: Project = sqlx::query_as(
+    let project: Project = arsenal_store::query_as(
         "UPDATE projects SET \
              name = COALESCE($2, name), \
              description = COALESCE($3, description), \
@@ -587,13 +588,15 @@ pub async fn delete_project(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    arsenal_store::query(
+        "DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let result = sqlx::query("DELETE FROM projects WHERE id = $1")
+    let result = arsenal_store::query("DELETE FROM projects WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -640,7 +643,7 @@ pub async fn list_project_members(
 
     require_project_exists(&state, id).await?;
 
-    let items: Vec<ProjectMemberRow> = sqlx::query_as(
+    let items: Vec<ProjectMemberRow> = arsenal_store::query_as(
         "SELECT principal_type, principal_id, actions \
          FROM permissions WHERE target_type = 'project' AND target_id = $1 \
          ORDER BY principal_type, principal_id",
@@ -700,7 +703,7 @@ pub async fn add_project_member(
         .await?;
     require_project_exists(&state, id).await?;
 
-    let row: ProjectMemberRow = sqlx::query_as(
+    let row: ProjectMemberRow = arsenal_store::query_as(
         "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
          VALUES ($1, $2, 'project', $3, $4) \
          ON CONFLICT (principal_type, principal_id, target_type, target_id) \
@@ -752,7 +755,7 @@ pub async fn remove_project_member(
     let payload: RemoveProjectMemberRequest = serde_json::from_slice(&body)
         .map_err(|e| AppError::Validation(format!("Invalid member payload: {}", e)))?;
 
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         "DELETE FROM permissions \
          WHERE target_type = 'project' AND target_id = $1 \
            AND principal_type = $2 AND principal_id = $3",
@@ -778,11 +781,12 @@ pub async fn remove_project_member(
 /// 404 helper shared by the member endpoints so grants can never be attached
 /// to (or listed for) a project id that does not exist.
 async fn require_project_exists(state: &SharedState, id: Uuid) -> Result<()> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let exists: bool =
+        arsenal_store::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
     if !exists {
         return Err(AppError::NotFound("Project not found".to_string()));
     }
@@ -1103,18 +1107,18 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // DB-gated integration tests. Skip cleanly when DATABASE_URL is unset,
+    // DB-gated integration tests. Skip cleanly when INDENTIADB_URL is unset,
     // mirroring the tdh convention used across handler suites.
     // -----------------------------------------------------------------------
 
     mod db {
         use super::super::*;
         use crate::api::handlers::test_db_helpers as tdh;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
 
-        async fn create_project_row(pool: &PgPool, tag: &str) -> Uuid {
+        async fn create_project_row(pool: &StorePool, tag: &str) -> Uuid {
             let key = format!("prj-test-{}-{}", tag, Uuid::new_v4());
-            sqlx::query_scalar::<_, Uuid>(
+            arsenal_store::query_scalar::<_, Uuid>(
                 "INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id",
             )
             .bind(&key)
@@ -1123,8 +1127,8 @@ mod tests {
             .expect("create project")
         }
 
-        async fn assign_repo_to_project(pool: &PgPool, repo_id: Uuid, project_id: Uuid) {
-            sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+        async fn assign_repo_to_project(pool: &StorePool, repo_id: Uuid, project_id: Uuid) {
+            arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
                 .bind(repo_id)
                 .bind(project_id)
                 .execute(pool)
@@ -1133,13 +1137,13 @@ mod tests {
         }
 
         async fn grant_project_actions(
-            pool: &PgPool,
+            pool: &StorePool,
             project_id: Uuid,
             user_id: Uuid,
             actions: &[&str],
         ) {
             let actions: Vec<String> = actions.iter().map(|s| s.to_string()).collect();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                  (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ('user', $1, 'project', $2, $3)",
@@ -1152,14 +1156,14 @@ mod tests {
             .expect("grant project actions");
         }
 
-        async fn cleanup_project(pool: &PgPool, project_id: Uuid) {
-            let _ = sqlx::query(
+        async fn cleanup_project(pool: &StorePool, project_id: Uuid) {
+            let _ = arsenal_store::query(
                 "DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1",
             )
             .bind(project_id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM projects WHERE id = $1")
                 .bind(project_id)
                 .execute(pool)
                 .await;
@@ -1233,7 +1237,7 @@ mod tests {
             let (user_id, _) = tdh::create_user(&pool).await;
             let sa_id = Uuid::new_v4();
             let sa_name = format!("prj-mt-sa-{sa_id}");
-            sqlx::query(
+            arsenal_store::query(
                 r#"INSERT INTO users
                      (id, username, email, password_hash, auth_provider,
                       is_admin, is_active, is_service_account)
@@ -1296,7 +1300,7 @@ mod tests {
 
             cleanup_project(&pool, project_id).await;
             tdh::cleanup(&pool, repo_id, user_id).await;
-            let _ = sqlx::query("DELETE FROM users WHERE id IN ($1, $2)")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id IN ($1, $2)")
                 .bind(admin_id)
                 .bind(sa_id)
                 .execute(&pool)
@@ -1685,19 +1689,19 @@ mod tests {
     // DB-gated HANDLER tests: drive the actual axum endpoints end-to-end
     // through the router (oneshot), so the CRUD/member handler bodies are
     // exercised under the coverage job's live Postgres. Skip cleanly when
-    // DATABASE_URL is unset, mirroring the tdh convention.
+    // INDENTIADB_URL is unset, mirroring the tdh convention.
     // -----------------------------------------------------------------------
 
     mod http {
         use super::super::*;
         use crate::api::extractors::Json as RJson;
         use crate::api::handlers::test_db_helpers as tdh;
+        use arsenal_store::StorePool;
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
-        use sqlx::PgPool;
 
         /// Connect + build a SharedState over a temp storage dir.
-        async fn setup() -> Option<(PgPool, crate::api::SharedState)> {
+        async fn setup() -> Option<(StorePool, crate::api::SharedState)> {
             let pool = tdh::try_pool().await?;
             let dir = std::env::temp_dir().join(format!("prj-http-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&dir).expect("storage dir");
@@ -1736,15 +1740,15 @@ mod tests {
             (status, json)
         }
 
-        async fn cleanup_project_rows(pool: &PgPool, key: &str) {
-            let _ = sqlx::query(
+        async fn cleanup_project_rows(pool: &StorePool, key: &str) {
+            let _ = arsenal_store::query(
                 "DELETE FROM permissions WHERE target_type = 'project' AND target_id IN \
                  (SELECT id FROM projects WHERE key = $1)",
             )
             .bind(key)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM projects WHERE key = $1")
+            let _ = arsenal_store::query("DELETE FROM projects WHERE key = $1")
                 .bind(key)
                 .execute(pool)
                 .await;
@@ -1857,7 +1861,7 @@ mod tests {
             // type/id correspondence, so the grantees must be real principals.
             let (user_id, _) = tdh::create_user(&pool).await;
             let group_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+            arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
                 .bind(group_id)
                 .bind(format!("prj-http-mem-grp-{group_id}"))
                 .execute(&pool)
@@ -1986,11 +1990,11 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST);
 
             cleanup_project_rows(&pool, &key).await;
-            let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
                 .bind(group_id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)
                 .await;
@@ -2008,7 +2012,7 @@ mod tests {
 
             let (user_id, _) = tdh::create_user(&pool).await;
             let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
-            sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
                 .bind(repo_id)
                 .bind(project_id)
                 .execute(&pool)
@@ -2034,13 +2038,13 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
 
             let repo_project: Option<Uuid> =
-                sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
                     .bind(repo_id)
                     .fetch_one(&pool)
                     .await
                     .expect("repo row");
             assert_eq!(repo_project, None, "repo must be auto-unassigned");
-            let grants: i64 = sqlx::query_scalar(
+            let grants: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM permissions \
                  WHERE target_type = 'project' AND target_id = $1",
             )
@@ -2113,7 +2117,7 @@ mod tests {
         /// Two projects (P administered by the caller, Q foreign) plus a real
         /// project-admin user holding [`PROJECT_ADMIN_ACTIONS`] on P only.
         struct Fixture {
-            pool: PgPool,
+            pool: StorePool,
             state: crate::api::SharedState,
             p: Uuid,
             p_key: String,
@@ -2147,9 +2151,9 @@ mod tests {
             })
         }
 
-        async fn grant(pool: &PgPool, ptype: &str, pid: Uuid, project: Uuid, actions: &[&str]) {
+        async fn grant(pool: &StorePool, ptype: &str, pid: Uuid, project: Uuid, actions: &[&str]) {
             let actions: Vec<String> = actions.iter().map(|a| a.to_string()).collect();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO permissions \
                  (principal_type, principal_id, target_type, target_id, actions) \
                  VALUES ($1, $2, 'project', $3, $4)",
@@ -2164,7 +2168,7 @@ mod tests {
         }
 
         async fn teardown(f: &Fixture) {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM role_assignments WHERE repository_id IN \
                  (SELECT id FROM repositories WHERE project_id IN ($1, $2))",
             )
@@ -2172,7 +2176,7 @@ mod tests {
             .bind(f.q)
             .execute(&f.pool)
             .await;
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM permissions WHERE target_type = 'repository' AND target_id IN \
                  (SELECT id FROM repositories WHERE project_id IN ($1, $2))",
             )
@@ -2180,7 +2184,7 @@ mod tests {
             .bind(f.q)
             .execute(&f.pool)
             .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE project_id IN ($1, $2)")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE project_id IN ($1, $2)")
                 .bind(f.p)
                 .bind(f.q)
                 .execute(&f.pool)
@@ -2310,7 +2314,7 @@ mod tests {
                 );
             }
             // Nothing leaked into Q's membership.
-            let q_grants: i64 = sqlx::query_scalar(
+            let q_grants: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM permissions WHERE target_type = 'project' AND target_id = $1",
             )
             .bind(q)
@@ -2353,18 +2357,20 @@ mod tests {
 
             let (grp_user, grp_name) = tdh::create_user(&f.pool).await;
             let group_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+            arsenal_store::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
                 .bind(group_id)
                 .bind(format!("prj-admins-{group_id}"))
                 .execute(&f.pool)
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
-                .bind(grp_user)
-                .bind(group_id)
-                .execute(&f.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)",
+            )
+            .bind(grp_user)
+            .bind(group_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
             grant(&f.pool, "group", group_id, p, &PROJECT_ADMIN_ACTIONS).await;
             f.state.permission_service.invalidate_cache();
             let grp_auth = tdh::make_auth(grp_user, &grp_name);
@@ -2373,12 +2379,12 @@ mod tests {
                 StatusCode::OK
             );
 
-            let _ = sqlx::query("DELETE FROM user_group_members WHERE group_id = $1")
+            let _ = arsenal_store::query("DELETE FROM user_group_members WHERE group_id = $1")
                 .bind(group_id)
                 .execute(&f.pool)
                 .await;
             teardown(&f).await;
-            let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM groups WHERE id = $1")
                 .bind(group_id)
                 .execute(&f.pool)
                 .await;
@@ -2422,11 +2428,12 @@ mod tests {
                 .await,
                 StatusCode::OK
             );
-            let is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-                .bind(f.admin_user)
-                .fetch_one(&f.pool)
-                .await
-                .unwrap();
+            let is_admin: bool =
+                arsenal_store::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                    .bind(f.admin_user)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
             assert!(!is_admin, "a project grant must never mint a global admin");
             teardown(&f).await;
         }
@@ -2545,7 +2552,7 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, AppError::Authorization(_)), "{err:?}");
             let still: Option<Uuid> =
-                sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
                     .bind(repo.id)
                     .fetch_one(&f.pool)
                     .await
@@ -2604,7 +2611,7 @@ mod tests {
                 .check_repository_action(f.admin_user, repo.id, "write", false)
                 .await
                 .unwrap());
-            let (created_by, owner_roles): (Option<Uuid>, i64) = sqlx::query_as(
+            let (created_by, owner_roles): (Option<Uuid>, i64) = arsenal_store::query_as(
                 "SELECT r.created_by, (SELECT COUNT(*) FROM role_assignments ra \
                  WHERE ra.repository_id = r.id AND ra.user_id = $2) \
                  FROM repositories r WHERE r.id = $1",
@@ -2688,7 +2695,7 @@ mod tests {
             let RJson(unassigned) = create_repo_with(&f, &prov_auth, &loose, None)
                 .await
                 .expect("sentinel admin creates without a project");
-            let owner_roles: i64 = sqlx::query_scalar(
+            let owner_roles: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM role_assignments WHERE repository_id = $1 AND user_id = $2",
             )
             .bind(unassigned.id)
@@ -2721,15 +2728,15 @@ mod tests {
             .expect("sentinel admin moves P -> Q");
             assert_eq!(moved.project_id, Some(f.q));
 
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
                 .bind(unassigned.id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(unassigned.id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(prov)
                 .execute(&f.pool)
                 .await;
@@ -2780,7 +2787,7 @@ mod tests {
             // for the project admin and a global admin alike.
             let legacy_key = format!("{}-legacy{}", f.q_key, &tag[..6]);
             let (legacy_id, _, _) = tdh::create_repo(&f.pool, "local", "generic").await;
-            sqlx::query("UPDATE repositories SET key = $2, project_id = $3 WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET key = $2, project_id = $3 WHERE id = $1")
                 .bind(legacy_id)
                 .bind(&legacy_key)
                 .bind(f.p)
@@ -2821,7 +2828,7 @@ mod tests {
                 "{err:?}"
             );
 
-            let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(repo_admin)
                 .execute(&f.pool)
                 .await;
@@ -2846,8 +2853,8 @@ mod tests {
             let RJson(repo) = create_repo_with(&f, &global, &key, Some(f.p))
                 .await
                 .expect("admin creates in P");
-            let stored = |pool: PgPool, id: Uuid| async move {
-                sqlx::query_scalar::<_, Option<Uuid>>(
+            let stored = |pool: StorePool, id: Uuid| async move {
+                arsenal_store::query_scalar::<_, Option<Uuid>>(
                     "SELECT project_id FROM repositories WHERE id = $1",
                 )
                 .bind(id)
@@ -2897,19 +2904,19 @@ mod tests {
                 .await
                 .expect("clearing twice is idempotent");
 
-            let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(repo_admin)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
                 .bind(repo.id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+            let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
                 .bind(repo.id)
                 .execute(&f.pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo.id)
                 .execute(&f.pool)
                 .await;

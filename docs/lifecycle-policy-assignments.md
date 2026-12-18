@@ -23,8 +23,7 @@ Every policy type accepts these optional `config` keys:
 - `match.path_prefix` limits the policy to artifacts whose repository-relative
   path starts with that literal string.
 - `match.version_pattern` limits the policy to artifacts whose version (the tag,
-  for container images) matches a regex. It is a **PostgreSQL** regular
-  expression, checked by PostgreSQL when the policy is created or updated. It is
+  for container images) matches a regex. The registry checks the expression when the policy is created or updated. It is
   unanchored unless you use `^` / `$`, so `sha-` also matches `release-sha-1`.
   Use `\y`, not `\b`, for a word boundary. A version-less artifact is in scope
   only if the pattern matches the empty string.
@@ -48,21 +47,59 @@ Every policy type accepts these optional `config` keys:
 
 Every lifecycle regex -- `match.version_pattern`, each
 `exclude.version_patterns` entry, and the `pattern` of `tag_pattern_keep` /
-`tag_pattern_delete` -- is a **PostgreSQL** (ARE) regular expression, because
-PostgreSQL runs it. Patterns are unanchored unless they use `^` / `$`. When a
-policy is created or updated, each pattern is compiled by PostgreSQL (with a
-2-second limit, on its own connection) and the request returns 400 if:
+`tag_pattern_delete` -- uses the same bounded matcher during validation and execution. Patterns are unanchored unless you use `^` or `# Lifecycle policy assignments
 
-- PostgreSQL rejects it, for example `\z`, `\pL`, `(?P<name>...)` or a
-  mid-pattern `(?i)`, or it takes too long to compile;
-- it uses `\b` or `\B`. In PostgreSQL these mean backspace and backslash, so
-  `\bstable\b` would protect nothing. Write `\ystable\y` instead;
-- it uses a back-reference (`\1` to `\9`);
-- it is longer than 512 bytes, or `exclude.version_patterns` has more than 64
-  entries.
+Lifecycle policies use explicit repository scope:
+
+| `applies_to_all` | `repository_ids` | Effect |
+| --- | --- | --- |
+| `false` | `[]` | Unassigned: no artifact deletion, OCI cleanup, or run bookkeeping |
+| `false` | Repository UUIDs | Only those repositories |
+| `true` | `[]` | All current and future repositories |
+
+Global scope with a nonempty assignment list is rejected with HTTP 422.
+All seven policy types support these scopes. Version retention groups and storage
+quotas are evaluated independently in each repository. Existing `config.exclude`
+protection remains per policy; it does not protect artifacts from other policies.
+
+## Policy configuration
+
+Every policy type accepts these optional `config` keys:
+
+- `exclude`: `{"versions": [...], "version_patterns": [...]}` names versions
+  the policy never deletes. `versions` are exact matches; `version_patterns`
+  are regexes (see below).
+- `match.path_prefix` limits the policy to artifacts whose repository-relative
+  path starts with that literal string.
+- `match.version_pattern` limits the policy to artifacts whose version (the tag,
+  for container images) matches a regex. The registry checks the expression when the policy is created or updated. It is
+  unanchored unless you use `^` / `$`, so `sha-` also matches `release-sha-1`.
+  Use `\y`, not `\b`, for a word boundary. A version-less artifact is in scope
+  only if the pattern matches the empty string.
+- `match.format` limits the policy to repositories of one format
+  (`"format": "docker"`) or of several (`"format": ["npm", "yarn"]`). Use the
+  format name the repository API reports (`docker`, `helm_oci`,
+  `conda_native`, ...); an unknown name is rejected with 400. The policy does
+  not run at all in a repository of another format, even when it is assigned
+  to it or is global, so neither its artifact sweep nor its proxy-cache
+  eviction touches that repository. Formats are matched exactly: `docker`
+  does not include `podman` or `oras` repositories.
+  `match.format` is new in 1.12.0. A 1.11.x server rejects the unknown key
+  instead of ignoring it, so in a fleet that mixes 1.11.x and 1.12.0
+  replicas a policy that carries it never runs unscoped on the older ones:
+  there a run or preview answers 400 `unknown key 'match.format'` before
+  anything is deleted, a scheduled run logs
+  `Failed to execute lifecycle policy '<name>'` and leaves `last_run_at`
+  unchanged so a later tick runs it again, and creating or updating such a
+  policy through a 1.11.x replica is refused with the same 400. Finish the
+  upgrade before relying on the policy's schedule.
+
+Every lifecycle regex -- `match.version_pattern`, each
+`exclude.version_patterns` entry, and the `pattern` of `tag_pattern_keep` /
+`tag_pattern_delete` . Use `\\y` for a word boundary and `\\m` and `\\M` for word start and end. The policy validator rejects ambiguous `\\b` and `\\B` escapes, backreferences, invalid syntax, patterns over 512 bytes and more than 64 exclusion patterns. Rehearse existing policies with a preview before enabling scheduled deletion after an import.
 
 Policies stored before these checks are not changed. On every start the backend
-logs one WARN per stored policy with a pattern PostgreSQL cannot compile or
+logs one WARN per stored policy with a pattern the registry cannot compile or
 that uses `\b` / `\B`. A preview (`POST /api/v1/admin/lifecycle/{id}/preview`)
 lists the problems in `errors`, and stops with zero matches when a pattern
 cannot compile or a selecting pattern -- `match.version_pattern`, or the
@@ -73,7 +110,7 @@ delete what it was written to keep. It also refuses (400) a policy whose
 selecting pattern uses `\b` / `\B`: "matches nothing" does not make a
 selector safe, since inside a negative lookahead such as `^(?!.*\bstable)` it
 selects every version or tag. A live run of a policy with any pattern
-PostgreSQL cannot compile is refused (400, naming the field) before it starts,
+the registry cannot compile is refused (400, naming the field) before it starts,
 rather than failing part-way. Fix the policy with
 `PATCH /api/v1/admin/lifecycle/{id}`.
 

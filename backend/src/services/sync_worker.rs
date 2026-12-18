@@ -12,8 +12,8 @@
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
 use crate::storage::{StorageLocation, StorageRegistry};
+use arsenal_store::StorePool;
 use chrono::{NaiveTime, Timelike, Utc};
-use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
 use uuid::Uuid;
@@ -63,11 +63,11 @@ pub(crate) fn peer_degraded_failure_threshold() -> i32 {
 /// has just reset the peer to online with 0 failures leaves it online, where
 /// a read followed by a status-matched write would still demote it.
 async fn demote_failing_peer(
-    db: &PgPool,
+    db: &StorePool,
     peer_id: Uuid,
     threshold: i32,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
+) -> Result<bool, arsenal_store::Error> {
+    let result = arsenal_store::query(
         "UPDATE peer_instances SET status = 'degraded', updated_at = NOW() \
          WHERE id = $1 AND status IN ('online', 'syncing') \
            AND consecutive_failures >= $2",
@@ -116,12 +116,12 @@ pub(crate) fn resolve_stale_threshold(env: Option<i32>, stored: Option<&serde_js
 
 /// [`resolve_stale_threshold`] against the database. A read error keeps the
 /// env/default value rather than skipping detection.
-pub(crate) async fn effective_stale_threshold_minutes(db: &PgPool) -> i32 {
+pub(crate) async fn effective_stale_threshold_minutes(db: &StorePool) -> i32 {
     let env = stale_threshold_from_env();
     if env.is_some() {
         return resolve_stale_threshold(env, None);
     }
-    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+    let stored: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT value FROM system_settings WHERE key = $1",
     )
     .bind(STALE_THRESHOLD_SETTING)
@@ -210,7 +210,7 @@ pub(crate) const DEFAULT_SYNC_TASK_RETRY_BACKOFF_MAX_SECS: u64 = 300;
 pub(crate) const DEFAULT_MAX_RETRIES: i32 = 3;
 
 /// Second key (lock *class*) for the per-peer claim advisory lock, keeping it in
-/// a distinct namespace from other two-key `pg_advisory_xact_lock` users such as
+/// a distinct namespace from other two-key `registry_tx_lease` users such as
 /// the scan-result preparer (`scan_result_service`). The first key is the peer
 /// id folded to an `i32` (`fold_uuid_to_lock_key`), so the lock is granular
 /// per peer: different peers' claim ticks never serialize against each other.
@@ -299,7 +299,7 @@ pub(crate) fn should_run_mirror_schedule(tick_count: u64) -> bool {
 /// `replication_schedule` is due at `now`. Returns `None` when the step did
 /// not run (not a schedule tick, or upstream jobs paused).
 pub(crate) async fn run_mirror_schedule(
-    db: &PgPool,
+    db: &StorePool,
     plan: PeerTickPlan,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<crate::services::peer_instance_service::MirrorPassSummary> {
@@ -364,7 +364,7 @@ pub(crate) fn format_stale_detection_log(
 /// The worker runs in an infinite loop on a 10-second interval, picking up
 /// pending sync tasks and dispatching transfers to remote peers.  Every 60
 /// seconds it also checks for stale peers and marks them offline.
-pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry>) {
+pub async fn spawn_sync_worker(db: StorePool, storage_registry: Arc<StorageRegistry>) {
     tokio::spawn(async move {
         // Small startup delay so the server can finish initializing.
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -482,8 +482,8 @@ const ORPHAN_SWEEP_BATCH: i64 = 1000;
 /// it, and this does now: a push of a removed artifact is never claimed, and a
 /// delete that finished, was cancelled or carries no peer address is done.
 /// Bounded per pass; the rest go on the next stale-check tick.
-async fn sweep_orphaned_sync_tasks(db: &PgPool) -> Result<u64, String> {
-    sqlx::query(
+async fn sweep_orphaned_sync_tasks(db: &StorePool) -> Result<u64, String> {
+    arsenal_store::query(
         r#"
         DELETE FROM sync_tasks
         WHERE id IN (
@@ -509,7 +509,7 @@ async fn sweep_orphaned_sync_tasks(db: &PgPool) -> Result<u64, String> {
 
 /// Detect peers that have not sent a heartbeat within the threshold and
 /// mark them offline.
-async fn run_stale_peer_detection(db: &PgPool, threshold_minutes: i32) {
+async fn run_stale_peer_detection(db: &StorePool, threshold_minutes: i32) {
     let peer_service = crate::services::peer_instance_service::PeerInstanceService::new(db.clone());
     match peer_service.mark_stale_offline(threshold_minutes).await {
         Ok(count) => {
@@ -524,11 +524,11 @@ async fn run_stale_peer_detection(db: &PgPool, threshold_minutes: i32) {
 }
 
 async fn run_peer_heartbeat_probes(
-    db: &PgPool,
+    db: &StorePool,
     client: &reqwest::Client,
     request_timeout: Duration,
 ) {
-    let peers: Vec<PeerHeartbeatRow> = match sqlx::query_as(
+    let peers: Vec<PeerHeartbeatRow> = match arsenal_store::query_as(
         r#"
         SELECT id, name, endpoint_url, api_key
         FROM peer_instances
@@ -592,8 +592,8 @@ async fn probe_peer(
     }
 }
 
-async fn mark_peer_online(db: &PgPool, peer_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn mark_peer_online(db: &StorePool, peer_id: Uuid) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         UPDATE peer_instances
         SET status = 'online',
@@ -610,8 +610,8 @@ async fn mark_peer_online(db: &PgPool, peer_id: Uuid) -> Result<(), sqlx::Error>
     Ok(())
 }
 
-async fn mark_peer_probe_failed(db: &PgPool, peer_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn mark_peer_probe_failed(db: &StorePool, peer_id: Uuid) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         UPDATE peer_instances
         SET consecutive_failures = CASE
@@ -698,7 +698,7 @@ fn interval_ticks_for_secs(interval_secs: u64, tick_secs: u64) -> u64 {
 // ── Internal row types ──────────────────────────────────────────────────────
 
 /// Lightweight projection of `peer_instances` used by the worker.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct PeerRow {
     id: Uuid,
     name: String,
@@ -712,7 +712,7 @@ struct PeerRow {
 }
 
 /// Lightweight projection used by active peer heartbeat probes.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct PeerHeartbeatRow {
     id: Uuid,
     name: String,
@@ -721,7 +721,7 @@ struct PeerHeartbeatRow {
 }
 
 /// Lightweight projection of a pending sync task joined with the artifact.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 #[allow(dead_code)]
 struct TaskRow {
     id: Uuid,
@@ -774,7 +774,7 @@ fn pick_best_peer(
 }
 
 async fn resolve_scored_peer(
-    db: &PgPool,
+    db: &StorePool,
     local_peer_id: Option<Uuid>,
     artifact_id: Uuid,
     default_peer_name: &str,
@@ -802,7 +802,7 @@ async fn resolve_scored_peer(
 
     // Look up the API key for the scored peer.
     let api_key: Option<String> =
-        sqlx::query_scalar("SELECT api_key FROM peer_instances WHERE id = $1")
+        arsenal_store::query_scalar("SELECT api_key FROM peer_instances WHERE id = $1")
             .bind(best.node_id)
             .fetch_optional(db)
             .await
@@ -828,8 +828,8 @@ async fn resolve_scored_peer(
 ///
 /// Returns `None` if no local instance is configured (single-node deployments).
 /// The result is cached for the lifetime of a single `process_pending_tasks` tick.
-async fn get_local_peer_id(db: &PgPool) -> Option<Uuid> {
-    sqlx::query_scalar("SELECT id FROM peer_instances WHERE is_local = true LIMIT 1")
+async fn get_local_peer_id(db: &StorePool) -> Option<Uuid> {
+    arsenal_store::query_scalar("SELECT id FROM peer_instances WHERE is_local = true LIMIT 1")
         .fetch_optional(db)
         .await
         .ok()
@@ -855,7 +855,7 @@ async fn get_local_peer_id(db: &PgPool) -> Option<Uuid> {
 /// in-statement count alone is racy under READ COMMITTED), the whole claim runs
 /// under a per-peer transaction-scoped advisory lock (see the body).
 async fn claim_pending_sync_tasks(
-    db: &PgPool,
+    db: &StorePool,
     peer_id: Uuid,
     available_slots: i64,
     concurrent_limit: i64,
@@ -864,7 +864,7 @@ async fn claim_pending_sync_tasks(
     claim_ttl_secs: f64,
 ) -> Result<Vec<Claimed<TaskRow>>, String> {
     use crate::services::scan_result_service::fold_uuid_to_lock_key;
-    use sqlx::{FromRow, Row};
+    use arsenal_store::{FromRow, Row};
 
     // Serialize the *claim step* per peer with a transaction-scoped advisory
     // lock. The in-statement live-claim count below caps a single claimer, but
@@ -880,7 +880,7 @@ async fn claim_pending_sync_tasks(
         .begin()
         .await
         .map_err(|e| format!("Failed to open claim transaction for peer {peer_id}: {e}"))?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+    arsenal_store::query("SELECT registry_tx_lease($1, $2)")
         .bind(fold_uuid_to_lock_key(peer_id))
         .bind(SYNC_TASK_CLAIM_LOCK_CLASS)
         .execute(&mut *tx)
@@ -894,7 +894,7 @@ async fn claim_pending_sync_tasks(
     // push onto a live path with `409` (immutable), so the push cannot replace
     // them. The push waits for the delete instead (the candidate filter
     // below), and the peer ends with the new artifact.
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         WITH candidate AS (
             SELECT st.id
@@ -1075,8 +1075,8 @@ async fn claim_pending_sync_tasks(
 /// between claiming and incrementing walks the counter toward zero, which the
 /// `GREATEST(..., 0)` clamp absorbs); correctness against double execution
 /// rests on the claim token, not the counter.
-async fn recover_expired_sync_task_claims(db: &PgPool) -> Result<u64, String> {
-    let result = sqlx::query(
+async fn recover_expired_sync_task_claims(db: &StorePool) -> Result<u64, String> {
+    let result = arsenal_store::query(
         r#"
         WITH recovered AS (
             UPDATE sync_tasks
@@ -1104,14 +1104,14 @@ async fn recover_expired_sync_task_claims(db: &PgPool) -> Result<u64, String> {
             updated_at = NOW()
         FROM counts
         WHERE p.id = counts.peer_instance_id
-        RETURNING counts.n
+        RETURNING (SELECT n FROM counts WHERE peer_instance_id = peer_instances.id)
         "#,
     )
     .fetch_all(db)
     .await
     .map_err(|e| format!("Failed to recover expired sync task claims: {e}"))?;
 
-    use sqlx::Row;
+    use arsenal_store::Row;
     let recovered: i64 = result
         .iter()
         .map(|row| row.try_get::<i32, _>("n").unwrap_or(0) as i64)
@@ -1123,8 +1123,8 @@ async fn recover_expired_sync_task_claims(db: &PgPool) -> Result<u64, String> {
 /// every uploaded chunk so a healthy long transfer keeps its lease while a
 /// crashed one lapses within one TTL. Best-effort: a lost claim surfaces at
 /// the token-guarded finalize, not here.
-async fn extend_sync_task_claim(db: &PgPool, task: &Claimed<TaskRow>, claim_ttl_secs: f64) {
-    let _ = sqlx::query(
+async fn extend_sync_task_claim(db: &StorePool, task: &Claimed<TaskRow>, claim_ttl_secs: f64) {
+    let _ = arsenal_store::query(
         r#"
         UPDATE sync_tasks
         SET claim_expires_at = NOW() + make_interval(secs => $2)
@@ -1144,7 +1144,7 @@ async fn extend_sync_task_claim(db: &PgPool, task: &Claimed<TaskRow>, claim_ttl_
 
 /// Process all eligible peers and their pending sync tasks.
 async fn process_pending_tasks(
-    db: &PgPool,
+    db: &StorePool,
     client: &reqwest::Client,
     storage_registry: Arc<StorageRegistry>,
     retry_policy: SyncRetryPolicy,
@@ -1158,7 +1158,7 @@ async fn process_pending_tasks(
     }
 
     // Fetch non-local peers that are online or syncing and not in backoff.
-    let peers: Vec<PeerRow> = sqlx::query_as(
+    let peers: Vec<PeerRow> = arsenal_store::query_as(
         r#"
         SELECT
             id, name, endpoint_url, api_key,
@@ -1184,7 +1184,7 @@ async fn process_pending_tasks(
 
     // Reset retriable failed tasks for peers that have recovered (backoff expired).
     // This runs once per tick for all recovered peers in a single query.
-    let retried = sqlx::query(
+    let retried = arsenal_store::query(
         r#"
         UPDATE sync_tasks
         SET status = 'pending', error_message = NULL, started_at = NULL, completed_at = NULL,
@@ -1301,7 +1301,7 @@ async fn process_pending_tasks(
                     identifier,
                     peer.name
                 );
-                let _ = sqlx::query(
+                let _ = arsenal_store::query(
                     "UPDATE sync_tasks \
                      SET status = 'completed', completed_at = NOW(), \
                          claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL \
@@ -1361,7 +1361,7 @@ async fn process_pending_tasks(
 /// atomic claim (which already flipped the task `in_progress`), and every
 /// finalizer below re-asserts the claim token before writing.
 async fn execute_transfer(
-    db: &PgPool,
+    db: &StorePool,
     client: &reqwest::Client,
     storage_registry: Arc<StorageRegistry>,
     task: &Claimed<TaskRow>,
@@ -1371,7 +1371,7 @@ async fn execute_transfer(
 ) -> Result<(), String> {
     // 1. Increment active_transfers (the claim already marked the task
     //    in_progress and stamped the claim columns).
-    sqlx::query(
+    arsenal_store::query(
         r#"
         UPDATE peer_instances
         SET active_transfers = active_transfers + 1, updated_at = NOW()
@@ -1641,7 +1641,7 @@ pub(crate) struct OciTransferItem {
 /// pathological self-referential index; a cycle is impossible on the
 /// content-addressed write path but the guard keeps the walk cheap and total.
 pub(crate) async fn build_oci_transfer_plan(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     top: &OciTransferItem,
 ) -> Result<Vec<OciTransferItem>, String> {
@@ -1653,7 +1653,7 @@ pub(crate) async fn build_oci_transfer_plan(
     // bytes (child manifest committed after its own blobs), then the child.
     // The top-level manifest is pushed by the caller AFTER the walk.
     fn walk<'a>(
-        db: &'a PgPool,
+        db: &'a StorePool,
         repo_id: Uuid,
         item: OciTransferItem,
         depth: usize,
@@ -1664,7 +1664,7 @@ pub(crate) async fn build_oci_transfer_plan(
             if depth > MAX_DEPTH || !seen.insert(item.digest.clone()) {
                 return Ok(());
             }
-            let mut blob_digests: Vec<String> = sqlx::query_scalar(
+            let mut blob_digests: Vec<String> = arsenal_store::query_scalar(
                 "SELECT blob_digest FROM manifest_blob_refs \
                  WHERE repository_id = $1 AND manifest_digest = $2",
             )
@@ -1686,7 +1686,7 @@ pub(crate) async fn build_oci_transfer_plan(
                 }
             }
 
-            let mut children: Vec<String> = sqlx::query_scalar(
+            let mut children: Vec<String> = arsenal_store::query_scalar(
                 "SELECT child_digest FROM oci_manifest_refs \
                  WHERE repository_id = $1 AND parent_digest = $2",
             )
@@ -1732,8 +1732,12 @@ pub(crate) async fn build_oci_transfer_plan(
 }
 
 /// The content type recorded for a by-digest child manifest, if any.
-async fn child_manifest_content_type(db: &PgPool, repo_id: Uuid, digest: &str) -> Option<String> {
-    sqlx::query_scalar(
+async fn child_manifest_content_type(
+    db: &StorePool,
+    repo_id: Uuid,
+    digest: &str,
+) -> Option<String> {
+    arsenal_store::query_scalar(
         "SELECT manifest_content_type FROM oci_tags \
          WHERE repository_id = $1 AND manifest_digest = $2 LIMIT 1",
     )
@@ -1751,7 +1755,7 @@ async fn child_manifest_content_type(db: &PgPool, repo_id: Uuid, digest: &str) -
 /// replication content routes first; the top-level manifest is committed LAST
 /// by the peer, so a partially transferred image never becomes pullable.
 async fn execute_oci_transfer(
-    db: &PgPool,
+    db: &StorePool,
     client: &reqwest::Client,
     storage_registry: &StorageRegistry,
     task: &Claimed<TaskRow>,
@@ -1949,7 +1953,7 @@ fn oci_manifest_replication_headers(
 /// artifact before, verifies the final checksum, and materializes the target
 /// artifact row + storage object on completion.
 async fn execute_chunked_transfer(
-    db: &PgPool,
+    db: &StorePool,
     client: &reqwest::Client,
     storage_registry: &StorageRegistry,
     task: &Claimed<TaskRow>,
@@ -2153,7 +2157,7 @@ async fn execute_chunked_transfer(
 
 /// Execute a delete task: tell the remote peer to remove an artifact.
 async fn execute_delete(
-    db: &PgPool,
+    db: &StorePool,
     client: &reqwest::Client,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
@@ -2282,9 +2286,9 @@ async fn read_artifact_chunk_from_storage(
 /// The completion is token-guarded: if this worker's claim expired and the
 /// task was recovered (and possibly re-claimed) elsewhere, the UPDATE matches
 /// zero rows and the peer counters are left for the current owner to settle.
-async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_transferred: i64) {
+async fn handle_transfer_success(db: &StorePool, task: &Claimed<TaskRow>, bytes_transferred: i64) {
     // Mark task completed (owner only).
-    let finalized = sqlx::query(
+    let finalized = arsenal_store::query(
         r#"
         UPDATE sync_tasks
         SET status = 'completed', completed_at = NOW(), bytes_transferred = $2,
@@ -2317,7 +2321,7 @@ async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_tra
     }
 
     // Update peer instance counters.
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         r#"
         UPDATE peer_instances
         SET
@@ -2335,7 +2339,7 @@ async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_tra
     .await;
 
     // Update the subscription's last_replicated_at.
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         r#"
         UPDATE peer_repo_subscriptions
         SET last_replicated_at = NOW()
@@ -2350,7 +2354,7 @@ async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_tra
     rearm_if_superseded(db, task).await;
 }
 
-async fn rearm_if_superseded(db: &PgPool, task: &Claimed<TaskRow>) {
+async fn rearm_if_superseded(db: &StorePool, task: &Claimed<TaskRow>) {
     if task.task_type != "push" {
         return;
     }
@@ -2512,7 +2516,7 @@ fn is_legacy_protobuf_label_index(task: &TaskRow) -> bool {
 /// the repaired projection, or `None` when the row needs no repair or cannot
 /// be reconstructed (the transfer then runs unchanged).
 async fn repair_legacy_protobuf_label_index(
-    db: &PgPool,
+    db: &StorePool,
     storage_registry: &StorageRegistry,
     task: &TaskRow,
 ) -> Option<TaskRow> {
@@ -2590,7 +2594,7 @@ async fn repair_legacy_protobuf_label_index(
             return None;
         }
     };
-    let row_repaired = match sqlx::query(
+    let row_repaired = match arsenal_store::query(
         "UPDATE artifacts \
          SET size_bytes = $2, checksum_sha256 = $3, storage_key = $4, \
              content_type = 'application/json' \
@@ -2625,7 +2629,7 @@ async fn repair_legacy_protobuf_label_index(
         );
         return None;
     }
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'protobuf', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET \
@@ -2686,7 +2690,7 @@ fn is_legacy_protobuf_commit_checksum(task: &TaskRow) -> bool {
 /// through its normal path). The UPDATE is guarded on the old value, so it is
 /// idempotent and never overwrites a newer write.
 async fn repair_legacy_protobuf_commit_checksum(
-    db: &PgPool,
+    db: &StorePool,
     storage_registry: &StorageRegistry,
     task: &TaskRow,
 ) -> Option<String> {
@@ -2707,7 +2711,7 @@ async fn repair_legacy_protobuf_commit_checksum(
         }
     };
     let checksum = format!("{:x}", Sha256::digest(&bytes));
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE artifacts SET checksum_sha256 = $2 \
          WHERE id = $1 AND checksum_sha256 = $3",
     )
@@ -2737,7 +2741,7 @@ async fn repair_legacy_protobuf_commit_checksum(
 /// reset at the top of `process_pending_tasks` will flip it back to
 /// `pending` once the peer's backoff expires.
 async fn handle_transfer_failure(
-    db: &PgPool,
+    db: &StorePool,
     task: &Claimed<TaskRow>,
     error_message: &str,
     retry_policy: SyncRetryPolicy,
@@ -2753,7 +2757,7 @@ async fn handle_transfer_failure(
 /// `consecutive_failures` and `backoff_until` alone, so the peer's other
 /// deliveries continue on the next tick.
 async fn handle_transfer_failure_scoped(
-    db: &PgPool,
+    db: &StorePool,
     task: &Claimed<TaskRow>,
     error_message: &str,
     retry_policy: SyncRetryPolicy,
@@ -2770,7 +2774,7 @@ async fn handle_transfer_failure_scoped(
     // was lost, the current owner drives the task's fate; skip the peer
     // backoff/counter updates too so this stale worker cannot double-penalize
     // the peer for one logical attempt.
-    let failed = sqlx::query(
+    let failed = arsenal_store::query(
         r#"
         UPDATE sync_tasks
         SET status = 'failed',
@@ -2816,7 +2820,7 @@ async fn handle_transfer_failure_scoped(
             task.artifact_path,
             error_message
         );
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             r#"
             UPDATE peer_instances
             SET
@@ -2841,17 +2845,18 @@ async fn handle_transfer_failure_scoped(
     }
 
     // Fetch current consecutive_failures to compute backoff.
-    let consecutive: i32 =
-        sqlx::query_scalar("SELECT consecutive_failures FROM peer_instances WHERE id = $1")
-            .bind(task.peer_instance_id)
-            .fetch_one(db)
-            .await
-            .unwrap_or(0);
+    let consecutive: i32 = arsenal_store::query_scalar(
+        "SELECT consecutive_failures FROM peer_instances WHERE id = $1",
+    )
+    .bind(task.peer_instance_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0);
 
     let backoff = retry_policy.calculate_backoff(consecutive);
 
     // Update peer instance: decrement active_transfers, bump failure counters, set backoff.
-    let _ = sqlx::query(
+    let _ = arsenal_store::query(
         r#"
         UPDATE peer_instances
         SET
@@ -5413,11 +5418,11 @@ mod tests {
         std::env::remove_var("PEER_DEGRADED_FAILURE_THRESHOLD");
     }
 
-    async fn demotion_peer(status: &str) -> Option<(sqlx::PgPool, Uuid)> {
+    async fn demotion_peer(status: &str) -> Option<(arsenal_store::StorePool, Uuid)> {
         use crate::api::handlers::test_db_helpers as tdh;
         let pool = tdh::try_pool().await?;
         let peer_id = tdh::register_test_peer(&pool, "demote-6030", "t").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_instances SET status = $2::instance_status, \
              last_heartbeat_at = NOW() WHERE id = $1",
         )
@@ -5429,8 +5434,8 @@ mod tests {
         Some((pool, peer_id))
     }
 
-    async fn peer_state(pool: &sqlx::PgPool, peer_id: Uuid) -> (String, i32) {
-        sqlx::query_as(
+    async fn peer_state(pool: &arsenal_store::StorePool, peer_id: Uuid) -> (String, i32) {
+        arsenal_store::query_as(
             "SELECT status::TEXT, consecutive_failures FROM peer_instances WHERE id = $1",
         )
         .bind(peer_id)
@@ -5439,8 +5444,8 @@ mod tests {
         .expect("peer")
     }
 
-    async fn drop_peer(pool: &sqlx::PgPool, peer_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+    async fn drop_peer(pool: &arsenal_store::StorePool, peer_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(pool)
             .await;
@@ -5451,7 +5456,7 @@ mod tests {
         let Some((pool, peer_id)) = demotion_peer("syncing").await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_instances SET last_heartbeat_at = NOW() - INTERVAL '10 minutes' \
              WHERE id = $1",
         )
@@ -5495,7 +5500,7 @@ mod tests {
         let set = |status: &'static str, failures: i32| {
             let pool = pool.clone();
             async move {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE peer_instances SET status = $2::instance_status, \
                      consecutive_failures = $3 WHERE id = $1",
                 )
@@ -5547,14 +5552,14 @@ mod tests {
         let Some((pool, peer_id)) = demotion_peer("online").await else {
             return;
         };
-        sqlx::query("UPDATE peer_instances SET consecutive_failures = 3 WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET consecutive_failures = 3 WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await
             .expect("seed failures");
 
         let mut reset = pool.begin().await.expect("begin");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_instances SET status = 'online', consecutive_failures = 0 \
              WHERE id = $1",
         )
@@ -5570,14 +5575,7 @@ mod tests {
         // Let the demotion reach the locked row before the reset commits.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE wait_event_type = 'Lock' \
-                   AND query LIKE 'UPDATE peer_instances SET status%'",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("pg_stat_activity");
+            let waiting = pool.projection_waiters();
             if waiting > 0 || std::time::Instant::now() > deadline {
                 break;
             }
@@ -5610,13 +5608,13 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Cluster-wide task claims (Tier-2: no-op without DATABASE_URL)
+    // Cluster-wide task claims (Tier-2: no-op without INDENTIADB_URL)
     // -----------------------------------------------------------------------
 
     /// Peer + repo + N artifacts + N pending sync tasks, torn down by
     /// [`teardown_claim_fixture`].
     struct ClaimFixture {
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         peer_id: Uuid,
         repo_id: Uuid,
         user_id: Uuid,
@@ -5652,7 +5650,7 @@ mod tests {
                 panic!("insert artifact");
             };
 
-            let task_id: Uuid = sqlx::query_scalar(
+            let task_id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, priority) \
                  VALUES ($1, $2, 'pending', 0) RETURNING id",
             )
@@ -5675,11 +5673,11 @@ mod tests {
 
     async fn teardown_claim_fixture(f: &ClaimFixture) {
         use crate::api::handlers::test_db_helpers as tdh;
-        let _ = sqlx::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
             .bind(f.peer_id)
             .execute(&f.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(f.peer_id)
             .execute(&f.pool)
             .await;
@@ -5720,12 +5718,13 @@ mod tests {
 
         // Owner completes; the terminal state is visible and claim columns clear.
         handle_transfer_success(&f.pool, &first[0], 3).await;
-        let (status, token): (String, Option<Uuid>) =
-            sqlx::query_as("SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1")
-                .bind(f.task_ids[0])
-                .fetch_one(&f.pool)
-                .await
-                .expect("fetch task");
+        let (status, token): (String, Option<Uuid>) = arsenal_store::query_as(
+            "SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("fetch task");
         assert_eq!(status, "completed");
         assert!(token.is_none(), "completion must clear the claim");
 
@@ -5741,9 +5740,11 @@ mod tests {
             return;
         };
         let artifact_of = |task: Uuid| {
-            sqlx::query_scalar::<_, Uuid>("SELECT artifact_id FROM sync_tasks WHERE id = $1")
-                .bind(task)
-                .fetch_one(&f.pool)
+            arsenal_store::query_scalar::<_, Uuid>(
+                "SELECT artifact_id FROM sync_tasks WHERE id = $1",
+            )
+            .bind(task)
+            .fetch_one(&f.pool)
         };
         let (pacman, generic) = (
             artifact_of(f.task_ids[0]).await.unwrap(),
@@ -5761,7 +5762,7 @@ mod tests {
                 serde_json::json!({"files": ["kept.class"]}),
             ),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, $2, $3)",
             )
             .bind(id)
@@ -5771,7 +5772,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query("INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)")
             .bind(pacman)
             .bind(vec!["usr/".to_string(), "usr/bin/p".to_string()])
             .execute(&f.pool)
@@ -5803,7 +5804,7 @@ mod tests {
             return;
         };
         let push_id = f.task_ids[0];
-        let delete_id: Uuid = sqlx::query_scalar(
+        let delete_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, priority) \
              SELECT peer_instance_id, artifact_id, 'delete', 'pending', 0 FROM sync_tasks \
              WHERE id = $1 RETURNING id",
@@ -5835,7 +5836,7 @@ mod tests {
         let Some(f) = setup_claim_fixture(1).await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
@@ -5843,13 +5844,13 @@ mod tests {
 
         let claimed = claim_all(&f, 5, 5, "worker-a", 60.0).await;
         let task = &claimed[0];
-        sqlx::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
             .bind(f.peer_id)
             .execute(&f.pool)
             .await
             .expect("seed active transfers");
 
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
             .bind(task.artifact_id)
             .bind(format!("{:064x}", 2))
             .execute(&f.pool)
@@ -5860,18 +5861,19 @@ mod tests {
             .await
             .expect("enqueue re-upload");
 
-        let (status, token): (String, Option<Uuid>) =
-            sqlx::query_as("SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1")
-                .bind(task.id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("fetch claimed task");
+        let (status, token): (String, Option<Uuid>) = arsenal_store::query_as(
+            "SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1",
+        )
+        .bind(task.id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("fetch claimed task");
         assert_eq!(status, "in_progress");
         assert_eq!(token, Some(task.claim_token()));
 
         handle_transfer_success(&f.pool, task, 3).await;
 
-        let (status, token, retry_count): (String, Option<Uuid>, i32) = sqlx::query_as(
+        let (status, token, retry_count): (String, Option<Uuid>, i32) = arsenal_store::query_as(
             "SELECT status::TEXT, claim_token, retry_count FROM sync_tasks WHERE id = $1",
         )
         .bind(task.id)
@@ -5881,12 +5883,13 @@ mod tests {
         assert_eq!(status, "pending");
         assert!(token.is_none());
         assert_eq!(retry_count, 0);
-        let active: i32 =
-            sqlx::query_scalar("SELECT active_transfers FROM peer_instances WHERE id = $1")
-                .bind(f.peer_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("fetch peer");
+        let active: i32 = arsenal_store::query_scalar(
+            "SELECT active_transfers FROM peer_instances WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("fetch peer");
         assert_eq!(active, 0);
 
         let again = claim_all(&f, 5, 5, "worker-b", 60.0).await;
@@ -5901,12 +5904,12 @@ mod tests {
         let Some(f) = setup_claim_fixture(1).await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
             .expect("enable versioning");
-        sqlx::query("UPDATE sync_tasks SET retry_count = 2 WHERE id = $1")
+        arsenal_store::query("UPDATE sync_tasks SET retry_count = 2 WHERE id = $1")
             .bind(f.task_ids[0])
             .execute(&f.pool)
             .await
@@ -5914,7 +5917,7 @@ mod tests {
 
         let claimed = claim_all(&f, 5, 5, "worker-a", 60.0).await;
         let task = &claimed[0];
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
             .bind(task.artifact_id)
             .bind(format!("{:064x}", 2))
             .execute(&f.pool)
@@ -5933,7 +5936,7 @@ mod tests {
         )
         .await;
 
-        let (status, retry_count, token): (String, i32, Option<Uuid>) = sqlx::query_as(
+        let (status, retry_count, token): (String, i32, Option<Uuid>) = arsenal_store::query_as(
             "SELECT status::TEXT, retry_count, claim_token FROM sync_tasks WHERE id = $1",
         )
         .bind(task.id)
@@ -6026,7 +6029,7 @@ mod tests {
         let bundle = format!("protobuf bundle {}", Uuid::new_v4()).into_bytes();
         let sha = format!("{:x}", Sha256::digest(&bundle));
         let digest = format!("{:x}", Sha256::digest(format!("digest-{sha}")));
-        let (artifact_id, storage_key): (Uuid, String) = sqlx::query_as(
+        let (artifact_id, storage_key): (Uuid, String) = arsenal_store::query_as(
             "SELECT a.id, a.storage_key FROM sync_tasks st \
              JOIN artifacts a ON a.id = st.artifact_id WHERE st.id = $1",
         )
@@ -6034,18 +6037,19 @@ mod tests {
         .fetch_one(&f.pool)
         .await
         .expect("fixture artifact");
-        let (backend, path): (String, String) =
-            sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-                .bind(f.repo_id)
-                .fetch_one(&f.pool)
-                .await
-                .expect("repo storage");
+        let (backend, path): (String, String) = arsenal_store::query_as(
+            "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("repo storage");
         assert_eq!(backend, "filesystem");
         let fs = crate::storage::filesystem::FilesystemStorage::new(&path);
         crate::storage::StorageBackend::put(&fs, &storage_key, Bytes::from(bundle.clone()))
             .await
             .expect("store bundle");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET path = $2, name = 'acme/pushed', version = $3, \
                  size_bytes = $4, checksum_sha256 = $5, content_type = 'application/gzip' \
              WHERE id = $1",
@@ -6058,7 +6062,7 @@ mod tests {
         .execute(&f.pool)
         .await
         .expect("protobuf commit row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'protobuf', $2)",
         )
@@ -6162,7 +6166,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let bytes = format!("restored bytes {}", Uuid::new_v4()).into_bytes();
         let sha = format!("{:x}", Sha256::digest(&bytes));
-        let (artifact_id, storage_key): (Uuid, String) = sqlx::query_as(
+        let (artifact_id, storage_key): (Uuid, String) = arsenal_store::query_as(
             "SELECT a.id, a.storage_key FROM sync_tasks st \
              JOIN artifacts a ON a.id = st.artifact_id WHERE st.id = $1",
         )
@@ -6171,7 +6175,7 @@ mod tests {
         .await
         .expect("fixture artifact");
         let storage_path: String =
-            sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+            arsenal_store::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -6180,15 +6184,17 @@ mod tests {
         crate::storage::StorageBackend::put(&fs, &storage_key, Bytes::from(bytes.clone()))
             .await
             .expect("store bytes");
-        sqlx::query("UPDATE artifacts SET size_bytes = $2, checksum_sha256 = $3 WHERE id = $1")
-            .bind(artifact_id)
-            .bind(bytes.len() as i64)
-            .bind(&sha)
-            .execute(&f.pool)
-            .await
-            .expect("artifact row");
+        arsenal_store::query(
+            "UPDATE artifacts SET size_bytes = $2, checksum_sha256 = $3 WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .bind(bytes.len() as i64)
+        .bind(&sha)
+        .execute(&f.pool)
+        .await
+        .expect("artifact row");
         if chunked {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, 'generic', $2)",
             )
@@ -6226,14 +6232,14 @@ mod tests {
     /// `(status, retry_count, error_message, peer consecutive_failures,
     /// peer transfer_failures_total)` after the transfer.
     async fn push_outcome_5627(f: &ClaimFixture) -> (String, i32, Option<String>, i32, i64) {
-        let (status, retries, error): (String, i32, Option<String>) = sqlx::query_as(
+        let (status, retries, error): (String, i32, Option<String>) = arsenal_store::query_as(
             "SELECT status::TEXT, retry_count, error_message FROM sync_tasks WHERE id = $1",
         )
         .bind(f.task_ids[0])
         .fetch_one(&f.pool)
         .await
         .expect("task");
-        let (consecutive, failures): (i32, i64) = sqlx::query_as(
+        let (consecutive, failures): (i32, i64) = arsenal_store::query_as(
             "SELECT consecutive_failures, transfer_failures_total::BIGINT \
              FROM peer_instances WHERE id = $1",
         )
@@ -6372,7 +6378,7 @@ mod tests {
 
         let result = run_claimed_transfer(&f, &server).await;
         let (declared, sent) = sent_session(&server).await;
-        let (status, row_checksum): (String, String) = sqlx::query_as(
+        let (status, row_checksum): (String, String) = arsenal_store::query_as(
             "SELECT st.status::TEXT, a.checksum_sha256 FROM sync_tasks st \
              JOIN artifacts a ON a.id = st.artifact_id WHERE st.id = $1",
         )
@@ -6403,13 +6409,13 @@ mod tests {
             return;
         };
         let artifact_id: Uuid =
-            sqlx::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+            arsenal_store::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
                 .bind(f.task_ids[0])
                 .fetch_one(&f.pool)
                 .await
                 .expect("fixture artifact id");
         let legacy_path = "modules/acme/legacy/_labels";
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET path = $2, name = 'acme/legacy', version = '_labels', \
                  size_bytes = 0, checksum_sha256 = 'none', \
                  content_type = 'application/json', storage_key = $2 \
@@ -6420,7 +6426,7 @@ mod tests {
         .execute(&f.pool)
         .await
         .expect("legacy label row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'protobuf', $2) \
              ON CONFLICT (artifact_id) DO UPDATE SET metadata = EXCLUDED.metadata",
@@ -6440,7 +6446,7 @@ mod tests {
             String,
             String,
             serde_json::Value,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             "SELECT st.status::TEXT, a.size_bytes, a.checksum_sha256, a.storage_key, am.metadata \
              FROM sync_tasks st JOIN artifacts a ON a.id = st.artifact_id \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -6477,7 +6483,7 @@ mod tests {
             return;
         };
         make_protobuf_commit_row(&f, false).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_instances SET status = 'syncing', consecutive_failures = $2 \
              WHERE id = $1",
         )
@@ -6509,7 +6515,7 @@ mod tests {
             mock_upload_peer(409, r#"{"error":"checksum mismatch: expected aa, got bb"}"#).await;
 
         let result = run_claimed_transfer(&f, &server).await;
-        let (backoff_set, consecutive, active): (bool, i32, i32) = sqlx::query_as(
+        let (backoff_set, consecutive, active): (bool, i32, i32) = arsenal_store::query_as(
             "SELECT backoff_until IS NOT NULL AND backoff_until > NOW(), \
                     consecutive_failures, active_transfers \
              FROM peer_instances WHERE id = $1",
@@ -6518,7 +6524,7 @@ mod tests {
         .fetch_one(&f.pool)
         .await
         .expect("peer");
-        let (status, retry_count, max_retries): (String, i32, i32) = sqlx::query_as(
+        let (status, retry_count, max_retries): (String, i32, i32) = arsenal_store::query_as(
             "SELECT status::TEXT, retry_count, max_retries FROM sync_tasks WHERE id = $1",
         )
         .bind(f.task_ids[0])
@@ -6527,7 +6533,7 @@ mod tests {
         .expect("task");
 
         // Control: a transient failure of the same task backs the peer off.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'pending', retry_count = 0, \
                  completed_at = NULL, error_message = NULL WHERE id = $1",
         )
@@ -6537,7 +6543,7 @@ mod tests {
         .expect("reset task");
         let flaky = mock_upload_peer(503, "unavailable").await;
         let transient = run_claimed_transfer(&f, &flaky).await;
-        let transient_backoff: bool = sqlx::query_scalar(
+        let transient_backoff: bool = arsenal_store::query_scalar(
             "SELECT backoff_until IS NOT NULL AND backoff_until > NOW() \
              FROM peer_instances WHERE id = $1",
         )
@@ -6565,7 +6571,7 @@ mod tests {
 
     /// `(artifact path, repository id, repository key)` of the fixture's task.
     async fn task_address(f: &ClaimFixture, task_id: Uuid) -> (String, Uuid, String) {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT a.path, r.id, r.key FROM sync_tasks st \
              JOIN artifacts a ON a.id = st.artifact_id \
              JOIN repositories r ON r.id = a.repository_id WHERE st.id = $1",
@@ -6589,7 +6595,7 @@ mod tests {
         };
         let task_id = f.task_ids[0];
         let (path, repo_id, repo_key) = task_address(&f, task_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET task_type = 'delete', target_repository_id = $2, \
                  target_repository_key = $3, target_path = $4 \
              WHERE id = $1",
@@ -6601,7 +6607,7 @@ mod tests {
         .execute(&f.pool)
         .await
         .expect("address the delete");
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM artifacts WHERE id = (SELECT artifact_id FROM sync_tasks WHERE id = $1)",
         )
         .bind(task_id)
@@ -6609,7 +6615,7 @@ mod tests {
         .await
         .expect("hard-delete the artifact");
         let survived: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+            arsenal_store::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
                 .bind(task_id)
                 .fetch_optional(&f.pool)
                 .await
@@ -6627,7 +6633,7 @@ mod tests {
         // `None` once finished: the sweep (run concurrently by another test)
         // removes a completed delete whose artifact row is gone.
         let status: Option<String> =
-            sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
                 .bind(task_id)
                 .fetch_optional(&f.pool)
                 .await
@@ -6664,7 +6670,7 @@ mod tests {
         let recreated_from = Uuid::new_v4();
         // In flight under a live claim of another worker, so crash recovery
         // (`recover_expired_sync_task_claims`, run by other tests) leaves it.
-        let delete_id: Uuid = sqlx::query_scalar(
+        let delete_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
                  started_at, claimed_by, claim_token, claim_expires_at, \
                  target_repository_id, target_repository_key, target_path) \
@@ -6681,7 +6687,7 @@ mod tests {
         .expect("insert removed artifact's delete");
 
         let while_in_flight = claim_all(&f, 5, 5, "worker-a", 60.0).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'pending', started_at = NULL, claimed_by = NULL, \
                  claim_token = NULL, claim_expires_at = NULL WHERE id = $1",
         )
@@ -6690,7 +6696,7 @@ mod tests {
         .await
         .expect("delete back to pending");
         let while_pending = claim_all(&f, 5, 5, "worker-a", 60.0).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'completed', completed_at = NOW(), \
                  claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL WHERE id = $1",
         )
@@ -6728,18 +6734,18 @@ mod tests {
         };
         let (path, repo_id, repo_key) = task_address(&f, f.task_ids[0]).await;
         let artifact_id: Uuid =
-            sqlx::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+            arsenal_store::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
                 .bind(f.task_ids[0])
                 .fetch_one(&f.pool)
                 .await
                 .expect("artifact");
-        sqlx::query("DELETE FROM sync_tasks WHERE id = $1")
+        arsenal_store::query("DELETE FROM sync_tasks WHERE id = $1")
             .bind(f.task_ids[0])
             .execute(&f.pool)
             .await
             .expect("drop the fixture push");
         let tag = Uuid::new_v4().simple().to_string();
-        let policy_id: Uuid = sqlx::query_scalar(
+        let policy_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO sync_policies \
                  (name, repo_selector, peer_selector, artifact_filter, precedence) \
              VALUES ($1, $2, '{}'::jsonb, $3, 0) RETURNING id",
@@ -6762,7 +6768,7 @@ mod tests {
                 crate::api::handlers::test_db_helpers::register_test_peer(&f.pool, label, &tag)
                     .await
             };
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO peer_repo_subscriptions \
                      (peer_instance_id, repository_id, sync_enabled, replication_mode, policy_id) \
                  VALUES ($1, $2, $3, 'push', $4)",
@@ -6774,7 +6780,7 @@ mod tests {
             .execute(&f.pool)
             .await
             .expect("subscribe");
-            let delete_id: Uuid = sqlx::query_scalar(
+            let delete_id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
                      target_repository_id, target_repository_key, target_path) \
                  VALUES ($1, NULL, 'delete', 'pending', $2, $3, $4) RETURNING id",
@@ -6805,7 +6811,7 @@ mod tests {
                 .await
                 .expect("claim");
             let status: String =
-                sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
+                arsenal_store::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
                     .bind(delete_id)
                     .fetch_one(&f.pool)
                     .await
@@ -6815,14 +6821,14 @@ mod tests {
         }
         for (label, peer, _) in &peers {
             if *label != "pushed" {
-                let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                     .bind(peer)
                     .execute(&f.pool)
                     .await;
             }
         }
         teardown_claim_fixture(&f).await;
-        let _ = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
             .bind(policy_id)
             .execute(&f.pool)
             .await;
@@ -6860,7 +6866,7 @@ mod tests {
             return;
         };
         let insert = |task_type: &'static str, status: &'static str, addressed: bool| {
-            sqlx::query_scalar::<_, Uuid>(
+            arsenal_store::query_scalar::<_, Uuid>(
                 "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
                      target_repository_key, target_path) \
                  VALUES ($1, NULL, $2, $3::text::sync_status, \
@@ -6881,7 +6887,7 @@ mod tests {
 
         // Other tests' rows may be swept too; loop until this fixture's are.
         while sweep_orphaned_sync_tasks(&f.pool).await.expect("sweep") > 0 {}
-        let left: Vec<Uuid> = sqlx::query_scalar(
+        let left: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM sync_tasks WHERE peer_instance_id = $1 AND artifact_id IS NULL \
              ORDER BY id",
         )
@@ -6890,7 +6896,7 @@ mod tests {
         .await
         .expect("left");
         let live_push_kept: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sync_tasks WHERE id = $1)")
+            arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM sync_tasks WHERE id = $1)")
                 .bind(f.task_ids[0])
                 .fetch_one(&f.pool)
                 .await
@@ -6914,7 +6920,7 @@ mod tests {
         let Some(f) = setup_claim_fixture(1).await else {
             return;
         };
-        sqlx::query("UPDATE sync_tasks SET task_type = 'delete' WHERE id = $1")
+        arsenal_store::query("UPDATE sync_tasks SET task_type = 'delete' WHERE id = $1")
             .bind(f.task_ids[0])
             .execute(&f.pool)
             .await
@@ -6928,7 +6934,7 @@ mod tests {
             .await;
 
         let result = run_claimed_transfer(&f, &server).await;
-        let (backoff_set, consecutive): (bool, i32) = sqlx::query_as(
+        let (backoff_set, consecutive): (bool, i32) = arsenal_store::query_as(
             "SELECT backoff_until IS NOT NULL AND backoff_until > NOW(), consecutive_failures \
              FROM peer_instances WHERE id = $1",
         )
@@ -6937,7 +6943,7 @@ mod tests {
         .await
         .expect("peer");
         let status: String =
-            sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
                 .bind(f.task_ids[0])
                 .fetch_one(&f.pool)
                 .await
@@ -6999,12 +7005,13 @@ mod tests {
             .await
             .expect("recovery query ok");
 
-        let (status, token): (String, Option<Uuid>) =
-            sqlx::query_as("SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1")
-                .bind(f.task_ids[0])
-                .fetch_one(&f.pool)
-                .await
-                .expect("fetch task");
+        let (status, token): (String, Option<Uuid>) = arsenal_store::query_as(
+            "SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("fetch task");
         assert_eq!(status, "pending", "recovered task must be pending again");
         assert!(token.is_none(), "recovery must clear the claim");
 
@@ -7014,12 +7021,13 @@ mod tests {
 
         // ...and the dead owner's finalizers are fenced by the token check.
         handle_transfer_success(&f.pool, &stale[0], 999).await;
-        let (status, bytes): (String, i64) =
-            sqlx::query_as("SELECT status::TEXT, bytes_transferred FROM sync_tasks WHERE id = $1")
-                .bind(f.task_ids[0])
-                .fetch_one(&f.pool)
-                .await
-                .expect("fetch task");
+        let (status, bytes): (String, i64) = arsenal_store::query_as(
+            "SELECT status::TEXT, bytes_transferred FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("fetch task");
         assert_eq!(
             status, "in_progress",
             "stale owner must not complete a re-claimed task"
@@ -7037,7 +7045,7 @@ mod tests {
             return;
         };
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE sync_tasks
             SET status = 'in_progress',
@@ -7052,7 +7060,7 @@ mod tests {
         .execute(&f.pool)
         .await
         .expect("seed legacy in_progress task");
-        sqlx::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
             .bind(f.peer_id)
             .execute(&f.pool)
             .await
@@ -7069,7 +7077,7 @@ mod tests {
             Option<Uuid>,
             Option<chrono::DateTime<Utc>>,
             i32,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             r#"
             SELECT st.status::TEXT, st.claim_token, st.claim_expires_at, p.active_transfers
             FROM sync_tasks st
@@ -7132,7 +7140,7 @@ mod tests {
         let task = &claimed[0];
         let claim_token = task.claim_token();
 
-        sqlx::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
             .bind(f.peer_id)
             .execute(&f.pool)
             .await
@@ -7142,13 +7150,14 @@ mod tests {
             .await
             .expect("re-evaluate artifact policy");
 
-        let (status, token, claimed_by): (String, Option<Uuid>, Option<String>) = sqlx::query_as(
-            "SELECT status::TEXT, claim_token, claimed_by FROM sync_tasks WHERE id = $1",
-        )
-        .bind(task.id)
-        .fetch_one(&f.pool)
-        .await
-        .expect("fetch task after policy re-evaluation");
+        let (status, token, claimed_by): (String, Option<Uuid>, Option<String>) =
+            arsenal_store::query_as(
+                "SELECT status::TEXT, claim_token, claimed_by FROM sync_tasks WHERE id = $1",
+            )
+            .bind(task.id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("fetch task after policy re-evaluation");
         assert_eq!(status, "in_progress");
         assert_eq!(token, Some(claim_token), "policy must preserve claim token");
         assert_eq!(
@@ -7160,7 +7169,7 @@ mod tests {
         handle_transfer_success(&f.pool, task, 3).await;
 
         let (status, token, active_transfers, bytes_transferred): (String, Option<Uuid>, i32, i64) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 r#"
             SELECT st.status::TEXT, st.claim_token, p.active_transfers, st.bytes_transferred
             FROM sync_tasks st
@@ -7183,7 +7192,7 @@ mod tests {
         );
         assert_eq!(bytes_transferred, 3);
 
-        let _ = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
             .bind(policy.id)
             .execute(&f.pool)
             .await;
@@ -7271,7 +7280,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Scheduled `mirror` passes (#5342; Tier-2: no-op without DATABASE_URL)
+    // Scheduled `mirror` passes (#5342; Tier-2: no-op without INDENTIADB_URL)
     // -----------------------------------------------------------------------
 
     fn utc(s: &str) -> chrono::DateTime<Utc> {
@@ -7333,7 +7342,7 @@ mod tests {
         .await
         .expect("assign mirror subscription");
         let t0 = utc("2026-01-01T03:00:00Z");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_repo_subscriptions SET last_replicated_at = $3 \
              WHERE peer_instance_id = $1 AND repository_id = $2",
         )
@@ -7347,7 +7356,7 @@ mod tests {
         let queued = || {
             let pool = pool.clone();
             async move {
-                let mut ids: Vec<Uuid> = sqlx::query_scalar(
+                let mut ids: Vec<Uuid> = arsenal_store::query_scalar(
                     "SELECT artifact_id FROM sync_tasks WHERE peer_instance_id = $1 \
                      AND task_type = 'push' AND status = 'pending'",
                 )
@@ -7362,7 +7371,7 @@ mod tests {
         let last = || {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
+                arsenal_store::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
                     "SELECT last_replicated_at FROM peer_repo_subscriptions \
                      WHERE peer_instance_id = $1 AND repository_id = $2",
                 )
@@ -7457,11 +7466,11 @@ mod tests {
             "a disabled subscription is skipped"
         );
 
-        let _ = sqlx::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await;
@@ -7510,7 +7519,7 @@ mod tests {
     /// what is claimable and run those transfers concurrently. Returns the
     /// task types it ran.
     async fn run_peer_tick(
-        pool: &PgPool,
+        pool: &StorePool,
         registry: Arc<StorageRegistry>,
         peer_id: Uuid,
         endpoint: &str,
@@ -7560,7 +7569,7 @@ mod tests {
             .await;
         let tag = Uuid::new_v4().simple().to_string();
         let peer_id = tdh::register_test_peer(&fx.pool, "purge-restore-5699", &tag).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO peer_repo_subscriptions \
                  (peer_instance_id, repository_id, sync_enabled, replication_mode) \
              VALUES ($1, $2, true, 'push')",
@@ -7625,7 +7634,7 @@ mod tests {
             ticks.push(run_peer_tick(&fx.pool, registry.clone(), peer_id, &server.uri()).await);
         }
         let served = peer.served.lock().unwrap().clone();
-        let push_state: (String, Option<String>) = sqlx::query_as(
+        let push_state: (String, Option<String>) = arsenal_store::query_as(
             "SELECT status::TEXT, error_message FROM sync_tasks \
              WHERE peer_instance_id = $1 AND artifact_id = $2 AND task_type = 'push'",
         )
@@ -7634,11 +7643,11 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("X2 push");
-        let _ = sqlx::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
+        let _ = arsenal_store::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
             .bind(peer_id)
             .execute(&fx.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&fx.pool)
             .await;

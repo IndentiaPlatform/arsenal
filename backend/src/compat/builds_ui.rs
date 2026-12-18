@@ -614,7 +614,7 @@ pub type Coordinate = (String, Option<String>, Option<String>);
 /// `(name, number, started, owner)` of the latest visible run of every
 /// name, newest first.
 async fn latest_runs(call: &Call<'_>) -> ApiResult<Vec<Latest>> {
-    let rows: Vec<RunRow> = sqlx::query_as(
+    let rows: Vec<RunRow> = arsenal_store::query_as(
         "SELECT name, number, body, started, created_by FROM compat_build_info \
          ORDER BY name, started DESC, created_at DESC LIMIT 100000",
     )
@@ -906,7 +906,7 @@ async fn targets(call: &Call<'_>) -> ApiResult<Vec<PermissionTarget>> {
 
 /// `(id, admin)` of a user name.
 async fn user_named(call: &Call<'_>, name: &str) -> ApiResult<Option<(Uuid, bool)>> {
-    sqlx::query_as("SELECT id, is_admin FROM users WHERE username = $1")
+    arsenal_store::query_as("SELECT id, is_admin FROM users WHERE username = $1")
         .bind(name)
         .fetch_optional(&call.state.db)
         .await
@@ -1094,12 +1094,13 @@ async fn content(call: &Call<'_>, n: &str, r: &str) -> ApiResult<Response> {
                 continue;
             };
             if !formats.contains_key(&i.item.repo) {
-                let f: Option<String> =
-                    sqlx::query_scalar("SELECT format::text FROM repositories WHERE key = $1")
-                        .bind(&i.item.repo)
-                        .fetch_optional(&call.state.db)
-                        .await
-                        .map_err(builds::db_err)?;
+                let f: Option<String> = arsenal_store::query_scalar(
+                    "SELECT format::text FROM repositories WHERE key = $1",
+                )
+                .bind(&i.item.repo)
+                .fetch_optional(&call.state.db)
+                .await
+                .map_err(builds::db_err)?;
                 formats.insert(
                     i.item.repo.clone(),
                     f.unwrap_or_else(|| "generic".into()).to_lowercase(),

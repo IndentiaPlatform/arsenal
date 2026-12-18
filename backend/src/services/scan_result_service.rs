@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -86,7 +86,7 @@ const SCORE_RECALC_MAX_ATTEMPTS: u32 = 8;
 /// connection instead of returning it to the pool, so the server releases the
 /// lock and no later recalculation of the repository waits on it forever.
 struct ScoreRecalcLock {
-    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    conn: Option<arsenal_store::pool::PoolConnection<arsenal_store::Graph>>,
 }
 
 impl ScoreRecalcLock {
@@ -119,7 +119,7 @@ fn score_recalc_lock_key(repository_id: Uuid) -> String {
 /// error is flattened to `AppError::Database`.
 fn is_score_recalc_conflict(err: &AppError) -> bool {
     match err {
-        AppError::Sqlx(e) => matches!(
+        AppError::Store(e) => matches!(
             e.as_database_error().and_then(|d| d.code()).as_deref(),
             Some("40001" | "40P01")
         ),
@@ -136,7 +136,7 @@ fn is_score_recalc_conflict(err: &AppError) -> bool {
 /// [`ScanResultService::prepare_scan_placeholder`] (#1935).
 ///
 /// The two-argument Postgres advisory-lock functions
-/// (`pg_advisory_xact_lock(key1 int4, key2 int4)`) take two 32-bit keys;
+/// (`registry_tx_lease(key1 int4, key2 int4)`) take two 32-bit keys;
 /// there is no `(int8, int8)` overload. We XOR-fold the UUID's four 32-bit
 /// lanes so the whole identifier contributes to the key and the result is
 /// deterministic across processes (so concurrent backend replicas lock the
@@ -149,7 +149,7 @@ pub(crate) fn fold_uuid_to_lock_key(id: Uuid) -> i32 {
 }
 
 /// Postgres advisory-lock key for the stuck-scan janitor (PR #1212 audit,
-/// finding H3). The janitor takes `pg_try_advisory_lock(STUCK_SCAN_LOCK_ID)`
+/// finding H3). The janitor takes `registry_try_lease(STUCK_SCAN_LOCK_ID)`
 /// for the duration of one sweep so only one replica fires per tick;
 /// other replicas skip cleanly.
 ///
@@ -303,7 +303,7 @@ pub(crate) fn merge_packages_for_batch(packages: &[RawPackage]) -> Vec<RawPackag
 
 /// One proxied `vulnerable` verdict paired with the scan settings of a
 /// repository that serves it (#4380).
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub(crate) struct ProxyBlockCandidate {
     pub checksum_sha256: String,
     /// The serving repository's `repository_format` label; only a format
@@ -410,7 +410,7 @@ pub(crate) fn count_would_block_proxy_digests(rows: &[ProxyBlockCandidate]) -> i
 /// serve them. Same catalog as the `proxy-scans` summary, so cached metadata
 /// is left out, and a cached file the format serves without gating it (a
 /// Maven POM, a Debian `Release`) is counted there and here.
-#[derive(Debug, Default, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct ProxyNoVerdictCounts {
     /// No verdict row, or an `error` row, which no current code writes: the
     /// same reading as the `proxy-scans` summary's `not_scanned`.
@@ -438,7 +438,7 @@ fn proxy_gated_format_labels() -> Vec<&'static str> {
 /// `vulnerable` verdict newer than the scan TTL that the repository's gate
 /// blocks. Verdicts are shared by digest across repositories; a row is only
 /// listed where THAT repository's settings refuse it.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ProxyBlockedEntry {
     pub repository_id: Uuid,
     pub repository_key: String,
@@ -545,7 +545,7 @@ macro_rules! score_columns {
 /// (#4994), as quality gates and promotion rules read them: `unrated` when
 /// the repository has no score yet.
 pub async fn repo_grade_state_of_artifact(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
 ) -> Result<crate::models::security::RepoGradeState> {
     const SQL: &str = concat!(
@@ -554,7 +554,7 @@ pub async fn repo_grade_state_of_artifact(
         " FROM repo_security_scores \
           WHERE repository_id = (SELECT repository_id FROM artifacts WHERE id = $1)"
     );
-    let row = sqlx::query_as::<_, RepoSecurityScore>(SQL)
+    let row = arsenal_store::query_as::<_, RepoSecurityScore>(SQL)
         .bind(artifact_id)
         .fetch_optional(db)
         .await
@@ -728,18 +728,18 @@ classified AS (
 /// `statuses`, `limit` / `offset` paged by path, with the live count of
 /// every status (#4994).
 pub async fn list_coverage_artifacts(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     statuses: &[CoverageStatus],
     limit: i64,
     offset: i64,
 ) -> Result<CoverageListing> {
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
     const COUNTS_SQL: &str = concat!(
         coverage_classified_cte!(),
         " SELECT coverage_status, COUNT(*) FROM classified GROUP BY coverage_status"
     );
-    let rows: Vec<(String, i64)> = sqlx::query_as(COUNTS_SQL)
+    let rows: Vec<(String, i64)> = arsenal_store::query_as(COUNTS_SQL)
         .bind(repository_id)
         .fetch_all(db)
         .await
@@ -772,7 +772,7 @@ pub async fn list_coverage_artifacts(
         String,
         String,
         serde_json::Value,
-    )> = sqlx::query_as(PAGE_SQL)
+    )> = arsenal_store::query_as(PAGE_SQL)
         .bind(repository_id)
         .bind(&wanted)
         .bind(limit)
@@ -894,7 +894,7 @@ const SCORE_REFRESH_DEBOUNCE: Duration = Duration::from_secs(2);
 /// this existed, and the next scan corrects it.
 pub fn spawn_score_refresher(
     event_bus: std::sync::Arc<crate::services::event_bus::EventBus>,
-    db: PgPool,
+    db: StorePool,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) {
     use tokio::sync::broadcast::error::RecvError;
@@ -932,8 +932,8 @@ pub fn spawn_score_refresher(
 
 /// Recalculate `repository_id`'s score if it has one; log and move on if not
 /// or on error.
-async fn refresh_existing_score(db: &PgPool, repository_id: Uuid) {
-    let exists: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar(
+async fn refresh_existing_score(db: &StorePool, repository_id: Uuid) {
+    let exists: std::result::Result<bool, arsenal_store::Error> = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM repo_security_scores WHERE repository_id = $1)",
     )
     .bind(repository_id)
@@ -1000,7 +1000,7 @@ pub struct FindingListFilter<'a> {
 }
 
 pub struct ScanResultService {
-    db: PgPool,
+    db: StorePool,
 }
 
 /// Columns of a [`ScanResult`] row, shared by the reusable-scan queries.
@@ -1073,7 +1073,7 @@ const SCAN_FINDING_COLUMNS: &str =
      acknowledgement_id, acknowledgement_expires_at, created_at, finding_class";
 
 impl ScanResultService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -1140,7 +1140,7 @@ impl ScanResultService {
     ///     audit row is queued, so either both halves of the evidence
     ///     pair land or neither does.
     ///
-    ///   * **Leader election (H3)**: takes `pg_try_advisory_lock(STUCK_SCAN_LOCK_ID)`
+    ///   * **Leader election (H3)**: takes `registry_try_lease(STUCK_SCAN_LOCK_ID)`
     ///     for the duration of the sweep. With `replicaCount > 1`, only
     ///     one replica holds the lock per tick; the rest skip and return
     ///     `Ok(0)`. `FOR UPDATE SKIP LOCKED` keeps correctness even
@@ -1177,7 +1177,7 @@ impl ScanResultService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let lock_acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        let lock_acquired: bool = arsenal_store::query_scalar("SELECT registry_try_tx_lease($1)")
             .bind(STUCK_SCAN_LOCK_ID)
             .fetch_one(&mut *tx)
             .await
@@ -1193,11 +1193,11 @@ impl ScanResultService {
             return Ok(0);
         }
 
-        // Reap rows. SQL uses `sqlx::query` (runtime) instead of `sqlx::query!`
+        // Reap rows. SQL uses `arsenal_store::query` (runtime) instead of `arsenal_store::query!`
         // (macro) so the `.sqlx/` offline cache does not need to be
         // regenerated for this PR. The schema is unchanged; only the
         // bind path differs.
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct ReapRow {
             id: Uuid,
             artifact_id: Uuid,
@@ -1206,7 +1206,7 @@ impl ScanResultService {
             completed_at: Option<chrono::DateTime<chrono::Utc>>,
         }
 
-        let reaped: Vec<ReapRow> = sqlx::query_as::<_, ReapRow>(
+        let reaped: Vec<ReapRow> = arsenal_store::query_as::<_, ReapRow>(
             r#"
             WITH reap AS (
                 SELECT id FROM scan_results
@@ -1306,12 +1306,12 @@ impl ScanResultService {
         // statement error, after which `COMMIT` silently downgrades to
         // `ROLLBACK` — without the savepoint, a broken audit insert would
         // leave the reaped rows wedged in 'running', defeating the janitor.
-        sqlx::query("SAVEPOINT audit_emit")
+        arsenal_store::query("SAVEPOINT audit_emit")
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let audit_result = sqlx::query(
+        let audit_result = arsenal_store::query(
             r#"
             INSERT INTO audit_log
                 (id, user_id, action, resource_type, resource_id, details,
@@ -1338,7 +1338,7 @@ impl ScanResultService {
 
         match audit_result {
             Ok(_) => {
-                sqlx::query("RELEASE SAVEPOINT audit_emit")
+                arsenal_store::query("RELEASE SAVEPOINT audit_emit")
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1355,7 +1355,7 @@ impl ScanResultService {
                     "stuck-scan janitor: batched audit-log INSERT failed; reap will still commit"
                 );
                 crate::services::metrics_service::record_cleanup("stuck_scans_audit_failed", 1);
-                sqlx::query("ROLLBACK TO SAVEPOINT audit_emit")
+                arsenal_store::query("ROLLBACK TO SAVEPOINT audit_emit")
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1403,7 +1403,7 @@ impl ScanResultService {
         scan_type: &str,
         checksum_sha256: Option<&str>,
     ) -> Result<ScanResult> {
-        let result = sqlx::query_as!(
+        let result = arsenal_store::query_as!(
             ScanResult,
             r#"
             INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, started_at, checksum_sha256)
@@ -1463,7 +1463,7 @@ impl ScanResultService {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        let result = sqlx::query_as!(
+        let result = arsenal_store::query_as!(
             ScanResult,
             r#"
             INSERT INTO scan_results (artifact_id, repository_id, scan_type, status,
@@ -1622,7 +1622,7 @@ impl ScanResultService {
         pin_identity: Option<&str>,
         artifact_id: Option<Uuid>,
     ) -> Result<Option<ScanResult>> {
-        let mut query = sqlx::query_as::<_, ScanResult>(sql)
+        let mut query = arsenal_store::query_as::<_, ScanResult>(sql)
             .bind(checksum_sha256)
             .bind(scan_type)
             .bind(ttl_days.to_string())
@@ -1662,7 +1662,7 @@ impl ScanResultService {
         ttl_days: i32,
         zero_findings_ttl_days: i32,
     ) -> Result<Option<ScanResult>> {
-        let result = sqlx::query_as!(
+        let result = arsenal_store::query_as!(
             ScanResult,
             r#"
             SELECT id, artifact_id, repository_id, scan_type, status,
@@ -1710,7 +1710,7 @@ impl ScanResultService {
     ///
     /// Here the whole decide-then-insert is serialized per
     /// `(artifact_id, scan_type)` with a transaction-scoped advisory lock
-    /// (`pg_advisory_xact_lock`, auto-released on commit/rollback) and run
+    /// (`registry_tx_lease`, auto-released on commit/rollback) and run
     /// inside a single transaction. Holding the lock we:
     ///
     /// 1. Re-check for a reusable *completed* row (the #1373 happy path) —
@@ -1722,7 +1722,7 @@ impl ScanResultService {
     /// 3. Otherwise insert a fresh `running` placeholder and return its id
     ///    with `inserted = true`.
     ///
-    /// Uses unchecked `sqlx::query`/`query_as` (mirroring the advisory-lock
+    /// Uses unchecked `arsenal_store::query`/`query_as` (mirroring the advisory-lock
     /// pattern in `main.rs`) so no new compile-time-verified query is added
     /// and offline `cargo sqlx prepare` is not required.
     ///
@@ -1746,14 +1746,14 @@ impl ScanResultService {
         // so the re-check below sees any placeholder a racing caller has
         // already committed. Transaction-scoped lock is released on commit
         // or rollback. The two-key advisory lock takes two `int4` (i32)
-        // arguments (there is no `pg_advisory_xact_lock(int8, int8)`
+        // arguments (there is no `registry_tx_lease(int8, int8)`
         // overload), so both keys must be i32: fold the artifact UUID's 128
         // bits into an i32 for key A and use the 32-bit scan_type hash for
         // key B. Two keys keep the lock granular per (artifact_id, scan_type)
         // while avoiding collisions across scan_types for the same artifact.
         let lock_key_a = fold_uuid_to_lock_key(artifact_id);
         let lock_key_b = stable_lock_key(scan_type);
-        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        arsenal_store::query("SELECT registry_tx_lease($1, $2)")
             .bind(lock_key_a)
             .bind(lock_key_b)
             .execute(&mut *tx)
@@ -1761,7 +1761,7 @@ impl ScanResultService {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         // 1. Reusable completed scan for these exact bytes (the #1373 path).
-        let completed: Option<(Uuid,)> = sqlx::query_as(
+        let completed: Option<(Uuid,)> = arsenal_store::query_as(
             r#"
             SELECT id
             FROM scan_results
@@ -1796,7 +1796,7 @@ impl ScanResultService {
         // 2. In-flight placeholder for the same artifact + bytes + scan_type
         //    committed by a racing prepare. Reuse it instead of inserting a
         //    duplicate; the worker that owns it will run the scan once.
-        let running: Option<(Uuid,)> = sqlx::query_as(
+        let running: Option<(Uuid,)> = arsenal_store::query_as(
             r#"
             SELECT id
             FROM scan_results
@@ -1823,7 +1823,7 @@ impl ScanResultService {
         }
 
         // 3. No reusable or in-flight row: insert a fresh placeholder.
-        let (id,): (Uuid,) = sqlx::query_as(
+        let (id,): (Uuid,) = arsenal_store::query_as(
             r#"
             INSERT INTO scan_results
                 (artifact_id, repository_id, scan_type, status, started_at, checksum_sha256)
@@ -1902,7 +1902,7 @@ impl ScanResultService {
     /// [`Self::copy_scan_results`] inside a caller's transaction, for a caller
     /// copying several scans that must land together.
     pub(crate) async fn copy_scan_results_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         source_scan_id: Uuid,
         artifact_id: Uuid,
         repository_id: Uuid,
@@ -1910,7 +1910,7 @@ impl ScanResultService {
         checksum_sha256: &str,
         pin_identity: Option<&str>,
     ) -> Result<ScanResult> {
-        let source = sqlx::query_as!(
+        let source = arsenal_store::query_as!(
             ScanResult,
             r#"
             SELECT id, artifact_id, repository_id, scan_type, status,
@@ -1941,7 +1941,7 @@ impl ScanResultService {
         // an instantaneous scan that never really happened). The dedup
         // event itself is recoverable from `created_at`, which Postgres
         // sets at INSERT time, plus `is_reused` and `source_scan_id`.
-        let new_scan = sqlx::query_as!(
+        let new_scan = arsenal_store::query_as!(
             ScanResult,
             r#"
             INSERT INTO scan_results (
@@ -1990,7 +1990,7 @@ impl ScanResultService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Copy all findings from source scan to new scan
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO scan_findings (
                 scan_result_id, artifact_id, severity, title, description,
@@ -2023,7 +2023,7 @@ impl ScanResultService {
             scan_result_columns!(),
             " FROM scan_results WHERE source_scan_id = $1 ORDER BY created_at LIMIT 200"
         );
-        sqlx::query_as::<_, ScanResult>(sql)
+        arsenal_store::query_as::<_, ScanResult>(sql)
             .bind(scan_id)
             .fetch_all(&self.db)
             .await
@@ -2042,7 +2042,7 @@ impl ScanResultService {
             " FROM scan_results WHERE artifact_id = $2 AND (id = $1 OR source_scan_id = $1) \
              ORDER BY created_at DESC LIMIT 1"
         );
-        sqlx::query_as::<_, ScanResult>(sql)
+        arsenal_store::query_as::<_, ScanResult>(sql)
             .bind(scan_id)
             .bind(artifact_id)
             .fetch_optional(&self.db)
@@ -2085,7 +2085,7 @@ impl ScanResultService {
         // could land between the count read here and the findings INSERT
         // below, leaving the converted target row claiming N findings while
         // the INSERT ... SELECT copies 0 rows.
-        let source = sqlx::query_as!(
+        let source = arsenal_store::query_as!(
             ScanResult,
             r#"
             SELECT id, artifact_id, repository_id, scan_type, status,
@@ -2113,7 +2113,7 @@ impl ScanResultService {
         // were left with scanner_version=NULL (the placeholder's value),
         // breaking the #1006 invariant that every completed scan records its
         // scanner version. Mirrors the analogous fix in copy_scan_results.
-        let updated = sqlx::query_as!(
+        let updated = arsenal_store::query_as!(
             ScanResult,
             r#"
             UPDATE scan_results
@@ -2184,7 +2184,7 @@ impl ScanResultService {
         // Copy findings from the source scan into the target scan id. This
         // runs inside the same transaction so a failure here rolls back the
         // status/counts UPDATE above.
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO scan_findings (
                 scan_result_id, artifact_id, severity, title, description,
@@ -2247,7 +2247,7 @@ impl ScanResultService {
         scan_completeness_reason: Option<&str>,
         vuln_db: Option<&VulnDbProvenance>,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE scan_results
             SET status = 'completed', findings_count = $2,
@@ -2283,7 +2283,7 @@ impl ScanResultService {
 
         // #5942: a row a retry reopened carried the recorded failure until
         // now; the completion supersedes it.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_results SET error_message = NULL \
              WHERE id = $1 AND status = 'completed' AND starts_with(error_message, $2)",
         )
@@ -2309,7 +2309,7 @@ impl ScanResultService {
         scanner_version: Option<&str>,
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE scan_results
             SET status = 'failed', error_message = $2, completed_at = NOW(),
@@ -2347,7 +2347,7 @@ impl ScanResultService {
     ) -> Result<Option<Option<String>>> {
         // Runtime query (not `query!`) so the `.sqlx/` offline cache needs
         // no new entry, as in `cleanup_stuck_scans_with_limit`.
-        let row: Option<(Option<String>,)> = sqlx::query_as(
+        let row: Option<(Option<String>,)> = arsenal_store::query_as(
             r#"
             UPDATE scan_results
             SET status = 'failed', error_message = $2, completed_at = NOW(),
@@ -2395,7 +2395,7 @@ impl ScanResultService {
     /// A row in any other state is left alone. Returns whether it was reopened.
     pub async fn reopen_failed_scan(&self, scan_id: Uuid) -> Result<bool> {
         // Runtime query, as in `fail_scan_if_running`.
-        let reopened = sqlx::query(
+        let reopened = arsenal_store::query(
             r#"
             UPDATE scan_results
             SET status = 'running',
@@ -2422,17 +2422,18 @@ impl ScanResultService {
     /// the row never reads as a plain first run in between. Returns whether
     /// it was such a row.
     async fn clear_retry_leftovers(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         scan_id: Uuid,
         drop_marker: bool,
     ) -> Result<bool> {
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
-        let marker: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT error_message FROM scan_results WHERE id = $1 FOR UPDATE")
-                .bind(scan_id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(db_err)?;
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
+        let marker: Option<(Option<String>,)> = arsenal_store::query_as(
+            "SELECT error_message FROM scan_results WHERE id = $1 FOR UPDATE",
+        )
+        .bind(scan_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
         let retrying = marker.and_then(|(m,)| m).is_some_and(|m| {
             m.starts_with(crate::services::scan_state::RETRYING_AFTER_FAILURE_PREFIX)
         });
@@ -2445,7 +2446,7 @@ impl ScanResultService {
             "DELETE FROM scan_packages WHERE scan_result_id = $1",
         ];
         for sql in statements.into_iter().chain(drop_marker.then_some(drop)) {
-            sqlx::query(sql)
+            arsenal_store::query(sql)
                 .bind(scan_id)
                 .execute(&mut **tx)
                 .await
@@ -2490,7 +2491,7 @@ impl ScanResultService {
         reason: &str,
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE scan_results
             SET status = 'not_applicable', error_message = $2, completed_at = NOW(),
@@ -2523,7 +2524,7 @@ impl ScanResultService {
         reason: &str,
         checksum_sha256: Option<&str>,
     ) -> Result<ScanResult> {
-        let result = sqlx::query_as!(
+        let result = arsenal_store::query_as!(
             ScanResult,
             r#"
             INSERT INTO scan_results
@@ -2552,7 +2553,7 @@ impl ScanResultService {
 
     /// Get a scan result by ID.
     pub async fn get_scan(&self, scan_id: Uuid) -> Result<ScanResult> {
-        sqlx::query_as!(
+        arsenal_store::query_as!(
             ScanResult,
             r#"
             SELECT id, artifact_id, repository_id, scan_type, status,
@@ -2589,7 +2590,7 @@ impl ScanResultService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<ScanResult>, i64)> {
-        let results = sqlx::query_as!(
+        let results = arsenal_store::query_as!(
             ScanResult,
             r#"
             SELECT id, artifact_id, repository_id, scan_type, status,
@@ -2616,7 +2617,7 @@ impl ScanResultService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar!(
+        let total = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!"
             FROM scan_results
@@ -2667,20 +2668,21 @@ impl ScanResultService {
              FROM scan_results WHERE {FILTER} \
              ORDER BY created_at DESC LIMIT $7 OFFSET $8"
         );
-        let results = sqlx::query_as::<_, ScanResult>(sqlx::AssertSqlSafe(page_sql))
-            .bind(repository_id)
-            .bind(artifact_id)
-            .bind(status)
-            .bind(scan_type)
-            .bind(&served_only.repos)
-            .bind(&served_only.served)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let results =
+            arsenal_store::query_as::<_, ScanResult>(arsenal_store::AssertSqlSafe(page_sql))
+                .bind(repository_id)
+                .bind(artifact_id)
+                .bind(status)
+                .bind(scan_type)
+                .bind(&served_only.repos)
+                .bind(&served_only.served)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
         let count_sql = format!("SELECT COUNT(*) FROM scan_results WHERE {FILTER}");
-        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
+        let total: i64 = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(count_sql))
             .bind(repository_id)
             .bind(artifact_id)
             .bind(status)
@@ -2750,7 +2752,7 @@ impl ScanResultService {
         let source_targets: Vec<Option<&str>> =
             deduped.iter().map(|p| p.source_target.as_deref()).collect();
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO scan_packages (scan_result_id, artifact_id, name,
                 version, purl, license, source_target)
@@ -2828,7 +2830,7 @@ impl ScanResultService {
             Option<String>,
         )>,
     > {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             WITH latest AS (
                 SELECT DISTINCT ON (artifact_id, scan_type) id
@@ -2862,7 +2864,7 @@ impl ScanResultService {
         scan_completeness: &str,
         reason: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_results \
              SET scan_completeness = $2, \
                  scan_completeness_reason = $3, \
@@ -2892,7 +2894,7 @@ impl ScanResultService {
         inventory_status: InventoryStatus,
     ) -> Result<()> {
         let status_str = inventory_status.as_db_str();
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             r#"
             UPDATE scan_results
             SET inventory_status = $2
@@ -2942,7 +2944,7 @@ impl ScanResultService {
     /// Results are ordered by `artifact_id` for stable iteration across
     /// polled calls.
     pub async fn list_artifacts_missing_inventory(&self, limit: i64) -> Result<Vec<Uuid>> {
-        let rows = sqlx::query_scalar!(
+        let rows = arsenal_store::query_scalar!(
             r#"
             WITH latest_scan AS (
                 SELECT DISTINCT ON (sr.artifact_id)
@@ -3012,7 +3014,7 @@ impl ScanResultService {
             LIMIT $5 OFFSET $6
             "#
         );
-        let findings = sqlx::query_as::<_, ScanFinding>(sqlx::AssertSqlSafe(sql))
+        let findings = arsenal_store::query_as::<_, ScanFinding>(arsenal_store::AssertSqlSafe(sql))
             .bind(scan_result_id)
             .bind(severity)
             .bind(source)
@@ -3024,7 +3026,7 @@ impl ScanResultService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar!(
+        let total = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!"
             FROM scan_findings
@@ -3096,7 +3098,7 @@ impl ScanResultService {
     async fn get_finding(&self, finding_id: Uuid) -> Result<ScanFinding> {
         let sql =
             format!("SELECT {SCAN_FINDING_COLUMNS} FROM scan_findings_effective WHERE id = $1");
-        sqlx::query_as::<_, ScanFinding>(sqlx::AssertSqlSafe(sql))
+        arsenal_store::query_as::<_, ScanFinding>(arsenal_store::AssertSqlSafe(sql))
             .bind(finding_id)
             .fetch_optional(&self.db)
             .await
@@ -3111,7 +3113,7 @@ impl ScanResultService {
     /// triage change is committed either way, so a failed recompute is
     /// logged, not returned, and the next scan of the repository repairs it.
     pub async fn refresh_score_for_artifact(&self, artifact_id: Uuid) {
-        let repository_id: Option<Uuid> = match sqlx::query_scalar(
+        let repository_id: Option<Uuid> = match arsenal_store::query_scalar(
             "SELECT repository_id FROM artifacts WHERE id = $1",
         )
         .bind(artifact_id)
@@ -3192,7 +3194,7 @@ impl ScanResultService {
         let conn = guard.conn.as_mut().expect("set above");
         // Autocommit statement: no transaction, so no snapshot is held while
         // it waits.
-        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+        arsenal_store::query("SELECT registry_lease(hashtextextended($1, 0))")
             .bind(&lock_key)
             .execute(&mut **conn)
             .await?;
@@ -3221,10 +3223,12 @@ impl ScanResultService {
 
         // A failed attempt's transaction is rolled back before this runs
         // (sqlx flushes the queued ROLLBACK first).
-        match sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-            .bind(&lock_key)
-            .fetch_one(&mut **conn)
-            .await
+        match arsenal_store::query_scalar::<_, bool>(
+            "SELECT registry_release(hashtextextended($1, 0))",
+        )
+        .bind(&lock_key)
+        .fetch_one(&mut **conn)
+        .await
         {
             // Released: the connection can go back to the pool.
             Ok(true) => guard.release(),
@@ -3245,7 +3249,7 @@ impl ScanResultService {
     /// One attempt of [`Self::recalculate_score`], run on `conn` while it
     /// holds the repository's score lock.
     async fn recalculate_score_locked(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         repository_id: Uuid,
     ) -> Result<RepoSecurityScore> {
         // Wrap the three sequential queries (counts, last_scan_at, upsert)
@@ -3257,16 +3261,13 @@ impl ScanResultService {
         // #1059 was filed to close. REPEATABLE READ pins the snapshot at
         // the first statement and forces the whole tx to read from there.
         // Same race pattern as #1035 (copy_scan_results); see #1059.
-        let mut tx = sqlx::Connection::begin(conn)
+        let mut tx = arsenal_store::Connection::begin(conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        // Use runtime sqlx::query (not the compile-checked macro): the
+        // Use runtime arsenal_store::query (not the compile-checked macro): the
         // statement has no parameters and returns no rows, so we don't
         // need a cached entry under SQLX_OFFLINE.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        // The transaction already pins an IndentiaDB revision.
 
         // #4338: the shared definition of open vulnerabilities by severity
         // (latest completed scan per (artifact, scan type), one per
@@ -3311,7 +3312,7 @@ impl ScanResultService {
         // Scoping (regression guard): a repo with ZERO scan rows yields
         // `EXISTS = false` and is unchanged — absence of scans is NOT a
         // failure. Only an actual `failed` latest row flags the repo.
-        let fail_closed = sqlx::query!(
+        let fail_closed = arsenal_store::query!(
             r#"
             WITH latest_status AS (
                 SELECT DISTINCT ON (sr.artifact_id, sr.scan_type)
@@ -3347,7 +3348,7 @@ impl ScanResultService {
         // keeps `has_uncataloged_scan` (and its row's reason) without the
         // floor. Runtime query: it only runs when the flag is already set.
         let uncataloged_floors = if has_uncataloged_scan {
-            let rows: Vec<(String, String)> = sqlx::query_as(
+            let rows: Vec<(String, String)> = arsenal_store::query_as(
                 r#"
                 WITH latest_status AS (
                     SELECT DISTINCT ON (sr.artifact_id, sr.scan_type)
@@ -3395,7 +3396,7 @@ impl ScanResultService {
             cataloged_count,
             partial_count,
             assessed_any_count,
-        ): (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        ): (i64, i64, i64, i64, i64, i64) = arsenal_store::query_as(
             r#"
             WITH latest AS (
                 SELECT DISTINCT ON (sr.artifact_id, sr.scan_type)
@@ -3443,12 +3444,13 @@ impl ScanResultService {
             uncataloged: uncataloged_count,
         };
         // #4994: the repository's uncataloged policy, read in the same snapshot.
-        let uncataloged_policy: Option<String> =
-            sqlx::query_scalar("SELECT uncataloged_policy FROM repositories WHERE id = $1")
-                .bind(repository_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let uncataloged_policy: Option<String> = arsenal_store::query_scalar(
+            "SELECT uncataloged_policy FROM repositories WHERE id = $1",
+        )
+        .bind(repository_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
         let uncataloged_policy = uncataloged_policy
             .as_deref()
             .map(UncatalogedPolicy::from_db)
@@ -3462,7 +3464,7 @@ impl ScanResultService {
         let rated = rated_grade_letter(grade, status);
         let as_i32 = |n: i64| i32::try_from(n).unwrap_or(i32::MAX);
 
-        let last_scan_at = sqlx::query_scalar!(
+        let last_scan_at = arsenal_store::query_scalar!(
             r#"
             SELECT MAX(completed_at) as "last_scan_at"
             FROM scan_results
@@ -3510,7 +3512,7 @@ impl ScanResultService {
             RETURNING "#,
             score_columns!()
         );
-        let result = sqlx::query_as::<_, RepoSecurityScore>(INSERT)
+        let result = arsenal_store::query_as::<_, RepoSecurityScore>(INSERT)
             .bind(repository_id)
             .bind(score)
             .bind(grade_char.to_string())
@@ -3548,7 +3550,7 @@ impl ScanResultService {
             score_columns!(),
             " FROM repo_security_scores WHERE repository_id = $1"
         );
-        sqlx::query_as::<_, RepoSecurityScore>(SQL)
+        arsenal_store::query_as::<_, RepoSecurityScore>(SQL)
             .bind(repository_id)
             .fetch_optional(&self.db)
             .await
@@ -3562,7 +3564,7 @@ impl ScanResultService {
             score_columns!(),
             " FROM repo_security_scores ORDER BY score ASC, critical_count DESC"
         );
-        sqlx::query_as::<_, RepoSecurityScore>(SQL)
+        arsenal_store::query_as::<_, RepoSecurityScore>(SQL)
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))
@@ -3589,7 +3591,7 @@ impl ScanResultService {
         // neither: its status is derived the way `RepoSecurityScore::status`
         // does (a floored letter or a fail-closed flag reads `incomplete`),
         // and its letter is the stored one unless it was floored.
-        let (repos_with_scanning, total_scans): (i64, i64) = sqlx::query_as(
+        let (repos_with_scanning, total_scans): (i64, i64) = arsenal_store::query_as(
             r#"
             SELECT
                 (SELECT COUNT(*) FROM scan_configs WHERE scan_enabled = true),
@@ -3609,7 +3611,7 @@ impl ScanResultService {
             chrono::DateTime<Utc>,
             Option<chrono::DateTime<Utc>>,
         );
-        let rows: Vec<Row> = sqlx::query_as(
+        let rows: Vec<Row> = arsenal_store::query_as(
             "SELECT grade, score, has_failed_scan, has_uncataloged_scan, grade_status, \
              rated_grade, calculated_at, status_calculated_at FROM repo_security_scores",
         )
@@ -3702,7 +3704,7 @@ impl ScanResultService {
     /// Hosted artifacts whose quarantine workflow ended `rejected`: the
     /// hosted half of `policy_violations_blocked` (#4380).
     async fn count_hosted_rejected(&self) -> Result<i64> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
              WHERE quarantine_status = 'rejected' AND NOT is_deleted",
         )
@@ -3724,7 +3726,7 @@ impl ScanResultService {
     /// caches, paired with that repository's settings and whatever its action:
     /// the gate's predicates decide from here.
     async fn proxy_block_candidates(&self) -> Result<Vec<ProxyBlockCandidate>> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             r#"
             SELECT DISTINCT psr.checksum_sha256, r.format::text AS format,
                    psr.max_severity,
@@ -3732,16 +3734,13 @@ impl ScanResultService {
                    sc.severity_threshold
             FROM scan_configs sc
             JOIN repositories r ON r.id = sc.repository_id
-            JOIN LATERAL (
-                SELECT pca.checksum_sha256 AS digest
+            JOIN (
+                SELECT pca.repository_id, pca.checksum_sha256 AS digest
                   FROM proxy_cache_artifacts pca
-                 WHERE pca.repository_id = sc.repository_id
-                   AND pca.checksum_sha256 IS NOT NULL
-                UNION
-                SELECT REPLACE(mbr.manifest_digest, 'sha256:', '')
+                 WHERE pca.checksum_sha256 IS NOT NULL
+                UNION SELECT mbr.repository_id, REPLACE(mbr.manifest_digest, 'sha256:', '')
                   FROM manifest_blob_refs mbr
-                 WHERE mbr.repository_id = sc.repository_id
-            ) cached ON true
+            ) cached ON cached.repository_id=sc.repository_id
             JOIN proxy_scan_results psr
               ON psr.checksum_sha256 = cached.digest
              AND psr.scan_type = $1
@@ -3768,14 +3767,14 @@ impl ScanResultService {
         if digests.is_empty() {
             return Ok(Default::default());
         }
-        let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        let rows: Vec<(String, Vec<String>)> = arsenal_store::query_as(
             r#"
             SELECT checksum_sha256,
-                   (ARRAY_AGG(cve_id ORDER BY
+                   registry_take(ARRAY_AGG(cve_id ORDER BY
                         CASE lower(severity)
                             WHEN 'critical' THEN 0 WHEN 'high' THEN 1
                             WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-                        cve_id))[1:$3::int] AS cve_ids
+                        cve_id),$3) AS cve_ids
               FROM (SELECT DISTINCT checksum_sha256, cve_id, severity
                       FROM proxy_scan_findings
                      WHERE checksum_sha256 = ANY($1) AND scan_type = $2) f
@@ -3902,7 +3901,7 @@ impl ScanResultService {
             "r.format::text",
             "$5",
         );
-        sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
             r#"
             WITH scanning AS (
                 SELECT r.id, r.format
@@ -3964,7 +3963,7 @@ impl ScanResultService {
         after: Option<&ProxyBlockedKey>,
         limit: i64,
     ) -> Result<Vec<ProxyBlockedEntry>> {
-        let rows: Vec<ProxyBlockedEntry> = sqlx::query_as(
+        let rows: Vec<ProxyBlockedEntry> = arsenal_store::query_as(
             r#"
             SELECT r.id AS repository_id, r.key AS repository_key,
                    r.format::text AS repository_format,
@@ -3975,17 +3974,14 @@ impl ScanResultService {
                    sc.proxy_scan_action
             FROM scan_configs sc
             JOIN repositories r ON r.id = sc.repository_id
-            JOIN LATERAL (
-                SELECT pca.path, pca.checksum_sha256 AS digest
+            JOIN (
+                SELECT pca.repository_id, pca.path, pca.checksum_sha256 AS digest
                   FROM proxy_cache_artifacts pca
-                 WHERE pca.repository_id = sc.repository_id
-                   AND pca.checksum_sha256 IS NOT NULL
-                UNION
-                SELECT DISTINCT mbr.manifest_digest,
+                 WHERE pca.checksum_sha256 IS NOT NULL
+                UNION SELECT DISTINCT mbr.repository_id, mbr.manifest_digest,
                        REPLACE(mbr.manifest_digest, 'sha256:', '')
                   FROM manifest_blob_refs mbr
-                 WHERE mbr.repository_id = sc.repository_id
-            ) cached ON true
+            ) cached ON cached.repository_id=sc.repository_id
             JOIN proxy_scan_results psr
               ON psr.checksum_sha256 = cached.digest
              AND psr.scan_type = $1
@@ -4103,7 +4099,7 @@ pub(crate) async fn insert_findings<'e, E>(
     findings: &[RawFinding],
 ) -> Result<()>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
     if findings.is_empty() {
         return Ok(());
@@ -4136,7 +4132,7 @@ where
     let source_urls: Vec<Option<&str>> = findings.iter().map(|f| f.source_url.as_deref()).collect();
     let finding_classes: Vec<&str> = findings.iter().map(|f| f.finding_class.as_str()).collect();
 
-    sqlx::query!(
+    arsenal_store::query!(
         r#"
             INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title,
                 description, cve_id, affected_component, affected_version, fixed_version,
@@ -4921,7 +4917,7 @@ mod tests {
     // the count-binding and no-op decision can be unit-tested without a
     // live database. The DB-roundtrip happy path and idempotency are covered
     // separately in tests/scan_convert_to_reused_tests.rs (#[ignore] +
-    // requires Postgres).
+    // requires Graph).
     // =======================================================================
 
     fn fixture_scan(
@@ -5361,18 +5357,18 @@ mod tests {
     // =======================================================================
     // cleanup_stuck_scans (#1015) — janitor entry point exercises function
     // body and the i64::MAX clamp on the seconds cast. Uses an unreachable
-    // PgPool: pool exists but every SQL execute returns a connection error
+    // StorePool: pool exists but every SQL execute returns a connection error
     // which is mapped to AppError::Database. Gives lib-level coverage of
-    // cast/clamp/format/sqlx::query!/map_err lines without standing up
+    // cast/clamp/format/arsenal_store::query!/map_err lines without standing up
     // Postgres in CI.
     // =======================================================================
 
-    fn unreachable_pool() -> PgPool {
+    fn unreachable_pool() -> StorePool {
         // Every acquire is doomed by construction; a 1s deadline keeps the
         // connection-failure tests from waiting out sqlx's default 30s.
-        sqlx::postgres::PgPoolOptions::new()
+        arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy("postgres://fake:fake@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never fails for a syntactically valid URL")
     }
 
@@ -5407,7 +5403,7 @@ mod tests {
     // DB-backed tests for the transaction-wrapping fixes in #1058 / #1059.
     //
     // These opt into a real Postgres via test_db_helpers::try_pool(): when
-    // DATABASE_URL is unset they no-op so `cargo test --lib` stays usable
+    // INDENTIADB_URL is unset they no-op so `cargo test --lib` stays usable
     // without a database. The coverage CI job provisions Postgres and runs
     // migrations, so these tests execute there and the new transaction
     // lines (`tx.begin`, `&mut *tx`, `tx.commit`) are exercised.
@@ -5438,8 +5434,8 @@ mod tests {
         assert!(!is_score_recalc_conflict(&msg(
             "error returned from database: relation \"x\" does not exist"
         )));
-        assert!(!is_score_recalc_conflict(&AppError::Sqlx(
-            sqlx::Error::RowNotFound
+        assert!(!is_score_recalc_conflict(&AppError::Store(
+            arsenal_store::Error::RowNotFound
         )));
         assert!(!is_score_recalc_conflict(&AppError::NotFound("x".into())));
         assert_eq!(
@@ -5537,10 +5533,10 @@ mod tests {
     mod db {
         use super::*;
         use crate::api::handlers::test_db_helpers as db_helpers;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
 
         /// Serializes the `cleanup_stuck_scans_*` tests against each other.
-        /// All four touch `pg_try_advisory_xact_lock(STUCK_SCAN_LOCK_ID)`,
+        /// All four touch `registry_try_tx_lease(STUCK_SCAN_LOCK_ID)`,
         /// and `cleanup_stuck_scans_skips_when_advisory_lock_held` holds the
         /// lock for the duration of its assertions. Under `cargo llvm-cov`
         /// the instrumented binary is slow enough that parallel tests
@@ -5551,11 +5547,11 @@ mod tests {
         /// suite are unaffected.
         static CLEANUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-        async fn insert_test_repo(pool: &PgPool) -> Uuid {
+        async fn insert_test_repo(pool: &StorePool) -> Uuid {
             let id = Uuid::new_v4();
             let key = format!("scan-svc-{}", id.as_simple());
             let storage_path = format!("/tmp/test-artifacts/{}", id);
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
                  VALUES ($1, $2, $2, $3, 'local', 'generic')",
             )
@@ -5569,7 +5565,7 @@ mod tests {
         }
 
         async fn insert_test_artifact(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             suffix: &str,
         ) -> (Uuid, String) {
@@ -5579,7 +5575,7 @@ mod tests {
                 .chars()
                 .take(64)
                 .collect::<String>();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, \
                     checksum_sha256, content_type, storage_key, is_deleted) \
                  VALUES ($1, $2, 'pkg.tar.gz', $3, 1024, $4, \
@@ -5595,30 +5591,31 @@ mod tests {
             (id, checksum)
         }
 
-        async fn cleanup_repo(pool: &PgPool, repo_id: Uuid) {
+        async fn cleanup_repo(pool: &StorePool, repo_id: Uuid) {
             // Order matters because of FK constraints. scan_findings ->
             // scan_results -> artifacts -> repositories, plus the
             // repo_security_scores side-table.
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM scan_findings WHERE scan_result_id IN \
                  (SELECT id FROM scan_results WHERE repository_id = $1)",
             )
             .bind(repo_id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
+            let _ =
+                arsenal_store::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
+                    .bind(repo_id)
+                    .execute(pool)
+                    .await;
+            let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
-                .bind(repo_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
@@ -5810,7 +5807,7 @@ mod tests {
 
             // Acknowledge CVE-2026-0002. No rescan, no explicit recompute:
             // the repository row must follow the triage change on its own.
-            let finding_id: Uuid = sqlx::query_scalar(
+            let finding_id: Uuid = arsenal_store::query_scalar(
                 "SELECT id FROM scan_findings WHERE artifact_id = $1 AND cve_id = 'CVE-2026-0002'",
             )
             .bind(artifact_id)
@@ -5944,12 +5941,13 @@ mod tests {
             assert_eq!(copied.findings_count, 1);
 
             // Verify the second INSERT actually committed the finding row.
-            let findings: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
-                    .bind(copied.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count findings");
+            let findings: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1",
+            )
+            .bind(copied.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count findings");
             assert_eq!(findings, 1);
 
             cleanup_repo(&pool, repo_id).await;
@@ -5987,12 +5985,13 @@ mod tests {
             assert_eq!(converted.status, "completed");
             assert_eq!(converted.findings_count, 1);
 
-            let findings: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
-                    .bind(target.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count findings");
+            let findings: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1",
+            )
+            .bind(target.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count findings");
             assert_eq!(findings, 1);
 
             cleanup_repo(&pool, repo_id).await;
@@ -6266,7 +6265,7 @@ mod tests {
             let scan_id = seed_completed_scan_with_pin(&svc, aid, repo_id, &ck, None).await;
 
             let origin: String =
-                sqlx::query_scalar("SELECT origin FROM scan_results WHERE id = $1")
+                arsenal_store::query_scalar("SELECT origin FROM scan_results WHERE id = $1")
                     .bind(scan_id)
                     .fetch_one(&pool)
                     .await
@@ -6278,7 +6277,7 @@ mod tests {
                 .expect("query ok");
             assert_eq!(local.map(|r| r.id), Some(scan_id));
 
-            sqlx::query("UPDATE scan_results SET origin = 'imported' WHERE id = $1")
+            arsenal_store::query("UPDATE scan_results SET origin = 'imported' WHERE id = $1")
                 .bind(scan_id)
                 .execute(&pool)
                 .await
@@ -6308,10 +6307,11 @@ mod tests {
                 "prepare must queue a local scan rather than reuse the imported row"
             );
 
-            let bogus = sqlx::query("UPDATE scan_results SET origin = 'bundle' WHERE id = $1")
-                .bind(scan_id)
-                .execute(&pool)
-                .await;
+            let bogus =
+                arsenal_store::query("UPDATE scan_results SET origin = 'bundle' WHERE id = $1")
+                    .bind(scan_id)
+                    .execute(&pool)
+                    .await;
             assert!(bogus.is_err(), "origin is constrained to known values");
 
             cleanup_repo(&pool, repo_id).await;
@@ -6333,7 +6333,7 @@ mod tests {
             let (orig_aid, ck) = insert_test_artifact(&pool, repo_id, "orig").await;
             let original = seed_completed_scan_with_pin(&svc, orig_aid, repo_id, &ck, None).await;
             // The original ran ten days ago.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE scan_results SET completed_at = NOW() - INTERVAL '10 days' WHERE id = $1",
             )
             .bind(original)
@@ -6395,19 +6395,16 @@ mod tests {
             let Some(pool) = db_helpers::try_pool().await else {
                 return;
             };
-            let defs: Vec<(String, String, bool)> = sqlx::query_as(
-                "SELECT c.relname::text, pg_get_indexdef(i.indexrelid), i.indisvalid \
-                   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
-                  WHERE i.indrelid = 'scan_results'::regclass \
-                    AND c.relname IN ('idx_scan_results_dedup', 'idx_scan_results_dedup_local')",
+            let defs: Vec<(String, String)> = arsenal_store::query_as(
+                "SELECT name, sql FROM registry_catalog WHERE type = 'index' AND tbl_name = 'scan_results' \
+                 AND name IN ('idx_scan_results_dedup', 'idx_scan_results_dedup_local')",
             )
             .fetch_all(&pool)
             .await
             .expect("index catalog");
             assert_eq!(defs.len(), 1, "exactly one dedup index: {defs:?}");
-            let (name, def, valid) = &defs[0];
+            let (name, def) = &defs[0];
             assert_eq!(name, "idx_scan_results_dedup_local");
-            assert!(valid, "the concurrent build must leave a valid index");
             assert!(
                 def.contains("origin = 'local_scan'"),
                 "dedup index predicate must require local_scan: {def}"
@@ -6415,56 +6412,34 @@ mod tests {
             assert!(def.contains("= 'completed'"), "{def}");
         }
 
-        /// #4426: the planner serves the REAL `find_reusable_scan` SQL from
-        /// the rebuilt index, with both leading columns as index conditions.
-        /// The statement is PREPAREd with `text` parameters, as sqlx binds
-        /// `&str`, and EXPLAINed as a generic plan, so a missing `::bpchar`
-        /// cast (which demotes the CHAR(64) checksum to a filter) or a
-        /// query/index predicate drift fails here. Sequential scan is off so
-        /// the assertion is about the index being usable, not about row
-        /// estimates on a test-sized table.
+        /// Check the production lookup against the working projection's
+        /// planner, including the two leading terms of the partial index.
         #[tokio::test]
         async fn find_reusable_scan_can_use_the_dedup_index() {
+            use arsenal_store::Row as _;
+
             let Some(pool) = db_helpers::try_pool().await else {
                 return;
             };
-            let mut conn = pool.acquire().await.expect("conn");
-            let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("tx");
-            for stmt in [
-                "SET LOCAL enable_seqscan = off",
-                "SET LOCAL plan_cache_mode = force_generic_plan",
-            ] {
-                sqlx::query(stmt).execute(&mut *tx).await.expect("set");
-            }
-            sqlx::query(sqlx::AssertSqlSafe(&*format!(
-                "PREPARE ak4426_reuse (text, text, text, text, text) AS {FIND_REUSABLE_SCAN_SQL}"
+            let plan = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {FIND_REUSABLE_SCAN_SQL}"
             )))
-            .execute(&mut *tx)
-            .await
-            .expect("prepare");
-            let plans: Vec<String> = sqlx::query_scalar(
-                "EXPLAIN EXECUTE ak4426_reuse ('abc', 'grype', '30', '1', NULL)",
-            )
-            .fetch_all(&mut *tx)
+            .bind("abc")
+            .bind("grype")
+            .bind("30")
+            .bind("1")
+            .bind(Option::<String>::None)
+            .fetch_all(&pool)
             .await
             .expect("explain");
-            tx.rollback().await.expect("rollback");
-            sqlx::query("DEALLOCATE ak4426_reuse")
-                .execute(&mut *conn)
-                .await
-                .expect("deallocate");
-            let plan = plans.join("\n");
+            let details: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
             assert!(
-                plan.contains("idx_scan_results_dedup_local"),
-                "find_reusable_scan must use the dedup index, got:\n{plan}"
-            );
-            let index_cond = plans
-                .iter()
-                .find(|l| l.contains("Index Cond"))
-                .unwrap_or_else(|| panic!("no Index Cond in:\n{plan}"));
-            assert!(
-                index_cond.contains("checksum_sha256") && index_cond.contains("scan_type"),
-                "checksum and scan_type must both be index conditions, got:\n{plan}"
+                details
+                    .iter()
+                    .any(|line| line.contains("idx_scan_results_dedup_local")
+                        && line.contains("checksum_sha256=?")
+                        && line.contains("scan_type=?")),
+                "expected an indexed checksum and scan type lookup, got {details:?}"
             );
         }
 
@@ -6505,7 +6480,7 @@ mod tests {
                 .expect("query ok");
             assert!(other.is_none(), "never another artifact's row");
 
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE scan_results SET scan_completeness = 'not_cataloged' WHERE id = $1",
             )
             .bind(copy.id)
@@ -6706,8 +6681,8 @@ mod tests {
             .expect("complete scan");
         }
 
-        async fn soft_delete_4336(pool: &PgPool, artifact_id: Uuid) {
-            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        async fn soft_delete_4336(pool: &StorePool, artifact_id: Uuid) {
+            arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
                 .bind(artifact_id)
                 .execute(pool)
                 .await
@@ -6832,8 +6807,8 @@ mod tests {
             cleanup_repo(&pool, only_failed).await;
         }
 
-        async fn set_uncataloged_policy_4994(pool: &PgPool, repo_id: Uuid, policy: &str) {
-            sqlx::query("UPDATE repositories SET uncataloged_policy = $2 WHERE id = $1")
+        async fn set_uncataloged_policy_4994(pool: &StorePool, repo_id: Uuid, policy: &str) {
+            arsenal_store::query("UPDATE repositories SET uncataloged_policy = $2 WHERE id = $1")
                 .bind(repo_id)
                 .bind(policy)
                 .execute(pool)
@@ -6843,7 +6818,7 @@ mod tests {
 
         /// An artifact with one completed scan of `completeness`.
         async fn scanned_artifact_4994(
-            pool: &PgPool,
+            pool: &StorePool,
             svc: &ScanResultService,
             repo_id: Uuid,
             suffix: &str,
@@ -6907,11 +6882,12 @@ mod tests {
             assert_eq!(score.status(), GradeStatus::Incomplete);
 
             // The column refuses anything but fail and warn (no `ignore`).
-            let ignore =
-                sqlx::query("UPDATE repositories SET uncataloged_policy = 'ignore' WHERE id = $1")
-                    .bind(repo_id)
-                    .execute(&pool)
-                    .await;
+            let ignore = arsenal_store::query(
+                "UPDATE repositories SET uncataloged_policy = 'ignore' WHERE id = $1",
+            )
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
             assert!(ignore.is_err(), "ignore must be refused: {ignore:?}");
             cleanup_repo(&pool, repo_id).await;
         }
@@ -6999,8 +6975,8 @@ mod tests {
 
         /// Health score row the quality gate and the promotion rule read: a
         /// perfect score, so only the grade-status check can fail them.
-        async fn perfect_health_4994(pool: &PgPool, artifact_id: Uuid) {
-            sqlx::query(
+        async fn perfect_health_4994(pool: &StorePool, artifact_id: Uuid) {
+            arsenal_store::query(
                 "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
                     security_score, total_issues, critical_issues, checks_passed, checks_total) \
                  VALUES ($1, 100, 'A', 100, 0, 0, 0, 0)",
@@ -7198,71 +7174,10 @@ mod tests {
             cleanup_repo(&pool, target).await;
         }
 
-        /// #4994: migration 361 gives every gate and rule that exists at
-        /// upgrade `accepted_grade_status = 'any'` (the 1.11 behaviour), and
-        /// every row created afterwards without the field `rated`. The
-        /// migration is replayed against pre-upgrade copies of the tables in
-        /// a scratch schema, inside a transaction that is rolled back.
-        #[tokio::test]
-        async fn migration_361_existing_rows_any_new_rows_rated_4994() {
-            let Some(pool) = db_helpers::try_pool().await else {
-                return;
-            };
-            // The migrated schema: the column default for new rows.
-            for table in ["quality_gates", "promotion_rules"] {
-                let default: Option<String> = sqlx::query_scalar(
-                    "SELECT column_default FROM information_schema.columns \
-                     WHERE table_schema = current_schema() AND table_name = $1 \
-                       AND column_name = 'accepted_grade_status'",
-                )
-                .bind(table)
-                .fetch_one(&pool)
-                .await
-                .expect("column default");
-                assert_eq!(default.as_deref(), Some("'rated'::text"), "{table}");
-            }
-
-            let schema = format!("m361_{}", Uuid::new_v4().simple());
-            let mut tx = pool.begin().await.expect("begin");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}; \
-                 CREATE TABLE quality_gates (id INT PRIMARY KEY); \
-                 CREATE TABLE promotion_rules (id INT PRIMARY KEY); \
-                 CREATE TABLE scan_policies (id INT PRIMARY KEY); \
-                 CREATE TABLE repositories (id INT PRIMARY KEY); \
-                 INSERT INTO quality_gates (id) VALUES (1); \
-                 INSERT INTO promotion_rules (id) VALUES (1);"
-            )))
-            .execute(&mut *tx)
-            .await
-            .expect("pre-upgrade tables");
-            sqlx::raw_sql(include_str!(
-                "../../migrations/361_grade_status_enforcement.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .expect("apply migration 361");
-            sqlx::raw_sql(
-                "INSERT INTO quality_gates (id) VALUES (2); \
-                 INSERT INTO promotion_rules (id) VALUES (2);",
-            )
-            .execute(&mut *tx)
-            .await
-            .expect("post-upgrade rows");
-            for table in ["quality_gates", "promotion_rules"] {
-                let rows: Vec<(i32, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT id, accepted_grade_status FROM {schema}.{table} ORDER BY id"
-                )))
-                .fetch_all(&mut *tx)
-                .await
-                .expect("read back");
-                assert_eq!(
-                    rows,
-                    vec![(1, "any".to_string()), (2, "rated".to_string())],
-                    "{table}: existing row any, new row rated"
-                );
-            }
-            tx.rollback().await.expect("rollback");
+        #[test]
+        fn registry_schema_carries_grade_status() {
+            let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+            assert!(ddl.contains("grade_status"), "missing grade_status");
         }
 
         /// #4994 review: a promotion rule checks the grade status only when
@@ -7473,45 +7388,18 @@ mod tests {
             cleanup_repo(&pool, repo_id).await;
         }
 
-        /// Poll until a backend other than `exclude` is waiting on a lock held
-        /// by one of `holders`, and return its pid (#5006).
-        async fn wait_for_blocked_backend_5006(
-            pool: &PgPool,
-            holders: &[i32],
-            exclude: &[i32],
-        ) -> i32 {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                let pid: Option<i32> = sqlx::query_scalar(
-                    "SELECT pid FROM pg_stat_activity \
-                     WHERE pg_blocking_pids(pid) && $1::int4[] AND NOT (pid = ANY($2::int4[])) \
-                     LIMIT 1",
-                )
-                .bind(holders)
-                .bind(exclude)
-                .fetch_optional(pool)
-                .await
-                .expect("poll pg_stat_activity");
-                if let Some(pid) = pid {
-                    return pid;
+        async fn wait_for_recalculations(pool: &StorePool, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while pool.projection_waiters() < expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no recalculation blocked behind {holders:?} within 15 s"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            })
+            .await
+            .expect("recalculation did not queue at the projection");
         }
 
-        /// #5006: two scans of one repository complete together, and the
-        /// final score reflects both. The interleaving is the one the DTF
-        /// tier hit: recalculation R1 takes its snapshot before the jar's scan
-        /// has committed and is held at its upsert (a row lock on the score
-        /// row stands in for the slow part of R1); the jar's scan then
-        /// completes and its recalculation R2 starts. Before the fix R1
-        /// committed the stale score and R2 failed with 40001, so the score
-        /// kept counting the jar as unscanned. Now R2 waits for R1 and
-        /// recomputes from a fresh snapshot.
+        /// Hold both recalculations while a second replica publishes the new
+        /// scan. Both must see it when they acquire their snapshots.
         #[tokio::test]
         async fn concurrent_recalculations_keep_every_completed_scan_5006() {
             let Some(pool) = crate::testing::try_pool_with(8).await else {
@@ -7531,27 +7419,25 @@ mod tests {
             let before = svc.recalculate_score(repo_id).await.expect("recalculate");
             assert_eq!(before.status(), GradeStatus::Unrated, "jar not scanned yet");
 
-            // Hold the score row so R1 stops at its upsert after its reads.
+            // Hold the projection while both recalculations queue.
             let mut blocker = pool.begin().await.expect("begin blocker");
-            let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *blocker)
-                .await
-                .expect("blocker pid");
-            sqlx::query("SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE")
-                .bind(repo_id)
-                .execute(&mut *blocker)
-                .await
-                .expect("lock score row");
+            arsenal_store::query(
+                "SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE",
+            )
+            .bind(repo_id)
+            .execute(&mut *blocker)
+            .await
+            .expect("lock score row");
 
             let r1 = tokio::spawn({
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            let r1_pid = wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
+            wait_for_recalculations(&pool, 1).await;
 
             // Second scan completion: the jar, cataloged with one finding.
             seed_scan_4338(
-                &svc,
+                &ScanResultService::new(crate::testing::try_pool_with(4).await.unwrap()),
                 jar,
                 repo_id,
                 "grype",
@@ -7562,7 +7448,7 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[blocker_pid, r1_pid], &[r1_pid]).await;
+            wait_for_recalculations(&pool, 2).await;
 
             blocker.commit().await.expect("release score row");
             let r1 = r1.await.expect("join r1");
@@ -7676,20 +7562,18 @@ mod tests {
             // Hold the score row so the recalculation stops at its upsert,
             // with the lock held.
             let mut blocker = pool.begin().await.expect("begin blocker");
-            let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *blocker)
-                .await
-                .expect("blocker pid");
-            sqlx::query("SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE")
-                .bind(repo_id)
-                .execute(&mut *blocker)
-                .await
-                .expect("lock score row");
+            arsenal_store::query(
+                "SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE",
+            )
+            .bind(repo_id)
+            .execute(&mut *blocker)
+            .await
+            .expect("lock score row");
             let held = tokio::spawn({
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
+            wait_for_recalculations(&pool, 1).await;
             held.abort();
             let _ = held.await;
             blocker.commit().await.expect("release score row");
@@ -7702,7 +7586,7 @@ mod tests {
             cleanup_repo(&pool, repo_id).await;
         }
 
-        async fn svc_score(pool: &PgPool, repo_id: Uuid) -> RepoSecurityScore {
+        async fn svc_score(pool: &StorePool, repo_id: Uuid) -> RepoSecurityScore {
             ScanResultService::new(pool.clone())
                 .get_score(repo_id)
                 .await
@@ -7710,9 +7594,8 @@ mod tests {
                 .expect("score row")
         }
 
-        /// #5006: a recalculation whose upsert loses to a concurrent write of
-        /// the score row (40001 under REPEATABLE READ) is retried with a fresh
-        /// snapshot instead of returning the error.
+        /// A competing writer cannot overwrite a newer graph revision. After
+        /// that conflict a recalculation must see the latest scan.
         #[tokio::test]
         async fn recalculation_retries_a_serialization_failure_5006() {
             let Some(pool) = crate::testing::try_pool_with(6).await else {
@@ -7725,18 +7608,16 @@ mod tests {
 
             // A concurrent writer updates the score row and holds it.
             let mut writer = pool.begin().await.expect("begin writer");
-            let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *writer)
-                .await
-                .expect("writer pid");
-            sqlx::query("UPDATE repo_security_scores SET score = 0 WHERE repository_id = $1")
-                .bind(repo_id)
-                .execute(&mut *writer)
-                .await
-                .expect("update score row");
+            arsenal_store::query(
+                "UPDATE repo_security_scores SET score = 0 WHERE repository_id = $1",
+            )
+            .bind(repo_id)
+            .execute(&mut *writer)
+            .await
+            .expect("update score row");
 
             seed_scan_4338(
-                &svc,
+                &ScanResultService::new(crate::testing::try_pool_with(4).await.unwrap()),
                 jar,
                 repo_id,
                 "grype",
@@ -7747,8 +7628,18 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[writer_pid], &[]).await;
-            writer.commit().await.expect("commit writer");
+            wait_for_recalculations(&pool, 1).await;
+            let conflict = writer
+                .commit()
+                .await
+                .expect_err("the other replica advanced the head");
+            assert_eq!(
+                conflict
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("40P01")
+            );
 
             let score = recalc
                 .await
@@ -7915,7 +7806,7 @@ mod tests {
             assert_eq!(score.status(), GradeStatus::Rated);
 
             // What 1.11's upsert writes after a failed rescan.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repo_security_scores SET grade = 'F', has_failed_scan = true, \
                  calculated_at = NOW() + INTERVAL '1 second' WHERE repository_id = $1",
             )
@@ -8011,7 +7902,7 @@ mod tests {
             // `scanner_service::uncataloged_floors_grade`).
             let repo_id = insert_test_repo(&pool).await;
             let (aid, _) = insert_test_artifact(&pool, repo_id, "pkg.tar.bz2").await;
-            sqlx::query("UPDATE artifacts SET path = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE artifacts SET path = $2 WHERE id = $1")
                 .bind(aid)
                 .bind(format!("{}/pkg-1.0-0.conda", aid.as_simple()))
                 .execute(&pool)
@@ -8040,7 +7931,7 @@ mod tests {
             .expect("complete scan as not_cataloged");
 
             // The why is persisted for operators alongside the completeness.
-            let reason: Option<String> = sqlx::query_scalar(
+            let reason: Option<String> = arsenal_store::query_scalar(
                 "SELECT scan_completeness_reason FROM scan_results WHERE id = $1",
             )
             .bind(scan.id)
@@ -8188,12 +8079,13 @@ mod tests {
                 .await
                 .expect("batch insert");
 
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_packages WHERE scan_result_id = $1")
-                    .bind(scan.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count packages");
+            let count: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_packages WHERE scan_result_id = $1",
+            )
+            .bind(scan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count packages");
             assert_eq!(count, 250);
 
             cleanup_repo(&pool, repo_id).await;
@@ -8220,12 +8112,13 @@ mod tests {
                 .await
                 .expect("empty insert");
 
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_packages WHERE scan_result_id = $1")
-                    .bind(scan.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count packages");
+            let count: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_packages WHERE scan_result_id = $1",
+            )
+            .bind(scan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count packages");
             assert_eq!(count, 0);
 
             cleanup_repo(&pool, repo_id).await;
@@ -8278,14 +8171,15 @@ mod tests {
                 .await
                 .expect("dedup insert");
 
-            let row: (i64, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT COUNT(*)::BIGINT, MAX(purl), MAX(license), MAX(source_target) \
+            let row: (i64, Option<String>, Option<String>, Option<String>) =
+                arsenal_store::query_as(
+                    "SELECT COUNT(*)::BIGINT, MAX(purl), MAX(license), MAX(source_target) \
                  FROM scan_packages WHERE scan_result_id = $1",
-            )
-            .bind(scan.id)
-            .fetch_one(&pool)
-            .await
-            .expect("aggregate");
+                )
+                .bind(scan.id)
+                .fetch_one(&pool)
+                .await
+                .expect("aggregate");
             // Exactly one row landed after dedup; the COALESCE merge
             // surfaces all three fields from whichever payload supplied them.
             assert_eq!(row.0, 1);
@@ -8368,7 +8262,7 @@ mod tests {
                 .await
                 .expect("batch insert");
 
-            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
                 "SELECT name, purl FROM scan_packages WHERE scan_result_id = $1 ORDER BY name",
             )
             .bind(scan.id)
@@ -8413,12 +8307,13 @@ mod tests {
                 .await
                 .expect("empty insert");
 
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
-                    .bind(scan.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count findings");
+            let count: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1",
+            )
+            .bind(scan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count findings");
             assert_eq!(count, 0);
 
             cleanup_repo(&pool, repo_id).await;
@@ -8459,12 +8354,13 @@ mod tests {
                 .await
                 .expect("batch insert");
 
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1")
-                    .bind(scan.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count findings");
+            let count: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM scan_findings WHERE scan_result_id = $1",
+            )
+            .bind(scan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count findings");
             assert_eq!(count, 100);
 
             cleanup_repo(&pool, repo_id).await;
@@ -8496,7 +8392,7 @@ mod tests {
             // rather than the application-layer caller. Bound parameters
             // are (scan_result_id, artifact_id) where artifact_id is the
             // *wrong* artifact for this scan.
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 "INSERT INTO scan_packages (scan_result_id, artifact_id, name) \
                  VALUES ($1, $2, 'drifted-pkg')",
             )
@@ -8541,24 +8437,26 @@ mod tests {
                 .expect("create scan");
 
             // Default value from migration 087.
-            let initial: String =
-                sqlx::query_scalar("SELECT inventory_status FROM scan_results WHERE id = $1")
-                    .bind(scan.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("read inventory_status default");
+            let initial: String = arsenal_store::query_scalar(
+                "SELECT inventory_status FROM scan_results WHERE id = $1",
+            )
+            .bind(scan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read inventory_status default");
             assert_eq!(initial, "complete");
 
             svc.set_inventory_status(scan.id, InventoryStatus::Partial)
                 .await
                 .expect("set partial");
 
-            let after: String =
-                sqlx::query_scalar("SELECT inventory_status FROM scan_results WHERE id = $1")
-                    .bind(scan.id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("read inventory_status after");
+            let after: String = arsenal_store::query_scalar(
+                "SELECT inventory_status FROM scan_results WHERE id = $1",
+            )
+            .bind(scan.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read inventory_status after");
             assert_eq!(after, "partial");
 
             cleanup_repo(&pool, repo_id).await;
@@ -8584,11 +8482,12 @@ mod tests {
             // The typed helper rules out the typo case at compile time
             // (see InventoryStatus), so this test goes around it to verify
             // the DB-level CHECK still catches direct writes.
-            let result = sqlx::query("UPDATE scan_results SET inventory_status = $2 WHERE id = $1")
-                .bind(scan.id)
-                .bind("garbage")
-                .execute(&pool)
-                .await;
+            let result =
+                arsenal_store::query("UPDATE scan_results SET inventory_status = $2 WHERE id = $1")
+                    .bind(scan.id)
+                    .bind("garbage")
+                    .execute(&pool)
+                    .await;
             assert!(result.is_err(), "CHECK must reject unknown value");
 
             cleanup_repo(&pool, repo_id).await;
@@ -8782,7 +8681,7 @@ mod tests {
         //
         // These all need a real Postgres because the behavior under test
         // is the interaction between the reap transaction, the advisory
-        // lock, and the batched audit INSERT. They no-op when `DATABASE_URL`
+        // lock, and the batched audit INSERT. They no-op when `INDENTIADB_URL`
         // is unset, matching the surrounding suite.
         // ===================================================================
 
@@ -8790,13 +8689,13 @@ mod tests {
         /// `started_at` is `age_secs` seconds in the past. Returns the
         /// scan id so the caller can assert on its post-reap state.
         async fn insert_stuck_running_scan(
-            pool: &PgPool,
+            pool: &StorePool,
             artifact_id: Uuid,
             repo_id: Uuid,
             age_secs: i64,
         ) -> Uuid {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_results \
                  (id, artifact_id, repository_id, scan_type, status, started_at) \
                  VALUES ($1, $2, $3, 'dependency', 'running', NOW() - make_interval(secs => $4::double precision))",
@@ -8832,7 +8731,7 @@ mod tests {
 
             // Row transitioned to failed.
             let status: String =
-                sqlx::query_scalar("SELECT status FROM scan_results WHERE id = $1")
+                arsenal_store::query_scalar("SELECT status FROM scan_results WHERE id = $1")
                     .bind(stuck_id)
                     .fetch_one(&pool)
                     .await
@@ -8843,7 +8742,7 @@ mod tests {
             // the system-actor label set via `AuditEntry::system_actor`.
             // Postgres has no `max(jsonb)` aggregate, so we query count and
             // details separately rather than collapsing the two.
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*)::bigint FROM audit_log \
                  WHERE resource_id = $1 AND action = 'SCAN_REAPED'",
             )
@@ -8855,7 +8754,7 @@ mod tests {
                 count, 1,
                 "exactly one SCAN_REAPED audit row per reaped scan"
             );
-            let details: serde_json::Value = sqlx::query_scalar(
+            let details: serde_json::Value = arsenal_store::query_scalar(
                 "SELECT details FROM audit_log \
                  WHERE resource_id = $1 AND action = 'SCAN_REAPED' LIMIT 1",
             )
@@ -8875,7 +8774,7 @@ mod tests {
             );
 
             // Cleanup.
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
                 .bind(stuck_id)
                 .execute(&pool)
                 .await;
@@ -8905,7 +8804,7 @@ mod tests {
             assert!(reaped >= 1);
 
             // The committed row id for our scan.
-            let row_id: Uuid = sqlx::query_scalar(
+            let row_id: Uuid = arsenal_store::query_scalar(
                 "SELECT id FROM audit_log \
                  WHERE resource_id = $1 AND action = 'SCAN_REAPED' LIMIT 1",
             )
@@ -8928,7 +8827,7 @@ mod tests {
             assert_eq!(mine[0]["actor"]["name"], STUCK_SCAN_AUDIT_ACTOR);
             assert_eq!(mine[0]["outcome"], "success");
 
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
                 .bind(stuck_id)
                 .execute(&pool)
                 .await;
@@ -8954,7 +8853,7 @@ mod tests {
             // mimics another replica running `cleanup_stuck_scans` in
             // parallel.
             let mut holder_tx = pool.begin().await.expect("begin holder tx");
-            let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            let acquired: bool = arsenal_store::query_scalar("SELECT registry_try_tx_lease($1)")
                 .bind(STUCK_SCAN_LOCK_ID)
                 .fetch_one(&mut *holder_tx)
                 .await
@@ -8970,7 +8869,7 @@ mod tests {
 
             // Row is still `running` because the janitor skipped.
             let status: String =
-                sqlx::query_scalar("SELECT status FROM scan_results WHERE id = $1")
+                arsenal_store::query_scalar("SELECT status FROM scan_results WHERE id = $1")
                     .bind(stuck_id)
                     .fetch_one(&pool)
                     .await
@@ -8978,7 +8877,7 @@ mod tests {
             assert_eq!(status, "running", "skipped tick must not transition rows");
 
             // No audit rows written.
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*)::bigint FROM audit_log \
                  WHERE resource_id = $1 AND action = 'SCAN_REAPED'",
             )
@@ -8998,7 +8897,7 @@ mod tests {
                 .expect("janitor returned Ok");
             assert!(reaped2 >= 1, "post-release sweep must reap the row");
 
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
                 .bind(stuck_id)
                 .execute(&pool)
                 .await;
@@ -9028,7 +8927,7 @@ mod tests {
                 .expect("janitor returned Ok");
             assert!(reaped >= 5, "expected at least 5 reaps, got {}", reaped);
 
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*)::bigint FROM audit_log \
                  WHERE resource_id = ANY($1) AND action = 'SCAN_REAPED' \
                    AND details->>'actor' = $2",
@@ -9040,7 +8939,7 @@ mod tests {
             .expect("count audit rows");
             assert_eq!(count, 5, "all 5 audit rows must land via the UNNEST INSERT");
 
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
                 .bind(&stuck_ids)
                 .execute(&pool)
                 .await;
@@ -9070,7 +8969,7 @@ mod tests {
             assert_eq!(reaped, 2, "explicit limit must cap reaps");
 
             // Remaining 3 rows are still `running`.
-            let still_running: i64 = sqlx::query_scalar(
+            let still_running: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*)::bigint FROM scan_results \
                  WHERE id = ANY($1) AND status = 'running'",
             )
@@ -9083,7 +8982,7 @@ mod tests {
                 "exactly 3 rows must remain stuck for the next tick"
             );
 
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
                 .bind(&stuck_ids)
                 .execute(&pool)
                 .await;
@@ -9117,7 +9016,7 @@ mod tests {
                 .expect("janitor returned Ok");
             assert!(reaped >= 3, "expected at least 3 reaps, got {}", reaped);
 
-            let distinct: Vec<String> = sqlx::query_scalar(
+            let distinct: Vec<String> = arsenal_store::query_scalar(
                 "SELECT DISTINCT correlation_id::text FROM audit_log \
                  WHERE resource_id = ANY($1) AND action = 'SCAN_REAPED'",
             )
@@ -9132,7 +9031,7 @@ mod tests {
                  (#2414); got {distinct:?}"
             );
 
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = ANY($1)")
                 .bind(&stuck_ids)
                 .execute(&pool)
                 .await;

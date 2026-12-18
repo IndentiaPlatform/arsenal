@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::PgConnection;
+use arsenal_store::StoreConnection;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -44,7 +44,7 @@ impl IdentityRemap {
     /// `rows_of` returns the archived rows of a table, or `None` when the
     /// archive does not carry it.
     pub(super) async fn build(
-        conn: &mut PgConnection,
+        conn: &mut StoreConnection,
         rows_of: impl Fn(&str) -> Result<Option<Vec<serde_json::Value>>>,
     ) -> Result<Self> {
         let mut remap = Self::default();
@@ -59,11 +59,12 @@ impl IdentityRemap {
             let names: Vec<String> = archived.keys().cloned().collect();
             // `table` and `key` come from IDENTITY_KEYS, never from the archive.
             let query = format!("SELECT id, {key}::text FROM {table} WHERE {key} = ANY($1)");
-            let live: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*query))
-                .bind(&names)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            let live: Vec<(Uuid, String)> =
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*query))
+                    .bind(&names)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
             let ids = remap_ids(&archived, live);
             if !ids.is_empty() {
                 tracing::info!(
@@ -81,15 +82,12 @@ impl IdentityRemap {
         let referenced: Vec<&str> = remap.ids.keys().copied().collect();
         // Single-column foreign keys only; every user, role and group
         // reference in the schema is one.
-        let fks: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT cl.relname::text, att.attname::text, ref.relname::text \
-             FROM pg_constraint c \
-             JOIN pg_class cl ON cl.oid = c.conrelid \
-             JOIN pg_class ref ON ref.oid = c.confrelid \
-             JOIN pg_namespace n ON n.oid = cl.relnamespace \
-             JOIN pg_attribute att ON att.attrelid = c.conrelid AND att.attnum = c.conkey[1] \
-             WHERE c.contype = 'f' AND array_length(c.conkey, 1) = 1 \
-               AND n.nspname = current_schema() AND ref.relname = ANY($1)",
+        let fks: Vec<(String, String, String)> = arsenal_store::query_as(
+            r#"SELECT t.name, fk."from", fk."table" FROM registry_catalog t
+               JOIN registry_references(t.name) fk
+               WHERE t.type='table' AND fk.seq=0 AND fk."table" IN (SELECT value FROM json_each($1))
+                 AND NOT EXISTS (SELECT 1 FROM registry_references(t.name) other
+                   WHERE other.id=fk.id AND other.seq>0)"#,
         )
         .bind(&referenced)
         .fetch_all(&mut *conn)

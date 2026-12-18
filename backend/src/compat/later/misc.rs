@@ -74,7 +74,7 @@ pub fn edge_routes() -> Router<SharedState> {
 
 /// `(id, format, repo_type)` of the live repository `key`.
 async fn repo_row(state: &SharedState, key: &str) -> Option<(Uuid, String, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, format::text, repo_type::text FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
@@ -210,7 +210,7 @@ async fn readable(
 ) -> bool {
     use crate::models::repository::RepositoryVisibility;
     let visibility: Option<RepositoryVisibility> =
-        sqlx::query_scalar("SELECT visibility FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT visibility FROM repositories WHERE id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await
@@ -245,7 +245,7 @@ async fn nim_caller_info(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+    let row: Option<(Uuid, Option<String>)> = arsenal_store::query_as(
         "SELECT r.id, r.upstream_url FROM repositories r \
          JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.key = $1 AND r.repo_type::text = 'remote' AND c.package_type = 'nimmodel'",
@@ -434,7 +434,7 @@ mod tests {
             return;
         };
         let key = format!("pm-{}", Uuid::new_v4());
-        let repo: Uuid = sqlx::query_scalar(
+        let repo: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path, visibility) \
              VALUES ($1, $1, 'docker', 'local', '/tmp/pm-test', 'private') RETURNING id",
         )
@@ -464,7 +464,7 @@ mod tests {
         };
         assert_eq!(call(outsider).await.status(), StatusCode::NOT_FOUND);
         assert_ne!(call(admin).await.status(), StatusCode::NOT_FOUND);
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&db)
             .await

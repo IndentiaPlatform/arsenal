@@ -133,7 +133,7 @@ pub(crate) async fn liveness() -> Json<Value> {
 }
 
 pub(crate) async fn readiness(State(state): State<SharedState>) -> Response {
-    match sqlx::query_scalar::<_, i32>("SELECT 1")
+    match arsenal_store::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.db)
         .await
     {
@@ -177,13 +177,14 @@ async fn last_login(
     State(state): State<SharedState>,
     CompatUser(user): CompatUser,
 ) -> Result<Json<Value>, AccessError> {
-    let at: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("SELECT COALESCE(last_login_at, created_at) FROM users WHERE id = $1")
-            .bind(user.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(AccessError::internal)?
-            .flatten();
+    let at: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
+        "SELECT COALESCE(last_login_at, created_at) FROM users WHERE id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(AccessError::internal)?
+    .flatten();
     Ok(Json(json!(last_login_millis(at))))
 }
 

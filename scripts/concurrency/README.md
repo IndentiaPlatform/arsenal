@@ -1,7 +1,7 @@
 # Multi-Replica Single-Flight Concurrency Harness (#1624)
 
 A black-box concurrency harness that runs **≥3 backend replicas** sharing one
-PostgreSQL and one S3-compatible object store (MinIO), behind a round-robin
+one IndentiaDB tenant and one S3-compatible object store (MinIO), behind a round-robin
 load balancer, and fires a storm of concurrent GETs for a single **uncached**
 large artifact through a proxy/remote repository.
 
@@ -27,7 +27,7 @@ single-flight races across replicas serving partial/truncated artifacts).
 | `assert_lib.sh` | Pure, side-effect-free assertion helpers (digest match, counter==1, blob count). Unit-tested without Docker. |
 | `run-singleflight-race.sh` | Driver: creates the proxy repo, fires N concurrent GETs, asserts A1/A2/A3, prints a PASS/FAIL summary. |
 | `test_assert_lib.sh` | Unit tests for `assert_lib.sh` + a standalone smoke test of `mock_upstream.py` (no Docker). |
-| `../../docker-compose.concurrency-e2e.yml` | Postgres + MinIO + mock upstream + ≥3 backend replicas + nginx LB. |
+| `../../docker-compose.concurrency-e2e.yml` | IndentiaDB + MinIO + mock upstream + ≥3 backend replicas + nginx LB. |
 | `../../.github/workflows/concurrency-e2e.yml` | `workflow_dispatch` + weekly schedule. **Not** on `pull_request`. |
 
 ## The mock upstream
@@ -89,11 +89,7 @@ replica that loses the lock waits up to `PROXY_SINGLEFLIGHT_LOCK_WAIT_TIMEOUT_SE
 (default 65) for the leader before fetching itself. Keep that below the
 ingress / load balancer read timeout (this harness's nginx LB allows 300 s;
 nginx-ingress defaults to 60 s), or clients are cut off and retry into a fresh
-wait. If the leader replica's node is lost mid-fill (force-deleted pod, node
-failure), its sockets close silently; server-side TCP keepalives on the lock
-session (15 s idle + 3 probes x 5 s) let Postgres reap it in about 30 s, which
-releases the lock, and the waiting replicas re-elect at once. Expect about 30 s
-of extra latency for the requests waiting on that object, not the full wait.
+wait. If the leader goes away, its lease stops renewing. Once that lease expires, a waiting replica can acquire it and fetch the object.
 
 To widen or narrow the race window, set `LATENCY_MS` / `ARTIFACT_SIZE_BYTES` on
 the `mock-upstream` service before `up` (or via the workflow inputs).

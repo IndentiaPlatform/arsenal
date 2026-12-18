@@ -13,6 +13,7 @@
 //! * `POST /exports`            validates the request, then 501 (PR2)
 //! * `POST /imports`            501 (PR3)
 
+use arsenal_store::FromRow;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -22,7 +23,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -486,7 +486,7 @@ async fn list_bundle_jobs(
     check_filter("direction", q.direction.as_deref(), JOB_DIRECTIONS)?;
     check_filter("status", q.status.as_deref(), JOB_STATUSES)?;
     let (page, per_page, offset) = page_window(q.page, q.per_page);
-    let items: Vec<BundleJob> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let items: Vec<BundleJob> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "SELECT {BUNDLE_JOB_COLUMNS} FROM bundle_jobs \
          WHERE ($1::text IS NULL OR direction = $1) AND ($2::text IS NULL OR status = $2) \
          ORDER BY created_at DESC, id LIMIT $3 OFFSET $4"
@@ -505,7 +505,7 @@ async fn list_bundle_jobs(
 }
 
 async fn fetch_job(state: &SharedState, id: Uuid) -> Result<BundleJob> {
-    sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "SELECT {BUNDLE_JOB_COLUMNS} FROM bundle_jobs WHERE id = $1"
     )))
     .bind(id)
@@ -558,7 +558,7 @@ async fn list_bundle_job_items(
     check_filter("status", q.status.as_deref(), ITEM_STATUSES)?;
     fetch_job(&state, id).await?;
     let (page, per_page, offset) = page_window(q.page, q.per_page);
-    let items: Vec<BundleJobItem> = sqlx::query_as(
+    let items: Vec<BundleJobItem> = arsenal_store::query_as(
         "SELECT id, job_id, repository_key, logical_path, sha256, size_bytes, blob_path, \
          status, artifact_id, error_message, created_at, updated_at \
          FROM bundle_items WHERE job_id = $1 AND ($2::text IS NULL OR status = $2) \
@@ -704,8 +704,8 @@ mod tests {
         use crate::api::handlers::test_db_helpers as tdh;
         use axum::http::StatusCode;
 
-        async fn seed_job(pool: &sqlx::PgPool, direction: &str) -> Uuid {
-            let id: Uuid = sqlx::query_scalar(
+        async fn seed_job(pool: &arsenal_store::StorePool, direction: &str) -> Uuid {
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO bundle_jobs (direction, repository_keys) \
                  VALUES ($1, ARRAY['libs']) RETURNING id",
             )
@@ -713,7 +713,7 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("seed bundle job");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO bundle_items (job_id, repository_key, logical_path, sha256, \
                  size_bytes, blob_path) VALUES ($1, 'libs', 'a/a-1.jar', $2, 3, $3)",
             )
@@ -838,13 +838,13 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
 
-            sqlx::query("DELETE FROM bundle_jobs WHERE id = $1")
+            arsenal_store::query("DELETE FROM bundle_jobs WHERE id = $1")
                 .bind(job)
                 .execute(&pool)
                 .await
                 .unwrap();
             let left: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM bundle_items WHERE job_id = $1")
+                arsenal_store::query_scalar("SELECT COUNT(*) FROM bundle_items WHERE job_id = $1")
                     .bind(job)
                     .fetch_one(&pool)
                     .await
@@ -861,7 +861,7 @@ mod tests {
                 return;
             };
             let job = seed_job(&pool, "import").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO bundle_scan_evidence (job_id, bundle_id, manifest_entry_index, \
                  artifact_sha256, scanner, scanned_at, verdict) \
                  VALUES ($1, $2, 0, $3, 'grype', NOW(), '{}'::jsonb)",
@@ -872,9 +872,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("evidence row");
-            let check: Option<String> = sqlx::query_scalar(
-                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
-                 WHERE conname = 'scan_results_origin_check'",
+            let check: Option<String> = arsenal_store::query_scalar(
+                "SELECT sql FROM registry_catalog WHERE type='table' AND name='scan_results' \
+                 AND instr(sql, 'scan_results_origin_check') > 0",
             )
             .fetch_optional(&pool)
             .await
@@ -884,17 +884,18 @@ mod tests {
                 check.contains("local_scan") && check.contains("imported"),
                 "{check}"
             );
-            sqlx::query("DELETE FROM bundle_jobs WHERE id = $1")
+            arsenal_store::query("DELETE FROM bundle_jobs WHERE id = $1")
                 .bind(job)
                 .execute(&pool)
                 .await
                 .unwrap();
-            let left: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM bundle_scan_evidence WHERE job_id = $1")
-                    .bind(job)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
+            let left: i64 = arsenal_store::query_scalar(
+                "SELECT COUNT(*) FROM bundle_scan_evidence WHERE job_id = $1",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
             assert_eq!(left, 0);
         }
     }

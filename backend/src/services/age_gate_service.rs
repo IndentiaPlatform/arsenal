@@ -10,10 +10,10 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -126,10 +126,10 @@ impl AgeGateRepoParams {
 /// A missing row or a failed read is an error: a repository whose
 /// configuration cannot be read must fail the request, never impersonate
 /// `enabled = false`.
-pub async fn resolve_repo_params(db: &PgPool, repository_id: Uuid) -> Result<AgeGateRepoParams> {
-    use sqlx::Row as _;
+pub async fn resolve_repo_params(db: &StorePool, repository_id: Uuid) -> Result<AgeGateRepoParams> {
+    use arsenal_store::Row as _;
 
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT key, repo_type, format, \
          age_gate_enabled, age_gate_min_age_days, age_gate_mode, upstream_url \
          FROM repositories WHERE id = $1",
@@ -144,7 +144,7 @@ pub async fn resolve_repo_params(db: &PgPool, repository_id: Uuid) -> Result<Age
         ))
     })?;
 
-    let column = |e: sqlx::Error| AppError::Database(e.to_string());
+    let column = |e: arsenal_store::Error| AppError::Database(e.to_string());
 
     Ok(AgeGateRepoParams::from_parts(
         repository_id,
@@ -199,7 +199,7 @@ pub(crate) fn legacy_upstream_fingerprint(upstream_url: Option<&str>) -> Option<
 /// approvals. Idempotent; a no-op for a URL without userinfo. Returns the
 /// number of rows moved.
 pub async fn rekey_legacy_fingerprint(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     upstream_url: Option<&str>,
 ) -> Result<u64> {
@@ -208,7 +208,7 @@ pub async fn rekey_legacy_fingerprint(
     };
     let current = upstream_fingerprint(upstream_url);
     let mut tx = db.begin().await?;
-    let moved = sqlx::query(
+    let moved = arsenal_store::query(
         "INSERT INTO age_gate_version_observations
              (repository_id, upstream_fingerprint, package_name, package_version, first_seen_at)
          SELECT repository_id, $3, package_name, package_version, first_seen_at
@@ -224,7 +224,7 @@ pub async fn rekey_legacy_fingerprint(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM age_gate_version_observations
          WHERE repository_id = $1 AND upstream_fingerprint = $2",
     )
@@ -232,7 +232,7 @@ pub async fn rekey_legacy_fingerprint(
     .bind(&legacy)
     .execute(&mut *tx)
     .await?;
-    let reviews = sqlx::query(
+    let reviews = arsenal_store::query(
         "UPDATE age_gate_reviews SET basis_upstream_fingerprint = $3
          WHERE repository_id = $1 AND basis_upstream_fingerprint = $2",
     )
@@ -250,11 +250,12 @@ pub async fn rekey_legacy_fingerprint(
 /// upstream URL carries userinfo. Best-effort and idempotent, so every replica
 /// may run it; rows an older replica writes during a rolling upgrade are
 /// picked up by the next start or by the PATCH that rotates the URL.
-pub async fn rekey_all_legacy_fingerprints(db: &PgPool) -> Result<u64> {
-    let repos: Vec<(Uuid, Option<String>)> =
-        sqlx::query_as("SELECT id, upstream_url FROM repositories WHERE upstream_url LIKE '%@%'")
-            .fetch_all(db)
-            .await?;
+pub async fn rekey_all_legacy_fingerprints(db: &StorePool) -> Result<u64> {
+    let repos: Vec<(Uuid, Option<String>)> = arsenal_store::query_as(
+        "SELECT id, upstream_url FROM repositories WHERE upstream_url LIKE '%@%'",
+    )
+    .fetch_all(db)
+    .await?;
     let mut moved = 0;
     for (id, url) in repos {
         moved += rekey_legacy_fingerprint(db, id, url.as_deref()).await?;
@@ -578,7 +579,7 @@ pub struct LastKnownGood {
     pub artifact_path: String,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+#[derive(Debug, Clone, arsenal_store::FromRow, Serialize)]
 pub struct AgeGateReview {
     pub id: Uuid,
     pub repository_id: Uuid,
@@ -594,28 +595,28 @@ pub struct AgeGateReview {
     pub last_requested_at: DateTime<Utc>,
     /// The (mode, upstream) identity the recorded basis was resolved under
     /// (migration 191). NULL on pre-identity rows; see [`ReviewIdentityMatch`].
-    #[sqlx(default)]
+    #[store(default)]
     pub basis_mode: Option<String>,
-    #[sqlx(default)]
+    #[store(default)]
     pub basis_upstream_fingerprint: Option<String>,
-    #[sqlx(default)]
+    #[store(default)]
     pub repository_key: Option<String>,
     /// Display name of the principal that recorded the current decision, and
     /// whether that principal is a machine identity (#4238).
     ///
     /// Hydrated by the two API-facing reads (`list_reviews`, `get_review_by_id`)
     /// from a `LEFT JOIN users`, the same way `promotion_history` hydrates
-    /// `promoted_by_username`. `#[sqlx(default)]` so the internal reads on the
+    /// `promoted_by_username`. `#[store(default)]` so the internal reads on the
     /// download path, which have no reason to pay for the join, keep their
     /// existing projection and leave these `None`.
-    #[sqlx(default)]
+    #[store(default)]
     pub reviewed_by_username: Option<String>,
-    #[sqlx(default)]
+    #[store(default)]
     pub reviewed_by_is_service_account: Option<bool>,
     /// An instance administrator has decided this review (migration 290): a
     /// repository administrator may still reject it, but not approve or reopen
     /// it. See [`require_may_relax_review`].
-    #[sqlx(default)]
+    #[store(default)]
     pub instance_locked: bool,
 }
 
@@ -684,8 +685,8 @@ pub struct PolicyWrite {
 /// Whether an instance administrator's lock currently holds a repository's
 /// age-gate policy (#4238). Read on the policy GET so a client can explain a
 /// refused write before attempting it.
-pub async fn repo_policy_locked(db: &PgPool, repository_id: Uuid) -> Result<bool> {
-    sqlx::query_scalar("SELECT age_gate_instance_locked FROM repositories WHERE id = $1")
+pub async fn repo_policy_locked(db: &StorePool, repository_id: Uuid) -> Result<bool> {
+    arsenal_store::query_scalar("SELECT age_gate_instance_locked FROM repositories WHERE id = $1")
         .bind(repository_id)
         .fetch_optional(db)
         .await
@@ -723,13 +724,13 @@ fn invalidate_decision_memos(repository_id: Uuid) {
 }
 
 pub struct AgeGateService {
-    db: PgPool,
+    db: StorePool,
     event_bus: Arc<EventBus>,
     metadata_cache: UpstreamMetadataCache,
 }
 
 impl AgeGateService {
-    pub fn new(db: PgPool, event_bus: Arc<EventBus>) -> Self {
+    pub fn new(db: StorePool, event_bus: Arc<EventBus>) -> Self {
         Self {
             db,
             event_bus,
@@ -964,7 +965,7 @@ impl AgeGateService {
         }
         let fingerprint = upstream_fingerprint(repo.upstream_url.as_deref());
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO age_gate_version_observations (
                  repository_id, upstream_fingerprint, package_name, package_version
              )
@@ -980,7 +981,7 @@ impl AgeGateService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        let rows: Vec<(String, DateTime<Utc>)> = arsenal_store::query_as(
             "SELECT package_version, first_seen_at
              FROM age_gate_version_observations
              WHERE repository_id = $1 AND upstream_fingerprint = $2 AND package_name = $3
@@ -1005,7 +1006,7 @@ impl AgeGateService {
         version: &str,
     ) -> Result<Option<DateTime<Utc>>> {
         let fingerprint = upstream_fingerprint(repo.upstream_url.as_deref());
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT first_seen_at FROM age_gate_version_observations
              WHERE repository_id = $1 AND upstream_fingerprint = $2
                AND package_name = $3 AND package_version = $4",
@@ -1321,7 +1322,7 @@ impl AgeGateService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<AgeGateReview>, i64)> {
-        let total: i64 = sqlx::query_scalar!(
+        let total: i64 = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*)::bigint
             FROM age_gate_reviews r
@@ -1339,7 +1340,7 @@ impl AgeGateService {
 
         // Non-macro sqlx (like every query touching the migration-185 columns)
         // so the change needs no `.sqlx` offline-metadata regeneration.
-        let rows = sqlx::query_as::<_, AgeGateReview>(
+        let rows = arsenal_store::query_as::<_, AgeGateReview>(
             r#"
             SELECT
                 r.id, r.repository_id, r.package_name, r.package_version,
@@ -1372,7 +1373,7 @@ impl AgeGateService {
     }
 
     pub async fn get_review_by_id(&self, id: Uuid) -> Result<AgeGateReview> {
-        sqlx::query_as::<_, AgeGateReview>(
+        arsenal_store::query_as::<_, AgeGateReview>(
             r#"
             SELECT
                 r.id, r.repository_id, r.package_name, r.package_version,
@@ -1428,7 +1429,7 @@ impl AgeGateService {
 
         let params = resolve_repo_params(&self.db, review.repository_id).await?;
         let fingerprint = upstream_fingerprint(params.upstream_url.as_deref());
-        let res = sqlx::query(
+        let res = arsenal_store::query(
             "UPDATE age_gate_reviews
              SET status = 'approved', reviewed_by = $2, reviewed_at = NOW(),
                  review_reason = $3, basis_mode = $4,
@@ -1492,7 +1493,7 @@ impl AgeGateService {
 
         let params = resolve_repo_params(&self.db, review.repository_id).await?;
         let fingerprint = upstream_fingerprint(params.upstream_url.as_deref());
-        let res = sqlx::query(
+        let res = arsenal_store::query(
             "UPDATE age_gate_reviews
              SET status = 'rejected', reviewed_by = $2, reviewed_at = NOW(),
                  review_reason = $3, basis_mode = $4,
@@ -1565,7 +1566,7 @@ impl AgeGateService {
         require_distinct_status(&review.status, AgeGateReviewStatus::Pending)?;
         let previous_status = review.status.clone();
 
-        let res = sqlx::query(
+        let res = arsenal_store::query(
             "UPDATE age_gate_reviews
              SET status = 'pending', reviewed_by = $2, reviewed_at = NOW(),
                  review_reason = $3,
@@ -1658,7 +1659,7 @@ impl AgeGateService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let row: Option<(bool, i32, String, bool)> = sqlx::query_as(
+        let row: Option<(bool, i32, String, bool)> = arsenal_store::query_as(
             "SELECT age_gate_enabled, age_gate_min_age_days, age_gate_mode, \
                     age_gate_instance_locked \
              FROM repositories WHERE id = $1 FOR UPDATE",
@@ -1688,7 +1689,7 @@ impl AgeGateService {
             ));
         }
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories
              SET age_gate_enabled = $2, age_gate_min_age_days = $3,
                  age_gate_mode = $4, updated_at = NOW(),
@@ -1705,7 +1706,7 @@ impl AgeGateService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if current.mode != mode {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE age_gate_reviews
                  SET upstream_published_at = NULL, basis_mode = NULL,
                      basis_upstream_fingerprint = NULL
@@ -1735,7 +1736,7 @@ impl AgeGateService {
         package_name: &str,
         exclude_version: &str,
     ) -> Result<Option<LastKnownGood>> {
-        let rows = sqlx::query!(
+        let rows = arsenal_store::query!(
             r#"
             SELECT a.version, a.path
             FROM artifacts a
@@ -1772,7 +1773,7 @@ impl AgeGateService {
         package_name: &str,
         version: &str,
     ) -> Result<Option<AgeGateReview>> {
-        sqlx::query_as::<_, AgeGateReview>(
+        arsenal_store::query_as::<_, AgeGateReview>(
             r#"
             SELECT
                 id, repository_id, package_name, package_version,
@@ -1813,7 +1814,7 @@ impl AgeGateService {
         is_new: bool,
         fingerprint: &str,
     ) -> Result<Uuid> {
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             r#"
             INSERT INTO age_gate_reviews (
                 repository_id, package_name, package_version,
@@ -1882,7 +1883,7 @@ impl AgeGateService {
         mode: AgeGateMode,
         fingerprint: &str,
     ) -> Result<Uuid> {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE age_gate_reviews
             SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL,
@@ -1918,7 +1919,7 @@ impl AgeGateService {
         mode: AgeGateMode,
         fingerprint: &str,
     ) -> Result<()> {
-        let res = sqlx::query(
+        let res = arsenal_store::query(
             r#"
             UPDATE age_gate_reviews
             SET status = 'approved', reviewed_by = NULL, reviewed_at = NOW(),
@@ -1949,8 +1950,8 @@ impl AgeGateService {
         repository_id: Uuid,
         package_name: &str,
     ) -> Result<std::collections::HashMap<String, PackageReviewRow>> {
-        use sqlx::Row as _;
-        let rows = sqlx::query(
+        use arsenal_store::Row as _;
+        let rows = arsenal_store::query(
             r#"
             SELECT package_version, status, (reviewed_by IS NULL) AS is_automatic,
                    basis_mode, basis_upstream_fingerprint
@@ -1966,7 +1967,7 @@ impl AgeGateService {
 
         rows.into_iter()
             .map(|r| {
-                let column = |e: sqlx::Error| AppError::Database(e.to_string());
+                let column = |e: arsenal_store::Error| AppError::Database(e.to_string());
                 Ok((
                     r.try_get::<String, _>("package_version").map_err(column)?,
                     PackageReviewRow {
@@ -2010,9 +2011,9 @@ impl AgeGateService {
         published_ats: &[Option<DateTime<Utc>>],
         fingerprint: &str,
     ) -> Result<()> {
-        use sqlx::Row as _;
+        use arsenal_store::Row as _;
         let stale_before = Utc::now() - chrono::Duration::seconds(REQUEST_COUNT_DEBOUNCE_SECS);
-        let rows = sqlx::query(
+        let rows = arsenal_store::query(
             r#"
             INSERT INTO age_gate_reviews (
                 repository_id, package_name, package_version,
@@ -2067,7 +2068,7 @@ impl AgeGateService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         for row in rows {
-            let column = |e: sqlx::Error| AppError::Database(e.to_string());
+            let column = |e: arsenal_store::Error| AppError::Database(e.to_string());
             let id: Uuid = row.try_get("id").map_err(column)?;
             let is_new: bool = row.try_get("is_new").map_err(column)?;
             if is_new {
@@ -2109,10 +2110,10 @@ impl AgeGateService {
     /// race: post-upgrade writes always stamp a full identity, so NULL cannot
     /// be minted anew.
     pub async fn auto_approve_aged_reviews(&self) -> Result<u64> {
-        use sqlx::Row as _;
-        let column = |e: sqlx::Error| AppError::Database(e.to_string());
+        use arsenal_store::Row as _;
+        let column = |e: arsenal_store::Error| AppError::Database(e.to_string());
 
-        let repos = sqlx::query(
+        let repos = arsenal_store::query(
             "SELECT id, age_gate_mode, age_gate_min_age_days, upstream_url
              FROM repositories WHERE age_gate_enabled = true",
         )
@@ -2129,7 +2130,7 @@ impl AgeGateService {
             let upstream_url: Option<String> = repo.try_get("upstream_url").map_err(column)?;
             let fingerprint = upstream_fingerprint(upstream_url.as_deref());
 
-            let rows = sqlx::query(
+            let rows = arsenal_store::query(
                 r#"
                 UPDATE age_gate_reviews
                 SET status = 'approved', reviewed_by = NULL, reviewed_at = NOW(),
@@ -2780,17 +2781,17 @@ mod tests {
     }
     use chrono::{Duration, TimeZone};
 
-    async fn try_db_pool() -> Option<sqlx::PgPool> {
+    async fn try_db_pool() -> Option<arsenal_store::StorePool> {
         crate::testing::try_pool_with(3).await
     }
 
-    fn lazy_pool() -> sqlx::PgPool {
-        sqlx::PgPool::connect_lazy("postgres://fake:fake@localhost/fake")
+    fn lazy_pool() -> arsenal_store::StorePool {
+        arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not contact the database")
     }
 
     async fn create_age_gate_repo(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         format: RepositoryFormat,
         min_age_days: i32,
     ) -> (Uuid, String) {
@@ -2805,7 +2806,7 @@ mod tests {
     }
 
     async fn create_age_gate_repo_with(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         format: RepositoryFormat,
         min_age_days: i32,
         mode: AgeGateMode,
@@ -2818,7 +2819,7 @@ mod tests {
             RepositoryFormat::Pypi => "pypi",
             _ => "generic",
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (
                 id, key, name, storage_path, repo_type, format, upstream_url,
                 age_gate_enabled, age_gate_min_age_days, age_gate_mode
@@ -2838,10 +2839,10 @@ mod tests {
         (id, key)
     }
 
-    async fn create_reviewer(pool: &sqlx::PgPool) -> Uuid {
+    async fn create_reviewer(pool: &arsenal_store::StorePool) -> Uuid {
         let id = Uuid::new_v4();
         let username = format!("age-gate-reviewer-{id}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
              VALUES ($1, $2, $3, 'unused', 'local', true, true)",
         )
@@ -2855,14 +2856,14 @@ mod tests {
     }
 
     async fn insert_review_row(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
         package_name: &str,
         version: &str,
         status: &str,
         published_at: Option<DateTime<Utc>>,
     ) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO age_gate_reviews (
                 repository_id, package_name, package_version, upstream_published_at, status
              )
@@ -2883,7 +2884,7 @@ mod tests {
     /// (None = automatic), for the F2 state-transition tests.
     #[allow(clippy::too_many_arguments)]
     async fn insert_review_row_with_identity(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
         package_name: &str,
         version: &str,
@@ -2893,7 +2894,7 @@ mod tests {
         basis_mode: Option<&str>,
         basis_fingerprint: Option<&str>,
     ) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO age_gate_reviews (
                 repository_id, package_name, package_version, upstream_published_at,
                 status, reviewed_by, basis_mode, basis_upstream_fingerprint
@@ -2915,13 +2916,13 @@ mod tests {
     }
 
     async fn insert_artifact(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
         package_name: &str,
         version: &str,
         path: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes, checksum_sha256,
                 content_type, storage_key, is_deleted
@@ -2953,7 +2954,7 @@ mod tests {
         };
         let (repo_id, _key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
         let old_url = "https://svc:old-4467@registry.example.test/npm";
-        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
             .bind(repo_id)
             .bind(old_url)
             .execute(&pool)
@@ -2965,7 +2966,7 @@ mod tests {
         // under the new key (a request served after the upgrade): the
         // earliest time must win.
         for (fp, age) in [(&legacy, 30), (&current, 0)] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO age_gate_version_observations \
                  (repository_id, upstream_fingerprint, package_name, package_version, first_seen_at) \
                  VALUES ($1, $2, 'pkg', '1.0.0', NOW() - make_interval(days => $3))",
@@ -2977,7 +2978,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status, \
              basis_mode, basis_upstream_fingerprint) \
              VALUES ($1, 'pkg', '2.0.0', 'approved', 'first_seen', $2)",
@@ -3000,7 +3001,7 @@ mod tests {
         // The credential rotation keeps the (now current) identity.
         let rotated = "https://svc:new-4467@registry.example.test/npm";
         assert_eq!(upstream_fingerprint(Some(rotated)), current);
-        let observations: Vec<(String, i32)> = sqlx::query_as(
+        let observations: Vec<(String, i32)> = arsenal_store::query_as(
             "SELECT upstream_fingerprint, \
              EXTRACT(DAY FROM NOW() - first_seen_at)::int \
              FROM age_gate_version_observations WHERE repository_id = $1",
@@ -3009,7 +3010,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        let basis: Option<String> = sqlx::query_scalar(
+        let basis: Option<String> = arsenal_store::query_scalar(
             "SELECT basis_upstream_fingerprint FROM age_gate_reviews WHERE repository_id = $1",
         )
         .bind(repo_id)
@@ -3248,17 +3249,19 @@ mod tests {
         let status = |id: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, String>("SELECT status FROM age_gate_reviews WHERE id = $1")
-                    .bind(id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("row")
+                arsenal_store::query_scalar::<_, String>(
+                    "SELECT status FROM age_gate_reviews WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row")
             }
         };
         let zero_status = status(zero_row).await;
         let seven_status = status(seven_row).await;
         for repo in [zero, seven] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo)
                 .execute(&pool)
                 .await;
@@ -3411,12 +3414,13 @@ mod tests {
         svc.update_repo_config(repo_id, false, 14, AgeGateMode::UpstreamPublishTime)
             .await
             .expect("update repo config");
-        let min_age_days: i32 =
-            sqlx::query_scalar("SELECT age_gate_min_age_days FROM repositories WHERE id = $1")
-                .bind(repo_id)
-                .fetch_one(&pool)
-                .await
-                .expect("config row");
+        let min_age_days: i32 = arsenal_store::query_scalar(
+            "SELECT age_gate_min_age_days FROM repositories WHERE id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("config row");
         assert_eq!(min_age_days, 14);
 
         assert!(svc.get_review_by_id(Uuid::new_v4()).await.is_err());
@@ -3551,7 +3555,7 @@ mod tests {
         assert!(packument["versions"].get("2.0.0").is_none());
         assert_eq!(packument["dist-tags"]["latest"], serde_json::json!("1.0.0"));
 
-        let request_count: i32 = sqlx::query_scalar(
+        let request_count: i32 = arsenal_store::query_scalar(
             "SELECT request_count FROM age_gate_reviews
              WHERE repository_id = $1 AND package_name = 'batch-pkg' AND package_version = '2.0.0'",
         )
@@ -3586,7 +3590,7 @@ mod tests {
         // Assert on row state, not the returned count: the sweep is global,
         // so a concurrently running test's sweep may legitimately get to the
         // aged row first.
-        let status: String = sqlx::query_scalar(
+        let status: String = arsenal_store::query_scalar(
             "SELECT status FROM age_gate_reviews
              WHERE repository_id = $1 AND package_name = 'sweep' AND package_version = '1.0.0'",
         )
@@ -3595,7 +3599,7 @@ mod tests {
         .await
         .expect("aged sweep row");
         assert_eq!(status, "approved");
-        let status: String = sqlx::query_scalar(
+        let status: String = arsenal_store::query_scalar(
             "SELECT status FROM age_gate_reviews
              WHERE repository_id = $1 AND package_name = 'sweep' AND package_version = '2.0.0'",
         )
@@ -4680,7 +4684,7 @@ mod tests {
         assert_ne!(after_repoint["1.0.0"], first["1.0.0"]);
         assert!(after_repoint["1.0.0"] > first["1.0.0"]);
 
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM age_gate_version_observations WHERE repository_id = $1",
         )
         .bind(repo_id)
@@ -4740,17 +4744,18 @@ mod tests {
         };
 
         // The review records the basis the decision was made from.
-        let recorded: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1")
-                .bind(review_id)
-                .fetch_one(&pool)
-                .await
-                .expect("review row");
+        let recorded: Option<DateTime<Utc>> = arsenal_store::query_scalar(
+            "SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1",
+        )
+        .bind(review_id)
+        .fetch_one(&pool)
+        .await
+        .expect("review row");
         assert_eq!(recorded, basis);
 
         // Age the observation past the threshold; the same request now passes
         // (and retires the pending review).
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE age_gate_version_observations SET first_seen_at = NOW() - INTERVAL '30 days'
              WHERE repository_id = $1 AND package_name = 'pkg'",
         )
@@ -4817,7 +4822,7 @@ mod tests {
         );
 
         // Once the observations themselves have aged, the versions appear.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE age_gate_version_observations SET first_seen_at = NOW() - INTERVAL '30 days'
              WHERE repository_id = $1 AND package_name = 'pkg'",
         )
@@ -4856,24 +4861,26 @@ mod tests {
             .await
             .expect("switch to first_seen");
 
-        let pending_basis: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1")
-                .bind(pending)
-                .fetch_one(&pool)
-                .await
-                .expect("pending row");
+        let pending_basis: Option<DateTime<Utc>> = arsenal_store::query_scalar(
+            "SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1",
+        )
+        .bind(pending)
+        .fetch_one(&pool)
+        .await
+        .expect("pending row");
         assert!(
             pending_basis.is_none(),
             "a publish-time basis must not survive a switch to first_seen: the \
              sweep would auto-approve on a clock the repository no longer runs"
         );
 
-        let approved_basis: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1")
-                .bind(approved)
-                .fetch_one(&pool)
-                .await
-                .expect("approved row");
+        let approved_basis: Option<DateTime<Utc>> = arsenal_store::query_scalar(
+            "SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1",
+        )
+        .bind(approved)
+        .fetch_one(&pool)
+        .await
+        .expect("approved row");
         assert!(approved_basis.is_some());
 
         // The mode is persisted and visible to the next request.
@@ -4884,21 +4891,24 @@ mod tests {
 
         // Re-applying the same mode is not a switch: it must not wipe a basis
         // that was just re-observed.
-        sqlx::query("UPDATE age_gate_reviews SET upstream_published_at = $2 WHERE id = $1")
-            .bind(pending)
-            .bind(published)
-            .execute(&pool)
-            .await
-            .expect("restore basis");
+        arsenal_store::query(
+            "UPDATE age_gate_reviews SET upstream_published_at = $2 WHERE id = $1",
+        )
+        .bind(pending)
+        .bind(published)
+        .execute(&pool)
+        .await
+        .expect("restore basis");
         svc.update_repo_config(repo_id, true, 14, AgeGateMode::FirstSeen)
             .await
             .expect("threshold-only change");
-        let untouched: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1")
-                .bind(pending)
-                .fetch_one(&pool)
-                .await
-                .expect("pending row");
+        let untouched: Option<DateTime<Utc>> = arsenal_store::query_scalar(
+            "SELECT upstream_published_at FROM age_gate_reviews WHERE id = $1",
+        )
+        .bind(pending)
+        .fetch_one(&pool)
+        .await
+        .expect("pending row");
         assert!(untouched.is_some());
     }
 
@@ -4953,12 +4963,13 @@ mod tests {
             AgeGateDecision::Block { .. }
         ));
 
-        let (status, basis_mode): (String, Option<String>) =
-            sqlx::query_as("SELECT status, basis_mode FROM age_gate_reviews WHERE id = $1")
-                .bind(review_id)
-                .fetch_one(&pool)
-                .await
-                .expect("review row");
+        let (status, basis_mode): (String, Option<String>) = arsenal_store::query_as(
+            "SELECT status, basis_mode FROM age_gate_reviews WHERE id = $1",
+        )
+        .bind(review_id)
+        .fetch_one(&pool)
+        .await
+        .expect("review row");
         assert_eq!(status, "pending", "stale automatic approval is voided");
         assert_eq!(basis_mode.as_deref(), Some("first_seen"));
     }
@@ -5021,7 +5032,7 @@ mod tests {
             AgeGateDecision::Block { .. }
         ));
         let status: String =
-            sqlx::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
+            arsenal_store::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
                 .bind(manual)
                 .fetch_one(&pool)
                 .await
@@ -5148,11 +5159,13 @@ mod tests {
         let status = |id: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, String>("SELECT status FROM age_gate_reviews WHERE id = $1")
-                    .bind(id)
-                    .fetch_one(&pool)
-                    .await
-                    .expect("row status")
+                arsenal_store::query_scalar::<_, String>(
+                    "SELECT status FROM age_gate_reviews WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row status")
             }
         };
         assert_eq!(status(current_identity).await, "approved");

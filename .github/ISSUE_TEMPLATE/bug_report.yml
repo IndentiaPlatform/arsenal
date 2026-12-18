@@ -29,7 +29,7 @@ body:
         - Deployment type: (Docker, Kubernetes, bare metal, etc.)
         - Operating System: (Linux, macOS, Windows, etc.)
         - Architecture: (amd64, arm64, etc.)
-        - Database: (PostgreSQL version)
+        - Database: (IndentiaDB version)
         - Reverse Proxy: (if any - Nginx, Caddy, etc.)
         - Network setup: (behind NAT, public IP, etc.)
       value: |

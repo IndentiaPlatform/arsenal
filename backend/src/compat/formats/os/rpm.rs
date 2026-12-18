@@ -435,7 +435,7 @@ async fn record(state: &SharedState, repo: &FmtRepo, path: &str) -> Result<bool,
     let Some(pkg) = RpmPkg::parse(&bytes) else {
         return Ok(false);
     };
-    let id: Option<Uuid> = sqlx::query_scalar(
+    let id: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
     .bind(repo.id)
@@ -447,7 +447,7 @@ async fn record(state: &SharedState, repo: &FmtRepo, path: &str) -> Result<bool,
         return Err(format!("{path} is not stored"));
     };
     let block = json!({ META_KEY: pkg });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'rpm', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = artifact_metadata.metadata || $2",
     )
@@ -466,7 +466,7 @@ fn is_package(path: &str) -> bool {
 
 /// Rewrite every metadata root of a local.
 async fn build_local(state: &SharedState, repo: &FmtRepo) -> Result<(), String> {
-    let unparsed: Vec<String> = sqlx::query_scalar(
+    let unparsed: Vec<String> = arsenal_store::query_scalar(
         "SELECT a.path FROM artifacts a \
          LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND a.path LIKE '%.rpm' \
@@ -481,7 +481,7 @@ async fn build_local(state: &SharedState, repo: &FmtRepo) -> Result<(), String> 
             tracing::warn!(error = %e, key = %repo.key, path, "RPM package not parsed");
         }
     }
-    let rows: Vec<(String, Value, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, Value, chrono::DateTime<chrono::Utc>)> = arsenal_store::query_as(
         "SELECT a.path, m.metadata -> 'compat_rpm', a.updated_at FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false AND m.metadata ? 'compat_rpm' \

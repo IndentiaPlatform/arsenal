@@ -46,6 +46,6 @@ coupling is listed here rather than hidden in a rename.
 - The cosign identity regexes and the `github.repository` conditions name
   `IndentiaPlatform/arsenal`.
 - The `ghcr.io/artifact-keeper/ci-mirror/*` images are their public upstreams
-  (`postgres`, `alpine`, `python`, `node`, `rust`, `minio/mc`, `minio/minio`),
+  (`alpine`, `python`, `node`, `rust`, `minio/mc`, `minio/minio`),
   and `ghcr.io/artifact-keeper/trivy` is `aquasecurity/trivy`.
 - `ghcr.io/indentiaplatform/arsenal-*` is where this project's own images go.

@@ -366,7 +366,7 @@ fn disposition(name: &str, version: &str) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -418,7 +418,7 @@ pub(crate) async fn intercept(
 
 // ----------------------------------------------------------------- hosted ----
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct VersionRow {
     version: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -428,13 +428,13 @@ struct VersionRow {
 /// The p2 entries of `name` on the hosted repository `repository_id`, oldest
 /// first, dist URLs on `repo_url`.
 async fn hosted_entries(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     repo_url: &str,
     name: &str,
     dev: bool,
-) -> sqlx::Result<Vec<Value>> {
-    let rows: Vec<VersionRow> = sqlx::query_as(
+) -> arsenal_store::Result<Vec<Value>> {
+    let rows: Vec<VersionRow> = arsenal_store::query_as(
         "SELECT a.version, a.created_at, am.metadata FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.name = $2 AND a.is_deleted = false \
@@ -460,7 +460,7 @@ async fn hosted_entries(
         .collect())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct DistRow {
     id: Uuid,
     size_bytes: i64,
@@ -468,12 +468,12 @@ struct DistRow {
 }
 
 async fn dist_row(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     name: &str,
     version: &str,
-) -> sqlx::Result<Option<DistRow>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Option<DistRow>> {
+    arsenal_store::query_as(
         "SELECT id, size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false \
            AND path LIKE '%.zip' \
@@ -597,7 +597,7 @@ async fn upload(ctx: &Ctx<'_>, version: &str, request: Request) -> Response {
         Err(resp) => return resp,
     };
     let metadata = json!({"name": name, "version": version, "composer": Value::Object(composer)});
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'composer', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",

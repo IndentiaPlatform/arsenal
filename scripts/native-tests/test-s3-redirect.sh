@@ -30,6 +30,7 @@
 # Cost estimate: ~$0.01 (1 PUT, 1 GET, temporary bucket)
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/../indentiadb/fixture.sh"
 
 API_URL="${API_URL:-http://localhost:8080}"
 S3_BUCKET="${S3_BUCKET:-}"
@@ -89,10 +90,7 @@ cleanup() {
 
     # Clean up database (repository set to s3 backend)
     info "Cleaning up database..."
-    docker exec artifact-keeper-db psql -U registry -d artifact_registry -c "
-        DELETE FROM artifacts WHERE repository_id IN (SELECT id FROM repositories WHERE key LIKE 's3-redirect-test-%');
-        DELETE FROM repositories WHERE key LIKE 's3-redirect-test-%';
-    " > /dev/null 2>&1 || true
+    registry_fixture cleanup "$TEST_REPO" > /dev/null 2>&1 || true
 
     pass "Cleanup complete"
 }
@@ -176,11 +174,7 @@ pass "Repository created: $REPO_ID"
 
 # Update repository to use S3 storage backend
 info "Configuring repository for S3 storage..."
-docker exec artifact-keeper-db psql -U registry -d artifact_registry -c "
-    UPDATE repositories
-    SET storage_backend = 's3', storage_path = '${TEST_REPO}'
-    WHERE key = '${TEST_REPO}'
-" > /dev/null 2>&1 || fail "Failed to update storage backend"
+registry_fixture storage "$TEST_REPO" s3 > /dev/null 2>&1 || fail "Failed to update storage backend"
 pass "Repository configured for S3"
 
 # -------------------------------------------------------------------------
@@ -198,10 +192,7 @@ UPLOAD_RESP=$(curl -sf -X PUT "${API_URL}/api/v1/repositories/${TEST_REPO}/artif
     -H "Authorization: Bearer $TOKEN" \
     --data-binary "@${TEST_FILE}" 2>&1) || fail "Failed to upload artifact"
 
-STORAGE_KEY=$(docker exec artifact-keeper-db psql -U registry -d artifact_registry -t -c "
-    SELECT storage_key FROM artifacts
-    WHERE repository_id = '$REPO_ID' AND path = 'test/redirect-test.txt'
-" | tr -d ' \n')
+STORAGE_KEY=$(registry_fixture artifact "$TEST_REPO" "test/redirect-test.txt" "storage_key" | tr -d ' \n')
 
 pass "Artifact uploaded (storage_key: ${STORAGE_KEY:0:20}...)"
 
@@ -301,11 +292,7 @@ fi
 header "Testing Scanner with S3 Backend"
 
 info "Triggering security scan on S3-backed artifact..."
-ARTIFACT_ID=$(docker exec artifact-keeper-db psql -U registry -d artifact_registry -t -c "
-    SELECT id FROM artifacts
-    WHERE repository_id = '$REPO_ID' AND path = 'test/redirect-test.txt'
-    LIMIT 1
-" | tr -d ' \n')
+ARTIFACT_ID=$(registry_fixture artifact "$TEST_REPO" "test/redirect-test.txt" "id" | tr -d ' \n')
 
 if [ -z "$ARTIFACT_ID" ] || [ "$ARTIFACT_ID" = "" ]; then
     fail "Could not find artifact ID for scan test"

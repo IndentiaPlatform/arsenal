@@ -60,7 +60,7 @@ pub fn install(state: &SharedState) {
 // Store
 // ---------------------------------------------------------------------------
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct StoredRow {
     id: i64,
     kind: String,
@@ -108,8 +108,8 @@ macro_rules! select_reports {
     };
 }
 
-async fn load(db: &sqlx::PgPool, id: i64) -> XResult<Option<Report>> {
-    let row: Option<StoredRow> = sqlx::query_as(select_reports!("WHERE id = $1"))
+async fn load(db: &arsenal_store::StorePool, id: i64) -> XResult<Option<Report>> {
+    let row: Option<StoredRow> = arsenal_store::query_as(select_reports!("WHERE id = $1"))
         .bind(id)
         .fetch_optional(db)
         .await
@@ -117,9 +117,9 @@ async fn load(db: &sqlx::PgPool, id: i64) -> XResult<Option<Report>> {
     Ok(row.and_then(StoredRow::into_report))
 }
 
-async fn load_rows(db: &sqlx::PgPool, id: i64) -> XResult<Vec<Value>> {
+async fn load_rows(db: &arsenal_store::StorePool, id: i64) -> XResult<Vec<Value>> {
     let rows: Option<Value> =
-        sqlx::query_scalar("SELECT rows FROM compat_xr_reports WHERE id = $1")
+        arsenal_store::query_scalar("SELECT rows FROM compat_xr_reports WHERE id = $1")
             .bind(id)
             .fetch_optional(db)
             .await
@@ -135,7 +135,7 @@ fn parse_id(s: &str) -> Option<i64> {
 }
 
 /// The report `seg` names, or `404 <text>`.
-async fn existing(db: &sqlx::PgPool, seg: &str, text: &str) -> XResult<Report> {
+async fn existing(db: &arsenal_store::StorePool, seg: &str, text: &str) -> XResult<Report> {
     let found = match parse_id(seg) {
         Some(id) => load(db, id).await?,
         None => None,
@@ -189,7 +189,7 @@ async fn create(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let id: i64 = sqlx::query_scalar(
+            let id: i64 = arsenal_store::query_scalar(
                 "INSERT INTO compat_xr_reports (kind, name, request, author) \
                  VALUES ($1, $2, $3, $4) RETURNING id",
             )
@@ -229,11 +229,12 @@ async fn list_kind(
     cve: bool,
 ) -> XResult<Response> {
     let page = Page::required(query)?;
-    let rows: Vec<StoredRow> = sqlx::query_as(select_reports!("WHERE (kind = 'cveSearch') = $1"))
-        .bind(cve)
-        .fetch_all(&state.db)
-        .await
-        .map_err(internal)?;
+    let rows: Vec<StoredRow> =
+        arsenal_store::query_as(select_reports!("WHERE (kind = 'cveSearch') = $1"))
+            .bind(cve)
+            .fetch_all(&state.db)
+            .await
+            .map_err(internal)?;
     let mut entries: Vec<Value> = rows
         .into_iter()
         .filter_map(StoredRow::into_report)
@@ -272,7 +273,7 @@ async fn remove(
         async {
             let id = parse_id(&seg)
                 .ok_or_else(|| XrayError::new(StatusCode::NOT_FOUND, model::NO_SUCH_ID))?;
-            let done = sqlx::query("DELETE FROM compat_xr_reports WHERE id = $1")
+            let done = arsenal_store::query("DELETE FROM compat_xr_reports WHERE id = $1")
                 .bind(id)
                 .execute(&state.db)
                 .await
@@ -368,7 +369,7 @@ async fn get_sub(
 
 async fn abort(state: &SharedState, seg: &str, user: &str) -> XResult<Response> {
     let r = existing(&state.db, seg, model::NO_SUCH_ID).await?;
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "UPDATE compat_xr_reports SET status = 'aborted', aborting_user = $2, end_time = now() \
          WHERE id = $1 AND status IN ('pending', 'running')",
     )

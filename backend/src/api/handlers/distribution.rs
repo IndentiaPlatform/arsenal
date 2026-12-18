@@ -1,6 +1,7 @@
 //! Distribution & Edge Nodes API (`/api/v1/distribution`):
 //! Edge node registration, health checks, and Release Bundle v2 distribution jobs.
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Extension, Path, State},
     http::StatusCode,
@@ -10,7 +11,6 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -189,10 +189,11 @@ pub(crate) fn aggregate_job_status(statuses: &[&str]) -> &'static str {
 }
 
 async fn list_edges(State(state): State<SharedState>) -> Result<Json<Vec<EdgeNode>>> {
-    let rows =
-        sqlx::query_as::<_, EdgeNode>("SELECT * FROM distribution_edge_nodes ORDER BY name ASC")
-            .fetch_all(&state.db)
-            .await?;
+    let rows = arsenal_store::query_as::<_, EdgeNode>(
+        "SELECT * FROM distribution_edge_nodes ORDER BY name ASC",
+    )
+    .fetch_all(&state.db)
+    .await?;
     Ok(Json(rows))
 }
 
@@ -200,11 +201,13 @@ async fn get_edge(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<EdgeNode>> {
-    let edge = sqlx::query_as::<_, EdgeNode>("SELECT * FROM distribution_edge_nodes WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Edge node '{id}' not found")))?;
+    let edge = arsenal_store::query_as::<_, EdgeNode>(
+        "SELECT * FROM distribution_edge_nodes WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Edge node '{id}' not found")))?;
     Ok(Json(edge))
 }
 
@@ -244,7 +247,7 @@ async fn create_edge(
         req.display_name.trim().to_string()
     };
 
-    let edge = sqlx::query_as::<_, EdgeNode>(
+    let edge = arsenal_store::query_as::<_, EdgeNode>(
         "INSERT INTO distribution_edge_nodes (name, display_name, url, region, zone, auth_type, api_key_ref, labels, created_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *",
@@ -275,7 +278,7 @@ async fn update_edge(
     if let Some(url) = &req.url {
         validate_edge(url.trim())?;
     }
-    let edge = sqlx::query_as::<_, EdgeNode>(
+    let edge = arsenal_store::query_as::<_, EdgeNode>(
         "UPDATE distribution_edge_nodes
          SET display_name = COALESCE($2, display_name),
              url = COALESCE($3, url),
@@ -309,7 +312,7 @@ async fn delete_edge(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
     require_admin(&auth)?;
-    let res = sqlx::query("DELETE FROM distribution_edge_nodes WHERE id = $1")
+    let res = arsenal_store::query("DELETE FROM distribution_edge_nodes WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
@@ -325,11 +328,13 @@ async fn check_edge_health(
     Path(id): Path<Uuid>,
 ) -> Result<Json<EdgeNode>> {
     require_admin(&auth)?;
-    let edge = sqlx::query_as::<_, EdgeNode>("SELECT * FROM distribution_edge_nodes WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Edge node '{id}' not found")))?;
+    let edge = arsenal_store::query_as::<_, EdgeNode>(
+        "SELECT * FROM distribution_edge_nodes WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Edge node '{id}' not found")))?;
 
     let ping_url = format!("{}/health", edge.url.trim_end_matches('/'));
     validate_edge(&ping_url)?;
@@ -348,7 +353,7 @@ async fn check_edge_health(
         Err(e) => ("offline".to_string(), Some(e.to_string())),
     };
 
-    let updated = sqlx::query_as::<_, EdgeNode>(
+    let updated = arsenal_store::query_as::<_, EdgeNode>(
         "UPDATE distribution_edge_nodes
          SET status = $2,
              last_heartbeat_at = NOW(),
@@ -367,7 +372,7 @@ async fn check_edge_health(
 }
 
 async fn list_jobs(State(state): State<SharedState>) -> Result<Json<Vec<DistributionJob>>> {
-    let rows = sqlx::query_as::<_, DistributionJob>(
+    let rows = arsenal_store::query_as::<_, DistributionJob>(
         "SELECT * FROM distribution_jobs ORDER BY created_at DESC LIMIT 100",
     )
     .fetch_all(&state.db)
@@ -379,13 +384,15 @@ async fn get_job(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DistributionJobDetail>> {
-    let job = sqlx::query_as::<_, DistributionJob>("SELECT * FROM distribution_jobs WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Distribution job '{id}' not found")))?;
+    let job = arsenal_store::query_as::<_, DistributionJob>(
+        "SELECT * FROM distribution_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound(format!("Distribution job '{id}' not found")))?;
 
-    let targets = sqlx::query_as::<_, DistributionJobTarget>(
+    let targets = arsenal_store::query_as::<_, DistributionJobTarget>(
         "SELECT * FROM distribution_job_targets WHERE job_id = $1 ORDER BY edge_node_name ASC",
     )
     .bind(id)
@@ -412,10 +419,11 @@ async fn create_distribution_job(
         ));
     }
 
-    let all_edges =
-        sqlx::query_as::<_, EdgeNode>("SELECT * FROM distribution_edge_nodes ORDER BY name ASC")
-            .fetch_all(&state.db)
-            .await?;
+    let all_edges = arsenal_store::query_as::<_, EdgeNode>(
+        "SELECT * FROM distribution_edge_nodes ORDER BY name ASC",
+    )
+    .fetch_all(&state.db)
+    .await?;
     let selected = select_target_edges(&all_edges, &req.edge_names, &req.regions);
     if selected.is_empty() {
         return Err(AppError::Validation(
@@ -423,7 +431,7 @@ async fn create_distribution_job(
         ));
     }
 
-    let job = sqlx::query_as::<_, DistributionJob>(
+    let job = arsenal_store::query_as::<_, DistributionJob>(
         "INSERT INTO distribution_jobs (release_bundle_name, release_bundle_version, operation, dry_run, status, initiated_by)
          VALUES ($1, $2, $3, $4, 'in_progress', $5)
          RETURNING *",
@@ -442,7 +450,7 @@ async fn create_distribution_job(
             "Dry run: would {} {}:{} to {}",
             req.operation, req.release_bundle_name, req.release_bundle_version, edge.url
         );
-        let target = sqlx::query_as::<_, DistributionJobTarget>(
+        let target = arsenal_store::query_as::<_, DistributionJobTarget>(
             "INSERT INTO distribution_job_targets
              (job_id, edge_node_id, edge_node_name, status, artifact_count, transferred_bytes, message, started_at, completed_at)
              VALUES ($1, $2, $3, $4, 0, 0, $5, NOW(), NOW())
@@ -466,7 +474,7 @@ async fn create_distribution_job(
         "failed": targets.iter().filter(|t| t.status == "failed").count(),
     });
 
-    let updated_job = sqlx::query_as::<_, DistributionJob>(
+    let updated_job = arsenal_store::query_as::<_, DistributionJob>(
         "UPDATE distribution_jobs
          SET status = $2, target_summary = $3, completed_at = NOW()
          WHERE id = $1

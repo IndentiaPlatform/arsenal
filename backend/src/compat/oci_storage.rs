@@ -154,13 +154,14 @@ pub(crate) async fn backend(
     state: &SharedState,
     repo_id: Uuid,
 ) -> Option<std::sync::Arc<dyn StorageBackend>> {
-    let (backend, path): (String, String) =
-        sqlx::query_as("SELECT storage_backend, storage_path FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()?;
+    let (backend, path): (String, String) = arsenal_store::query_as(
+        "SELECT storage_backend, storage_path FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()?;
     state
         .storage_for_repo(&StorageLocation { backend, path })
         .ok()
@@ -221,7 +222,7 @@ async fn manifest_sizes(
     repo_id: Uuid,
     digests: &[String],
 ) -> BTreeMap<String, i64> {
-    sqlx::query_as::<_, (String, i64)>(
+    arsenal_store::query_as::<_, (String, i64)>(
         "SELECT digest, size_bytes FROM oci_manifests WHERE repository_id = $1 AND digest = ANY($2)",
     )
     .bind(repo_id)
@@ -246,7 +247,7 @@ pub async fn tags(state: &SharedState, repo_id: Uuid, folder: &str) -> Vec<TagRo
         String,
         String,
         chrono::DateTime<chrono::Utc>,
-    )> = sqlx::query_as(
+    )> = arsenal_store::query_as(
         "SELECT name, tag, manifest_digest, manifest_content_type, updated_at FROM oci_tags \
              WHERE repository_id = $1 AND (starts_with(name || '/' || tag || '/', $2) \
                 OR starts_with($2, name || '/' || tag || '/')) \
@@ -339,7 +340,7 @@ pub async fn files(state: &SharedState, repo_id: Uuid, folder: &str) -> BTreeMap
         }
     }
     let digests: Vec<String> = blob_files.iter().map(|(_, d, _)| d.clone()).collect();
-    let sizes: BTreeMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+    let sizes: BTreeMap<String, i64> = arsenal_store::query_as::<_, (String, i64)>(
         "SELECT digest, size_bytes FROM oci_blobs WHERE repository_id = $1 AND digest = ANY($2)",
     )
     .bind(repo_id)
@@ -406,7 +407,7 @@ pub async fn properties(
     if let (Some(s), Some(d)) = (&storage, config_digest) {
         // The recorded size is checked before the blob is touched: a
         // `config.digest` naming a multi-GB layer is never loaded.
-        let blob: Option<(String, i64)> = sqlx::query_as(
+        let blob: Option<(String, i64)> = arsenal_store::query_as(
             "SELECT storage_key, size_bytes FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
         )
         .bind(repo_id)

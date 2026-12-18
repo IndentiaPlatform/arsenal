@@ -2,16 +2,16 @@
 //!
 //! Manages build lifecycle: creation, status updates, and artifact attachment.
 
+use arsenal_store::{FromRow, StorePool};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 
 /// Build service for managing CI/CD build records.
 pub struct BuildService {
-    db: PgPool,
+    db: StorePool,
 }
 
 /// A build row from the database.
@@ -85,7 +85,7 @@ pub struct BuildArtifactInput {
 
 impl BuildService {
     /// Create a new build service.
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -95,7 +95,7 @@ impl BuildService {
             return Err(AppError::Validation("Build name is required".to_string()));
         }
 
-        let build: Build = sqlx::query_as(
+        let build: Build = arsenal_store::query_as(
             r#"
             INSERT INTO builds (name, build_number, status, started_at, agent,
                                 vcs_url, vcs_revision, vcs_branch, vcs_message, metadata,
@@ -128,7 +128,7 @@ impl BuildService {
     /// before the creator was recorded, `NotFound` for no such build.
     pub async fn created_by(&self, build_id: Uuid) -> Result<Option<Uuid>> {
         let row: Option<(Option<Uuid>,)> =
-            sqlx::query_as("SELECT created_by FROM builds WHERE id = $1")
+            arsenal_store::query_as("SELECT created_by FROM builds WHERE id = $1")
                 .bind(build_id)
                 .fetch_optional(&self.db)
                 .await
@@ -155,7 +155,7 @@ impl BuildService {
         }
 
         // Compute duration_ms if finished_at is provided
-        let build: Build = sqlx::query_as(
+        let build: Build = arsenal_store::query_as(
             r#"
             UPDATE builds
             SET status = $2,
@@ -203,18 +203,13 @@ impl BuildService {
         if build_ids.is_empty() || per_build <= 0 {
             return Ok(Vec::new());
         }
-        let mut rows: Vec<BuildArtifact> = sqlx::query_as(
+        let mut rows: Vec<BuildArtifact> = arsenal_store::query_as(
             r#"
             SELECT a.id, a.build_id, a.module_name, a.name, a.path,
                    a.checksum_sha256, a.size_bytes, a.created_at
-            FROM unnest($1::uuid[]) AS b(id)
-            CROSS JOIN LATERAL (
-                SELECT ba.id, ba.build_id, ba.module_name, ba.name, ba.path,
-                       ba.checksum_sha256, ba.size_bytes, ba.created_at
-                FROM build_artifacts ba
-                WHERE ba.build_id = b.id
-                LIMIT $2
-            ) a
+            FROM (SELECT ba.*, row_number() OVER (PARTITION BY build_id ORDER BY created_at, id) AS position
+                  FROM build_artifacts ba WHERE ba.build_id = ANY($1)) a
+            WHERE a.position <= $2
             "#,
         )
         .bind(build_ids)
@@ -239,11 +234,12 @@ impl BuildService {
         }
 
         // Verify build exists
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM builds WHERE id = $1)")
-            .bind(build_id)
-            .fetch_one(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let exists: bool =
+            arsenal_store::query_scalar("SELECT EXISTS(SELECT 1 FROM builds WHERE id = $1)")
+                .bind(build_id)
+                .fetch_one(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         if !exists {
             return Err(AppError::NotFound(format!("Build {} not found", build_id)));
@@ -263,7 +259,7 @@ impl BuildService {
                 ));
             }
 
-            let row: BuildArtifact = sqlx::query_as(
+            let row: BuildArtifact = arsenal_store::query_as(
                 r#"
                 INSERT INTO build_artifacts (build_id, module_name, name, path, checksum_sha256, size_bytes)
                 VALUES ($1, $2, $3, $4, $5, $6)
@@ -284,7 +280,7 @@ impl BuildService {
         }
 
         // Update artifact_count on the build
-        sqlx::query(
+        arsenal_store::query(
             r#"
             UPDATE builds
             SET artifact_count = (SELECT COUNT(*) FROM build_artifacts WHERE build_id = $1),

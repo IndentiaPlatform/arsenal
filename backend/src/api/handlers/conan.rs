@@ -22,6 +22,7 @@
 //!   DELETE /conan/{repo_key}/v2/conans/{name}/{version}/{user}/{channel}/revisions/{rev}/packages         - Remove every binary of a recipe revision
 //!   DELETE /conan/{repo_key}/v2/conans/{name}/{version}/{user}/{channel}/revisions/{rev}/packages/{pkg_id}/revisions/{pkg_rev} - Remove a package revision
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
@@ -32,7 +33,6 @@ use axum::Extension;
 use axum::Router;
 use base64::Engine;
 use bytes::Bytes;
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
@@ -141,7 +141,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_conan_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_conan_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["conan"], "a Conan").await
 }
 
@@ -441,7 +441,7 @@ async fn users_authenticate(
     // the auth middleware rejected, so every privileged action returned 401.
     // A signed JWT is accepted by `validate_access_token_async`, which is the
     // first thing the Bearer path tries.
-    let user = sqlx::query_as!(
+    let user = arsenal_store::query_as!(
         crate::models::user::User,
         r#"SELECT id, username, email, password_hash, display_name,
            auth_provider as "auth_provider: crate::models::user::AuthProvider",
@@ -529,10 +529,10 @@ struct SearchQuery {
 /// member repositories. Returns the list of recipe references
 /// (`name/version@user/channel`) for one repository matching `like_pattern`.
 async fn search_recipes_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     like_pattern: &str,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<String>, arsenal_store::Error> {
     // Rows of a revision still being uploaded (`pending`, #4329) are not
     // published yet, so a recipe that has only those is not found.
     type Row = (
@@ -542,7 +542,7 @@ async fn search_recipes_for_repo(
         Option<String>,
         Option<String>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         r#"
         SELECT DISTINCT
             a.name,
@@ -1225,13 +1225,13 @@ async fn search(
 /// first entry of [`recipe_revisions_for_repo`], so `/latest` and `/revisions`
 /// can never disagree about a revision's time (#4335).
 async fn latest_recipe_revision_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     user: &str,
     channel: &str,
-) -> Result<Option<LatestRevision>, sqlx::Error> {
+) -> Result<Option<LatestRevision>, arsenal_store::Error> {
     Ok(
         recipe_revisions_for_repo(db, repository_id, name, version, user, channel)
             .await?
@@ -1335,18 +1335,18 @@ struct RecipeRevisionRow {
 }
 
 async fn recipe_revisions_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     user: &str,
     channel: &str,
-) -> Result<Vec<RecipeRevisionRow>, sqlx::Error> {
+) -> Result<Vec<RecipeRevisionRow>, arsenal_store::Error> {
     // Newest first; revisions stored at the same instant are ordered by
     // their newest row id, so `/latest` (the first entry, #4335) is
     // deterministic.
     // A revision still being uploaded (`pending`, #4329) is not listed.
-    let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = arsenal_store::query_as(
         r#"
         SELECT am.metadata->>'revision' AS revision,
                MAX(a.created_at) AS created_at
@@ -1494,17 +1494,17 @@ async fn recipe_revisions(
 /// we surface every `packageId` we hold for the (name, version, user, channel,
 /// recipe-revision) tuple.
 async fn package_ids_for_recipe_revision(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     user: &str,
     channel: &str,
     revision: &str,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<String>, arsenal_store::Error> {
     // A package revision still being uploaded (`pending`, #4329) does not
     // make its package id appear.
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         r#"
         SELECT DISTINCT am.metadata->>'packageId'
         FROM artifacts a
@@ -1539,15 +1539,15 @@ async fn package_ids_for_recipe_revision(
 /// conan_server's `search_packages`.
 #[allow(clippy::too_many_arguments)]
 async fn recipe_revision_exists_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     user: &str,
     channel: &str,
     revision: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         r#"
         SELECT EXISTS (
             SELECT 1
@@ -1580,15 +1580,15 @@ async fn recipe_revision_exists_for_repo(
 /// (#4334).
 #[allow(clippy::too_many_arguments)]
 async fn conaninfo_keys_for_recipe_revision(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     user: &str,
     channel: &str,
     revision: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String)>(
+) -> Result<Vec<(String, String)>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, (String, String)>(
         r#"
         SELECT DISTINCT ON (am.metadata->>'packageId')
                am.metadata->>'packageId', a.storage_key
@@ -1880,16 +1880,16 @@ async fn recipe_package_search(
 // ---------------------------------------------------------------------------
 
 async fn recipe_files_list_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     user: &str,
     channel: &str,
     revision: &str,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<String>, arsenal_store::Error> {
     // A revision still being uploaded (`pending`, #4329) has no files yet.
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         r#"
         SELECT am.metadata->>'file'
         FROM artifacts a
@@ -2036,7 +2036,7 @@ async fn recipe_file_download(
         recipe_artifact_path(&name, &version, &user, &channel, &revision, &file_path);
 
     // Look up artifact
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, size_bytes, checksum_sha256, storage_key
         FROM artifacts
@@ -2455,7 +2455,7 @@ async fn recipe_file_upload(
     .await?;
 
     // Check for duplicate — allow overwrite for the same revision
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path,
@@ -2466,7 +2466,7 @@ async fn recipe_file_upload(
 
     if let Some(existing_id) = existing {
         // Soft-delete the old version to allow re-upload within same revision
-        let _ = sqlx::query!(
+        let _ = arsenal_store::query!(
             "UPDATE artifacts SET is_deleted = true WHERE id = $1",
             existing_id,
         )
@@ -2523,7 +2523,7 @@ async fn recipe_file_upload(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -2735,11 +2735,11 @@ fn required_companions(kind: &str, manifest: &[u8]) -> Vec<Companion> {
 
 /// The files currently stored for `rev`, each with whether it is pending.
 async fn stored_revision_files(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     rev: &ConanRevisionRef<'_>,
-) -> Result<Vec<(String, bool)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, bool)>(
+) -> Result<Vec<(String, bool)>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, (String, bool)>(
         r#"
         SELECT am.metadata->>'file', am.metadata->>'pending' IS NOT NULL
         FROM artifacts a
@@ -2777,7 +2777,7 @@ async fn stored_revision_files(
 /// companions are missing.
 #[allow(clippy::result_large_err)]
 async fn conan_upload_admission(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     rev: &ConanRevisionRef<'_>,
     file_path: &str,
@@ -2827,11 +2827,11 @@ async fn conan_upload_admission(
 /// Publish every pending file of `rev`, inside the transaction that stores
 /// its manifest.
 async fn publish_conan_revision(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     repository_id: uuid::Uuid,
     rev: &ConanRevisionRef<'_>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         UPDATE artifact_metadata SET metadata = metadata - 'pending'
         WHERE artifact_id IN (
@@ -2873,12 +2873,12 @@ async fn publish_conan_revision(
 /// them. Mirrors `publish_conan_revision`'s predicate; the request headers keep
 /// a peer-replicated manifest from fanning back out.
 async fn queue_revision_push_sync_tasks(
-    db: &PgPool,
+    db: &StorePool,
     headers: &HeaderMap,
     repository_id: uuid::Uuid,
     rev: &ConanRevisionRef<'_>,
 ) {
-    let rows = sqlx::query_as::<_, (uuid::Uuid, String, i64)>(
+    let rows = arsenal_store::query_as::<_, (uuid::Uuid, String, i64)>(
         r#"
         SELECT a.id, a.path, a.size_bytes
         FROM artifacts a
@@ -2956,7 +2956,7 @@ async fn insert_conan_artifact(
         size_bytes,
     )
     .await?;
-    let artifact_id: uuid::Uuid = sqlx::query_scalar(
+    let artifact_id: uuid::Uuid = arsenal_store::query_scalar(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -2981,7 +2981,7 @@ async fn insert_conan_artifact(
     // The metadata is what every Conan listing reads, so it is written with
     // the row rather than after it: a request dropped in between used to leave
     // a row no listing could see but that still occupied its path.
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'conan', $2)
@@ -3011,13 +3011,13 @@ async fn insert_conan_artifact(
 /// [`package_revisions_for_repo`], so `/latest` and `/revisions` agree (#4335).
 /// Mirrors [`latest_recipe_revision_for_repo`].
 async fn latest_package_revision_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     revision: &str,
     package_id: &str,
-) -> Result<Option<LatestRevision>, sqlx::Error> {
+) -> Result<Option<LatestRevision>, arsenal_store::Error> {
     Ok(
         package_revisions_for_repo(db, repository_id, name, version, revision, package_id)
             .await?
@@ -3144,17 +3144,17 @@ struct PackageRevisionRow {
 }
 
 async fn package_revisions_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
     revision: &str,
     package_id: &str,
-) -> Result<Vec<PackageRevisionRow>, sqlx::Error> {
+) -> Result<Vec<PackageRevisionRow>, arsenal_store::Error> {
     // Newest first, ties broken by the newest row id, as for recipes.
     // A package revision still being uploaded (`pending`, #4329) is not
     // listed, so `conan upload` re-sends it instead of skipping it.
-    let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = arsenal_store::query_as(
         r#"
         SELECT am.metadata->>'packageRevision' AS pkg_revision,
                MAX(a.created_at) AS created_at
@@ -3314,7 +3314,7 @@ async fn package_revisions(
 
 #[allow(clippy::too_many_arguments)]
 async fn package_files_list_for_repo(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     version: &str,
@@ -3323,10 +3323,10 @@ async fn package_files_list_for_repo(
     revision: &str,
     package_id: &str,
     pkg_revision: &str,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<String>, arsenal_store::Error> {
     // A package revision still being uploaded (`pending`, #4329) has no files
     // yet: the client would otherwise download it as "corrupted".
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         r#"
         SELECT am.metadata->>'file'
         FROM artifacts a
@@ -3539,7 +3539,7 @@ async fn package_file_download(
     );
 
     // Look up artifact
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, size_bytes, checksum_sha256, storage_key
         FROM artifacts
@@ -3811,7 +3811,7 @@ async fn package_file_upload(
     .await?;
 
     // Check for duplicate — allow overwrite within same revision
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path,
@@ -3821,7 +3821,7 @@ async fn package_file_upload(
     .map_err(map_db_err)?;
 
     if let Some(existing_id) = existing {
-        let _ = sqlx::query!(
+        let _ = arsenal_store::query!(
             "UPDATE artifacts SET is_deleted = true WHERE id = $1",
             existing_id,
         )
@@ -3888,7 +3888,7 @@ async fn package_file_upload(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -3980,11 +3980,11 @@ impl RemoveTarget<'_> {
 /// many were removed. The rows go the way every other delete path sends them
 /// (`is_deleted = true`), so storage GC reclaims their bytes.
 async fn soft_delete_conan_artifacts(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     target: &RemoveTarget<'_>,
-) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+) -> Result<u64, arsenal_store::Error> {
+    let result = arsenal_store::query(
         r#"
         UPDATE artifacts SET is_deleted = true, updated_at = NOW()
         WHERE id IN (
@@ -4070,7 +4070,7 @@ async fn conan_remove(
         return Err(target.not_found());
     }
 
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+    let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo.id)
         .execute(&state.db)
         .await;
@@ -5423,7 +5423,7 @@ mod tests {
     //
     //     let Some(pool) = test_helpers::try_pool().await else { return; };
     //
-    // so they skip cleanly when `DATABASE_URL` is unset or unreachable.
+    // so they skip cleanly when `INDENTIADB_URL` is unset or unreachable.
     //
     // AuthExtension injection (resolved R2):
     //   Handlers extract `Extension<Option<AuthExtension>>`. In axum 0.7
@@ -5437,11 +5437,11 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::Arc;
 
+        use arsenal_store::StorePool;
         use axum::body::{to_bytes, Body};
         use axum::http::{Request, StatusCode};
         use axum::{Extension, Router};
         use bytes::Bytes;
-        use sqlx::PgPool;
         use tower::ServiceExt;
         use uuid::Uuid;
 
@@ -5453,12 +5453,12 @@ mod tests {
         // Pool acquisition
         // ------------------------------------------------------------------
 
-        /// Connect to the test database. Returns `None` if `DATABASE_URL` is
+        /// Connect to the test database. Returns `None` if `INDENTIADB_URL` is
         /// unset or the pool cannot be established (e.g. Postgres is not
         /// running). All DB-backed tests start with
         /// `let Some(pool) = try_pool().await else { return; };` so the suite
         /// is a no-op in environments without Postgres.
-        pub(crate) async fn try_pool() -> Option<PgPool> {
+        pub(crate) async fn try_pool() -> Option<StorePool> {
             // Skip only when no DB is configured/reachable AND not required; a
             // connect failure under AK_TESTS_REQUIRE_DB panics (no fiction-green,
             // #2924).
@@ -5476,7 +5476,7 @@ mod tests {
                 scan_worker_concurrency: None,
                 scan_worker_trivy_adapter_url: None,
                 scan_rescan_max_per_day: 0,
-                database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+                database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
                 bind_address: "127.0.0.1:0".into(),
                 log_level: "error".into(),
                 storage_backend: "filesystem".into(),
@@ -5505,11 +5505,11 @@ mod tests {
                 trivy_ignore_embedded_pom_declarations: false,
                 openscap_url: None,
                 openscap_profile: "standard".into(),
-                opensearch_url: None,
-                opensearch_username: None,
-                opensearch_password: None,
-                opensearch_allow_invalid_certs: false,
-                opensearch_index_prefix: String::new(),
+                indentiadb_search_url: None,
+                indentiadb_search_username: None,
+                indentiadb_search_password: None,
+                indentiadb_search_allow_invalid_certs: false,
+                indentiadb_search_index_prefix: String::new(),
                 scan_workspace_path: "/tmp/scan".into(),
                 demo_mode: false,
                 guest_access_enabled: true,
@@ -5562,11 +5562,7 @@ mod tests {
                 grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 database_max_connections: 20,
-                database_min_connections: 5,
                 database_acquire_timeout_secs: 30,
-                database_idle_timeout_secs: 600,
-                database_max_lifetime_secs: 1800,
-                database_tcp_keepalives: true,
                 auth_max_concurrency: crate::services::auth_service::TEST_AUTH_MAX_CONCURRENCY,
                 global_max_concurrency: 512,
                 global_request_timeout_secs: 120,
@@ -5656,7 +5652,7 @@ mod tests {
         /// Build a `SharedState` backed by `FilesystemStorage` rooted at
         /// `storage_path`. Pattern mirrored from
         /// `backend/tests/incus_upload_tests.rs::build_state`.
-        pub fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+        pub fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
             let storage: Arc<dyn crate::storage::StorageBackend> = Arc::new(
                 crate::storage::filesystem::FilesystemStorage::new(storage_path),
             );
@@ -5685,7 +5681,7 @@ mod tests {
         /// Insert a test user with a bcrypt-hashed password (cost=4 for speed).
         /// Returns `(user_id, username, password)`. Username is UUID-suffixed
         /// so parallel tests on the same DB do not collide.
-        pub(crate) async fn create_user(pool: &PgPool) -> (Uuid, String, String) {
+        pub(crate) async fn create_user(pool: &StorePool) -> (Uuid, String, String) {
             let id = Uuid::new_v4();
             let username = format!("conan-test-u-{}", id);
             let password = "conan-test-pw".to_string();
@@ -5693,7 +5689,7 @@ mod tests {
             // Watermark columns backdated 60s: conan tests login via the
             // real endpoint, whose token must not race the DB-clock-stamped
             // creation watermark across node clock skew.
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active,
                                    password_changed_at, privileges_changed_at, created_at, updated_at)
@@ -5716,7 +5712,7 @@ mod tests {
         /// `repo_type` is `"local"` | `"remote"` | `"virtual"`. The repo key is
         /// UUID-suffixed so parallel tests on the same DB do not collide.
         pub(crate) async fn create_conan_repo(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_type: &str,
         ) -> (Uuid, String, PathBuf) {
             let id = Uuid::new_v4();
@@ -5736,7 +5732,7 @@ mod tests {
                  VALUES ($1, $2, $3, $4, '{}'::repository_type, 'conan'::repository_format, $5)",
                 repo_type
             );
-            sqlx::query(sqlx::AssertSqlSafe(&*sql))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
                 .bind(id)
                 .bind(&key)
                 .bind(format!("conan-test-{}", id))
@@ -5900,7 +5896,7 @@ mod tests {
 
         #[allow(clippy::too_many_arguments)]
         pub(crate) async fn seed_recipe_row(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             name: &str,
             version: &str,
@@ -5932,7 +5928,7 @@ mod tests {
             // don't silently mask test errors.
             let checksum = format!("{:0>64}", artifact_id.simple().to_string());
 
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, path, name, version, size_bytes,
@@ -5964,7 +5960,7 @@ mod tests {
                 "file": file_name.trim_start_matches('/'),
             });
 
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifact_metadata (artifact_id, format, metadata)
                 VALUES ($1, 'conan', $2)
@@ -5981,7 +5977,7 @@ mod tests {
 
         #[allow(clippy::too_many_arguments)]
         pub(crate) async fn seed_package_row(
-            pool: &PgPool,
+            pool: &StorePool,
             repo_id: Uuid,
             name: &str,
             version: &str,
@@ -6017,7 +6013,7 @@ mod tests {
             );
             let checksum = format!("{:0>64}", artifact_id.simple().to_string());
 
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, path, name, version, size_bytes,
@@ -6051,7 +6047,7 @@ mod tests {
                 "file": file_name.trim_start_matches('/'),
             });
 
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifact_metadata (artifact_id, format, metadata)
                 VALUES ($1, 'conan', $2)
@@ -6097,23 +6093,23 @@ mod tests {
 
         /// Delete all test rows in FK-order: artifact_metadata → artifacts →
         /// repositories → users.
-        pub(crate) async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-            let _ = sqlx::query(
+        pub(crate) async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+            let _ = arsenal_store::query(
                 "DELETE FROM artifact_metadata WHERE artifact_id IN \
                  (SELECT id FROM artifacts WHERE repository_id = $1)",
             )
             .bind(repo_id)
             .execute(pool)
             .await;
-            let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .execute(pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(pool)
                 .await;
@@ -6129,7 +6125,7 @@ mod tests {
         /// `TestFixture::setup("local")` at the start and
         /// `fixture.teardown().await` at the end.
         pub struct TestFixture {
-            pub pool: PgPool,
+            pub pool: StorePool,
             pub user_id: Uuid,
             pub username: String,
             pub repo_id: Uuid,
@@ -6141,7 +6137,7 @@ mod tests {
 
         impl TestFixture {
             /// Create a full test environment: pool, user, repo, state, auth.
-            /// Returns `None` when `DATABASE_URL` is absent (the test skips).
+            /// Returns `None` when `INDENTIADB_URL` is absent (the test skips).
             pub(crate) async fn setup(repo_type: &str) -> Option<Self> {
                 let pool = try_pool().await?;
                 let (user_id, username, _pw) = create_user(&pool).await;
@@ -6524,7 +6520,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Agent 1 — users_authenticate, check_credentials, search handlers.
     //
-    // All tests are DB-backed and no-op when `DATABASE_URL` is unreachable.
+    // All tests are DB-backed and no-op when `INDENTIADB_URL` is unreachable.
     // -----------------------------------------------------------------------
     #[allow(clippy::disallowed_methods)]
     // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
@@ -6681,7 +6677,7 @@ mod tests {
             // flipped to is_active=false. The same SQL filter (`AND is_active
             // = true`) excludes it, and the handler must 401 the same way.
             // This proves the inactive-user branch is also defended.
-            sqlx::query("UPDATE users SET is_active = false WHERE id = $1")
+            arsenal_store::query("UPDATE users SET is_active = false WHERE id = $1")
                 .bind(real_user_id)
                 .execute(&pool)
                 .await
@@ -6724,7 +6720,7 @@ mod tests {
             let repo_key = format!("mvn-test-{}", repo_id);
             let storage_dir = std::env::temp_dir().join(format!("mvn-test-{}", repo_id));
             std::fs::create_dir_all(&storage_dir).expect("create storage dir");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
                  VALUES ($1, $2, $3, $4, 'local'::repository_type, 'maven'::repository_format)",
             )
@@ -7007,7 +7003,7 @@ mod tests {
                 "conanfile.py",
             )
             .await;
-            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
                 .bind(hidden)
                 .execute(&f.pool)
                 .await
@@ -7109,7 +7105,7 @@ mod tests {
 
             // Verify the artifact row + metadata landed.
             let art_path = "uplib/1.0/_/_/revisions/rev1/files/conanfile.py".to_string();
-            let checksum: String = sqlx::query_scalar(
+            let checksum: String = arsenal_store::query_scalar(
                 "SELECT checksum_sha256 FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
@@ -7119,7 +7115,7 @@ mod tests {
             .await
             .expect("artifact row must exist");
 
-            let meta_type: String = sqlx::query_scalar(
+            let meta_type: String = arsenal_store::query_scalar(
                 "SELECT am.metadata->>'type' FROM artifact_metadata am \
                  JOIN artifacts a ON a.id = am.artifact_id \
                  WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",
@@ -7131,7 +7127,7 @@ mod tests {
             .expect("metadata row must exist");
             assert_eq!(meta_type, "recipe");
 
-            let meta_format: String = sqlx::query_scalar(
+            let meta_format: String = arsenal_store::query_scalar(
                 "SELECT am.format::text FROM artifact_metadata am \
                  JOIN artifacts a ON a.id = am.artifact_id \
                  WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false",
@@ -7191,7 +7187,7 @@ mod tests {
 
             // Exactly one non-deleted row at that path.
             let art_path = "relib/1.0/_/_/revisions/rev1/files/conanfile.py".to_string();
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
             .bind(f.repo_id)
@@ -7203,7 +7199,7 @@ mod tests {
 
             use sha2::{Digest, Sha256};
             let want = format!("{:x}", Sha256::digest(new_body));
-            let got: String = sqlx::query_scalar(
+            let got: String = arsenal_store::query_scalar(
                 "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
             .bind(f.repo_id)
@@ -7311,7 +7307,7 @@ mod tests {
             let auth = make_auth(user_id, &username);
 
             let before: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
                     .bind(repo_id)
                     .fetch_one(&pool)
                     .await
@@ -7335,7 +7331,7 @@ mod tests {
             assert_eq!(status, StatusCode::CREATED);
 
             let after: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
                     .bind(repo_id)
                     .fetch_one(&pool)
                     .await
@@ -7397,7 +7393,7 @@ mod tests {
                 assert_eq!(status, StatusCode::CREATED);
             }
 
-            let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            let rows: Vec<(String, serde_json::Value)> = arsenal_store::query_as(
                 "SELECT version, metadata FROM packages \
                  WHERE repository_id = $1 AND name = 'zlib'",
             )
@@ -7416,7 +7412,7 @@ mod tests {
             assert_eq!(metadata["reference"], "zlib/1.3.1@_/_");
 
             // The per-version row must land too.
-            let version_count: i64 = sqlx::query_scalar(
+            let version_count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM package_versions pv \
                  JOIN packages p ON p.id = pv.package_id \
                  WHERE p.repository_id = $1 AND p.name = 'zlib' \
@@ -7464,7 +7460,7 @@ mod tests {
                 assert_eq!(status, StatusCode::CREATED);
             }
 
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM packages \
                  WHERE repository_id = $1 AND name = 'zlib'",
             )
@@ -7512,7 +7508,7 @@ mod tests {
             }
 
             let mut names: Vec<String> =
-                sqlx::query_scalar("SELECT name FROM packages WHERE repository_id = $1")
+                arsenal_store::query_scalar("SELECT name FROM packages WHERE repository_id = $1")
                     .bind(f.repo_id)
                     .fetch_all(&f.pool)
                     .await
@@ -7689,11 +7685,13 @@ mod tests {
             .await;
 
             // Force identical created_at on both rows.
-            sqlx::query("UPDATE artifacts SET created_at = NOW() WHERE id = ANY($1::uuid[])")
-                .bind(vec![a1, a2])
-                .execute(&pool)
-                .await
-                .expect("normalize created_at");
+            arsenal_store::query(
+                "UPDATE artifacts SET created_at = NOW() WHERE id = ANY($1::uuid[])",
+            )
+            .bind(vec![a1, a2])
+            .execute(&pool)
+            .await
+            .expect("normalize created_at");
 
             // Expected winner under `ORDER BY created_at DESC, id DESC`: max(id).
             let (winner_id, winner_label) = if a1 > a2 {
@@ -7843,7 +7841,7 @@ mod tests {
             )
             .await;
 
-            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
                 .bind(deleted_id)
                 .execute(&pool)
                 .await
@@ -8141,7 +8139,7 @@ mod tests {
             .await;
             assert_eq!(s, StatusCode::CREATED);
 
-            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+            arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
                 .bind(repo_id)
                 .execute(&pool)
                 .await
@@ -8206,7 +8204,7 @@ mod tests {
                 "zlib/1.2.13/_/_/revisions/recrev1/packages/pkgid1/revisions/pkgrev1/files/conan_package.tgz";
             let expected_sha = format!("{:x}", Sha256::digest(&body));
 
-            let row: (String, i64, String) = sqlx::query_as(
+            let row: (String, i64, String) = arsenal_store::query_as(
                 "SELECT path, size_bytes, checksum_sha256 FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
@@ -8219,7 +8217,7 @@ mod tests {
             assert_eq!(row.1, body.len() as i64);
             assert_eq!(row.2, expected_sha);
 
-            let meta: (String, serde_json::Value) = sqlx::query_as(
+            let meta: (String, serde_json::Value) = arsenal_store::query_as(
                 "SELECT am.format, am.metadata FROM artifact_metadata am \
                  JOIN artifacts a ON a.id = am.artifact_id \
                  WHERE a.repository_id = $1 AND a.path = $2",
@@ -8317,7 +8315,7 @@ mod tests {
             let auth = make_auth(user_id, &username);
 
             let before: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
                     .bind(repo_id)
                     .fetch_one(&pool)
                     .await
@@ -8344,7 +8342,7 @@ mod tests {
             assert_eq!(status, StatusCode::CREATED);
 
             let after: chrono::DateTime<chrono::Utc> =
-                sqlx::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
+                arsenal_store::query_scalar("SELECT updated_at FROM repositories WHERE id = $1")
                     .bind(repo_id)
                     .fetch_one(&pool)
                     .await
@@ -8426,7 +8424,7 @@ mod tests {
             // Exactly one non-deleted artifacts row must remain at that path.
             let expected_path =
                 "fmt/9.1.0/_/_/revisions/rec/packages/pid/revisions/prev/files/conan_package.tgz";
-            let live_count: i64 = sqlx::query_scalar(
+            let live_count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
@@ -8442,7 +8440,7 @@ mod tests {
 
             // And the stored checksum must match the second upload's bytes.
             let expected_sha = format!("{:x}", Sha256::digest(&body_v2));
-            let stored_sha: String = sqlx::query_scalar(
+            let stored_sha: String = arsenal_store::query_scalar(
                 "SELECT checksum_sha256 FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
             )
@@ -8935,7 +8933,7 @@ mod agent2_recipe_reads {
             let path = format!("tbreak/1.0/_/_/revisions/{}/files/conanfile.py", rev);
             let storage_key = format!("conan/tbreak/1.0/_/_/recipe/{}/conanfile.py", rev);
             let checksum = format!("{:0>64}", aid.simple().to_string());
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, path, name, version, size_bytes,
@@ -8962,7 +8960,7 @@ mod agent2_recipe_reads {
                 "type": "recipe",
                 "file": "conanfile.py",
             });
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifact_metadata (artifact_id, format, metadata)
                 VALUES ($1, 'conan', $2)
@@ -9036,7 +9034,7 @@ mod agent2_recipe_reads {
         let auth = make_auth(user_id, "dummy");
 
         // Link the local repo as a member of the virtual repo.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -9099,13 +9097,13 @@ mod agent2_recipe_reads {
         );
 
         // Cleanup: drop the membership row first, then the artifacts/repos.
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_repo_id)
             .execute(&pool)
             .await;
         cleanup(&pool, local_repo_id, user_id).await;
         // Virtual repo has no artifacts; just drop the row.
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_repo_id)
             .execute(&pool)
             .await;
@@ -9297,7 +9295,7 @@ mod agent2_recipe_reads {
         )
         .await;
         // Soft-delete a_del.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(a_del)
             .execute(&pool)
             .await
@@ -9758,7 +9756,7 @@ mod agent2_recipe_reads {
         assert!(put_status.is_success(), "upload failed: {}", put_status);
 
         // Soft-delete the artifact row.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true \
              WHERE repository_id = $1 AND name = 'soft'",
         )
@@ -9799,7 +9797,7 @@ mod agent2_recipe_reads {
     /// returned resources at the end.
     #[allow(clippy::type_complexity)]
     async fn setup_virtual_with_member(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
     ) -> (
         Uuid,
         String,
@@ -9815,7 +9813,7 @@ mod agent2_recipe_reads {
         let (virtual_id, virtual_key, virtual_dir) = create_conan_repo(pool, "virtual").await;
         let state = build_state(pool.clone(), virtual_dir.to_str().unwrap());
         let auth = make_auth(user_id, "dummy");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -9844,19 +9842,19 @@ mod agent2_recipe_reads {
     }
 
     async fn cleanup_virtual_pair(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         virtual_id: Uuid,
         member_id: Uuid,
         virtual_dir: &std::path::Path,
         member_dir: &std::path::Path,
         user_id: Uuid,
     ) {
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(pool)
             .await;
         cleanup(pool, member_id, user_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(pool)
             .await;
@@ -10710,7 +10708,7 @@ mod agent2_recipe_reads {
             )
             .await
             .expect("mint short-lived token");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE api_tokens SET expires_at = NOW() + interval '5 minutes' WHERE id = $1",
         )
         .bind(short_id)
@@ -10999,7 +10997,7 @@ mod not_found_3887 {
         let (outsider_id, _u2, _p2) = create_user(&pool).await;
         let (member_id, _mk, member_dir) = create_conan_repo(&pool, "local").await;
         let (virtual_id, virtual_key, virtual_dir) = create_conan_repo(&pool, "virtual").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -11045,12 +11043,12 @@ mod not_found_3887 {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
         cleanup(&pool, member_id, reader_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await;
@@ -11305,7 +11303,7 @@ mod not_found_3887 {
             let fx = tdh::Fixture::setup("virtual", "conan").await?;
             let server = upstream_answering(template).await;
             let (member_id, _mk, member_dir) = tdh::create_repo(&fx.pool, "remote", "conan").await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2",
             )
             .bind(server.uri())
@@ -11367,7 +11365,7 @@ mod not_found_3887 {
         let (virtual_id, virtual_key, virtual_dir) = create_conan_repo(&pool, "virtual").await;
         // Public virtual so both callers pass the URL-repo gate; PRIVATE member
         // readable by `reader` only.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(virtual_id)
             .execute(&pool)
             .await
@@ -11433,14 +11431,14 @@ mod not_found_3887 {
             anon_hidden.push(call(uri.clone(), None).await);
         }
         // Now make the revision genuinely absent and probe the SAME URLs.
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM artifact_metadata WHERE artifact_id IN \
              (SELECT id FROM artifacts WHERE repository_id = $1)",
         )
         .bind(member_id)
         .execute(&pool)
         .await;
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(member_id)
             .execute(&pool)
             .await;
@@ -11485,13 +11483,15 @@ mod latest_time_4335 {
 
     const STORED: &str = "2021-03-04T05:06:07.123456+00:00";
 
-    async fn backdate(pool: &sqlx::PgPool, repo_id: uuid::Uuid) {
-        sqlx::query("UPDATE artifacts SET created_at = $2::timestamptz WHERE repository_id = $1")
-            .bind(repo_id)
-            .bind(STORED)
-            .execute(pool)
-            .await
-            .expect("backdate rows");
+    async fn backdate(pool: &arsenal_store::StorePool, repo_id: uuid::Uuid) {
+        arsenal_store::query(
+            "UPDATE artifacts SET created_at = $2::timestamptz WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .bind(STORED)
+        .execute(pool)
+        .await
+        .expect("backdate rows");
     }
 
     fn json(body: &bytes::Bytes) -> serde_json::Value {
@@ -11593,12 +11593,14 @@ mod latest_time_4335 {
         ] {
             for file in ["conanfile.py", "conanmanifest.txt"] {
                 let id = seed_recipe_row(&pool, repo_id, "ltwo", "1.0", "_", "_", rev, file).await;
-                sqlx::query("UPDATE artifacts SET created_at = $2::timestamptz WHERE id = $1")
-                    .bind(id)
-                    .bind(at)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                arsenal_store::query(
+                    "UPDATE artifacts SET created_at = $2::timestamptz WHERE id = $1",
+                )
+                .bind(id)
+                .bind(at)
+                .execute(&pool)
+                .await
+                .unwrap();
             }
         }
         let app = router_with_auth(state, make_auth(user_id, "u"));
@@ -11736,7 +11738,7 @@ mod package_search_settings_4334 {
         let (user_id, _u, _p) = create_user(&pool).await;
         let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
         let (virt_id, virt_key, vdir) = create_conan_repo(&pool, "virtual").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -11758,7 +11760,7 @@ mod package_search_settings_4334 {
             )),
         )
         .await;
-        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
             .bind(virt_id)
             .execute(&pool)
             .await;
@@ -11824,8 +11826,8 @@ mod remove_4333 {
         }
     }
 
-    async fn live_rows(pool: &sqlx::PgPool, repo_id: uuid::Uuid) -> i64 {
-        sqlx::query_scalar(
+    async fn live_rows(pool: &arsenal_store::StorePool, repo_id: uuid::Uuid) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -12325,7 +12327,7 @@ mod atomic_upload_4329 {
             .unwrap();
         let (status, _) = send(router_with_auth(state, auth), req).await;
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -12373,9 +12375,11 @@ mod repo_scoped_keys_4694 {
     const PID: &str = "4694pid";
     const PREV: &str = "4694prev";
 
-    async fn cloud_conan_repo(pool: &sqlx::PgPool) -> (uuid::Uuid, String, std::path::PathBuf) {
+    async fn cloud_conan_repo(
+        pool: &arsenal_store::StorePool,
+    ) -> (uuid::Uuid, String, std::path::PathBuf) {
         let (repo_id, repo_key, dir) = create_conan_repo(pool, "local").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -12458,7 +12462,7 @@ mod repo_scoped_keys_4694 {
             let statuses = publish(&state, &auth, repo_key).await;
             let recipe = download(&state, recipe_uri(repo_key, "conanfile.py")).await;
             let package = download(&state, package_uri(repo_key, "conan_package.tgz")).await;
-            let keys: Vec<String> = sqlx::query_scalar(
+            let keys: Vec<String> = arsenal_store::query_scalar(
                 "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
             )
             .bind(repo_id)
@@ -12524,11 +12528,12 @@ mod repo_scoped_keys_4694 {
             "conanfile.py",
         )
         .await;
-        let row_key: String = sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE id = $1")
-            .bind(artifact_id)
-            .fetch_one(&pool)
-            .await
-            .expect("seeded row");
+        let row_key: String =
+            arsenal_store::query_scalar("SELECT storage_key FROM artifacts WHERE id = $1")
+                .bind(artifact_id)
+                .fetch_one(&pool)
+                .await
+                .expect("seeded row");
         mem.put(&legacy_key, bytes::Bytes::from_static(b"legacy recipe"))
             .await
             .expect("seed legacy object");
@@ -12548,7 +12553,7 @@ mod repo_scoped_keys_4694 {
         )
         .await;
         let after = download(&state, recipe_uri(&repo_key, "conanfile.py")).await;
-        let new_key: Option<String> = sqlx::query_scalar(
+        let new_key: Option<String> = arsenal_store::query_scalar(
             "SELECT storage_key FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(repo_id)
@@ -13101,7 +13106,7 @@ mod streaming_5364 {
         };
         let (user_id, username, _p) = create_user(&pool).await;
         let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -13160,7 +13165,7 @@ mod streaming_5364 {
             format!("/{repo_key}/v2/conans/big5364/1.0/_/_/revisions/{RREV}/files/conanfile.py"),
         )
         .await;
-        let stored_checksum: Option<String> = sqlx::query_scalar(
+        let stored_checksum: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false AND path LIKE '%conan_package.tgz'",
         )
@@ -13222,7 +13227,7 @@ mod streaming_5364 {
             &manifest,
         )
         .await;
-        let rows: i64 = sqlx::query_scalar(
+        let rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(f.repo_id)

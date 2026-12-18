@@ -13,19 +13,19 @@
 //! version no longer shadows remote members for other versions of the
 //! same coordinate (#2328).
 //!
-//! Requires a PostgreSQL database with migrations applied. Run with:
+//! Requires an isolated IndentiaDB tenant. Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test maven_virtual_groupid_shadowing_test -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::proxy_helpers::virtual_non_remote_owns_maven_gav;
 
-async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
+async fn insert_repo(pool: &StorePool, key: &str, repo_type: &str) -> Uuid {
     let id = Uuid::new_v4();
     let storage_path = format!("/tmp/test-artifacts/{}", id);
     // The `check_upstream_url` table constraint requires Remote repos
@@ -36,7 +36,7 @@ async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
     } else {
         None
     };
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO repositories (id, key, name, format, repo_type, storage_path, upstream_url)
         VALUES ($1, $2, $2, 'maven'::repository_format, $3::repository_type, $4, $5)
@@ -53,8 +53,8 @@ async fn insert_repo(pool: &PgPool, key: &str, repo_type: &str) -> Uuid {
     id
 }
 
-async fn add_virtual_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
-    sqlx::query(
+async fn add_virtual_member(pool: &StorePool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
+    arsenal_store::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
          VALUES ($1, $2, $3)",
     )
@@ -69,14 +69,14 @@ async fn add_virtual_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, pr
 /// Insert an artifact row that mirrors how Maven upload stores it:
 /// `path` is the full Maven 2 path, `name` is just the artifactId.
 async fn insert_maven_artifact(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     path: &str,
     artifact_id: &str,
     version: &str,
 ) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (
             id, repository_id, path, name, version,
@@ -100,14 +100,14 @@ async fn insert_maven_artifact(
     id
 }
 
-async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_ids: &[Uuid]) {
-    sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+async fn cleanup(pool: &StorePool, virtual_id: Uuid, member_ids: &[Uuid]) {
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
         .bind(virtual_id)
         .execute(pool)
         .await
         .ok();
     for &m in member_ids {
-        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(m)
             .execute(pool)
             .await
@@ -115,7 +115,7 @@ async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_ids: &[Uuid]) {
     }
     let mut ids = member_ids.to_vec();
     ids.push(virtual_id);
-    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM repositories WHERE id = ANY($1)")
         .bind(&ids)
         .execute(pool)
         .await
@@ -128,9 +128,9 @@ async fn cleanup(pool: &PgPool, virtual_id: Uuid, member_ids: &[Uuid]) {
 #[tokio::test]
 #[ignore]
 async fn maven_shadowing_guard_does_not_fire_across_different_groupids() {
-    let pool = PgPool::connect(
-        &std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must be set to run this integration test"),
+    let pool = StorePool::connect(
+        &std::env::var("INDENTIADB_URL")
+            .expect("INDENTIADB_URL must be set to run this integration test"),
     )
     .await
     .expect("connect");
@@ -214,9 +214,9 @@ async fn maven_shadowing_guard_does_not_fire_across_different_groupids() {
 #[tokio::test]
 #[ignore]
 async fn maven_shadowing_guard_no_non_remote_members_returns_false() {
-    let pool = PgPool::connect(
-        &std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must be set to run this integration test"),
+    let pool = StorePool::connect(
+        &std::env::var("INDENTIADB_URL")
+            .expect("INDENTIADB_URL must be set to run this integration test"),
     )
     .await
     .expect("connect");
@@ -242,9 +242,9 @@ async fn maven_shadowing_guard_no_non_remote_members_returns_false() {
 #[tokio::test]
 #[ignore]
 async fn maven_shadowing_guard_escapes_like_metachars() {
-    let pool = PgPool::connect(
-        &std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must be set to run this integration test"),
+    let pool = StorePool::connect(
+        &std::env::var("INDENTIADB_URL")
+            .expect("INDENTIADB_URL must be set to run this integration test"),
     )
     .await
     .expect("connect");

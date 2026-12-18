@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -19,7 +20,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -72,8 +72,8 @@ macro_rules! columns {
     };
 }
 
-async fn find(db: &PgPool, name: &str, key: Option<&str>) -> XResult<Option<Watch>> {
-    sqlx::query_as(concat!(
+async fn find(db: &StorePool, name: &str, key: Option<&str>) -> XResult<Option<Watch>> {
+    arsenal_store::query_as(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_xr_watches WHERE name = $1"
@@ -85,8 +85,8 @@ async fn find(db: &PgPool, name: &str, key: Option<&str>) -> XResult<Option<Watc
     .map_err(db_error)
 }
 
-async fn all(db: &PgPool, key: Option<&str>) -> XResult<Vec<Watch>> {
-    sqlx::query_as(concat!(
+async fn all(db: &StorePool, key: Option<&str>) -> XResult<Vec<Watch>> {
+    arsenal_store::query_as(concat!(
         "SELECT ",
         columns!(),
         " FROM compat_xr_watches WHERE ($1::text IS NULL OR project_key = $1) ORDER BY name"
@@ -98,8 +98,8 @@ async fn all(db: &PgPool, key: Option<&str>) -> XResult<Vec<Watch>> {
 }
 
 /// The policies a watch assigns, in assignment order.
-async fn assigned(db: &PgPool, watch: Uuid) -> XResult<Vec<Policy>> {
-    sqlx::query_as(
+async fn assigned(db: &StorePool, watch: Uuid) -> XResult<Vec<Policy>> {
+    arsenal_store::query_as(
         "SELECT p.id, p.name, p.project_key, p.type, p.description, p.rules, p.author,
                 p.created_at, p.modified_at
            FROM compat_xr_watch_policies wp
@@ -113,7 +113,7 @@ async fn assigned(db: &PgPool, watch: Uuid) -> XResult<Vec<Policy>> {
     .map_err(db_error)
 }
 
-async fn v2_doc(db: &PgPool, w: &Watch) -> XResult<Value> {
+async fn v2_doc(db: &StorePool, w: &Watch) -> XResult<Value> {
     let pairs: Vec<(String, String)> = assigned(db, w.id)
         .await?
         .into_iter()
@@ -122,7 +122,7 @@ async fn v2_doc(db: &PgPool, w: &Watch) -> XResult<Value> {
     Ok(w.v2_doc(&pairs))
 }
 
-async fn v1_doc(db: &PgPool, c: &Caller, w: &Watch) -> XResult<Value> {
+async fn v1_doc(db: &StorePool, c: &Caller, w: &Watch) -> XResult<Value> {
     let policies = assigned(db, w.id).await?;
     let mut rights = c.rights(w.project_key.as_deref());
     // Every authenticated caller reads watches.
@@ -198,7 +198,7 @@ async fn read_v1(
 
 /// Completes the resources from the store: a named build must exist, a
 /// repository gains its `repo_type`.
-async fn complete_resources(db: &PgPool, resources: &mut [Map<String, Value>]) -> XResult<()> {
+async fn complete_resources(db: &StorePool, resources: &mut [Map<String, Value>]) -> XResult<()> {
     for r in resources.iter_mut() {
         let kind = r.get("type").and_then(Value::as_str).unwrap_or_default();
         let name = r
@@ -208,7 +208,7 @@ async fn complete_resources(db: &PgPool, resources: &mut [Map<String, Value>]) -
             .to_string();
         match kind {
             "build" => {
-                let known: bool = sqlx::query_scalar(
+                let known: bool = arsenal_store::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM compat_build_info WHERE name = $1)",
                 )
                 .bind(&name)
@@ -220,12 +220,13 @@ async fn complete_resources(db: &PgPool, resources: &mut [Map<String, Value>]) -
                 }
             }
             "repository" => {
-                let t: Option<String> =
-                    sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE key = $1")
-                        .bind(&name)
-                        .fetch_optional(db)
-                        .await
-                        .map_err(db_error)?;
+                let t: Option<String> = arsenal_store::query_scalar(
+                    "SELECT repo_type::text FROM repositories WHERE key = $1",
+                )
+                .bind(&name)
+                .fetch_optional(db)
+                .await
+                .map_err(db_error)?;
                 if let Some(t) = t {
                     r.insert("repo_type".into(), json!(t));
                 }
@@ -237,11 +238,11 @@ async fn complete_resources(db: &PgPool, resources: &mut [Map<String, Value>]) -
 }
 
 /// The ids of the assigned policies, in body order.
-async fn policy_ids(db: &PgPool, names: &[String]) -> XResult<Vec<Uuid>> {
+async fn policy_ids(db: &StorePool, names: &[String]) -> XResult<Vec<Uuid>> {
     let mut ids = Vec::with_capacity(names.len());
     for n in names {
         let id: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM compat_xr_policies WHERE name = $1")
+            arsenal_store::query_scalar("SELECT id FROM compat_xr_policies WHERE name = $1")
                 .bind(n)
                 .fetch_optional(db)
                 .await
@@ -253,7 +254,7 @@ async fn policy_ids(db: &PgPool, names: &[String]) -> XResult<Vec<Uuid>> {
 
 /// A validated body with its resources completed and policies resolved.
 async fn prepare(
-    db: &PgPool,
+    db: &StorePool,
     body: &Bytes,
     path_name: Option<&str>,
 ) -> XResult<(WatchInput, Vec<Uuid>)> {
@@ -269,17 +270,17 @@ fn resources_value(input: &WatchInput) -> Value {
 }
 
 async fn link_policies(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     watch: Uuid,
     ids: &[Uuid],
 ) -> XResult<()> {
-    sqlx::query("DELETE FROM compat_xr_watch_policies WHERE watch_id = $1")
+    arsenal_store::query("DELETE FROM compat_xr_watch_policies WHERE watch_id = $1")
         .bind(watch)
         .execute(&mut **tx)
         .await
         .map_err(db_error)?;
     for (pos, id) in ids.iter().enumerate() {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_xr_watch_policies (watch_id, policy_id, position)
              VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
         )
@@ -310,7 +311,7 @@ async fn create(
             }
         }
         let mut tx = state.db.begin().await.map_err(db_error)?;
-        let id: Option<Uuid> = sqlx::query_scalar(
+        let id: Option<Uuid> = arsenal_store::query_scalar(
             "INSERT INTO compat_xr_watches
                  (name, project_key, description, active, resources, doc, created_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -377,7 +378,7 @@ async fn update(
         let w = writable(&state, &c, &name, project_key(&q), not_found).await?;
         let (input, ids) = prepare(&state.db, &body, Some(&name)).await?;
         let mut tx = state.db.begin().await.map_err(db_error)?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE compat_xr_watches
                 SET description = $2, active = $3, resources = $4, doc = $5, modified_at = now()
               WHERE id = $1",
@@ -421,7 +422,7 @@ async fn delete(
     let run = async {
         let c = caller(&state, &user).await?;
         let w = writable(&state, &c, &name, project_key(&q), delete_not_found).await?;
-        let done = sqlx::query("DELETE FROM compat_xr_watches WHERE id = $1")
+        let done = arsenal_store::query("DELETE FROM compat_xr_watches WHERE id = $1")
             .bind(w.id)
             .execute(&state.db)
             .await

@@ -87,7 +87,6 @@ jobs:
 
       - name: Export OpenAPI spec
         env:
-          SQLX_OFFLINE: true
           EXPORT_OPENAPI_SPEC: "1"
           EXPORT_OPENAPI_DIR: ${{ github.workspace }}
         run: |

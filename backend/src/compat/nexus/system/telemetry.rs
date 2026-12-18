@@ -7,6 +7,7 @@
 //! is unhealthy. Arsenal uploads nothing: the flag only records the
 //! acknowledgement, in `nexus_settings`.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::State,
@@ -16,7 +17,6 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -53,9 +53,9 @@ fn validate(input: &AckInput) -> NexusResult<()> {
 }
 
 /// Whether the acknowledgement has been recorded (fresh install: no).
-pub async fn acknowledged(db: &PgPool) -> Result<bool, sqlx::Error> {
+pub async fn acknowledged(db: &StorePool) -> Result<bool, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(SETTINGS_KEY)
             .fetch_optional(db)
             .await?;
@@ -64,8 +64,8 @@ pub async fn acknowledged(db: &PgPool) -> Result<bool, sqlx::Error> {
         .unwrap_or(false))
 }
 
-async fn save(db: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn save(db: &StorePool) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -76,7 +76,7 @@ async fn save(db: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 

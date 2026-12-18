@@ -62,7 +62,7 @@ pub fn routes() -> Router<SharedState> {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -71,7 +71,7 @@ fn not_found(message: String) -> AccessError {
 }
 
 /// One user as the UI lists it.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct UiUser {
     pub username: String,
     pub auth_provider: String,
@@ -106,7 +106,7 @@ pub fn realms_doc(providers: &[String]) -> Value {
 /// Every interactive user (service accounts are not identities of the UI),
 /// or only `name` when given.
 pub(crate) async fn ui_users(state: &SharedState, name: Option<&str>) -> AccessResult<Vec<UiUser>> {
-    sqlx::query_as::<_, UiUser>(
+    arsenal_store::query_as::<_, UiUser>(
         "SELECT u.username, u.auth_provider::text AS auth_provider, \
            (u.is_admin OR EXISTS (SELECT 1 FROM user_group_members m \
               JOIN compat_group_config c ON c.group_id = m.group_id \
@@ -137,10 +137,11 @@ async fn users_total(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> AccessResult<Json<Value>> {
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE NOT is_service_account")
-        .fetch_one(&state.db)
-        .await
-        .map_err(db_err)?;
+    let n: i64 =
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM users WHERE NOT is_service_account")
+            .fetch_one(&state.db)
+            .await
+            .map_err(db_err)?;
     Ok(Json(json!({ "total_count": n })))
 }
 
@@ -161,7 +162,7 @@ async fn users_realms(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> AccessResult<Json<Value>> {
-    let providers: Vec<String> = sqlx::query_scalar(
+    let providers: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT auth_provider::text FROM users WHERE NOT is_service_account",
     )
     .fetch_all(&state.db)
@@ -199,7 +200,7 @@ pub(crate) async fn ui_groups(
     state: &SharedState,
     name: Option<&str>,
 ) -> AccessResult<Vec<GroupRow>> {
-    sqlx::query_as::<_, GroupRow>(
+    arsenal_store::query_as::<_, GroupRow>(
         "SELECT g.id, g.name, g.description, g.external_source, c.auto_join, c.admin_privileges \
          FROM groups g LEFT JOIN compat_group_config c ON c.group_id = g.id \
          WHERE ($1::text IS NULL OR g.name = $1) ORDER BY g.name",
@@ -250,10 +251,11 @@ async fn permission_names(
     CompatAdmin(_): CompatAdmin,
     Query(paging): Query<PageQuery>,
 ) -> AccessResult<Json<Value>> {
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM compat_permission_targets")
-        .fetch_all(&state.db)
-        .await
-        .map_err(db_err)?;
+    let names: Vec<String> =
+        arsenal_store::query_scalar("SELECT name FROM compat_permission_targets")
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
     let (names, cursor) = ui_page(names, |n| n.as_str(), &paging);
     let permissions: Vec<Value> = names.iter().map(|n| json!({ "name": n })).collect();
     Ok(Json(

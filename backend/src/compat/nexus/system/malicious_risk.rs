@@ -9,9 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use arsenal_store::StorePool;
 use axum::{extract::State, response::Response, routing::get, Router};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::auth::NexusUser;
@@ -117,8 +117,8 @@ fn risk_document(counts: BTreeMap<String, i64>) -> Value {
     })
 }
 
-async fn flagged_counts(db: &PgPool) -> Result<BTreeMap<String, i64>, sqlx::Error> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+async fn flagged_counts(db: &StorePool) -> Result<BTreeMap<String, i64>, arsenal_store::Error> {
+    let rows: Vec<(String, i64)> = arsenal_store::query_as(
         "SELECT r.key, count(*) FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE NOT a.is_deleted AND a.quarantine_status = 'flagged' \
            AND NOT starts_with(r.key, $1) \

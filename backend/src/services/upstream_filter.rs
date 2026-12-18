@@ -78,11 +78,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use moka::future::Cache as MokaCache;
 use once_cell::sync::Lazy;
 use regex::{RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -275,14 +275,15 @@ fn compile_stored(repo_id: Uuid, raw: &str) -> CompiledUpstreamFilter {
 // ---------------------------------------------------------------------------
 
 /// Read the raw stored filter, if any.
-async fn load_raw(db: &PgPool, repo_id: Uuid) -> Result<Option<String>> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2")
-            .bind(repo_id)
-            .bind(UPSTREAM_FILTER_CONFIG_KEY)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+async fn load_raw(db: &StorePool, repo_id: Uuid) -> Result<Option<String>> {
+    let row: Option<(String,)> = arsenal_store::query_as(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+    )
+    .bind(repo_id)
+    .bind(UPSTREAM_FILTER_CONFIG_KEY)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(row.map(|(v,)| v))
 }
 
@@ -311,14 +312,14 @@ fn classify_stored(raw: Option<&str>) -> StoredUpstreamFilter {
 
 /// Load the stored filter for display, distinguishing an unusable row from
 /// "no filter" (see [`StoredUpstreamFilter::Unusable`]).
-pub async fn load_upstream_filter(db: &PgPool, repo_id: Uuid) -> Result<StoredUpstreamFilter> {
+pub async fn load_upstream_filter(db: &StorePool, repo_id: Uuid) -> Result<StoredUpstreamFilter> {
     Ok(classify_stored(load_raw(db, repo_id).await?.as_deref()))
 }
 
 /// Validate and persist `filter`. An empty filter removes the row. The
 /// in-process compiled-filter cache is invalidated before returning.
 pub async fn save_upstream_filter(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     filter: &UpstreamFilter,
 ) -> Result<()> {
@@ -328,7 +329,7 @@ pub async fn save_upstream_filter(
     filter.compile().map_err(AppError::Validation)?;
     let value = serde_json::to_string(filter)
         .map_err(|e| AppError::Internal(format!("Failed to serialize upstream filter: {e}")))?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $3, updated_at = NOW()",
     )
@@ -343,8 +344,8 @@ pub async fn save_upstream_filter(
 }
 
 /// Remove the filter (idempotent).
-pub async fn delete_upstream_filter(db: &PgPool, repo_id: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
+pub async fn delete_upstream_filter(db: &StorePool, repo_id: Uuid) -> Result<()> {
+    arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
         .bind(repo_id)
         .bind(UPSTREAM_FILTER_CONFIG_KEY)
         .execute(db)
@@ -385,7 +386,7 @@ pub async fn invalidate_cached_filter(repo_id: Uuid) {
 }
 
 /// Invalidate locally and tell the other replicas to do the same.
-async fn invalidate_everywhere(db: &PgPool, repo_id: Uuid) {
+async fn invalidate_everywhere(db: &StorePool, repo_id: Uuid) {
     invalidate_cached_filter(repo_id).await;
     crate::services::cache_invalidation::notify_upstream_filter_changed(db, repo_id).await;
 }
@@ -393,7 +394,7 @@ async fn invalidate_everywhere(db: &PgPool, repo_id: Uuid) {
 /// The compiled filter for `repo_id`, through the short-TTL in-process cache.
 /// `Ok(None)` means "no filter configured". A database error is returned (and
 /// not cached) rather than treated as "no filter".
-async fn compiled_filter(db: &PgPool, repo_id: Uuid) -> Result<CachedFilter> {
+async fn compiled_filter(db: &StorePool, repo_id: Uuid) -> Result<CachedFilter> {
     if let Some(hit) = FILTER_CACHE.get(&repo_id).await {
         return Ok(hit);
     }
@@ -412,7 +413,7 @@ async fn compiled_filter(db: &PgPool, repo_id: Uuid) -> Result<CachedFilter> {
 /// of one async lookup per subject. `Ok(None)` means "no filter configured"; a
 /// read error is returned, never treated as "no filter".
 pub async fn compiled_upstream_filter(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<Option<Arc<CompiledUpstreamFilter>>> {
     compiled_filter(db, repo_id).await
@@ -442,7 +443,7 @@ fn check_filter(
 /// its upstream filter does not admit it. The two refusals carry different
 /// reasons (see [`crate::services::upstream_mode::is_cache_only_refusal`]).
 pub async fn ensure_upstream_allowed(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     repo_key: &str,
     upstream_url: &str,
@@ -472,7 +473,7 @@ pub async fn ensure_upstream_allowed(
 /// failure to read the filter is an error, never an admission, as on the proxy
 /// path.
 pub async fn upstream_allows(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     repo_key: &str,
     upstream_url: &str,

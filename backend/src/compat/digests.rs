@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use futures::StreamExt as _;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::services::artifact_service::MultiHasher;
@@ -101,7 +101,7 @@ impl Limits {
 }
 
 /// What [`ensure`] needs to know about one artifact.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct Stored {
     storage_key: String,
     sha256: String,
@@ -133,12 +133,12 @@ fn within(size: i64, max_bytes: Option<i64>) -> bool {
 /// cannot be read, or the body's SHA-256 is not the recorded one (nothing
 /// is stored then).
 pub async fn ensure(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     id: Uuid,
     max_bytes: Option<i64>,
 ) -> Option<(String, String)> {
-    let row: Stored = sqlx::query_as(
+    let row: Stored = arsenal_store::query_as(
         "SELECT a.storage_key, a.checksum_sha256::text AS sha256, a.size_bytes, \
                 a.checksum_sha1::text AS sha1, a.checksum_md5::text AS md5, \
                 r.storage_backend AS backend, r.storage_path \
@@ -173,7 +173,7 @@ pub async fn ensure(
         limits.fail(id);
         return None;
     }
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE artifacts SET checksum_sha1 = COALESCE(checksum_sha1, $2), \
                 checksum_md5 = COALESCE(checksum_md5, $3) \
          WHERE id = $1 AND (checksum_sha1 IS NULL OR checksum_md5 IS NULL)",
@@ -209,7 +209,7 @@ async fn hash(
 }
 
 /// [`ensure`] without a size bound, off the request path.
-pub fn spawn_ensure(db: PgPool, registry: Arc<StorageRegistry>, id: Uuid) {
+pub fn spawn_ensure(db: StorePool, registry: Arc<StorageRegistry>, id: Uuid) {
     // Every read of a large file without digests lands here: one task per
     // artifact at a time, none for a recent failure.
     if limits().busy(id) {
@@ -222,11 +222,11 @@ pub fn spawn_ensure(db: PgPool, registry: Arc<StorageRegistry>, id: Uuid) {
 
 /// Fill the digests of every live artifact missing one; returns how many
 /// were filled. Rows that cannot be hashed are skipped, not retried.
-pub async fn backfill(db: &PgPool, registry: &StorageRegistry) -> usize {
+pub async fn backfill(db: &StorePool, registry: &StorageRegistry) -> usize {
     let mut last = Uuid::nil();
     let mut filled = 0;
     loop {
-        let ids: Vec<Uuid> = match sqlx::query_scalar(
+        let ids: Vec<Uuid> = match arsenal_store::query_scalar(
             "SELECT id FROM artifacts \
              WHERE (checksum_sha1 IS NULL OR checksum_md5 IS NULL) \
                AND is_deleted = false AND id > $1 \
@@ -257,14 +257,14 @@ pub async fn backfill(db: &PgPool, registry: &StorageRegistry) -> usize {
 
 /// Run [`backfill`] once, shortly after startup, on the one replica that
 /// takes its advisory lock (M10 of the wave-core review).
-pub fn spawn_backfill(db: PgPool, registry: Arc<StorageRegistry>) {
+pub fn spawn_backfill(db: StorePool, registry: Arc<StorageRegistry>) {
     tokio::spawn(async move {
         tokio::time::sleep(BACKFILL_DELAY).await;
         // The session lock lives as long as this connection is held.
         let Ok(mut conn) = db.acquire().await else {
             return;
         };
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        let locked: bool = arsenal_store::query_scalar("SELECT registry_try_lease($1)")
             .bind(BACKFILL_LOCK)
             .fetch_one(&mut *conn)
             .await
@@ -276,7 +276,7 @@ pub fn spawn_backfill(db: PgPool, registry: Arc<StorageRegistry>) {
         if filled > 0 {
             tracing::info!(filled, "SHA-1/MD5 recorded for stored artifacts");
         }
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        let _ = arsenal_store::query("SELECT registry_release($1)")
             .bind(BACKFILL_LOCK)
             .execute(&mut *conn)
             .await;
@@ -351,7 +351,7 @@ mod tests {
         let want = h.finalize();
 
         let key = format!("digests-{}", Uuid::new_v4());
-        let repo: Uuid = sqlx::query_scalar(
+        let repo: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path) \
              VALUES ($1, $1, 'generic', 'local', 'filesystem', $2) RETURNING id",
         )
@@ -363,7 +363,7 @@ mod tests {
         let insert = |path: &'static str, sha256: String| {
             let db = db.clone();
             async move {
-                sqlx::query_scalar::<_, Uuid>(
+                arsenal_store::query_scalar::<_, Uuid>(
                     "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
                      checksum_sha256, content_type, storage_key) \
                      VALUES ($1, $2, $2, 6, $3, 'text/plain', 'k/' || $2) RETURNING id",
@@ -384,7 +384,7 @@ mod tests {
             ensure(&db, &registry, good, None).await,
             Some((want.sha1.clone(), want.md5.clone()))
         );
-        let stored: (Option<String>, Option<String>) = sqlx::query_as(
+        let stored: (Option<String>, Option<String>) = arsenal_store::query_as(
             "SELECT checksum_sha1::text, checksum_md5::text FROM artifacts WHERE id = $1",
         )
         .bind(good)
@@ -400,7 +400,7 @@ mod tests {
 
         assert_eq!(ensure(&db, &registry, bad, None).await, None);
         let bad_row: Option<String> =
-            sqlx::query_scalar("SELECT checksum_sha1::text FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT checksum_sha1::text FROM artifacts WHERE id = $1")
                 .bind(bad)
                 .fetch_one(&db)
                 .await
@@ -409,7 +409,7 @@ mod tests {
 
         // The backfill skips the unreadable row and ends.
         backfill(&db, &registry).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&db)
             .await

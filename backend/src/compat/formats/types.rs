@@ -408,7 +408,7 @@ pub async fn check(
     if rclass == RClass::Virtual && pkg.name == "debian" {
         let members = member_keys(body);
         if !members.is_empty() {
-            known.trivial_debian_members = sqlx::query_scalar(
+            known.trivial_debian_members = arsenal_store::query_scalar(
                 "SELECT r.key FROM repositories r \
                  JOIN compat_repo_config c ON c.repository_id = r.id \
                  WHERE r.key = ANY($1) AND c.config->>'debianTrivialLayout' = 'true'",

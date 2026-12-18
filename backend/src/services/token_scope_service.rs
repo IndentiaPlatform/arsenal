@@ -15,8 +15,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use arsenal_store::StorePool;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -57,7 +57,7 @@ pub struct UnreachableVirtual {
 /// The repository scope of one credential: `None` is unrestricted.
 pub type TokenScope = Option<Vec<Uuid>>;
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct VirtualRow {
     id: Uuid,
     key: String,
@@ -72,7 +72,7 @@ struct MemberRow {
 /// Analyse one credential. See [`analyze_many`]; this is the single-subject
 /// form used by the detail endpoint and the selector preview.
 pub async fn analyze(
-    db: &PgPool,
+    db: &StorePool,
     owner_user_id: Option<Uuid>,
     scope: TokenScope,
 ) -> Result<Vec<UnreachableVirtual>> {
@@ -94,7 +94,7 @@ pub async fn analyze(
 /// definition, but it can still be missing a grant, and those are the virtuals
 /// the operator has expressed an interest in.
 pub async fn analyze_many<K: std::hash::Hash + Eq + Clone>(
-    db: &PgPool,
+    db: &StorePool,
     owner_user_id: Option<Uuid>,
     subjects: Vec<(K, TokenScope)>,
 ) -> Result<HashMap<K, Vec<UnreachableVirtual>>> {
@@ -127,12 +127,13 @@ pub async fn analyze_many<K: std::hash::Hash + Eq + Clone>(
     // once per distinct virtual rather than once per token. Public/internal
     // baselines are evaluated by the same authorization helper.
     let owner = if let Some(user_id) = owner_user_id {
-        let is_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(|| AppError::NotFound("Account not found".to_string()))?;
+        let is_admin: bool =
+            arsenal_store::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?
+                .ok_or_else(|| AppError::NotFound("Account not found".to_string()))?;
         Some(AuthExtension {
             user_id,
             is_admin,
@@ -253,12 +254,12 @@ pub fn total_members(unreachable: &[UnreachableVirtual]) -> usize {
 /// Virtual repositories to analyse: those named by some scope, plus — when a
 /// credential is unrestricted — those its owner holds a grant on.
 async fn load_virtuals(
-    db: &PgPool,
+    db: &StorePool,
     scoped_ids: &[Uuid],
     any_unrestricted: bool,
     owner_user_id: Option<Uuid>,
 ) -> Result<Vec<VirtualRow>> {
-    let mut rows = sqlx::query_as::<_, VirtualRow>(
+    let mut rows = arsenal_store::query_as::<_, VirtualRow>(
         "SELECT id, key FROM repositories WHERE repo_type = 'virtual' AND (id = ANY($1) OR $2) ORDER BY key",
     )
     .bind(scoped_ids)
@@ -268,12 +269,13 @@ async fn load_virtuals(
     .map_err(|e| AppError::Database(e.to_string()))?;
     if any_unrestricted {
         if let Some(owner) = owner_user_id {
-            let admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-                .bind(owner)
-                .fetch_optional(db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .ok_or_else(|| AppError::NotFound("Account not found".to_string()))?;
+            let admin: bool =
+                arsenal_store::query_scalar("SELECT is_admin FROM users WHERE id = $1")
+                    .bind(owner)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?
+                    .ok_or_else(|| AppError::NotFound("Account not found".to_string()))?;
             let visibility = if admin {
                 crate::services::repository_service::RepoVisibility::All
             } else {
@@ -291,7 +293,7 @@ async fn load_virtuals(
     Ok(rows)
 }
 
-async fn load_members(db: &PgPool, virtual_ids: &[Uuid]) -> Result<Vec<MemberRow>> {
+async fn load_members(db: &StorePool, virtual_ids: &[Uuid]) -> Result<Vec<MemberRow>> {
     let mut rows = Vec::new();
     for virtual_repo_id in virtual_ids {
         let members = proxy_helpers::fetch_virtual_members(db, *virtual_repo_id)
@@ -314,7 +316,7 @@ mod tests {
     /// A virtual with three members: one public, one the account is granted,
     /// one it is not. Returns `(virtual, public, granted, ungranted)`.
     struct Fixture {
-        pool: PgPool,
+        pool: StorePool,
         user_id: Uuid,
         virtual_id: Uuid,
         public_id: Uuid,
@@ -336,7 +338,7 @@ mod tests {
             for (i, member) in [public_id, granted_id, ungranted_id].iter().enumerate() {
                 tdh::link_virtual_member(&pool, virtual_id, *member, i as i32 + 1).await;
             }
-            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
                 .bind(public_id)
                 .execute(&pool)
                 .await
@@ -368,17 +370,18 @@ mod tests {
         }
 
         async fn teardown(self) {
-            let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
-                .bind(self.virtual_id)
-                .execute(&self.pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+                    .bind(self.virtual_id)
+                    .execute(&self.pool)
+                    .await;
             for id in [
                 self.virtual_id,
                 self.public_id,
                 self.granted_id,
                 self.ungranted_id,
             ] {
-                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                     .bind(id)
                     .execute(&self.pool)
                     .await;
@@ -495,7 +498,7 @@ mod tests {
             return;
         };
         let (nested, _, dir) = tdh::create_repo(&fx.pool, "virtual", "nuget").await;
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 AND member_repo_id = $2",
         )
         .bind(fx.virtual_id)
@@ -511,7 +514,7 @@ mod tests {
         assert_eq!(total_members(&result), 1);
         assert_eq!(result[0].members[0].repo_key, fx.key(fx.ungranted_id));
         assert_eq!(result[0].members[0].reason, UnreachableReason::NoGrant);
-        sqlx::query("INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) VALUES ($1, $2, 2)")
+        arsenal_store::query("INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) VALUES ($1, $2, 2)")
             .bind(nested).bind(fx.virtual_id).execute(&fx.pool).await.unwrap();
         let cycled = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -530,7 +533,7 @@ mod tests {
         let Some(fx) = Fixture::build().await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
             .bind(fx.ungranted_id)
             .execute(&fx.pool)
             .await
@@ -541,12 +544,14 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
-            .bind(fx.user_id)
-            .bind(fx.granted_id)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
+        )
+        .bind(fx.user_id)
+        .bind(fx.granted_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         tdh::grant_repo_actions(&fx.pool, fx.granted_id, fx.user_id, &["write"]).await;
         let result = analyze(&fx.pool, Some(fx.user_id), Some(vec![fx.virtual_id]))
             .await
@@ -562,12 +567,14 @@ mod tests {
         let Some(fx) = Fixture::build().await else {
             return;
         };
-        sqlx::query("DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2")
-            .bind(fx.user_id)
-            .bind(fx.virtual_id)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "DELETE FROM role_assignments WHERE user_id = $1 AND repository_id = $2",
+        )
+        .bind(fx.user_id)
+        .bind(fx.virtual_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         let result = analyze(&fx.pool, Some(fx.user_id), Some(vec![fx.virtual_id]))
             .await
             .unwrap();

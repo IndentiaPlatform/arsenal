@@ -7,6 +7,7 @@
 //! the stored list into the ordered stages, shared with promotion and the UI
 //! reads.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -16,7 +17,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use super::stages::{bad, db_err, require_project, resolve, StageQuery, StageRow, RELEASE_STAGE};
 use crate::api::SharedState;
@@ -109,8 +109,8 @@ pub fn check_promote(
 
 /// The stored promote stage names of a project (`None` = global), or the
 /// default.
-pub async fn promote_names(db: &PgPool, key: Option<&str>) -> Result<Vec<String>, AccessError> {
-    let stored: Option<Vec<String>> = sqlx::query_scalar(
+pub async fn promote_names(db: &StorePool, key: Option<&str>) -> Result<Vec<String>, AccessError> {
+    let stored: Option<Vec<String>> = arsenal_store::query_scalar(
         "SELECT promote_stages FROM compat_lc_lifecycles WHERE project_key = $1",
     )
     .bind(key.unwrap_or(""))
@@ -122,7 +122,7 @@ pub async fn promote_names(db: &PgPool, key: Option<&str>) -> Result<Vec<String>
 
 /// The ordered stages of a project's lifecycle. Stored names that no longer
 /// resolve are skipped.
-pub async fn load(db: &PgPool, key: Option<&str>) -> Result<Vec<LifecycleStage>, AccessError> {
+pub async fn load(db: &StorePool, key: Option<&str>) -> Result<Vec<LifecycleStage>, AccessError> {
     let mut rows = Vec::new();
     for name in promote_names(db, key).await? {
         if let Some(row) = resolve(db, &name, key).await? {
@@ -170,7 +170,7 @@ async fn patch_lifecycle(
     }
     let rows = check_promote(&given, &resolved)?;
     let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_lc_lifecycles (project_key, promote_stages) VALUES ($1, $2) \
          ON CONFLICT (project_key) DO UPDATE SET promote_stages = EXCLUDED.promote_stages, \
          updated_at = now()",

@@ -24,11 +24,11 @@
 //! `GET /api/v1/repository-deletions/{id}` reports progress in the shape of a
 //! migration job.
 
+use arsenal_store::StorePool;
 use axum::extract::{Extension, Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -63,7 +63,7 @@ pub(crate) fn deleting_key(job_id: Uuid) -> String {
     format!("{DELETING_PREFIX}{job_id}")
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub(crate) struct RepositoryDeleteJobRow {
     pub id: Uuid,
     pub repository_id: Uuid,
@@ -204,7 +204,7 @@ pub(crate) fn status_url(job_id: Uuid) -> String {
     format!("/api/v1/repository-deletions/{job_id}")
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -212,14 +212,14 @@ fn db_err(e: sqlx::Error) -> AppError {
 /// [`deleting_key`] in one transaction. Returns the job, and `false` when a
 /// job for the repository was already in flight (that job is returned).
 pub(crate) async fn enqueue(
-    db: &PgPool,
+    db: &StorePool,
     repo: &crate::models::repository::Repository,
     requested_by: Uuid,
 ) -> Result<(RepositoryDeleteJobRow, bool)> {
     let mut tx = db.begin().await.map_err(db_err)?;
     // Serialise concurrent deletes of one repository on its row.
     let locked: Option<(String,)> =
-        sqlx::query_as("SELECT key FROM repositories WHERE id = $1 FOR UPDATE")
+        arsenal_store::query_as("SELECT key FROM repositories WHERE id = $1 FOR UPDATE")
             .bind(repo.id)
             .fetch_optional(&mut *tx)
             .await
@@ -231,12 +231,13 @@ pub(crate) async fn enqueue(
         "SELECT {JOB_COLUMNS} FROM repository_delete_jobs \
          WHERE repository_id = $1 AND status IN ('pending', 'running')"
     );
-    if let Some(existing) =
-        sqlx::query_as::<_, RepositoryDeleteJobRow>(sqlx::AssertSqlSafe(&*existing_sql))
-            .bind(repo.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?
+    if let Some(existing) = arsenal_store::query_as::<_, RepositoryDeleteJobRow>(
+        arsenal_store::AssertSqlSafe(&*existing_sql),
+    )
+    .bind(repo.id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?
     {
         return Ok((existing, false));
     }
@@ -244,7 +245,7 @@ pub(crate) async fn enqueue(
     // delete was first requested, so the new job still purges that key's
     // proxy-cache subtree and still answers a `DELETE` of that key.
     let original_key = if is_deleting_key(&repo.key) {
-        sqlx::query_scalar::<_, String>(
+        arsenal_store::query_scalar::<_, String>(
             "SELECT repository_key FROM repository_delete_jobs \
               WHERE repository_id = $1 ORDER BY created_at DESC LIMIT 1",
         )
@@ -263,16 +264,18 @@ pub(crate) async fn enqueue(
          RETURNING {JOB_COLUMNS}"
     );
     let location = repo.storage_location();
-    let job = sqlx::query_as::<_, RepositoryDeleteJobRow>(sqlx::AssertSqlSafe(&*insert_sql))
-        .bind(repo.id)
-        .bind(&original_key)
-        .bind(&location.backend)
-        .bind(&location.path)
-        .bind(requested_by)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    sqlx::query("UPDATE repositories SET key = $2, updated_at = NOW() WHERE id = $1")
+    let job = arsenal_store::query_as::<_, RepositoryDeleteJobRow>(arsenal_store::AssertSqlSafe(
+        &*insert_sql,
+    ))
+    .bind(repo.id)
+    .bind(&original_key)
+    .bind(&location.backend)
+    .bind(&location.path)
+    .bind(requested_by)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    arsenal_store::query("UPDATE repositories SET key = $2, updated_at = NOW() WHERE id = $1")
         .bind(repo.id)
         .bind(deleting_key(job.id))
         .execute(&mut *tx)
@@ -282,7 +285,7 @@ pub(crate) async fn enqueue(
     // repository from every virtual now, as the synchronous delete's cascade
     // did, so no virtual keeps serving the artifacts the job has not deleted
     // yet.
-    sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+    arsenal_store::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
         .bind(repo.id)
         .execute(&mut *tx)
         .await
@@ -297,10 +300,10 @@ pub(crate) async fn enqueue(
 /// new one after a failure, instead of answering 404 (#4311). `None` when no
 /// such repository remains (the job completed, or none was ever requested).
 pub(crate) async fn repository_awaiting_delete(
-    db: &PgPool,
+    db: &StorePool,
     original_key: &str,
 ) -> Result<Option<Uuid>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT j.repository_id FROM repository_delete_jobs j \
            JOIN repositories r ON r.id = j.repository_id \
           WHERE j.repository_key = $1 AND r.key = $2 || j.id::text \
@@ -314,9 +317,9 @@ pub(crate) async fn repository_awaiting_delete(
 }
 
 /// Load one job.
-pub(crate) async fn load(db: &PgPool, job_id: Uuid) -> Result<Option<RepositoryDeleteJobRow>> {
+pub(crate) async fn load(db: &StorePool, job_id: Uuid) -> Result<Option<RepositoryDeleteJobRow>> {
     let sql = format!("SELECT {JOB_COLUMNS} FROM repository_delete_jobs WHERE id = $1");
-    sqlx::query_as::<_, RepositoryDeleteJobRow>(sqlx::AssertSqlSafe(&*sql))
+    arsenal_store::query_as::<_, RepositoryDeleteJobRow>(arsenal_store::AssertSqlSafe(&*sql))
         .bind(job_id)
         .fetch_optional(db)
         .await
@@ -331,7 +334,7 @@ struct ClaimedJob {
 
 /// Claim `job_id` (or, with `None`, the oldest claimable job): a pending job,
 /// or a running one whose claim lapsed because its replica died.
-async fn claim(db: &PgPool, job_id: Option<Uuid>) -> Result<Option<ClaimedJob>> {
+async fn claim(db: &StorePool, job_id: Option<Uuid>) -> Result<Option<ClaimedJob>> {
     let token = Uuid::new_v4();
     let sql = format!(
         "UPDATE repository_delete_jobs SET \
@@ -349,14 +352,15 @@ async fn claim(db: &PgPool, job_id: Option<Uuid>) -> Result<Option<ClaimedJob>> 
               FOR UPDATE SKIP LOCKED) \
          RETURNING {JOB_COLUMNS}"
     );
-    let row = sqlx::query_as::<_, RepositoryDeleteJobRow>(sqlx::AssertSqlSafe(&*sql))
-        .bind(job_id)
-        .bind(token)
-        .bind(crate::services::cluster_work::WorkerIdentity::for_process().as_str())
-        .bind(CLAIM_TTL_SECS)
-        .fetch_optional(db)
-        .await
-        .map_err(db_err)?;
+    let row =
+        arsenal_store::query_as::<_, RepositoryDeleteJobRow>(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(job_id)
+            .bind(token)
+            .bind(crate::services::cluster_work::WorkerIdentity::for_process().as_str())
+            .bind(CLAIM_TTL_SECS)
+            .fetch_optional(db)
+            .await
+            .map_err(db_err)?;
     Ok(row.map(|row| ClaimedJob { row, token }))
 }
 
@@ -365,8 +369,8 @@ const RENEW_SQL: &str = "UPDATE repository_delete_jobs \
      WHERE id = $1 AND claim_token = $2 AND status = 'running'";
 
 /// Record progress under the claim. `Ok(false)`: the claim was lost.
-async fn set_phase(db: &PgPool, job: &ClaimedJob, phase: &str) -> Result<bool> {
-    let done = sqlx::query(
+async fn set_phase(db: &StorePool, job: &ClaimedJob, phase: &str) -> Result<bool> {
+    let done = arsenal_store::query(
         "UPDATE repository_delete_jobs SET phase = $3, updated_at = NOW() \
          WHERE id = $1 AND claim_token = $2 AND status = 'running'",
     )
@@ -380,14 +384,14 @@ async fn set_phase(db: &PgPool, job: &ClaimedJob, phase: &str) -> Result<bool> {
 }
 
 async fn add_counts(
-    db: &PgPool,
+    db: &StorePool,
     job: &ClaimedJob,
     completed: i64,
     deleted_bytes: i64,
     failed: i64,
     skipped: i64,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repository_delete_jobs SET \
              completed_items = completed_items + $3, deleted_bytes = deleted_bytes + $4, \
              failed_items = failed_items + $5, skipped_items = skipped_items + $6, \
@@ -481,12 +485,13 @@ pub(crate) async fn run_claimable(state: &SharedState, job_id: Option<Uuid>) -> 
     drop(renewal);
     match outcome {
         Ok(()) => {
-            let failed: i32 =
-                sqlx::query_scalar("SELECT failed_items FROM repository_delete_jobs WHERE id = $1")
-                    .bind(job_id)
-                    .fetch_one(&state.db)
-                    .await
-                    .unwrap_or(0);
+            let failed: i32 = arsenal_store::query_scalar(
+                "SELECT failed_items FROM repository_delete_jobs WHERE id = $1",
+            )
+            .bind(job_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
             let summary = (failed > 0).then(|| failed_purge_summary(failed, &failed_keys));
             finish(&state.db, &job, "completed", summary.as_deref()).await;
             state.event_bus.emit_repository_event(
@@ -520,8 +525,8 @@ pub(crate) async fn run_claimable(state: &SharedState, job_id: Option<Uuid>) -> 
     Ok(true)
 }
 
-async fn finish(db: &PgPool, job: &ClaimedJob, status: &str, error: Option<&str>) {
-    let _ = sqlx::query(
+async fn finish(db: &StorePool, job: &ClaimedJob, status: &str, error: Option<&str>) {
+    let _ = arsenal_store::query(
         "UPDATE repository_delete_jobs SET status = $3, phase = 'done', error_summary = $4, \
              finished_at = NOW(), claim_token = NULL, claim_expires_at = NULL, updated_at = NOW() \
          WHERE id = $1 AND claim_token = $2",
@@ -536,8 +541,8 @@ async fn finish(db: &PgPool, job: &ClaimedJob, status: &str, error: Option<&str>
 
 /// Put a job whose step failed back to `pending` for the resumer, or mark it
 /// `failed` once it has failed [`MAX_ATTEMPTS`] runs.
-async fn release_after_failure(db: &PgPool, job: &ClaimedJob, error: &str) {
-    let _ = sqlx::query(
+async fn release_after_failure(db: &StorePool, job: &ClaimedJob, error: &str) {
+    let _ = arsenal_store::query(
         "UPDATE repository_delete_jobs SET \
              status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END, \
              finished_at = CASE WHEN attempts >= $3 THEN NOW() ELSE NULL END, \
@@ -606,7 +611,7 @@ async fn collect(state: &SharedState, job: &ClaimedJob) -> std::result::Result<(
     // job; `cleanup` repeats it for anything cached meanwhile.
     purge_proxy_cache(state, job).await;
     let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
             .bind(repo_id)
             .fetch_one(&state.db)
             .await
@@ -615,7 +620,7 @@ async fn collect(state: &SharedState, job: &ClaimedJob) -> std::result::Result<(
         // Resumed after the repository row went: nothing left to collect.
         return Ok(());
     }
-    let (total_items, total_bytes): (i64, i64) = sqlx::query_as(
+    let (total_items, total_bytes): (i64, i64) = arsenal_store::query_as(
         "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts WHERE repository_id = $1",
     )
     .bind(repo_id)
@@ -623,7 +628,7 @@ async fn collect(state: &SharedState, job: &ClaimedJob) -> std::result::Result<(
     .await
     .map_err(db_err)?;
     let temp_keys = super::collect_repo_oci_upload_temp_keys(state, repo_id).await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE repository_delete_jobs SET total_items = $3, total_bytes = $4, \
              oci_temp_keys = $5, updated_at = NOW() \
          WHERE id = $1 AND claim_token = $2",
@@ -690,7 +695,7 @@ async fn delete_rows(
 /// `repository_key` (the key the repository had before the job renamed it)
 /// and path, so the peers lose the repository's contents too (#5624).
 async fn delete_batch(
-    db: &PgPool,
+    db: &StorePool,
     table: &'static str,
     repo_id: Uuid,
     repository_key: &str,
@@ -698,7 +703,7 @@ async fn delete_batch(
 ) -> Result<(i64, i64)> {
     let mut tx = db.begin().await.map_err(db_err)?;
     let ids: Option<Vec<Uuid>> = if table == "artifacts" {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        let ids: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 ORDER BY id LIMIT $2 FOR UPDATE",
         )
         .bind(repo_id)
@@ -729,11 +734,11 @@ async fn delete_batch(
               WHERE {purgeable} \
              ON CONFLICT (storage_backend, storage_path, storage_key) DO NOTHING), \
          gone AS ( \
-             DELETE FROM {table} t USING batch b WHERE t.id = b.id RETURNING b.size_bytes) \
+             DELETE FROM {table} WHERE id IN (SELECT id FROM batch) RETURNING size_bytes) \
          SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)::BIGINT FROM gone",
         purgeable = super::purgeable_key_sql("b.storage_key"),
     );
-    let (rows, bytes): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let (rows, bytes): (i64, i64) = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
         .bind(repo_id)
         .bind(&scope.backend)
         .bind(&scope.path)
@@ -767,7 +772,7 @@ async fn purge(
     let mut after = 0_i64;
     loop {
         check(lost)?;
-        let page: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        let page: Vec<(i64, String)> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
             .bind(job.row.repository_id)
             .bind(&scope.backend)
             .bind(&scope.path)
@@ -811,7 +816,7 @@ async fn purge(
 /// OCI upload temp objects and the proxy-cache subtree. Best-effort, like the
 /// synchronous delete was.
 async fn cleanup(state: &SharedState, job: &ClaimedJob) {
-    let temp_keys: Vec<String> = sqlx::query_scalar::<_, serde_json::Value>(
+    let temp_keys: Vec<String> = arsenal_store::query_scalar::<_, serde_json::Value>(
         "SELECT oci_temp_keys FROM repository_delete_jobs WHERE id = $1",
     )
     .bind(job.row.id)
@@ -836,7 +841,7 @@ async fn cleanup(state: &SharedState, job: &ClaimedJob) {
 /// then that repository's own. Best-effort, like the synchronous delete was.
 async fn purge_proxy_cache(state: &SharedState, job: &ClaimedJob) {
     let key_reused: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE key = $1)")
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE key = $1)")
             .bind(&job.row.repository_key)
             .fetch_one(&state.db)
             .await
@@ -895,7 +900,7 @@ pub(crate) enum PurgeOutcome {
 /// A failed delete clears the lease so uploads are not held for its 15
 /// minutes, and leaves the row for the candidate sweep.
 pub(crate) async fn purge_key_unless_referenced(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn StorageBackend,
     location: &StorageLocation,
     repo_id: Uuid,
@@ -904,7 +909,7 @@ pub(crate) async fn purge_key_unless_referenced(
     let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
     let leased = async {
         let mut tx = db.begin().await.map_err(db_err)?;
-        let id: i64 = sqlx::query_scalar(
+        let id: i64 = arsenal_store::query_scalar(
             "INSERT INTO oci_gc_candidates \
                  (storage_key, storage_backend, storage_path, source_repository_id, leased_at) \
              VALUES ($1, $2, $3, $4, NOW()) \
@@ -923,7 +928,7 @@ pub(crate) async fn purge_key_unless_referenced(
             "SELECT {}",
             super::key_held_by_another_repository_sql("$1", "$2", "$3", "$4")
         );
-        let referenced: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
+        let referenced: bool = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*sql))
             .bind(key)
             .bind(&location.backend)
             .bind(&location.path)
@@ -932,7 +937,7 @@ pub(crate) async fn purge_key_unless_referenced(
             .await
             .map_err(db_err)?;
         if referenced {
-            sqlx::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
+            arsenal_store::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await
@@ -954,7 +959,7 @@ pub(crate) async fn purge_key_unless_referenced(
     }
     match storage.delete(key).await {
         Ok(()) | Err(AppError::NotFound(_)) => {
-            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM oci_gc_candidates WHERE id = $1")
                 .bind(id)
                 .execute(db)
                 .await;
@@ -962,10 +967,11 @@ pub(crate) async fn purge_key_unless_referenced(
         }
         Err(e) => {
             tracing::warn!(storage_key = %key, error = %e, "Failed to purge artifact object for repository delete");
-            let _ = sqlx::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
-                .bind(id)
-                .execute(db)
-                .await;
+            let _ =
+                arsenal_store::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
+                    .bind(id)
+                    .execute(db)
+                    .await;
             PurgeOutcome::Failed
         }
     }
@@ -1038,12 +1044,12 @@ mod tests {
     /// Seed `n` artifact rows in the fixture repository, the first `objects`
     /// of them with a stored object. Returns the stored keys.
     async fn seed(fx: &tdh::Fixture, n: i64, objects: usize) -> Vec<String> {
-        let keys: Vec<String> = sqlx::query_scalar(
+        let keys: Vec<String> = arsenal_store::query_scalar(
             "INSERT INTO artifacts \
                  (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              SELECT $1, 'bulk/' || g || '.bin', g || '.bin', 3, md5(g::text || $2), \
                     'application/octet-stream', 'bulk/' || md5(g::text || $2) \
-               FROM generate_series(1, $3) g \
+               FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $3 UNION ALL SELECT g + 1 FROM nums WHERE g < $3) SELECT g FROM nums) AS g \
              RETURNING storage_key",
         )
         .bind(fx.repo_id)
@@ -1129,12 +1135,13 @@ mod tests {
         assert_eq!(job.status, "completed", "{job:?}");
         assert_eq!(job.total_items as i64, DELETE_BATCH * 2 + 17);
         assert_eq!(job.completed_items, job.total_items);
-        let gone: bool =
-            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
-                .bind(fx.repo_id)
-                .fetch_one(&fx.pool)
-                .await
-                .unwrap();
+        let gone: bool = arsenal_store::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM repositories WHERE id = $1)",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
         assert!(gone, "the repository row is deleted");
         for key in &stored {
             assert!(
@@ -1142,7 +1149,7 @@ mod tests {
                 "object {key} must be purged"
             );
         }
-        let journaled: i64 = sqlx::query_scalar(
+        let journaled: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_gc_candidates WHERE source_repository_id = $1",
         )
         .bind(fx.repo_id)
@@ -1159,7 +1166,7 @@ mod tests {
         assert_eq!(polled["progress_percent"], 100.0);
         assert_eq!(polled["completed_items"], DELETE_BATCH * 2 + 17);
 
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job_id)
             .execute(&fx.pool)
             .await;
@@ -1181,7 +1188,7 @@ mod tests {
         let mut peers = Vec::new();
         for mode in ["push", "mirror", "pull"] {
             let peer_id = tdh::register_test_peer(&fx.pool, "repo-delete", mode).await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO peer_repo_subscriptions \
                      (peer_instance_id, repository_id, sync_enabled, replication_mode) \
                  VALUES ($1, $2, true, $3::text::replication_mode)",
@@ -1204,7 +1211,7 @@ mod tests {
         let done = run_to_completion(&fx.state, job.id).await;
         let mut counts = Vec::new();
         for peer_id in &peers {
-            let row: (i64, i64, i64) = sqlx::query_as(
+            let row: (i64, i64, i64) = arsenal_store::query_as(
                 "SELECT COUNT(*), \
                         COUNT(*) FILTER (WHERE artifact_id IS NULL AND status = 'pending' \
                                            AND target_repository_key = $2 \
@@ -1220,12 +1227,12 @@ mod tests {
             counts.push(row);
         }
         for peer_id in &peers {
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&fx.pool)
                 .await;
         }
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
@@ -1262,7 +1269,7 @@ mod tests {
         let (job, created) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
         assert!(created);
         // Another replica claimed it, reached `delete_rows`, and died.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repository_delete_jobs SET status = 'running', phase = 'delete_rows', \
                  claim_token = gen_random_uuid(), claimed_by = 'dead-replica', \
                  claim_expires_at = NOW() - INTERVAL '1 second' \
@@ -1279,14 +1286,15 @@ mod tests {
         assert!(run_claimable(&fx.state, Some(job.id)).await.unwrap());
         let done = load(&fx.pool, job.id).await.unwrap().unwrap();
         assert_eq!(done.status, "completed", "{done:?}");
-        let gone: bool =
-            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
-                .bind(fx.repo_id)
-                .fetch_one(&fx.pool)
-                .await
-                .unwrap();
+        let gone: bool = arsenal_store::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM repositories WHERE id = $1)",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
         assert!(gone);
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
@@ -1326,7 +1334,7 @@ mod tests {
         );
         let finished = run_to_completion(&fx.state, job.id).await;
         assert_eq!(finished.status, "completed");
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
@@ -1371,7 +1379,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{again}");
         assert_eq!(again["id"], first.id.to_string(), "the job in flight");
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repository_delete_jobs SET status = 'failed', finished_at = NOW() \
              WHERE id = $1",
         )
@@ -1390,7 +1398,7 @@ mod tests {
 
         let (status, _) = delete_key(&fx, &fx.repo_key).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = ANY($1)")
             .bind(vec![first.id, second])
             .execute(&fx.pool)
             .await;
@@ -1410,7 +1418,7 @@ mod tests {
         let (user_id, _) = tdh::create_user(&pool).await;
         let (repo_a, _, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
         let (repo_b, _, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = '' WHERE id = ANY($1)",
         )
         .bind(vec![repo_a, repo_b])
@@ -1486,11 +1494,11 @@ mod tests {
             (objects.get(&key).cloned(), objects.contains_key(&own_key))
         };
         let downloaded = service.download(repo_b, "b.bin", None, None, None).await;
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = ANY($1)")
             .bind(vec![key.clone(), own_key.clone()])
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&pool)
             .await;
@@ -1533,7 +1541,7 @@ mod tests {
             !run_claimable(&fx.state, Some(job.id)).await.unwrap(),
             "no second worker runs the job"
         );
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repository_delete_jobs SET claim_expires_at = NOW() - INTERVAL '1 second' \
              WHERE id = $1",
         )
@@ -1543,7 +1551,7 @@ mod tests {
         .unwrap();
         let done = run_to_completion(&fx.state, job.id).await;
         assert_eq!(done.status, "completed", "{done:?}");
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
@@ -1559,7 +1567,7 @@ mod tests {
             return;
         };
         let (virtual_id, _, virtual_dir) = tdh::create_repo(&fx.pool, "virtual", "generic").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -1575,7 +1583,7 @@ mod tests {
             .await
             .unwrap();
         let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
-        let members: i64 = sqlx::query_scalar(
+        let members: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM virtual_repo_members WHERE member_repo_id = $1",
         )
         .bind(fx.repo_id)
@@ -1584,11 +1592,11 @@ mod tests {
         .unwrap();
         assert_eq!(members, 0, "the accepted delete removes the membership");
         run_to_completion(&fx.state, job.id).await;
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(virtual_id)
             .execute(&fx.pool)
             .await;
@@ -1611,7 +1619,7 @@ mod tests {
                 Uuid::new_v4().as_bytes()
             ))
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes) \
              VALUES ($1, $2, 'application/vnd.oci.image.manifest.v1+json', 42)",
         )
@@ -1633,18 +1641,18 @@ mod tests {
             "{}{digest}",
             crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX
         );
-        let journaled: Option<Option<Uuid>> = sqlx::query_scalar(
+        let journaled: Option<Option<Uuid>> = arsenal_store::query_scalar(
             "SELECT source_repository_id FROM oci_gc_candidates WHERE storage_key = $1",
         )
         .bind(&key)
         .fetch_optional(&fx.pool)
         .await
         .unwrap();
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
             .bind(&key)
             .execute(&fx.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
@@ -1698,7 +1706,7 @@ mod tests {
             return;
         };
         seed(&fx, 8, 0).await;
-        let keys: Vec<String> = sqlx::query_scalar(
+        let keys: Vec<String> = arsenal_store::query_scalar(
             "SELECT storage_key FROM artifacts WHERE repository_id = $1 ORDER BY storage_key",
         )
         .bind(fx.repo_id)
@@ -1706,7 +1714,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(keys.len(), 8);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(fx.repo_id)
@@ -1733,7 +1741,7 @@ mod tests {
         let status_app = tdh::router_with_auth(super::router(), state.clone(), admin(&fx));
         let (status, body) = tdh::send(status_app, tdh::get(format!("/{}", job.id))).await;
         let polled: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let journaled: i64 = sqlx::query_scalar(
+        let journaled: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_gc_candidates \
               WHERE source_repository_id = $1 AND storage_key = ANY($2)",
         )
@@ -1742,11 +1750,12 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .unwrap();
-        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
-            .bind(fx.repo_id)
-            .execute(&fx.pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;
@@ -1821,7 +1830,7 @@ mod tests {
             StatusCode::OK
         );
         run_to_completion(&fx.state, job.id).await;
-        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repository_delete_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&fx.pool)
             .await;

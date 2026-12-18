@@ -375,7 +375,7 @@ async fn copy_blob(
 }
 
 async fn repo_id(state: &SharedState, key: &str) -> Option<(Uuid, String, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, format::text, repo_type::text FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
@@ -492,7 +492,7 @@ pub async fn promote(state: &SharedState, native: Router, request: Request, src:
 /// Whether manifest `child` of index `parent` is still needed by something
 /// else in the repository: another tag, or another index.
 async fn child_in_use(state: &SharedState, repo: Uuid, parent: &str, child: &str) -> bool {
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM oci_tags WHERE repository_id = $1 \
                 AND manifest_digest = $3 AND tag <> $3) \
              OR EXISTS (SELECT 1 FROM oci_manifest_refs WHERE repository_id = $1 \
@@ -541,7 +541,7 @@ async fn delete_tag(
     if children.is_empty() {
         return Ok(true);
     }
-    let index_tagged: bool = sqlx::query_scalar(
+    let index_tagged: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2)",
     )
     .bind(repo)

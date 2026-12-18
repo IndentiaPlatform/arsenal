@@ -583,7 +583,7 @@ mod tests {
         // Mutations were audited.
         assert!(tdh::audit_count_eventually(&pool, api.banner.id, "SETTING_CHANGED", 3).await >= 3);
         // The update row records the before and after content.
-        let from_to: Option<(Option<String>, Option<bool>)> = sqlx::query_as(
+        let from_to: Option<(Option<String>, Option<bool>)> = arsenal_store::query_as(
             "SELECT details->'from'->>'message', (details->'to'->>'enabled')::boolean \
              FROM audit_log WHERE resource_id = $1 AND details->>'op' = 'updated'",
         )

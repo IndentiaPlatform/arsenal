@@ -604,7 +604,7 @@ pub(crate) fn refuse(status: StatusCode, message: impl Into<String>) -> Response
     ArtifactoryError::new(status, message).into_response()
 }
 
-pub(crate) fn db_err(e: sqlx::Error) -> Response {
+pub(crate) fn db_err(e: arsenal_store::Error) -> Response {
     tracing::warn!(error = %e, "build-info query failed");
     refuse(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -722,7 +722,7 @@ async fn owner_of(
     name: &str,
     number: &str,
 ) -> ApiResult<Option<Option<Uuid>>> {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
         "SELECT created_by FROM compat_build_info WHERE name = $1 AND number = $2 {}",
         super::build_runs::LATEST_FIRST
     )))
@@ -816,7 +816,7 @@ async fn link_native(state: &SharedState, p: &Published, user: Uuid) -> Option<U
             return None;
         }
     };
-    let finished = sqlx::query(
+    let finished = arsenal_store::query(
         "UPDATE builds SET status = 'success', finished_at = started_at, \
          duration_ms = $2 WHERE id = $1",
     )
@@ -842,7 +842,7 @@ pub(crate) async fn unlink_native(
     builds: &[(String, String)],
 ) -> ApiResult<()> {
     for (name, number) in builds {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM builds WHERE id IN (SELECT build_id FROM compat_build_info \
              WHERE name = $1 AND number = $2 AND build_id IS NOT NULL)",
         )
@@ -910,7 +910,7 @@ pub fn latest_visible(viewer: &BuildViewer, rows: Vec<BuildRow>) -> Vec<(String,
 }
 
 async fn list_names(state: &SharedState, viewer: &BuildViewer, base: &str) -> ApiResult<Response> {
-    let rows: Vec<BuildRow> = sqlx::query_as(
+    let rows: Vec<BuildRow> = arsenal_store::query_as(
         "SELECT name, number, body, started, created_by FROM compat_build_info \
          ORDER BY name, started DESC, created_at DESC LIMIT $1",
     )
@@ -930,7 +930,7 @@ async fn list_numbers(
     base: &str,
     name: &str,
 ) -> ApiResult<Response> {
-    let rows: Vec<(String, Value, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(String, Value, DateTime<Utc>, Option<Uuid>)> = arsenal_store::query_as(
         "SELECT number, body, started, created_by FROM compat_build_info WHERE name = $1 \
          ORDER BY started DESC, created_at DESC LIMIT $2",
     )
@@ -1018,7 +1018,7 @@ pub(crate) async fn confined_all(
     keys.sort();
     keys.dedup();
     let known: Vec<(String, Uuid, RepositoryVisibility)> =
-        sqlx::query_as("SELECT key, id, visibility FROM repositories WHERE key = ANY($1)")
+        arsenal_store::query_as("SELECT key, id, visibility FROM repositories WHERE key = ANY($1)")
             .bind(&keys)
             .fetch_all(&state.db)
             .await
@@ -1082,7 +1082,7 @@ async fn locate(state: &SharedState, a: &ArtifactRef) -> ApiResult<Vec<(String, 
     if a.sha1.is_none() && a.sha256.is_none() {
         return Ok(Vec::new());
     }
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT r.key, a.path FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE a.is_deleted = false AND a.path = $1 \
            AND (a.checksum_sha256 = $2 OR a.checksum_sha1::text = $3) \
@@ -1129,7 +1129,7 @@ pub(crate) async fn visible_runs(
 ) -> ApiResult<Vec<StoredRun>> {
     let all = numbers.is_none();
     let numbers = numbers.unwrap_or(&[]);
-    let rows: Vec<(String, DateTime<Utc>, Value, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(String, DateTime<Utc>, Value, Option<Uuid>)> = arsenal_store::query_as(
         "SELECT number, started, body, created_by FROM compat_build_info \
          WHERE name = $1 AND ($2 OR number = ANY($3)) \
          ORDER BY started DESC, created_at DESC LIMIT $4",
@@ -1318,7 +1318,7 @@ async fn stored_checksums(
     repo: &str,
     path: &str,
 ) -> ApiResult<Option<(String, Option<String>, i64)>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT a.checksum_sha256::text, a.checksum_sha1::text, a.size_bytes FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE r.key = $1 AND a.path = $2 AND a.is_deleted = false LIMIT 1",
@@ -1372,7 +1372,7 @@ impl PublisherDeletes {
         let admin = match self.admins.get(&owner) {
             Some(a) => *a,
             None => {
-                let a: bool = sqlx::query_scalar(
+                let a: bool = arsenal_store::query_scalar(
                     "SELECT COALESCE((SELECT is_admin AND is_active FROM users WHERE id = $1), false)",
                 )
                 .bind(owner)
@@ -1395,11 +1395,12 @@ async fn publisher_may_delete(
     admin: bool,
     repo: &str,
 ) -> ApiResult<bool> {
-    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
-        .bind(repo)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(db_err)?;
+    let id: Option<Uuid> =
+        arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
+            .bind(repo)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?;
     let Some(id) = id else {
         return Ok(false);
     };
@@ -1455,7 +1456,7 @@ async fn promote(
         ));
     }
     if let Some(target) = &p.target {
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = arsenal_store::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM repositories WHERE key = $1 AND key NOT LIKE '~%')",
         )
         .bind(target)

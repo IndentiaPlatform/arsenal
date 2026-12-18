@@ -1129,7 +1129,7 @@ pub fn upstream_failure(format: &str, method: &Method) -> Response {
 }
 
 /// A database failure as the Nexus `500`.
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 

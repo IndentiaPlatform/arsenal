@@ -521,7 +521,7 @@ fn requires_text_plain() -> ArtifactoryError {
 
 // ------------------------------------------------------------- database ----
 
-fn db_error(e: sqlx::Error) -> ArtifactoryError {
+fn db_error(e: arsenal_store::Error) -> ArtifactoryError {
     tracing::error!(error = %e, "compat event subscription query failed");
     ArtifactoryError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
@@ -537,18 +537,19 @@ fn crypto_error(e: webhook_secret_crypto::WebhookSecretError) -> ArtifactoryErro
 /// The database-backed checks: project and builds exist, URLs resolve.
 async fn check_references(state: &SharedState, d: &Draft) -> ApiResult<()> {
     if let Some(p) = &d.project_key {
-        let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM projects WHERE key = $1")
-            .bind(p)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_error)?;
+        let found: Option<i32> =
+            arsenal_store::query_scalar("SELECT 1 FROM projects WHERE key = $1")
+                .bind(p)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(db_error)?;
         if found.is_none() {
             // The event service's text (REQ-LIFECYCLE-051), not Access's.
             return Err(invalid(format!("project {p} does not exist")));
         }
     }
     if !d.builds.is_empty() {
-        let known: Vec<String> = sqlx::query_scalar(
+        let known: Vec<String> = arsenal_store::query_scalar(
             "SELECT DISTINCT name FROM compat_build_info WHERE name = ANY($1) \
              UNION SELECT DISTINCT name FROM builds WHERE name = ANY($1)",
         )
@@ -589,10 +590,10 @@ async fn check_references(state: &SharedState, d: &Draft) -> ApiResult<()> {
 }
 
 async fn stored_secrets(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     key: &str,
 ) -> ApiResult<HashMap<(i32, String), Vec<u8>>> {
-    let rows: Vec<(i32, String, Vec<u8>)> = sqlx::query_as(
+    let rows: Vec<(i32, String, Vec<u8>)> = arsenal_store::query_as(
         "SELECT handler_index, name, secret_encrypted FROM compat_event_subscription_secrets \
           WHERE subscription_key = $1",
     )
@@ -606,15 +607,17 @@ async fn stored_secrets(
 /// Replace the subscription's secrets; returns the handlers whose
 /// predefined `secret` is configured.
 async fn write_secrets(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     key: &str,
     secrets: Vec<(i32, String, SecretValue)>,
 ) -> ApiResult<BTreeSet<i32>> {
-    sqlx::query("DELETE FROM compat_event_subscription_secrets WHERE subscription_key = $1")
-        .bind(key)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+    arsenal_store::query(
+        "DELETE FROM compat_event_subscription_secrets WHERE subscription_key = $1",
+    )
+    .bind(key)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
     let mut predefined = BTreeSet::new();
     for (index, name, value) in secrets {
         let cipher = match value {
@@ -623,7 +626,7 @@ async fn write_secrets(
             }
             SecretValue::Encrypted(c) => c,
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_event_subscription_secrets \
                (subscription_key, handler_index, name, secret_encrypted) VALUES ($1, $2, $3, $4)",
         )
@@ -651,7 +654,7 @@ async fn store(
 ) -> ApiResult<Option<Value>> {
     let mut tx = state.db.begin().await.map_err(db_error)?;
     let stored = if replace {
-        let exists: Option<i32> = sqlx::query_scalar(
+        let exists: Option<i32> = arsenal_store::query_scalar(
             "SELECT 1 FROM compat_event_subscriptions WHERE key = $1 FOR UPDATE",
         )
         .bind(&d.key)
@@ -663,7 +666,7 @@ async fn store(
         }
         stored_secrets(&mut tx, &d.key).await?
     } else {
-        let inserted: Option<i32> = sqlx::query_scalar(
+        let inserted: Option<i32> = arsenal_store::query_scalar(
             "INSERT INTO compat_event_subscriptions \
                (key, domain, event_types, enabled, project_key, document, created_by) \
              VALUES ($1, $2, $3, $4, $5, '{}'::jsonb, $6) ON CONFLICT (key) DO NOTHING RETURNING 1",
@@ -684,7 +687,7 @@ async fn store(
     };
     let configured = write_secrets(&mut tx, &d.key, merge_secrets(&d.secrets, &stored)).await?;
     set_secret_flags(&mut d.document, &configured);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_event_subscriptions SET domain = $2, event_types = $3, enabled = $4, \
                 project_key = $5, document = $6, updated_at = NOW() WHERE key = $1",
     )
@@ -702,7 +705,7 @@ async fn store(
 }
 
 async fn load(state: &SharedState, key: &str) -> ApiResult<Value> {
-    sqlx::query_scalar("SELECT document FROM compat_event_subscriptions WHERE key = $1")
+    arsenal_store::query_scalar("SELECT document FROM compat_event_subscriptions WHERE key = $1")
         .bind(key)
         .fetch_optional(&state.db)
         .await
@@ -739,7 +742,7 @@ async fn list(
 ) -> ApiResult<Json<Value>> {
     // An admin listing is never narrowed, `?project_key=` included
     // (REQ-INTEGRATIONS-004).
-    let docs: Vec<Value> = sqlx::query_scalar(
+    let docs: Vec<Value> = arsenal_store::query_scalar(
         "SELECT document FROM compat_event_subscriptions ORDER BY created_at, key",
     )
     .fetch_all(&state.db)
@@ -802,7 +805,7 @@ async fn remove(
     State(state): State<SharedState>,
     Path(key): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let done = sqlx::query("DELETE FROM compat_event_subscriptions WHERE key = $1")
+    let done = arsenal_store::query("DELETE FROM compat_event_subscriptions WHERE key = $1")
         .bind(&key)
         .execute(&state.db)
         .await
@@ -818,7 +821,7 @@ async fn remove(
 /// handler that declares it. `Ok(false)`: the subscription does not exist.
 async fn rotate(state: &SharedState, key: &str, name: &str, value: &str) -> ApiResult<bool> {
     let mut tx = state.db.begin().await.map_err(db_error)?;
-    let document: Option<Value> = sqlx::query_scalar(
+    let document: Option<Value> = arsenal_store::query_scalar(
         "SELECT document FROM compat_event_subscriptions WHERE key = $1 FOR UPDATE",
     )
     .bind(key)
@@ -834,7 +837,7 @@ async fn rotate(state: &SharedState, key: &str, name: &str, value: &str) -> ApiR
     }
     let cipher = webhook_secret_crypto::encrypt_secret(value).map_err(crypto_error)?;
     for index in handlers {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_event_subscription_secrets \
                (subscription_key, handler_index, name, secret_encrypted) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (subscription_key, handler_index, name) \
@@ -848,7 +851,7 @@ async fn rotate(state: &SharedState, key: &str, name: &str, value: &str) -> ApiR
         .await
         .map_err(db_error)?;
     }
-    sqlx::query("UPDATE compat_event_subscriptions SET updated_at = NOW() WHERE key = $1")
+    arsenal_store::query("UPDATE compat_event_subscriptions SET updated_at = NOW() WHERE key = $1")
         .bind(key)
         .execute(&mut *tx)
         .await
@@ -1281,7 +1284,7 @@ mod tests {
             .unwrap()
             .is_none());
         // a stored secret survives an update that omits its value
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_event_subscription_secrets (subscription_key, handler_index, name, secret_encrypted) \
              VALUES ($1, 0, 'tok', '\\x0102')",
         )
@@ -1301,7 +1304,7 @@ mod tests {
         let read = load(&state, &key).await.unwrap();
         assert_eq!(read["description"], "two");
         assert_eq!(read["enabled"], true);
-        let kept: Vec<u8> = sqlx::query_scalar(
+        let kept: Vec<u8> = arsenal_store::query_scalar(
             "SELECT secret_encrypted FROM compat_event_subscription_secrets WHERE subscription_key = $1",
         )
         .bind(&key)
@@ -1309,12 +1312,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(kept, [1, 2]);
-        let enabled: bool =
-            sqlx::query_scalar("SELECT enabled FROM compat_event_subscriptions WHERE key = $1")
-                .bind(&key)
-                .fetch_one(&db)
-                .await
-                .unwrap();
+        let enabled: bool = arsenal_store::query_scalar(
+            "SELECT enabled FROM compat_event_subscriptions WHERE key = $1",
+        )
+        .bind(&key)
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert!(enabled);
         // update of an unknown key
         assert!(store(
@@ -1326,7 +1330,7 @@ mod tests {
         .await
         .unwrap()
         .is_none());
-        sqlx::query("DELETE FROM compat_event_subscriptions WHERE key = $1")
+        arsenal_store::query("DELETE FROM compat_event_subscriptions WHERE key = $1")
             .bind(&key)
             .execute(&db)
             .await
@@ -1390,7 +1394,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rotate(&state, &key, "tok", "second").await.unwrap());
-        let cipher: Vec<u8> = sqlx::query_scalar(
+        let cipher: Vec<u8> = arsenal_store::query_scalar(
             "SELECT secret_encrypted FROM compat_event_subscription_secrets \
               WHERE subscription_key = $1 AND handler_index = 0 AND name = 'tok'",
         )
@@ -1410,7 +1414,7 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("second"));
-        sqlx::query("DELETE FROM compat_event_subscriptions WHERE key = $1")
+        arsenal_store::query("DELETE FROM compat_event_subscriptions WHERE key = $1")
             .bind(&key)
             .execute(&db)
             .await

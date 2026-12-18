@@ -20,8 +20,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use axum::http::HeaderMap;
-use sqlx::PgPool;
 
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::middleware::rate_limit::CidrRange;
@@ -100,7 +100,7 @@ pub fn invalidate() {
 
 /// The current effects. A failed read means no effect (fail closed) and is
 /// not cached.
-pub async fn current(db: &PgPool) -> Arc<Effects> {
+pub async fn current(db: &StorePool) -> Arc<Effects> {
     if let Ok(c) = cache().read() {
         if let Some((at, fx)) = c.as_ref() {
             if at.elapsed() < TTL {
@@ -111,7 +111,7 @@ pub async fn current(db: &PgPool) -> Arc<Effects> {
     let loaded = async {
         let caps = capabilities::list(db).await?;
         let active = realms::load_active(db).await?;
-        Ok::<_, sqlx::Error>(effects_of(&caps, &active))
+        Ok::<_, arsenal_store::Error>(effects_of(&caps, &active))
     }
     .await;
     match loaded {
@@ -132,7 +132,11 @@ pub async fn current(db: &PgPool) -> Arc<Effects> {
 /// After a capability of type `ty` was written: its realm joins the active
 /// list while it is enabled and leaves it otherwise (`enabled = false` also
 /// for a delete), and the cached view is dropped.
-pub async fn after_write(db: &PgPool, ty: &str, enabled: bool) -> Result<(), sqlx::Error> {
+pub async fn after_write(
+    db: &StorePool,
+    ty: &str,
+    enabled: bool,
+) -> Result<(), arsenal_store::Error> {
     let result = match realm_of(ty) {
         Some(realm) => realms::set_member(db, realm, enabled).await,
         None => Ok(()),
@@ -230,18 +234,19 @@ pub async fn rut_auth(
         );
         return RutAuth::NotMine;
     }
-    let user: Option<User> =
-        match sqlx::query_as::<_, User>("SELECT * FROM users WHERE username = $1 AND is_active")
-            .bind(name)
-            .fetch_optional(auth.db())
-            .await
-        {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!(error = %e, "nexus: resolving a remote user failed");
-                return RutAuth::Invalid;
-            }
-        };
+    let user: Option<User> = match arsenal_store::query_as::<_, User>(
+        "SELECT * FROM users WHERE username = $1 AND is_active",
+    )
+    .bind(name)
+    .fetch_optional(auth.db())
+    .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(error = %e, "nexus: resolving a remote user failed");
+            return RutAuth::Invalid;
+        }
+    };
     match user.and_then(|u| realm_tokens::native_identity(auth, u)) {
         Some((ext, native)) => RutAuth::User(ext, native),
         None => RutAuth::Invalid,

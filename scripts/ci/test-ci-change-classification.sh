@@ -304,7 +304,10 @@ expect_kv() {
 echo "ci.yml changes gate: the integration job's inputs (tests) and labels"
 expect_kv "backend/src only: integration not needed"   "tests=false rust=true"  pull_request backend/src/main.rs
 expect_kv "a backend/tests change"                     "tests=true"              pull_request backend/tests/age_gate_tests.rs
-expect_kv "a migration"                                "tests=true backend=true" pull_request backend/migrations/200_x.sql
+expect_kv "the registry schema"                       "tests=true backend=true" pull_request backend/store/src/schema.sql
+expect_kv "the registry derive crate"                 "tests=true backend=true" pull_request backend/store-derive/src/lib.rs
+expect_kv "the authenticated test engine"             "tests=true backend=true rust=true" pull_request scripts/indentiadb/registry-e2e.mjs
+expect_kv "the graph client imported by the harness"  "tests=true backend=true rust=true" pull_request registry/graph.mjs
 expect_kv "ci.yml itself"                              "tests=true"              pull_request .github/workflows/ci.yml
 expect_kv "another workflow is not an integration input" "tests=false rust=false" pull_request .github/workflows/docker-publish.yml
 expect_kv "Markdown under backend/tests/ is docs"      "tests=false code=false"  pull_request backend/tests/README.md

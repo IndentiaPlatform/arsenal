@@ -264,13 +264,15 @@ async fn scope_auth(auth: &CompatAuthState, request: Request, repo: &str, scope:
 }
 
 async fn is_local(state: &SharedState, repo: &str) -> bool {
-    sqlx::query_scalar::<_, String>("SELECT repo_type::text FROM repositories WHERE key = $1")
-        .bind(repo)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|t| t == "local")
+    arsenal_store::query_scalar::<_, String>(
+        "SELECT repo_type::text FROM repositories WHERE key = $1",
+    )
+    .bind(repo)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|t| t == "local")
 }
 
 /// A `200` JSON document gets the `_id` `add_id` sets when the native handler

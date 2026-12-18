@@ -72,7 +72,7 @@ fn indexable(repo: &FmtRepo) -> bool {
 }
 
 async fn all_maven_locals(state: &SharedState) -> ApiResult<Vec<String>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT r.key FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.repo_type::text = 'local' AND r.key NOT LIKE '~deleting~%' \
@@ -284,7 +284,7 @@ pub fn index_properties(repo_key: &str, chain_id: &str, timestamp: &str) -> Stri
 
 async fn build_index(state: &SharedState, repo: &FmtRepo) -> Result<(), String> {
     type Row = (String, i64, chrono::DateTime<chrono::Utc>, Option<String>);
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "SELECT path, size_bytes, updated_at, checksum_sha1::text FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false \
          AND NOT starts_with(path, '.index/') ORDER BY path LIMIT $2",
@@ -420,7 +420,7 @@ pub fn plan_pom(path: &str) -> PomPlan {
 }
 
 async fn stored(state: &SharedState, repo_id: Uuid, path: &str) -> ApiResult<bool> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM artifacts WHERE repository_id = $1 AND path = $2 \
          AND is_deleted = false)",
     )

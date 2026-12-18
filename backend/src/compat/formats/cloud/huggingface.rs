@@ -631,7 +631,7 @@ impl Hosted<'_> {
     /// The latest revision of every repository of `kind`, newest first.
     async fn list(&self, kind: Kind) -> Response {
         let info = format!("/{}", kind.info_file());
-        let rows: Vec<(String, Option<String>)> = match sqlx::query_as(
+        let rows: Vec<(String, Option<String>)> = match arsenal_store::query_as(
             "SELECT a.path, p.value FROM artifacts a \
              LEFT JOIN compat_properties p ON p.repository_id = a.repository_id \
                AND p.path = a.path AND p.key = $3 \
@@ -661,7 +661,7 @@ impl Hosted<'_> {
             None => return Err(repo_not_found(id)),
         };
         let files_root = format!("{}/{}/", cur.folder, kind.singular());
-        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+        let rows: Vec<(String, Option<String>, i64)> = arsenal_store::query_as(
             "SELECT path, btrim(checksum_sha256::text), size_bytes FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false AND starts_with(path, $2) \
              ORDER BY path LIMIT $3",
@@ -691,7 +691,7 @@ impl Hosted<'_> {
     }
 
     async fn exists(&self, kind: Kind, id: &str) -> bool {
-        sqlx::query_scalar::<_, bool>(
+        arsenal_store::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 \
              AND is_deleted = false AND starts_with(path, $2))",
         )
@@ -705,7 +705,7 @@ impl Hosted<'_> {
     /// The latest folder of `rev` (a branch name, or a commit id).
     async fn current(&self, kind: Kind, id: &str, rev: &str) -> Result<Option<Current>, Response> {
         let root = root(kind, id);
-        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT a.path, p.value FROM artifacts a \
              LEFT JOIN compat_properties p ON p.repository_id = a.repository_id \
                AND p.path = a.path AND p.key = $3 \
@@ -874,7 +874,7 @@ impl Hosted<'_> {
         }
         // Siblings and the new commit id from what the folder now holds.
         let files_root = format!("{folder}/{}/", kind.singular());
-        let rows: Vec<(String, Option<String>)> = match sqlx::query_as(
+        let rows: Vec<(String, Option<String>)> = match arsenal_store::query_as(
             "SELECT path, checksum_sha256::text FROM artifacts WHERE repository_id = $1 \
              AND is_deleted = false AND starts_with(path, $2) ORDER BY path",
         )
@@ -932,7 +932,7 @@ impl Hosted<'_> {
             Err(resp) => return resp,
         };
         let path = file_path(kind, &cur.folder, file);
-        let sha256: Option<String> = sqlx::query_scalar(
+        let sha256: Option<String> = arsenal_store::query_scalar(
             "SELECT checksum_sha256::text FROM artifacts WHERE repository_id = $1 \
              AND is_deleted = false AND path = $2",
         )
@@ -1246,7 +1246,7 @@ fn with_hub_headers(mut resp: Response, commit: &str, digest: &str) -> Response 
 
 pub(crate) async fn upstream_url(state: &SharedState, repo: &FmtRepo) -> Option<String> {
     let url: Option<Option<String>> =
-        sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
             .bind(repo.id)
             .fetch_optional(&state.db)
             .await

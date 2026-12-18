@@ -11,9 +11,9 @@
 //! setting can never lengthen a token past what an explicit request could get.
 //! Both routes are instance-wide admin only.
 
+use arsenal_store::StorePool;
 use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::access_tokens::MAX_TTL_SECS;
@@ -36,8 +36,8 @@ fn from_stored(value: &Value) -> Option<i64> {
 
 /// The default expiry in seconds (`0` = no expiry); [`MAX_TTL_SECS`] when
 /// unset or unreadable.
-pub async fn default_expiry(db: &PgPool) -> i64 {
-    sqlx::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
+pub async fn default_expiry(db: &StorePool) -> i64 {
+    arsenal_store::query_scalar::<_, Value>("SELECT value FROM system_settings WHERE key = $1")
         .bind(SETTING_KEY)
         .fetch_optional(db)
         .await
@@ -82,8 +82,8 @@ async fn write(
 
 /// Store a validated default expiry (also used by the configuration
 /// document, `config.rs`).
-pub async fn store(db: &PgPool, seconds: i64, by: uuid::Uuid) -> Result<(), AccessError> {
-    sqlx::query(
+pub async fn store(db: &StorePool, seconds: i64, by: uuid::Uuid) -> Result<(), AccessError> {
+    arsenal_store::query(
         "INSERT INTO system_settings (key, value, updated_by) VALUES ($1, $2, $3) \
          ON CONFLICT (key) DO UPDATE SET value = $2, updated_by = $3, updated_at = NOW()",
     )

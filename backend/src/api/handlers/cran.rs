@@ -13,6 +13,7 @@
 use crate::api::handlers::upload_body::UploadBody;
 use std::io::Write as IoWrite;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -24,7 +25,6 @@ use axum::Router;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -62,7 +62,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_cran_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_cran_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["cran"], "a CRAN").await
 }
 
@@ -284,7 +284,7 @@ async fn binary_index(
 ) -> Result<Response, Response> {
     let repo = resolve_cran_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.name, a.version, am.metadata as "metadata?"
         FROM artifacts a
@@ -516,12 +516,12 @@ fn source_index_coordinates(path: &str, name: &str, version: &str) -> (String, S
 /// imported at their source path (#2525): they are not source packages, and advertising them here
 /// would send `install.packages()` after a `.tar.gz` that does not exist.
 /// Native uploads never store under `bin/`.
-async fn build_source_index(db: &PgPool, repo_id: uuid::Uuid) -> Result<String, Response> {
-    use sqlx::Row;
+async fn build_source_index(db: &StorePool, repo_id: uuid::Uuid) -> Result<String, Response> {
+    use arsenal_store::Row;
     // Runtime query (not the `query!` macro) so the added `a.path` column does
     // not require regenerating the offline sqlx data for the `Check Rust` gate,
     // mirroring the helm index builder.
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT a.name, a.version, a.path, am.metadata
         FROM artifacts a
@@ -1102,7 +1102,7 @@ mod tests {
     // build_source_index. Use the shared `test_db_helpers::Fixture` so this
     // file does not duplicate the per-test scaffolding.
     //
-    // No-op without DATABASE_URL; the CI coverage job seeds Postgres so
+    // No-op without INDENTIADB_URL; the CI coverage job seeds Postgres so
     // these run there and instrument the refactored helper-call paths.
     // -----------------------------------------------------------------------
 

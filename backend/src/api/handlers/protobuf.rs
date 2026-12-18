@@ -21,6 +21,7 @@
 
 use std::io::Write;
 
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::CONTENT_TYPE;
@@ -36,7 +37,6 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 use tracing::info;
 
 use crate::api::handlers::protobuf_wire as wire;
@@ -213,7 +213,7 @@ async fn resolve_owner_ref(
     owner_ref: &OwnerRef,
 ) -> Result<String, Response> {
     if let Some(name) = owner_ref.name.as_deref().filter(|n| !n.is_empty()) {
-        let exists: Option<String> = sqlx::query_scalar(
+        let exists: Option<String> = arsenal_store::query_scalar(
             r#"SELECT name
             FROM artifacts
             WHERE repository_id = $1
@@ -246,7 +246,7 @@ async fn resolve_owner_ref(
         )
     })?;
 
-    let recorded: Option<String> = sqlx::query_scalar(
+    let recorded: Option<String> = arsenal_store::query_scalar(
         r#"SELECT m.metadata->>'module'
         FROM artifacts a
         JOIN artifact_metadata m ON m.artifact_id = a.id
@@ -264,7 +264,7 @@ async fn resolve_owner_ref(
         return Ok(owner_of(&module_name).to_string());
     }
 
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = arsenal_store::query_scalar(
         r#"SELECT DISTINCT name
         FROM artifacts
         WHERE repository_id = $1
@@ -673,7 +673,7 @@ fn reject_binary_on_proxy_repo(repo: &RepoInfo, codec: Codec) -> Result<(), Resp
 }
 
 /// A database failure as the Connect `internal` error.
-fn connect_db_error(e: sqlx::Error) -> Response {
+fn connect_db_error(e: arsenal_store::Error) -> Response {
     connect_error(
         crate::api::handlers::db_status(&e),
         "internal",
@@ -717,11 +717,11 @@ fn connect_quota_decision(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn resolve_protobuf_repo(
-    db: &PgPool,
+    db: &StorePool,
     repo_key: &str,
 ) -> Result<RepoInfo, Response> {
-    use sqlx::Row;
-    let row = sqlx::query(
+    use arsenal_store::Row;
+    let row = arsenal_store::query(
         r#"SELECT id, key, storage_backend, storage_path, format::text AS format, repo_type::text AS repo_type, upstream_url, promotion_only
         FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'"#,
     )
@@ -840,7 +840,7 @@ async fn resolve_module_ref(
         )
     })?;
 
-    let recorded: Option<String> = sqlx::query_scalar(
+    let recorded: Option<String> = arsenal_store::query_scalar(
         r#"SELECT a.name
         FROM artifacts a
         JOIN artifact_metadata m ON m.artifact_id = a.id
@@ -864,7 +864,7 @@ async fn resolve_module_ref(
     // is authenticated by the visibility middleware's write gate); it is a
     // fallback for those commits, not the way a reference by id is normally
     // resolved.
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = arsenal_store::query_scalar(
         r#"SELECT DISTINCT name
         FROM artifacts
         WHERE repository_id = $1
@@ -955,7 +955,7 @@ async fn commit_by_derived_id(
     repo: &RepoInfo,
     commit_id: &str,
 ) -> Result<Option<(String, String)>, Response> {
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         r#"SELECT a.name, a.version
         FROM artifacts a
         JOIN artifact_metadata m ON m.artifact_id = a.id
@@ -1120,13 +1120,13 @@ fn extract_files_from_bundle(data: &[u8]) -> Result<Vec<DownloadFile>, Response>
 
 /// Load the label index for a module. Returns a map of label_name -> commit_digest.
 async fn load_label_index(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     module_name: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, Response> {
     let label_path = build_label_path(module_name);
 
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         r#"SELECT am.metadata
         FROM artifacts a
         JOIN artifact_metadata am ON am.artifact_id = a.id
@@ -1196,7 +1196,7 @@ async fn save_label_index(
     // transaction, so two local moves cannot both claim the same revision
     // (the row lock alone does not serialise the first write, when no row
     // exists yet).
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 0))")
         .bind(format!(
             "protobuf-label\u{1f}{}\u{1f}{}",
             repo.id, label_path
@@ -1210,25 +1210,26 @@ async fn save_label_index(
                 crate::api::handlers::db_err_message(&e),
             )
         })?;
-    let previous: Option<(uuid::Uuid, String, Option<serde_json::Value>)> = sqlx::query_as(
-        r#"SELECT a.id, a.storage_key, am.metadata
+    let previous: Option<(uuid::Uuid, String, Option<serde_json::Value>)> =
+        arsenal_store::query_as(
+            r#"SELECT a.id, a.storage_key, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
           AND a.path = $2
         FOR UPDATE OF a"#,
-    )
-    .bind(repo.id)
-    .bind(&label_path)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| {
-        connect_error(
-            crate::api::handlers::db_status(&e),
-            "internal",
-            crate::api::handlers::db_err_message(&e),
         )
-    })?;
+        .bind(repo.id)
+        .bind(&label_path)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            connect_error(
+                crate::api::handlers::db_status(&e),
+                "internal",
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
     let previous_storage_key = previous.as_ref().map(|(_, key, _)| key.clone());
     let revision = previous
         .as_ref()
@@ -1261,7 +1262,7 @@ async fn save_label_index(
     // scan (#4166).
     // NO-QUOTA-ADMISSION: the generated `_labels` index is a few bytes the
     // registry writes for an already-admitted module commit (#4422).
-    let artifact_id: uuid::Uuid = sqlx::query_scalar(
+    let artifact_id: uuid::Uuid = arsenal_store::query_scalar(
         r#"INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
             checksum_sha256, content_type, storage_key, uploaded_by
@@ -1296,7 +1297,7 @@ async fn save_label_index(
         )
     })?;
 
-    sqlx::query(
+    arsenal_store::query(
         r#"INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'protobuf', $2)
         ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2"#,
@@ -1331,7 +1332,7 @@ async fn save_label_index(
             && previous_storage_key != "none"
             && previous_storage_key != label_path
         {
-            let still_referenced = sqlx::query_scalar::<_, bool>(
+            let still_referenced = arsenal_store::query_scalar::<_, bool>(
                 r#"SELECT EXISTS (
                     SELECT 1
                     FROM artifacts a
@@ -1412,7 +1413,7 @@ async fn update_labels(
 
 /// Resolve a label to a commit digest for a given module.
 async fn resolve_commit_by_label(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     module_name: &str,
     label: &str,
@@ -1428,7 +1429,7 @@ async fn resolve_commit_by_label(
 // Helper: build ModuleInfo / CommitInfo from artifact rows
 // ---------------------------------------------------------------------------
 
-fn build_module_info_from_row(row: &sqlx::postgres::PgRow) -> ModuleInfo {
+fn build_module_info_from_row(row: &arsenal_store::driver::Record) -> ModuleInfo {
     let id: uuid::Uuid = row.get("id");
     let name: String = row.get("name");
     let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
@@ -1446,7 +1447,7 @@ fn build_module_info_from_row(row: &sqlx::postgres::PgRow) -> ModuleInfo {
     }
 }
 
-fn build_commit_info_from_row(row: &sqlx::postgres::PgRow) -> CommitInfo {
+fn build_commit_info_from_row(row: &arsenal_store::driver::Record) -> CommitInfo {
     let id: uuid::Uuid = row.get("id");
     let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
     let uploaded_by: Option<uuid::Uuid> = row.get("uploaded_by");
@@ -1494,7 +1495,7 @@ async fn get_modules(
         // dependency came back 500 "invalid gzip header" from reading it as
         // a commit bundle. `IS DISTINCT FROM` because `version` is nullable
         // and `<>` would drop a NULL-version row along with the index.
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             r#"SELECT DISTINCT ON (name)
                 id, name, created_at, updated_at, uploaded_by
             FROM artifacts
@@ -1632,7 +1633,7 @@ async fn get_commits(
             resolve_resource_ref(&state, &repo, resource_ref, codec).await?;
 
         let row = if let Some(digest) = &digest_filter {
-            sqlx::query(
+            arsenal_store::query(
                 r#"SELECT id, name, version, created_at, updated_at, uploaded_by, checksum_sha256
                 FROM artifacts
                 WHERE repository_id = $1
@@ -1647,7 +1648,7 @@ async fn get_commits(
             .fetch_optional(&state.db)
             .await
         } else {
-            sqlx::query(
+            arsenal_store::query(
                 r#"SELECT id, name, version, created_at, updated_at, uploaded_by, checksum_sha256
                 FROM artifacts
                 WHERE repository_id = $1
@@ -1725,7 +1726,7 @@ async fn list_commits(
     let page_size = clamp_page_size(body.page_size, 250);
     let offset: i64 = parse_page_token(body.page_token.as_deref());
 
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"SELECT id, name, version, created_at, updated_at, uploaded_by, checksum_sha256
         FROM artifacts
         WHERE repository_id = $1
@@ -1897,7 +1898,7 @@ async fn upload(
         );
 
         // Check for duplicate (idempotent)
-        let existing = sqlx::query(
+        let existing = arsenal_store::query(
             r#"SELECT id, name, version, created_at, updated_at, uploaded_by, checksum_sha256
             FROM artifacts
             WHERE repository_id = $1
@@ -2002,7 +2003,7 @@ async fn upload(
             )
             .await,
         )?;
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             r#"INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
                 checksum_sha256, content_type, storage_key, uploaded_by
@@ -2069,7 +2070,7 @@ async fn upload(
         .await?;
 
         // Update repository timestamp
-        let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+        let _ = arsenal_store::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
             .bind(repo.id)
             .execute(&state.db)
             .await;
@@ -2182,7 +2183,7 @@ async fn download(
 
         // Fetch the artifact
         let artifact_row = if let Some(digest) = &commit_digest {
-            sqlx::query(
+            arsenal_store::query(
                 r#"SELECT id, name, version, created_at, updated_at, uploaded_by,
                     checksum_sha256, storage_key
                 FROM artifacts
@@ -2198,7 +2199,7 @@ async fn download(
             .fetch_optional(&state.db)
             .await
         } else {
-            sqlx::query(
+            arsenal_store::query(
                 r#"SELECT id, name, version, created_at, updated_at, uploaded_by,
                     checksum_sha256, storage_key
                 FROM artifacts
@@ -2516,7 +2517,7 @@ async fn create_or_update_labels(
         };
 
         // Verify the commit exists
-        let commit_exists = sqlx::query(
+        let commit_exists = arsenal_store::query(
             r#"SELECT id FROM artifacts
             WHERE repository_id = $1
               AND name = $2
@@ -2676,7 +2677,7 @@ async fn get_resources(
             resolve_resource_ref(&state, &repo, resource_ref, codec).await?;
 
         let row = if let Some(digest) = &commit_digest {
-            sqlx::query(
+            arsenal_store::query(
                 r#"SELECT id, name, version, created_at, updated_at, uploaded_by, checksum_sha256
                 FROM artifacts
                 WHERE repository_id = $1
@@ -2691,7 +2692,7 @@ async fn get_resources(
             .fetch_optional(&state.db)
             .await
         } else {
-            sqlx::query(
+            arsenal_store::query(
                 r#"SELECT id, name, version, created_at, updated_at, uploaded_by, checksum_sha256
                 FROM artifacts
                 WHERE repository_id = $1
@@ -2905,9 +2906,9 @@ async fn load_commit_with_metadata(
     repo: &RepoInfo,
     module_name: &str,
     commit_digest: Option<&str>,
-) -> Result<Option<sqlx::postgres::PgRow>, Response> {
+) -> Result<Option<arsenal_store::driver::Record>, Response> {
     let query = if let Some(digest) = commit_digest {
-        sqlx::query(
+        arsenal_store::query(
             r#"SELECT a.id, a.name, a.version, a.created_at, a.updated_at,
                 a.uploaded_by, a.checksum_sha256, am.metadata
             FROM artifacts a
@@ -2922,7 +2923,7 @@ async fn load_commit_with_metadata(
         .bind(module_name)
         .bind(digest)
     } else {
-        sqlx::query(
+        arsenal_store::query(
             r#"SELECT a.id, a.name, a.version, a.created_at, a.updated_at,
                 a.uploaded_by, a.checksum_sha256, am.metadata
             FROM artifacts a
@@ -3360,7 +3361,7 @@ async fn commit_b5(
     module_name: &str,
     commit_digest: &str,
 ) -> Result<String, Response> {
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         r#"SELECT a.id, a.storage_key, m.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata m ON m.artifact_id = a.id
@@ -3437,7 +3438,7 @@ async fn commit_b5(
     // b5s, which do not change. Best effort -- a failed write only means the
     // next request computes it again.
     let artifact_id: uuid::Uuid = row.get("id");
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         r#"INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'protobuf', jsonb_build_object('b5Digest', $2::text))
         ON CONFLICT (artifact_id) DO UPDATE
@@ -3468,7 +3469,7 @@ async fn dep_b5(
     // commit that was, and taking the latest would compose a digest from
     // whatever has been pushed since -- a digest the client never pinned and
     // nothing would explain. Such a dependency counts as unresolved.
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         r#"SELECT m.metadata
         FROM artifacts a
         JOIN artifact_metadata m ON m.artifact_id = a.id
@@ -3533,12 +3534,13 @@ async fn backfill_commit_metadata(
     artifact_id: uuid::Uuid,
     fresh: &serde_json::Value,
 ) -> Result<(), Response> {
-    let stored: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-            .bind(artifact_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(connect_db_error)?;
+    let stored: Option<serde_json::Value> = arsenal_store::query_scalar(
+        "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(connect_db_error)?;
     let Some(merged) = merge_backfilled_metadata(stored.as_ref(), fresh) else {
         return Ok(());
     };
@@ -3547,11 +3549,11 @@ async fn backfill_commit_metadata(
 
 /// Record a commit's protobuf metadata, replacing what was there.
 async fn upsert_commit_metadata<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+    executor: impl arsenal_store::GraphExecutor<'e>,
     artifact_id: uuid::Uuid,
     metadata: &serde_json::Value,
 ) -> Result<(), Response> {
-    sqlx::query(
+    arsenal_store::query(
         r#"INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'protobuf', $2)
         ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2"#,
@@ -4157,7 +4159,7 @@ mod tests {
     /// paths only, so a JSON body still reaches the driver, which is exactly
     /// why the body itself has to be sanitised.
     ///
-    /// Runtime-skips when `DATABASE_URL` is unset, like every other in-`src`
+    /// Runtime-skips when `INDENTIADB_URL` is unset, like every other in-`src`
     /// DB test.
     #[tokio::test]
     #[allow(clippy::disallowed_methods)]
@@ -4239,7 +4241,7 @@ mod tests {
     async fn test_connect_db_error_db_unavailable_is_503_unavailable_4765() {
         let pool = crate::api::handlers::test_db_helpers::lazy_pool();
         pool.close().await;
-        let e = sqlx::query("SELECT 1")
+        let e = arsenal_store::query("SELECT 1")
             .fetch_one(&pool)
             .await
             .expect_err("a closed pool cannot run a query");
@@ -5000,7 +5002,7 @@ mod tests {
     }
 
     // -- The regressions the CLI found (#5117). These need a database, so
-    // they runtime-skip when `DATABASE_URL` is unset, like the DB tests
+    // they runtime-skip when `INDENTIADB_URL` is unset, like the DB tests
     // above.
 
     /// Uploads one module over the JSON codec and returns its commit digest.
@@ -5061,7 +5063,7 @@ mod tests {
         let digest = push_json_module(&fx, "acme", "latest", b"syntax = \"proto3\";\n").await;
 
         // The index row exists and is newer, which is what made this fail.
-        let (label_created_later,): (bool,) = sqlx::query_as(
+        let (label_created_later,): (bool,) = arsenal_store::query_as(
             "SELECT max(created_at) FILTER (WHERE version = '_labels') \
                   >= max(created_at) FILTER (WHERE version <> '_labels') \
              FROM artifacts WHERE repository_id = $1 AND name = 'acme/latest'",
@@ -5729,7 +5731,7 @@ mod tests {
         assert_eq!(json["code"], "failed_precondition");
 
         // Nothing was stored: the refusal comes before the first content.
-        let stored: i64 = sqlx::query_scalar(
+        let stored: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name IN \
              ('acme/one', 'acme/two')",
         )
@@ -5945,7 +5947,7 @@ mod tests {
         // Resolving the edge from B must not find A's row.
         let lonely =
             push_proto_module(&b, "inb", "lonely", b"syntax = \"proto3\";\n", Vec::new()).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata m SET metadata = jsonb_set(m.metadata, '{dependencies}', \
              jsonb_build_array($2::text)) FROM artifacts a \
              WHERE a.id = m.artifact_id AND a.repository_id = $1 AND a.name = 'inb/lonely' \
@@ -6169,12 +6171,14 @@ mod tests {
     /// The rows a push of `module` left: commits and the label index alike.
     #[cfg(test)]
     async fn module_rows(fx: &crate::api::handlers::test_db_helpers::Fixture, module: &str) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name = $2")
-            .bind(fx.repo_id)
-            .bind(module)
-            .fetch_one(&fx.pool)
-            .await
-            .expect("count the module's rows")
+        arsenal_store::query_scalar(
+            "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(module)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count the module's rows")
     }
 
     /// A dependency this repository holds no b5 for is refused before the
@@ -6232,7 +6236,7 @@ mod tests {
             push_proto_module(&fx, "acme", "legacy", b"syntax = \"proto3\";\n", Vec::new()).await;
 
         // What a pre-#5066 push recorded.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata m SET metadata = m.metadata \
                  - 'commitId' - 'moduleId' - 'ownerId' - 'b5Digest' \
              FROM artifacts a \
@@ -6261,7 +6265,7 @@ mod tests {
             push_proto_module(&fx, "acme", "legacy", b"syntax = \"proto3\";\n", Vec::new()).await;
         assert_eq!(again.id, base.id, "the same commit, pushed again");
 
-        let metadata: serde_json::Value = sqlx::query_scalar(
+        let metadata: serde_json::Value = arsenal_store::query_scalar(
             "SELECT m.metadata FROM artifact_metadata m JOIN artifacts a ON a.id = m.artifact_id \
              WHERE a.repository_id = $1 AND a.name = 'acme/legacy' AND a.version <> '_labels'",
         )
@@ -6472,14 +6476,15 @@ mod tests {
         // #4889: the `_labels` row must carry real bytes so the sync worker can
         // transfer it, and the label move must be queued to the push peer. The
         // replicated push above must not queue another task.
-        let (label_size, label_checksum, label_key): (i64, String, String) = sqlx::query_as(
-            "SELECT size_bytes, checksum_sha256, storage_key FROM artifacts \
+        let (label_size, label_checksum, label_key): (i64, String, String) =
+            arsenal_store::query_as(
+                "SELECT size_bytes, checksum_sha256, storage_key FROM artifacts \
              WHERE repository_id = $1 AND path = 'modules/acme/repl/_labels'",
-        )
-        .bind(fx.repo_id)
-        .fetch_one(&fx.pool)
-        .await
-        .expect("load _labels row");
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("load _labels row");
         assert!(label_size > 0, "the _labels document must have bytes");
         assert_ne!(label_checksum, "none");
         let stored = tokio::fs::read(fx.storage_dir.join(&label_key))
@@ -6655,7 +6660,7 @@ mod tests {
         .expect("first label move");
 
         let label_path = build_label_path(module);
-        let (first_key, first_metadata): (String, serde_json::Value) = sqlx::query_as(
+        let (first_key, first_metadata): (String, serde_json::Value) = arsenal_store::query_as(
             "SELECT a.storage_key, am.metadata FROM artifacts a \
              JOIN artifact_metadata am ON am.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path = $2",
@@ -6685,7 +6690,7 @@ mod tests {
         .expect("second label move");
 
         let (second_key, second_metadata, second_size): (String, serde_json::Value, i64) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT a.storage_key, am.metadata, a.size_bytes FROM artifacts a \
                  JOIN artifact_metadata am ON am.artifact_id = a.id \
                  WHERE a.repository_id = $1 AND a.path = $2",
@@ -6751,7 +6756,7 @@ mod tests {
             .await
             .expect("label move");
             let (key, size, sha, metadata): (String, i64, String, serde_json::Value) =
-                sqlx::query_as(row_sql)
+                arsenal_store::query_as(row_sql)
                     .bind(source.repo_id)
                     .bind(&label_path)
                     .fetch_one(&source.pool)
@@ -6782,7 +6787,7 @@ mod tests {
                 i64,
                 String,
                 serde_json::Value,
-            ) = sqlx::query_as(row_sql)
+            ) = arsenal_store::query_as(row_sql)
                 .bind(peer.repo_id)
                 .bind(&label_path)
                 .fetch_one(&peer.pool)
@@ -6805,7 +6810,7 @@ mod tests {
                 peer_metadata,
             ));
         }
-        sqlx::query("DELETE FROM upload_sessions WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM upload_sessions WHERE repository_id = $1")
             .bind(peer.repo_id)
             .execute(&peer.pool)
             .await
@@ -6908,7 +6913,7 @@ mod tests {
             String,
             String,
             Option<serde_json::Value>,
-        ) = sqlx::query_as(
+        ) = arsenal_store::query_as(
             "SELECT a.path, a.name, a.version, a.size_bytes, a.checksum_sha256, \
                     a.storage_key, a.content_type, am.metadata \
              FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -6997,7 +7002,7 @@ mod tests {
             .unwrap();
         let (complete_status, complete_resp) = tdh::send(upload_app(), replication(req)).await;
 
-        let peer_row: Option<(Option<String>, String)> = sqlx::query_as(
+        let peer_row: Option<(Option<String>, String)> = arsenal_store::query_as(
             "SELECT version, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -7078,7 +7083,7 @@ mod catalog_registration_tests {
         // see `update_labels`). Without this filter the unordered
         // `fetch_optional` returned either one and the assertion below was
         // a coin flip.
-        let digest: Option<String> = sqlx::query_scalar(
+        let digest: Option<String> = arsenal_store::query_scalar(
             "SELECT version FROM artifacts \
              WHERE repository_id = $1 AND name = 'acme/widgets' AND version IS DISTINCT FROM '_labels'",
         )
@@ -7104,7 +7109,7 @@ mod catalog_registration_tests {
         let Some(fx) = tdh::Fixture::setup("local", "protobuf").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -7132,7 +7137,7 @@ mod catalog_registration_tests {
         )
         .await;
         let rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
                 .bind(fx.repo_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -7192,7 +7197,7 @@ pub(crate) mod integrity_tests {
             "upload failed: {status} {}",
             String::from_utf8_lossy(&resp)
         );
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT version FROM artifacts \
              WHERE repository_id = $1 AND name = 'acme/integrity' AND version IS DISTINCT FROM '_labels'",
         )
@@ -7215,7 +7220,7 @@ pub(crate) mod integrity_tests {
         // Since #4921 a new commit row records the bundle's sha256; rows
         // written before that still hold the commit digest. Put the row in
         // that legacy shape: its download must not be aborted either.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET checksum_sha256 = version \
              WHERE repository_id = $1 AND version = $2",
         )
@@ -7224,7 +7229,7 @@ pub(crate) mod integrity_tests {
         .execute(&fx.pool)
         .await
         .expect("legacy checksum");
-        let (size, recorded): (i64, String) = sqlx::query_as(
+        let (size, recorded): (i64, String) = arsenal_store::query_as(
             "SELECT size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND version = $2",
         )
@@ -7326,7 +7331,7 @@ pub(crate) mod integrity_tests {
             })
             .await
             .expect("scrub run");
-        let findings: i64 = sqlx::query_scalar(
+        let findings: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM storage_scrub_findings WHERE repository_id = $1",
         )
         .bind(fx.repo_id)
@@ -7407,7 +7412,7 @@ mod download_latest_commit_tests {
 
     /// The module's rows, newest `created_at` first: `(version, id)`.
     async fn rows_newest_first(fx: &tdh::Fixture) -> Vec<(String, uuid::Uuid)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT version, id FROM artifacts \
              WHERE repository_id = $1 AND name = 'acme/latest' AND is_deleted = false \
              ORDER BY created_at DESC",
@@ -7573,7 +7578,7 @@ mod router_authz_tests {
                 String::from_utf8_lossy(&resp)
             );
         }
-        let stored: i64 = sqlx::query_scalar(
+        let stored: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name IN \
              ('acme/anon', 'acme/readscoped')",
         )

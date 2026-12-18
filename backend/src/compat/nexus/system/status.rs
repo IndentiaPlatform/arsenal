@@ -16,6 +16,7 @@
 
 use std::time::Instant;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -25,7 +26,6 @@ use axum::{
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -194,7 +194,7 @@ pub fn evaluate(f: &Facts) -> Vec<CheckResult> {
         ok("Recent version", None),
         ok(
             "Recommended Limits for H2",
-            Some("The database is PostgreSQL; the H2 limits do not apply."),
+            Some("Arsenal uses IndentiaDB. H2 limits do not apply."),
         ),
         ok("Scheduler", None),
         ok("Scripting", Some("Scripting is disabled.")),
@@ -243,19 +243,23 @@ pub fn render_node(node_id: &str, hostname: &str, results: &[CheckResult]) -> Va
     json!({"nodeId": node_id, "hostname": hostname, "results": map})
 }
 
-fn db_error(e: sqlx::Error) -> NexusError {
+fn db_error(e: arsenal_store::Error) -> NexusError {
     AppError::Database(e.to_string()).into()
 }
 
 async fn gather(state: &SharedState) -> Facts {
-    let database_ok = sqlx::query("SELECT 1").fetch_one(&state.db).await.is_ok();
+    let database_ok = arsenal_store::query("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .is_ok();
     let storage_ok = state.storage.health_check().await.is_ok();
     // `default` is the native backend and has no row unless it carries a quota.
-    let named: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM nexus_blob_stores WHERE name_lower <> 'default'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
+    let named: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM nexus_blob_stores WHERE name_lower <> 'default'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
     Facts {
         cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
         database_ok,
@@ -287,9 +291,9 @@ async fn get_checks(State(state): State<SharedState>) -> Response {
 
 /// The stored node id, created on first use. Concurrent first reads (two
 /// replicas) converge on whichever insert won.
-pub async fn node_id(db: &PgPool) -> Result<String, sqlx::Error> {
+pub async fn node_id(db: &StorePool) -> Result<String, arsenal_store::Error> {
     let fresh = new_node_id();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO NOTHING",
     )
@@ -298,7 +302,7 @@ pub async fn node_id(db: &PgPool) -> Result<String, sqlx::Error> {
     .execute(db)
     .await?;
     let stored: Option<Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(NODE_ID_KEY)
             .fetch_optional(db)
             .await?;

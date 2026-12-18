@@ -15,6 +15,7 @@
 //! [`RoleScope`], so project environments (task 3.5) only add routes and the
 //! `<key>-` prefix check ([`check_project_prefix`]).
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -24,7 +25,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::{CompatAdmin, CompatUser};
@@ -46,7 +46,7 @@ pub const GLOBAL_ENVIRONMENTS_LIMIT: i64 = 64;
 pub const PROJECT_ENVIRONMENTS_LIMIT: i64 = 64;
 
 /// An environment as stored and answered.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct Environment {
     pub name: String,
     pub builtin: bool,
@@ -77,7 +77,7 @@ fn conflict(name: &str) -> AccessError {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -150,8 +150,8 @@ pub fn refuse_builtin(env: &Environment) -> AccessResult<()> {
 }
 
 /// The environments of one scope, in display order.
-pub async fn list_environments(db: &PgPool, scope: RoleScope) -> AccessResult<Vec<Environment>> {
-    sqlx::query_as::<_, Environment>(
+pub async fn list_environments(db: &StorePool, scope: RoleScope) -> AccessResult<Vec<Environment>> {
+    arsenal_store::query_as::<_, Environment>(
         "SELECT name, builtin FROM compat_ax_environments \
          WHERE project_id IS NOT DISTINCT FROM $1 \
          ORDER BY builtin DESC, position, created_at, name",
@@ -163,11 +163,11 @@ pub async fn list_environments(db: &PgPool, scope: RoleScope) -> AccessResult<Ve
 }
 
 pub async fn find_environment(
-    db: &PgPool,
+    db: &StorePool,
     scope: RoleScope,
     name: &str,
 ) -> AccessResult<Option<Environment>> {
-    sqlx::query_as::<_, Environment>(
+    arsenal_store::query_as::<_, Environment>(
         "SELECT name, builtin FROM compat_ax_environments \
          WHERE project_id IS NOT DISTINCT FROM $1 AND name = $2",
     )
@@ -178,7 +178,7 @@ pub async fn find_environment(
     .map_err(db_err)
 }
 
-async fn existing(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<Environment> {
+async fn existing(db: &StorePool, scope: RoleScope, name: &str) -> AccessResult<Environment> {
     find_environment(db, scope, name)
         .await?
         .ok_or_else(|| not_found(name))
@@ -186,9 +186,9 @@ async fn existing(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<Env
 
 /// A name is taken when the scope has it or, for a project environment, a
 /// global environment does.
-async fn name_taken(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<bool> {
+async fn name_taken(db: &StorePool, scope: RoleScope, name: &str) -> AccessResult<bool> {
     // Names are unique ignoring case (REQ-LATER-MISC-032).
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_ax_environments \
          WHERE lower(name) = lower($2) AND (project_id IS NOT DISTINCT FROM $1 OR project_id IS NULL))",
     )
@@ -201,14 +201,14 @@ async fn name_taken(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<b
 
 /// Insert a custom environment (`409` taken, `400` over the limit).
 pub async fn create_environment(
-    db: &PgPool,
+    db: &StorePool,
     scope: RoleScope,
     name: &str,
 ) -> AccessResult<Environment> {
     if name_taken(db, scope, name).await? {
         return Err(conflict(name));
     }
-    let (count, next): (i64, i32) = sqlx::query_as(
+    let (count, next): (i64, i32) = arsenal_store::query_as(
         "SELECT count(*) FILTER (WHERE NOT builtin), COALESCE(max(position), -1) + 1 \
          FROM compat_ax_environments WHERE project_id IS NOT DISTINCT FROM $1",
     )
@@ -225,7 +225,7 @@ pub async fn create_environment(
             "The environments limit ({limit}) has been reached"
         )));
     }
-    let inserted = sqlx::query(
+    let inserted = arsenal_store::query(
         "INSERT INTO compat_ax_environments (project_id, name, builtin, position) \
          VALUES ($1, $2, false, $3) ON CONFLICT DO NOTHING",
     )
@@ -247,7 +247,7 @@ pub async fn create_environment(
 /// Rename a custom environment; the roles that name it are updated in the
 /// same transaction.
 pub async fn rename_environment(
-    db: &PgPool,
+    db: &StorePool,
     scope: RoleScope,
     name: &str,
     new_name: &str,
@@ -261,7 +261,7 @@ pub async fn rename_environment(
         return Err(conflict(new_name));
     }
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_ax_environments SET name = $3 \
          WHERE project_id IS NOT DISTINCT FROM $1 AND name = $2",
     )
@@ -271,12 +271,12 @@ pub async fn rename_environment(
     .execute(&mut *tx)
     .await
     .map_err(|e| match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => conflict(new_name),
+        arsenal_store::Error::Database(d) if d.is_unique_violation() => conflict(new_name),
         _ => db_err(e),
     })?;
     // A global environment may be named by global and project roles; a
     // project environment only by that project's roles.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_ax_roles \
          SET environments = array_replace(environments, $2, $3), updated_at = now() \
          WHERE $2 = ANY(environments) AND ($1::uuid IS NULL OR project_id = $1)",
@@ -296,11 +296,11 @@ pub async fn rename_environment(
 
 /// Delete a custom environment (`404` unknown, `403` built-in, `409` while a
 /// role still names it).
-pub async fn delete_environment(db: &PgPool, scope: RoleScope, name: &str) -> AccessResult<()> {
+pub async fn delete_environment(db: &StorePool, scope: RoleScope, name: &str) -> AccessResult<()> {
     let current = existing(db, scope, name).await?;
     refuse_builtin(&current)?;
     // A repository still assigned to it blocks the delete (REQ-LATER-MISC-032).
-    let attached: bool = sqlx::query_scalar(
+    let attached: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_repo_config WHERE config -> 'environments' ? $1)",
     )
     .bind(name)
@@ -313,7 +313,7 @@ pub async fn delete_environment(db: &PgPool, scope: RoleScope, name: &str) -> Ac
             crate::compat::later::access_rules::environment_attached(name),
         ));
     }
-    let referenced: Vec<String> = sqlx::query_scalar(
+    let referenced: Vec<String> = arsenal_store::query_scalar(
         "SELECT name FROM compat_ax_roles \
          WHERE $2 = ANY(environments) AND ($1::uuid IS NULL OR project_id = $1) \
          ORDER BY name",
@@ -332,7 +332,7 @@ pub async fn delete_environment(db: &PgPool, scope: RoleScope, name: &str) -> Ac
             ),
         ));
     }
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_ax_environments \
          WHERE project_id IS NOT DISTINCT FROM $1 AND name = $2 AND NOT builtin",
     )

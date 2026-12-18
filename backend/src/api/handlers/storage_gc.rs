@@ -392,7 +392,7 @@ mod tests {
             .put(&probe_key, bytes::Bytes::from_static(b"payload"))
             .await
             .expect("seed probe object");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by, is_deleted) \
              VALUES ($1, $2, 'probe', '1.0', 7, 'cafe', 'application/octet-stream', $2, $3, \
@@ -424,7 +424,7 @@ mod tests {
                 .unwrap()
         };
         let probe_rows = || async {
-            sqlx::query_scalar::<_, i64>(
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND storage_key = $2",
             )
             .bind(fixture.repo_id)

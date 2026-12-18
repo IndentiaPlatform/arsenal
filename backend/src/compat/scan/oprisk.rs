@@ -11,10 +11,10 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::compat::scan::evaluate::OpRisk;
 use crate::compat::scan::view::ComponentView;
@@ -340,12 +340,12 @@ pub fn coordinates(component_id: &str) -> Option<(&'static str, String, String)>
 /// The registry facts of a package, from the cache when fresh. A failed
 /// fetch falls back to stale cached facts and is not stored.
 pub async fn meta(
-    db: &PgPool,
+    db: &StorePool,
     regs: &Registries,
     pkg_type: &str,
     name: &str,
-) -> sqlx::Result<Option<PkgMeta>> {
-    let cached: Option<(Option<Value>, bool)> = sqlx::query_as(
+) -> arsenal_store::Result<Option<PkgMeta>> {
+    let cached: Option<(Option<Value>, bool)> = arsenal_store::query_as(
         "SELECT doc, fetched_at > now() - make_interval(hours => $3::int) \
          FROM compat_xr_pkg_meta WHERE pkg_type = $1 AND name = $2",
     )
@@ -361,7 +361,7 @@ pub async fn meta(
     match regs.fetch(pkg_type, name).await {
         Ok(found) => {
             let doc = found.as_ref().and_then(|m| serde_json::to_value(m).ok());
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_xr_pkg_meta (pkg_type, name, doc, fetched_at) \
                  VALUES ($1, $2, $3, now()) ON CONFLICT (pkg_type, name) \
                  DO UPDATE SET doc = EXCLUDED.doc, fetched_at = now()",
@@ -382,10 +382,10 @@ pub async fn meta(
 
 /// The assessments of `components` that a registry knows, by component id.
 pub async fn assessments_with(
-    db: &PgPool,
+    db: &StorePool,
     regs: &Registries,
     components: &[ComponentView],
-) -> sqlx::Result<HashMap<String, Assessment>> {
+) -> arsenal_store::Result<HashMap<String, Assessment>> {
     let now = Utc::now();
     let mut out = HashMap::new();
     for c in components {
@@ -403,9 +403,9 @@ pub async fn assessments_with(
 
 /// [`assessments_with`] against the configured registries.
 pub async fn assessments(
-    db: &PgPool,
+    db: &StorePool,
     components: &[ComponentView],
-) -> sqlx::Result<HashMap<String, Assessment>> {
+) -> arsenal_store::Result<HashMap<String, Assessment>> {
     assessments_with(db, registries(), components).await
 }
 

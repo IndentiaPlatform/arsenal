@@ -10,8 +10,8 @@
 //! Hook: one call to [`apply`] in `content::content`, after the repository
 //! lookup.
 
+use arsenal_store::StorePool;
 use axum::http::Method;
-use sqlx::PgPool;
 
 use super::content::rewrite::RepoKind;
 
@@ -63,8 +63,8 @@ const MAX_VERSIONS: i64 = 5000;
 
 /// The version folders directly under `folder` holding at least one file
 /// (at most [`MAX_VERSIONS`]).
-async fn versions(db: &PgPool, key: &str, folder: &str) -> Vec<String> {
-    sqlx::query_scalar(
+async fn versions(db: &StorePool, key: &str, folder: &str) -> Vec<String> {
+    arsenal_store::query_scalar(
         "SELECT DISTINCT split_part(substr(a.path, length($2) + 1), '/', 1) \
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
          WHERE r.key = $1 AND a.is_deleted = false AND starts_with(a.path, $2) \
@@ -81,7 +81,7 @@ async fn versions(db: &PgPool, key: &str, folder: &str) -> Vec<String> {
 
 /// The decoded and raw paths of a read with the token resolved, or `None`
 /// when the path has no token folder or no release version exists.
-pub async fn resolve(db: &PgPool, key: &str, path: &str, raw: &str) -> Option<(String, String)> {
+pub async fn resolve(db: &StorePool, key: &str, path: &str, raw: &str) -> Option<(String, String)> {
     let folder = artifact_folder(path)?;
     let found = versions(db, key, &folder).await;
     let version = release_version(&found)?.clone();
@@ -91,7 +91,7 @@ pub async fn resolve(db: &PgPool, key: &str, path: &str, raw: &str) -> Option<(S
 /// The read's `(decoded, raw)` paths with the token resolved for a GET/HEAD
 /// in a local Maven repository; unchanged otherwise.
 pub async fn apply(
-    db: &PgPool,
+    db: &StorePool,
     method: &Method,
     repo: Option<&RepoKind>,
     key: &str,

@@ -14,7 +14,7 @@
 use arsenal_backend::services::migration_service::{
     FormatCompatibility, MigrationService, RepositoryMigrationConfig, RepositoryType,
 };
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 fn config_for(key: &str) -> RepositoryMigrationConfig {
@@ -30,15 +30,16 @@ fn config_for(key: &str) -> RepositoryMigrationConfig {
     }
 }
 
-async fn read_storage(pool: &PgPool, repo_id: Uuid) -> (String, String) {
-    let row: (String, String) =
-        sqlx::query_as("SELECT storage_path, storage_backend FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+async fn read_storage(pool: &StorePool, repo_id: Uuid) -> (String, String) {
+    let row: (String, String) = arsenal_store::query_as(
+        "SELECT storage_path, storage_backend FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
     // cleanup before asserting so a failure does not leak the row
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -47,9 +48,9 @@ async fn read_storage(pool: &PgPool, repo_id: Uuid) -> (String, String) {
 }
 
 #[tokio::test]
-#[ignore] // requires Postgres (Tier 2): cargo test --workspace -- --ignored
+#[ignore] // requires IndentiaDB (Tier 2): cargo test --workspace -- --ignored
 async fn create_repository_persists_absolute_storage_path_for_filesystem() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
 
@@ -73,12 +74,12 @@ async fn create_repository_persists_absolute_storage_path_for_filesystem() {
 }
 
 #[tokio::test]
-#[ignore] // requires Postgres (Tier 2): cargo test --workspace -- --ignored
+#[ignore] // requires IndentiaDB (Tier 2): cargo test --workspace -- --ignored
 async fn create_repository_inherits_default_cloud_backend() {
     // Regression for #2336: when the server default backend is s3, a migrated
     // repo must record storage_backend=s3 and a bare-key storage_path — not
     // silently fall back to filesystem under the staging path.
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
 

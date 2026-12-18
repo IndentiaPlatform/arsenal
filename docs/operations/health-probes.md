@@ -13,7 +13,7 @@ replica that is busy with uploads still answers its probes (#4588).
 
 Use `/livez` for a Kubernetes liveness probe and `/readyz` for the readiness
 probe. Do not use `/health` as a readiness probe: it turns `503` whenever
-OpenSearch or storage is unhealthy, which takes every replica out of rotation
+IndentiaDB or storage is unhealthy, which takes every replica out of rotation
 at once when a shared dependency fails.
 
 ## Probing from inside the container
@@ -65,7 +65,7 @@ each dependency `/health` probes (#4610):
     "setup_complete": { "status": "complete" }
   },
   "dependencies": {
-    "opensearch": { "status": "unhealthy", "required": false },
+    "indentiadb_search": { "status": "unhealthy", "required": false },
     "storage": { "status": "healthy", "required": false },
     "scanner": { "status": "not_configured", "required": false },
     "ldap": { "status": "not_configured", "required": false }
@@ -74,7 +74,7 @@ each dependency `/health` probes (#4610):
 ```
 
 - `status` is `healthy`, `unhealthy` or `not_configured` (the deployment does
-  not use that dependency). An OpenSearch that `OPENSEARCH_URL` names but that
+  not use that dependency). An IndentiaDB that `INDENTIADB_SEARCH_URL` names but that
   was unreachable when the server started is `unhealthy`: the server then runs
   without search until it is restarted.
 - `required` says whether the dependency gates readiness on this deployment.
@@ -89,8 +89,8 @@ dependencies and a dead dependency cannot make the probe slow.
 A dependency that is unhealthy but does not gate readiness is also named in a
 top-level `degraded` list, omitted when nothing is degraded (#5649). That is
 storage while the object store is unreachable or full, and likewise
-`opensearch`, `scanner` or `ldap` when unhealthy and not required (an
-OpenSearch that `READYZ_REQUIRE_SEARCH=true` makes required appears under
+`indentiadb_search`, `scanner` or `ldap` when unhealthy and not required (an
+IndentiaDB that `READYZ_REQUIRE_SEARCH=true` makes required appears under
 `failing` instead):
 
 ```json
@@ -148,7 +148,7 @@ which answers `503 DATABASE_UNAVAILABLE` and does make `/readyz` fail.
 
 ## Making search part of readiness
 
-By default an unhealthy OpenSearch is reported but does not gate readiness:
+By default an unhealthy IndentiaDB is reported but does not gate readiness:
 artifact serving works without search, and only search and some UI views
 degrade. Where search is part of what a replica must provide before it takes
 traffic, set:
@@ -157,15 +157,15 @@ traffic, set:
 READYZ_REQUIRE_SEARCH=true
 ```
 
-`/readyz` then answers `503` while OpenSearch is unhealthy, and also when no
-OpenSearch is configured, and names it under `failing`:
+`/readyz` then answers `503` while IndentiaDB is unhealthy, and also when no
+IndentiaDB is configured, and names it under `failing`:
 
 ```json
 {
   "status": "not_ready",
-  "failing": ["opensearch"],
+  "failing": ["indentiadb_search"],
   "dependencies": {
-    "opensearch": { "status": "unhealthy", "required": true }
+    "indentiadb_search": { "status": "unhealthy", "required": true }
   }
 }
 ```
@@ -173,6 +173,6 @@ OpenSearch is configured, and names it under `failing`:
 A database or migrations failure is a `503` whatever this setting says, and
 appears under `failing` as `database` or `migrations`.
 
-Keep in mind that every replica shares the same OpenSearch cluster: with
-`READYZ_REQUIRE_SEARCH=true`, an OpenSearch outage takes every replica out of
+Keep in mind that every replica shares the same IndentiaDB cluster: with
+`READYZ_REQUIRE_SEARCH=true`, an IndentiaDB outage takes every replica out of
 rotation, including for artifact downloads that would have worked.

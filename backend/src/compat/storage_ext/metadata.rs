@@ -204,7 +204,7 @@ pub(in crate::compat) async fn virtual_read(
     if *method != Method::GET {
         return Err(virtual_write(&target.key));
     }
-    let members: Vec<String> = sqlx::query_scalar(
+    let members: Vec<String> = arsenal_store::query_scalar(
         "SELECT r.key FROM virtual_repo_members m          JOIN repositories r ON r.id = m.member_repo_id          WHERE m.virtual_repo_id = $1 AND ($2 = '' OR EXISTS (              SELECT 1 FROM artifacts a WHERE a.repository_id = r.id AND a.is_deleted = false              AND (a.path = $2 OR starts_with(a.path, $2 || '/'))))          ORDER BY m.priority, r.key",
     )
     .bind(target.repo_id)
@@ -259,7 +259,7 @@ pub async fn check_download(
     if params.is_empty() {
         return None;
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT p.key, p.value FROM compat_properties p \
          JOIN repositories r ON r.id = p.repository_id \
          WHERE r.key = $1 AND p.path = $2",

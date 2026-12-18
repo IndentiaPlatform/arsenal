@@ -3,15 +3,15 @@
 //! Provides CRUD operations for key:value labels on repositories,
 //! used for sync policy matching and organizational grouping.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 
 /// A label attached to a repository.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, arsenal_store::FromRow)]
 pub struct RepositoryLabel {
     pub id: Uuid,
     pub repository_id: Uuid,
@@ -37,17 +37,17 @@ fn label_changed() {
 
 /// Service for managing repository labels.
 pub struct RepositoryLabelService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl RepositoryLabelService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Get all labels for a repository, ordered by key.
     pub async fn get_labels(&self, repository_id: Uuid) -> Result<Vec<RepositoryLabel>> {
-        let labels: Vec<RepositoryLabel> = sqlx::query_as(
+        let labels: Vec<RepositoryLabel> = arsenal_store::query_as(
             r#"
             SELECT id, repository_id, label_key, label_value, created_at
             FROM repository_labels
@@ -71,14 +71,14 @@ impl RepositoryLabelService {
     ) -> Result<Vec<RepositoryLabel>> {
         let mut tx = self.db.begin().await?;
 
-        sqlx::query("DELETE FROM repository_labels WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM repository_labels WHERE repository_id = $1")
             .bind(repository_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         for label in labels {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO repository_labels (repository_id, label_key, label_value)
                 VALUES ($1, $2, $3)
@@ -105,7 +105,7 @@ impl RepositoryLabelService {
         key: &str,
         value: &str,
     ) -> Result<RepositoryLabel> {
-        let label: RepositoryLabel = sqlx::query_as(
+        let label: RepositoryLabel = arsenal_store::query_as(
             r#"
             INSERT INTO repository_labels (repository_id, label_key, label_value)
             VALUES ($1, $2, $3)
@@ -126,7 +126,7 @@ impl RepositoryLabelService {
 
     /// Remove a label by key. Returns true if a label was deleted.
     pub async fn remove_label(&self, repository_id: Uuid, key: &str) -> Result<bool> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM repository_labels WHERE repository_id = $1 AND label_key = $2",
         )
         .bind(repository_id)
@@ -155,7 +155,7 @@ impl RepositoryLabelService {
 
         for selector in selectors {
             let ids: Vec<Uuid> = if selector.value.is_empty() {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT repository_id FROM repository_labels WHERE label_key = $1",
                 )
                 .bind(&selector.key)
@@ -163,7 +163,7 @@ impl RepositoryLabelService {
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?
             } else {
-                sqlx::query_scalar(
+                arsenal_store::query_scalar(
                     "SELECT repository_id FROM repository_labels WHERE label_key = $1 AND label_value = $2",
                 )
                 .bind(&selector.key)
@@ -380,10 +380,10 @@ mod tests {
 
     #[test]
     fn test_service_new() {
-        // PgPool is an Arc wrapper, so we can't construct one without a real DB.
+        // StorePool is an Arc wrapper, so we can't construct one without a real DB.
         // This test just verifies the struct layout is correct by checking
         // that the constructor type signature compiles.
-        fn _assert_constructor_exists(_db: sqlx::PgPool) {
+        fn _assert_constructor_exists(_db: arsenal_store::StorePool) {
             let _svc = RepositoryLabelService::new(_db);
         }
     }

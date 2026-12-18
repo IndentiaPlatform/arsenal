@@ -271,9 +271,9 @@ pub fn resolve_expiry(
 /// parse failure. Failing open to "inert" is deliberate for the same reason
 /// the mint-time-only design is: a transient settings-read failure must not
 /// start rejecting token mints, and it cannot weaken anything already minted.
-pub async fn stored_policy(db: &sqlx::PgPool) -> ApiTokenExpiryPolicy {
+pub async fn stored_policy(db: &arsenal_store::StorePool) -> ApiTokenExpiryPolicy {
     let value: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM system_settings WHERE key = $1")
             .bind(TOKEN_POLICY_SETTING_KEY)
             .fetch_optional(db)
             .await
@@ -302,7 +302,7 @@ pub async fn stored_policy(db: &sqlx::PgPool) -> ApiTokenExpiryPolicy {
 
 /// The policy actually in force, together with where it came from.
 pub async fn effective_policy(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     env_override: Option<ApiTokenExpiryPolicy>,
 ) -> (ApiTokenExpiryPolicy, TokenPolicySource) {
     match env_override {
@@ -313,13 +313,13 @@ pub async fn effective_policy(
 
 /// Persist a new policy value, recording the admin who changed it.
 pub async fn store_policy(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     policy: &ApiTokenExpiryPolicy,
     updated_by: uuid::Uuid,
 ) -> crate::error::Result<()> {
     let value = serde_json::to_value(policy)
         .map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO system_settings (key, value, description, updated_by)
         VALUES ($1, $2, $3, $4)
@@ -532,7 +532,7 @@ mod tests {
     }
 
     /// DB-backed: stored policy round-trips and the env pin wins in both
-    /// directions. No-ops cleanly when DATABASE_URL is unset (CI provisions
+    /// directions. No-ops cleanly when INDENTIADB_URL is unset (CI provisions
     /// Postgres before `cargo test --lib`).
     #[tokio::test]
     async fn stored_policy_round_trips_and_env_pin_wins() {

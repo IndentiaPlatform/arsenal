@@ -3,10 +3,10 @@
 //! Monitors service health, tracks state transitions, fires webhook alerts,
 //! and manages alert suppression to prevent spam during extended outages.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use std::time::Duration;
 use utoipa::ToSchema;
 
@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::error::{AppError, Result};
 
 /// A health check result for a single service.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct ServiceHealthEntry {
     pub service_name: String,
     pub status: String,
@@ -25,7 +25,7 @@ pub struct ServiceHealthEntry {
 }
 
 /// Alert state for a service.
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct AlertState {
     pub service_name: String,
     pub current_status: String,
@@ -80,7 +80,7 @@ pub enum HealthEvent {
 }
 
 pub struct HealthMonitorService {
-    db: PgPool,
+    db: StorePool,
     config: MonitorConfig,
     http_client: Client,
 }
@@ -104,7 +104,7 @@ pub(crate) fn dependency_track_probe_url(config: &Config) -> Option<&str> {
 }
 
 /// Resolve optional HTTP Basic credentials for a probe, matching
-/// `OpenSearchService::new`: auth is applied only when **both** username
+/// `IndentiaSearchService::new`: auth is applied only when **both** username
 /// and password are present. A single-sided credential must not partially
 /// authenticate (issue #2944).
 pub(crate) fn optional_basic_auth<'a>(
@@ -117,20 +117,20 @@ pub(crate) fn optional_basic_auth<'a>(
     }
 }
 
-/// OpenSearch monitor credentials from app config (same Basic rule as
+/// IndentiaDB monitor credentials from app config (same Basic rule as
 /// the search client). Free function so unit tests can pin the matrix
 /// without a database or live cluster.
-pub(crate) fn opensearch_probe_basic_auth(config: &Config) -> Option<(&str, &str)> {
+pub(crate) fn indentiadb_search_probe_basic_auth(config: &Config) -> Option<(&str, &str)> {
     optional_basic_auth(
-        config.opensearch_username.as_deref(),
-        config.opensearch_password.as_deref(),
+        config.indentiadb_search_username.as_deref(),
+        config.indentiadb_search_password.as_deref(),
     )
 }
 
 /// Issue a GET probe and map the outcome to monitor status strings.
 ///
 /// When `basic` is `Some((user, pass))`, send HTTP Basic auth — required
-/// for secured OpenSearch (e.g. AWS managed + FGAC) so monitoring does
+/// for secured IndentiaDB (e.g. AWS managed + FGAC) so monitoring does
 /// not false-red with HTTP 401 while search still works (issue #2944).
 pub(crate) async fn probe_http_endpoint(
     client: &Client,
@@ -156,7 +156,7 @@ pub(crate) async fn probe_http_endpoint(
 }
 
 impl HealthMonitorService {
-    pub fn new(db: PgPool, config: MonitorConfig) -> Self {
+    pub fn new(db: StorePool, config: MonitorConfig) -> Self {
         let http_client = crate::services::http_client::internal_service_client_builder()
             .timeout(Duration::from_secs(config.check_timeout_secs))
             .build()
@@ -171,8 +171,8 @@ impl HealthMonitorService {
 
     /// Check a single service's health and record the result.
     ///
-    /// `basic_auth` is optional HTTP Basic credentials. OpenSearch probes
-    /// pass `OPENSEARCH_USERNAME`/`OPENSEARCH_PASSWORD` when both are set
+    /// `basic_auth` is optional HTTP Basic credentials. IndentiaDB probes
+    /// pass `INDENTIADB_SEARCH_USERNAME`/`INDENTIADB_SEARCH_PASSWORD` when both are set
     /// so secured clusters are not false-red (issue #2944). Other services
     /// pass `None`.
     pub async fn check_service(
@@ -190,7 +190,7 @@ impl HealthMonitorService {
         let response_time_ms = start.elapsed().as_millis() as i32;
 
         // Get previous status
-        let previous = sqlx::query_scalar::<_, String>(
+        let previous = arsenal_store::query_scalar::<_, String>(
             r#"SELECT current_status FROM alert_state WHERE service_name = $1"#,
         )
         .bind(service_name)
@@ -208,7 +208,7 @@ impl HealthMonitorService {
         };
 
         // Log the health check
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO service_health_log (service_name, status, previous_status, message, response_time_ms)
             VALUES ($1, $2, $3, $4, $5)
@@ -233,7 +233,7 @@ impl HealthMonitorService {
     pub async fn check_database(&self) -> Result<ServiceHealthEntry> {
         let start = std::time::Instant::now();
 
-        let (status, message) = match sqlx::query("SELECT 1").fetch_one(&self.db).await {
+        let (status, message) = match arsenal_store::query("SELECT 1").fetch_one(&self.db).await {
             Ok(_) => ("healthy".to_string(), None),
             Err(e) => (
                 "unavailable".to_string(),
@@ -243,7 +243,7 @@ impl HealthMonitorService {
 
         let response_time_ms = start.elapsed().as_millis() as i32;
 
-        let previous = sqlx::query_scalar::<_, String>(
+        let previous = arsenal_store::query_scalar::<_, String>(
             r#"SELECT current_status FROM alert_state WHERE service_name = 'database'"#,
         )
         .fetch_optional(&self.db)
@@ -262,7 +262,7 @@ impl HealthMonitorService {
 
         // Log if DB was reachable (skip logging if DB is down since we can't write)
         if entry.status == "healthy" {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO service_health_log (service_name, status, previous_status, message, response_time_ms)
                 VALUES ($1, $2, $3, $4, $5)
@@ -295,16 +295,16 @@ impl HealthMonitorService {
             results.push(self.check_service("trivy", url, "/healthz", None).await?);
         }
 
-        // OpenSearch — apply Basic when both username and password are set
-        // (same rule as OpenSearchService). Without credentials the probe
+        // IndentiaDB — apply Basic when both username and password are set
+        // (same rule as IndentiaSearchService). Without credentials the probe
         // stays anonymous for DISABLE_SECURITY_PLUGIN / local compose.
-        if let Some(url) = &app_config.opensearch_url {
+        if let Some(url) = &app_config.indentiadb_search_url {
             results.push(
                 self.check_service(
-                    "opensearch",
+                    "indentiadb_search",
                     url,
                     "/_cluster/health",
-                    opensearch_probe_basic_auth(app_config),
+                    indentiadb_search_probe_basic_auth(app_config),
                 )
                 .await?,
             );
@@ -343,7 +343,7 @@ impl HealthMonitorService {
         let is_healthy = entry.status == "healthy";
 
         // Upsert alert state
-        let alert_state = sqlx::query_as::<_, AlertState>(
+        let alert_state = arsenal_store::query_as::<_, AlertState>(
             r#"
             INSERT INTO alert_state (service_name, current_status, consecutive_failures)
             VALUES ($1, $2, $3)
@@ -401,7 +401,7 @@ impl HealthMonitorService {
             }
 
             // Fire alert and update last_alert_sent_at
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE alert_state SET last_alert_sent_at = NOW() WHERE service_name = $1",
             )
             .bind(&entry.service_name)
@@ -427,7 +427,7 @@ impl HealthMonitorService {
         service_name: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ServiceHealthEntry>> {
-        let entries = sqlx::query_as::<_, ServiceHealthEntry>(
+        let entries = arsenal_store::query_as::<_, ServiceHealthEntry>(
             r#"
             SELECT
                 service_name,
@@ -453,7 +453,7 @@ impl HealthMonitorService {
 
     /// Get current alert states for all services.
     pub async fn get_alert_states(&self) -> Result<Vec<AlertState>> {
-        let states = sqlx::query_as::<_, AlertState>(
+        let states = arsenal_store::query_as::<_, AlertState>(
             r#"
             SELECT
                 service_name,
@@ -475,19 +475,21 @@ impl HealthMonitorService {
 
     /// Suppress alerts for a service until a given time.
     pub async fn suppress_alerts(&self, service_name: &str, until: DateTime<Utc>) -> Result<()> {
-        sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
-            .bind(service_name)
-            .bind(until)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        arsenal_store::query(
+            "UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1",
+        )
+        .bind(service_name)
+        .bind(until)
+        .execute(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(())
     }
 
     /// Cleanup old health log entries.
     pub async fn cleanup_health_log(&self, keep_days: i32) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM service_health_log WHERE checked_at < NOW() - make_interval(days => $1)",
         )
         .bind(keep_days)
@@ -609,7 +611,7 @@ mod tests {
     fn test_alert_state_serialization() {
         let now = Utc::now();
         let state = AlertState {
-            service_name: "opensearch".to_string(),
+            service_name: "indentiadb_search".to_string(),
             current_status: "unhealthy".to_string(),
             consecutive_failures: 5,
             last_alert_sent_at: Some(now),
@@ -618,7 +620,7 @@ mod tests {
         };
 
         let json = serde_json::to_string(&state).unwrap();
-        assert!(json.contains("\"service_name\":\"opensearch\""));
+        assert!(json.contains("\"service_name\":\"indentiadb_search\""));
         assert!(json.contains("\"consecutive_failures\":5"));
     }
 
@@ -666,14 +668,14 @@ mod tests {
     fn test_health_event_service_recovered_serialization() {
         let now = Utc::now();
         let event = HealthEvent::ServiceRecovered {
-            service_name: "opensearch".to_string(),
+            service_name: "indentiadb_search".to_string(),
             downtime_started: Some(now),
             timestamp: now,
         };
 
         let json = serde_json::to_string(&event).unwrap();
         assert!(json.contains("\"event_type\":\"ServiceRecovered\""));
-        assert!(json.contains("\"service_name\":\"opensearch\""));
+        assert!(json.contains("\"service_name\":\"indentiadb_search\""));
     }
 
     #[test]
@@ -914,9 +916,9 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // OpenSearch Basic auth for HealthMonitor probes (issue #2944)
+    // IndentiaDB Basic auth for HealthMonitor probes (issue #2944)
     //
-    // Must match OpenSearchService::new: Basic only when both username and
+    // Must match IndentiaSearchService::new: Basic only when both username and
     // password are present. Single-sided credentials must not partially
     // authenticate. probe_http_endpoint must attach Authorization when
     // credentials are provided so secured clusters are not false-red.
@@ -946,26 +948,26 @@ mod tests {
     }
 
     #[test]
-    fn test_opensearch_probe_basic_auth_from_config() {
+    fn test_indentiadb_search_probe_basic_auth_from_config() {
         let with_both = Config {
-            opensearch_username: Some("os-user".into()),
-            opensearch_password: Some("os-pass".into()),
+            indentiadb_search_username: Some("os-user".into()),
+            indentiadb_search_password: Some("os-pass".into()),
             ..Config::default()
         };
         assert_eq!(
-            opensearch_probe_basic_auth(&with_both),
+            indentiadb_search_probe_basic_auth(&with_both),
             Some(("os-user", "os-pass"))
         );
 
         let username_only = Config {
-            opensearch_username: Some("os-user".into()),
-            opensearch_password: None,
+            indentiadb_search_username: Some("os-user".into()),
+            indentiadb_search_password: None,
             ..Config::default()
         };
-        assert!(opensearch_probe_basic_auth(&username_only).is_none());
+        assert!(indentiadb_search_probe_basic_auth(&username_only).is_none());
 
         let neither = Config::default();
-        assert!(opensearch_probe_basic_auth(&neither).is_none());
+        assert!(indentiadb_search_probe_basic_auth(&neither).is_none());
     }
 
     /// Regression for #2944: without Basic, a secured endpoint returns 401

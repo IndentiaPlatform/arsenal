@@ -63,12 +63,6 @@ SAML_ID=$(curl -s -H "Authorization: Bearer $AK_ADMIN_TOKEN" \
 echo "https://artifact-keeper.example.com/api/v1/auth/sso/saml/${SAML_ID}/acs"
 ```
 
-### Via Postgres
-
-```sql
-SELECT id, name, is_enabled FROM saml_configs ORDER BY name;
-```
-
 ### At creation time
 
 `POST /api/v1/admin/sso/saml` returns the created row, including its `id`.

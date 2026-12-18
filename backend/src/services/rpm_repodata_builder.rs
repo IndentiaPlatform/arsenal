@@ -57,9 +57,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -67,7 +67,7 @@ use uuid::Uuid;
 use crate::api::handlers::rpm;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
-use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, RegistryLock};
 use crate::services::rpm_repodata_cache::{revision_prefix, StoredRepodata};
 use crate::storage::StorageLocation;
 
@@ -285,7 +285,7 @@ const FOLD_LOCK_KEY: i64 = 0x4544_0309;
 /// (`built_from_at`) are dropped: that build's snapshot already includes
 /// them, and applying one late would ask for a redundant rebuild (#5128).
 /// Returns the roots marked.
-pub async fn fold_marks(db: &PgPool) -> Result<u64> {
+pub async fn fold_marks(db: &StorePool) -> Result<u64> {
     fold_marks_inner(db, false).await
 }
 
@@ -294,11 +294,11 @@ pub async fn fold_marks(db: &PgPool) -> Result<u64> {
 /// at once when nothing is queued: a fold in flight elsewhere keeps its marks
 /// visible until it commits, so the check sees them and this waits.
 #[cfg(test)]
-pub(crate) async fn fold_marks_waiting(db: &PgPool) -> Result<u64> {
+pub(crate) async fn fold_marks_waiting(db: &StorePool) -> Result<u64> {
     fold_marks_inner(db, true).await
 }
 
-async fn fold_marks_inner(db: &PgPool, wait: bool) -> Result<u64> {
+async fn fold_marks_inner(db: &StorePool, wait: bool) -> Result<u64> {
     // Every replica calls this every tick, and the queue is empty almost all
     // the time (always, on an instance with no hosted RPM repository). The
     // fold below costs a transaction, an advisory lock and a
@@ -308,20 +308,21 @@ async fn fold_marks_inner(db: &PgPool, wait: bool) -> Result<u64> {
     // next tick, which is no later than a mark committed just after the
     // `DELETE` below would be, and the root's `dirty_since` is the mark's own
     // `marked_at`, so the debounce does not move.
-    let queued: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rpm_repodata_dirty)")
-        .fetch_one(db)
-        .await?;
+    let queued: bool =
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM rpm_repodata_dirty)")
+            .fetch_one(db)
+            .await?;
     if !queued {
         return Ok(0);
     }
     let mut tx = db.begin().await?;
     if wait {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        arsenal_store::query("SELECT registry_tx_lease($1)")
             .bind(FOLD_LOCK_KEY)
             .execute(&mut *tx)
             .await?;
     } else {
-        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        let got: bool = arsenal_store::query_scalar("SELECT registry_try_tx_lease($1)")
             .bind(FOLD_LOCK_KEY)
             .fetch_one(&mut *tx)
             .await?;
@@ -329,49 +330,10 @@ async fn fold_marks_inner(db: &PgPool, wait: bool) -> Result<u64> {
             return Ok(0);
         }
     }
-    // Never stall every replica's fold behind one blocked root row: give up
-    // and retry at the next tick.
-    sqlx::query("SET LOCAL lock_timeout = '1s'")
-        .execute(&mut *tx)
-        .await?;
-    // Consume the queue first, then lock the roots: a build's claim deletes
-    // marks and then updates the root, in the same order, so neither can
-    // deadlock the other. Park the marks in a transaction-local table so the
-    // next statement can read each root's latest `built_from_at` after
-    // waiting for a claim that is already in progress. Filtering in the same
-    // statement as the DELETE would use the pre-claim snapshot, see the
-    // previous build's instant, and re-dirty a root the claim just cleared
-    // (#5128).
-    sqlx::query(
-        "CREATE TEMP TABLE ak_rpm_repodata_fold \
-             (repository_id uuid NOT NULL, root text NOT NULL, \
-              marked_at timestamptz NOT NULL) ON COMMIT DROP",
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "WITH moved AS (DELETE FROM rpm_repodata_dirty \
-                         RETURNING repository_id, root, marked_at) \
-         INSERT INTO ak_rpm_repodata_fold SELECT repository_id, root, marked_at FROM moved",
-    )
-    .execute(&mut *tx)
-    .await?;
-    let folded = sqlx::query(
-        "WITH locked AS ( \
-             SELECT rr.repository_id, rr.root, rr.built_from_at \
-               FROM rpm_repodata_roots rr \
-              WHERE (rr.repository_id, rr.root) IN \
-                    (SELECT repository_id, root FROM ak_rpm_repodata_fold) \
-              ORDER BY rr.repository_id, rr.root FOR UPDATE) \
-         INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) \
-         SELECT f.repository_id, f.root, MIN(f.marked_at) \
-           FROM ak_rpm_repodata_fold f \
-           LEFT JOIN locked l \
-             ON l.repository_id = f.repository_id AND l.root = f.root \
-          WHERE l.built_from_at IS NULL OR f.marked_at >= l.built_from_at \
-          GROUP BY f.repository_id, f.root ORDER BY f.repository_id, f.root \
-         ON CONFLICT (repository_id, root) DO UPDATE \
-            SET dirty_since = COALESCE(rpm_repodata_roots.dirty_since, EXCLUDED.dirty_since)",
+    // Consume and fold dirty marks in one conditional publication.
+    let folded = arsenal_store::query(
+        r#"WITH ak_rpm_repodata_fold AS (DELETE FROM rpm_repodata_dirty RETURNING repository_id, root, marked_at),
+              locked AS ( SELECT rr.repository_id, rr.root, rr.built_from_at FROM rpm_repodata_roots rr WHERE (rr.repository_id, rr.root) IN (SELECT repository_id, root FROM ak_rpm_repodata_fold) ORDER BY rr.repository_id, rr.root FOR UPDATE) INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) SELECT f.repository_id, f.root, MIN(f.marked_at) FROM ak_rpm_repodata_fold f LEFT JOIN locked l ON l.repository_id = f.repository_id AND l.root = f.root WHERE l.built_from_at IS NULL OR f.marked_at >= l.built_from_at GROUP BY f.repository_id, f.root ORDER BY f.repository_id, f.root ON CONFLICT (repository_id, root) DO UPDATE SET dirty_since = COALESCE(rpm_repodata_roots.dirty_since, EXCLUDED.dirty_since)"#,
     )
     .execute(&mut *tx)
     .await?
@@ -381,7 +343,7 @@ async fn fold_marks_inner(db: &PgPool, wait: bool) -> Result<u64> {
 }
 
 /// Roots whose build is due: dirty and debounced, or past their retry time.
-async fn due_roots(db: &PgPool, settings: &BuilderSettings) -> Result<Vec<(Uuid, String)>> {
+async fn due_roots(db: &StorePool, settings: &BuilderSettings) -> Result<Vec<(Uuid, String)>> {
     // A fold that timed out only delays marks to the next tick; the roots
     // already marked are still due.
     if let Err(e) = fold_marks(db).await {
@@ -406,7 +368,7 @@ async fn due_roots(db: &PgPool, settings: &BuilderSettings) -> Result<Vec<(Uuid,
           ORDER BY COALESCE(rr.dirty_since, rr.retry_at) \
           LIMIT $3"
     );
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let rows: Vec<(Uuid, String)> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(settings.max_delay.as_secs_f64())
         .bind(settings.quiet.as_secs_f64())
         .bind(settings.batch)
@@ -453,7 +415,7 @@ pub async fn try_build(
     root: &str,
     settings: &BuilderSettings,
 ) -> Result<BuildOutcome> {
-    let lease = PgAdvisoryLock::new(state.db.clone())
+    let lease = RegistryLock::new(state.db.clone())
         .try_acquire(
             RPM_REPODATA_BUILD_LOCK_CLASS,
             lease_object_id(&lease_key(repo_id, root)),
@@ -483,7 +445,7 @@ pub async fn build_waiting(
     wait: Duration,
     slots: &'static tokio::sync::Semaphore,
 ) -> Result<BuildOutcome> {
-    let lease = PgAdvisoryLock::new(state.db.clone())
+    let lease = RegistryLock::new(state.db.clone())
         .acquire_blocking(
             RPM_REPODATA_BUILD_LOCK_CLASS,
             lease_object_id(&lease_key(repo_id, root)),
@@ -493,7 +455,7 @@ pub async fn build_waiting(
     let Some(lease) = lease else {
         return Ok(BuildOutcome::Busy);
     };
-    let current: Option<(i64, i64)> = sqlx::query_as(
+    let current: Option<(i64, i64)> = arsenal_store::query_as(
         "SELECT built_revision, built_count FROM rpm_repodata_roots \
           WHERE repository_id = $1 AND root = $2 AND dirty_since IS NULL \
             AND retry_at IS NULL AND built_revision IS NOT NULL \
@@ -519,8 +481,8 @@ pub async fn build_waiting(
 
 /// Ask for a build of `root` at the next tick, without the debounce. A root
 /// backing off after a failed build keeps its back-off.
-pub async fn request_build(db: &PgPool, repo_id: Uuid, root: &str) -> Result<()> {
-    sqlx::query(
+pub async fn request_build(db: &StorePool, repo_id: Uuid, root: &str) -> Result<()> {
+    arsenal_store::query(
         "INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) \
          VALUES ($1, $2, 'epoch') \
          ON CONFLICT (repository_id, root) DO UPDATE SET dirty_since = 'epoch', \
@@ -558,7 +520,7 @@ async fn build_leased(
     }
     if let Err(e) = &result {
         // Keep the root dirty and back off; a later tick retries.
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "UPDATE rpm_repodata_roots \
                 SET dirty_since = COALESCE(dirty_since, now()), \
                     retry_at = now() + make_interval(secs => $3), last_error = $4 \
@@ -576,12 +538,15 @@ async fn build_leased(
 }
 
 /// The repository's storage location when it is precomputed.
-pub async fn precomputed_location(db: &PgPool, repo_id: Uuid) -> Result<Option<StorageLocation>> {
+pub async fn precomputed_location(
+    db: &StorePool,
+    repo_id: Uuid,
+) -> Result<Option<StorageLocation>> {
     let sql = format!(
         "SELECT r.storage_backend, r.storage_path FROM repositories r \
           WHERE r.id = $1 AND {PRECOMPUTED_REPO_SQL}"
     );
-    let row: Option<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Option<(String, String)> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(repo_id)
         .fetch_optional(db)
         .await?;
@@ -625,11 +590,13 @@ async fn build_root(
         // A root of an earlier layout: the depth can only change once the
         // repository holds no artifacts, so nothing lives there any more.
         drop_root(state, repo_id, root).await?;
-        sqlx::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1 AND root = $2")
-            .bind(repo_id)
-            .bind(root)
-            .execute(&state.db)
-            .await?;
+        arsenal_store::query(
+            "DELETE FROM rpm_repodata_roots WHERE repository_id = $1 AND root = $2",
+        )
+        .bind(repo_id)
+        .bind(root)
+        .execute(&state.db)
+        .await?;
         return Ok(BuildOutcome::Empty);
     }
     let prefix = root_prefix(root);
@@ -654,7 +621,7 @@ async fn build_root(
     let Some(revision) = claim(state, repo_id, root, &location, settings).await? else {
         // An upsert: a root whose marks have not been folded yet has no row,
         // and its back-off must not be lost.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO rpm_repodata_roots (repository_id, root, retry_at, last_error) \
              VALUES ($1, $2, now() + make_interval(secs => $3), \
                      'writers held the root past the fence timeout') \
@@ -741,7 +708,7 @@ async fn build_root(
             (a, b) => a.or(b),
         }
     };
-    let swapped: Option<(Option<i64>, i64)> = sqlx::query_as(
+    let swapped: Option<(Option<i64>, i64)> = arsenal_store::query_as(
         "UPDATE rpm_repodata_roots \
             SET built_revision = $3, previous_revision = built_revision, \
                 built_count = $4, built_latest = $5, built_at = now(), \
@@ -791,7 +758,7 @@ async fn build_root(
         Some((gc_floor, &location)),
     )
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE rpm_repodata_roots SET gc_floor = GREATEST(gc_floor, $3) \
           WHERE repository_id = $1 AND root = $2",
     )
@@ -827,13 +794,8 @@ async fn claim(
     settings: &BuilderSettings,
 ) -> Result<Option<i64>> {
     let mut tx = state.db.begin().await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET LOCAL lock_timeout = '{}ms'",
-        settings.fence_timeout.as_millis().max(1)
-    )))
-    .execute(&mut *tx)
-    .await?;
-    let fenced = sqlx::query("SELECT pg_advisory_xact_lock(ak_rpm_repodata_fence($1, $2))")
+    tx.set_lock_timeout(settings.fence_timeout);
+    let fenced = arsenal_store::query("SELECT registry_tx_lease(ak_rpm_repodata_fence($1, $2))")
         .bind(repo_id)
         .bind(root)
         .execute(&mut *tx)
@@ -860,17 +822,18 @@ async fn claim(
     // must see it as soon as the claim commits. If it were written only when
     // the revision became current, the fold could compare against the
     // previous build and re-dirty the row the claim just cleared.
-    let built_from_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+    let built_from_at: DateTime<Utc> = arsenal_store::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
     // Queued marks first, then the row: the same order as `fold_marks`, so
     // the two never wait on each other in a cycle.
-    let consumed =
-        sqlx::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1 AND root = $2")
-            .bind(repo_id)
-            .bind(root)
-            .execute(&mut *tx)
-            .await;
+    let consumed = arsenal_store::query(
+        "DELETE FROM rpm_repodata_dirty WHERE repository_id = $1 AND root = $2",
+    )
+    .bind(repo_id)
+    .bind(root)
+    .execute(&mut *tx)
+    .await;
     match consumed {
         Ok(_) => {}
         Err(e)
@@ -882,7 +845,7 @@ async fn claim(
         }
         Err(e) => return Err(e.into()),
     }
-    let revision: i64 = sqlx::query_scalar(
+    let revision: i64 = arsenal_store::query_scalar(
         "INSERT INTO rpm_repodata_roots \
              (repository_id, root, next_revision, retry_at, storage_backend, storage_path, \
               built_from_at) \
@@ -903,7 +866,7 @@ async fn claim(
     .bind(built_from_at)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO rpm_repodata_revisions \
              (repository_id, root, revision, storage_backend, storage_path) \
          VALUES ($1, $2, $3, $4, $5)",
@@ -921,8 +884,8 @@ async fn claim(
 
 /// Set `dirty_since` when the live fingerprint of the root no longer matches
 /// the one its current revision was built from.
-async fn mark_dirty_if_moved(db: &PgPool, repo_id: Uuid, root: &str) -> Result<()> {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+async fn mark_dirty_if_moved(db: &StorePool, repo_id: Uuid, root: &str) -> Result<()> {
+    arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
         "UPDATE rpm_repodata_roots rr SET dirty_since = now() \
           WHERE rr.repository_id = $1 AND rr.root = $2 AND {MOVED_SQL}"
     )))
@@ -940,7 +903,7 @@ async fn mark_dirty_if_moved(db: &PgPool, repo_id: Uuid, root: &str) -> Result<(
 /// means the build has not swapped (#5128).
 const MOVED_SQL: &str = "rr.dirty_since IS NULL AND rr.retry_at IS NULL \
      AND rr.built_revision IS NOT NULL \
-     AND (SELECT (COUNT(*), MAX(a.updated_at)) FROM artifacts a \
+     AND (SELECT COUNT(*), MAX(a.updated_at) FROM artifacts a \
            WHERE a.repository_id = rr.repository_id AND a.is_deleted = false \
              AND a.path LIKE '%.rpm' \
              AND starts_with(a.path, CASE WHEN rr.root = '' THEN '' ELSE rr.root || '/' END)) \
@@ -960,8 +923,8 @@ const UNBUILT_POPULATED_SQL: &str = "rr.dirty_since IS NULL AND rr.built_revisio
 /// triggers marking it, and every unbuilt root that has packages. A safety
 /// net: the fence and the claim deadline already cover the known races.
 /// Returns the count.
-pub async fn reconcile(db: &PgPool) -> Result<u64> {
-    let moved = sqlx::query(sqlx::AssertSqlSafe(format!(
+pub async fn reconcile(db: &StorePool) -> Result<u64> {
+    let moved = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
         "UPDATE rpm_repodata_roots rr SET dirty_since = now() \
           WHERE ({MOVED_SQL}) OR ({UNBUILT_POPULATED_SQL})"
     )))
@@ -1012,7 +975,7 @@ async fn collect_revisions(
     keep: Option<i64>,
     untracked: Option<(i64, &StorageLocation)>,
 ) -> Result<()> {
-    let tracked: Vec<(i64, String, String)> = sqlx::query_as(
+    let tracked: Vec<(i64, String, String)> = arsenal_store::query_as(
         "SELECT revision, storage_backend, storage_path FROM rpm_repodata_revisions \
           WHERE repository_id = $1 AND root = $2 AND revision < $3 \
             AND revision IS DISTINCT FROM $4",
@@ -1047,7 +1010,7 @@ async fn collect_revisions(
             }
         };
         if delete_revision(storage.as_ref(), repo_id, root, revision).await {
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM rpm_repodata_revisions \
                   WHERE repository_id = $1 AND root = $2 AND revision = $3",
             )
@@ -1065,15 +1028,8 @@ async fn collect_revisions(
 /// row stays (it keeps `next_revision`, so numbers are never reused) and
 /// renders on request until the next build.
 async fn drop_root(state: &SharedState, repo_id: Uuid, root: &str) -> Result<()> {
-    let row: Option<(i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "WITH old AS ( \
-             SELECT repository_id, root, gc_floor FROM rpm_repodata_roots \
-              WHERE repository_id = $1 AND root = $2 FOR UPDATE) \
-         UPDATE rpm_repodata_roots rr SET built_revision = NULL, previous_revision = NULL, \
-             built_repomd = NULL, built_sizes = NULL, built_count = NULL, built_latest = NULL, \
-             retry_at = NULL, gc_floor = rr.next_revision + 1 \
-           FROM old WHERE rr.repository_id = old.repository_id AND rr.root = old.root \
-          RETURNING old.gc_floor, rr.next_revision, rr.storage_backend, rr.storage_path",
+    let row: Option<(i64, i64, Option<String>, Option<String>)> = arsenal_store::query_as(
+        r#"WITH old AS MATERIALIZED ( SELECT repository_id, root, gc_floor FROM rpm_repodata_roots WHERE repository_id = $1 AND root = $2 FOR UPDATE) UPDATE rpm_repodata_roots rr SET built_revision = NULL, previous_revision = NULL, built_repomd = NULL, built_sizes = NULL, built_count = NULL, built_latest = NULL, retry_at = NULL, gc_floor = rr.next_revision + 1 FROM old WHERE rr.repository_id = old.repository_id AND rr.root = old.root RETURNING (SELECT gc_floor FROM old), rr.next_revision, rr.storage_backend, rr.storage_path"#,
     )
     .bind(repo_id)
     .bind(root)
@@ -1108,12 +1064,13 @@ pub async fn collect_garbage(state: &SharedState) -> Result<u64> {
           WHERE r.id IS NULL OR (rr.built_revision IS NOT NULL AND NOT ({PRECOMPUTED_REPO_SQL})) \
           LIMIT 64"
     );
-    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .fetch_all(&state.db)
-        .await?;
+    let rows: Vec<(Uuid, String, bool)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
+            .fetch_all(&state.db)
+            .await?;
     let mut collected = 0;
     for (repo_id, root, gone) in rows {
-        let Some(lease) = PgAdvisoryLock::new(state.db.clone())
+        let Some(lease) = RegistryLock::new(state.db.clone())
             .try_acquire(
                 RPM_REPODATA_BUILD_LOCK_CLASS,
                 lease_object_id(&lease_key(repo_id, &root)),
@@ -1124,7 +1081,7 @@ pub async fn collect_garbage(state: &SharedState) -> Result<u64> {
         };
         // Recheck under the lease: the repository may have switched back to
         // precomputed and been built since the listing.
-        let still: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let still: bool = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM rpm_repodata_roots rr \
                LEFT JOIN repositories r ON r.id = rr.repository_id \
               WHERE rr.repository_id = $1 AND rr.root = $2 \
@@ -1140,7 +1097,7 @@ pub async fn collect_garbage(state: &SharedState) -> Result<u64> {
         }
         let result = drop_root(state, repo_id, &root).await;
         if gone && result.is_ok() {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "DELETE FROM rpm_repodata_roots WHERE repository_id = $1 AND root = $2",
             )
             .bind(repo_id)
@@ -1158,7 +1115,7 @@ pub async fn collect_garbage(state: &SharedState) -> Result<u64> {
 /// The revision `root` of `repo_id` serves, when the repository is
 /// precomputed and the root has been built.
 pub async fn stored_revision(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     root: &str,
 ) -> Result<Option<StoredRepodata>> {
@@ -1176,7 +1133,7 @@ pub async fn stored_revision(
         Option<String>,
         Option<String>,
     );
-    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Option<Row> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(repo_id)
         .bind(root)
         .fetch_optional(db)
@@ -1198,8 +1155,8 @@ pub async fn stored_revision(
 
 /// Mark `root` dirty (a stored document was unreadable): the next tick
 /// rebuilds it.
-pub async fn mark_dirty(db: &PgPool, repo_id: Uuid, root: &str) -> Result<()> {
-    sqlx::query(
+pub async fn mark_dirty(db: &StorePool, repo_id: Uuid, root: &str) -> Result<()> {
+    arsenal_store::query(
         "UPDATE rpm_repodata_roots SET dirty_since = COALESCE(dirty_since, now()) \
           WHERE repository_id = $1 AND root = $2",
     )
@@ -1218,19 +1175,20 @@ pub const MODE_UNSUPPORTED: &str = "repodata_mode applies to hosted (local) RPM 
 /// takes effect on the next request; the builder's maintenance pass then
 /// deletes the stored revisions.
 pub async fn set_mode(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     mode: RepodataMode,
 ) -> Result<()> {
     match mode {
         RepodataMode::Precomputed => {
-            let switched =
-                sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
-                    .bind(repo_id)
-                    .bind(MODE_KEY)
-                    .execute(&mut *conn)
-                    .await?
-                    .rows_affected();
+            let switched = arsenal_store::query(
+                "DELETE FROM repository_config WHERE repository_id = $1 AND key = $2",
+            )
+            .bind(repo_id)
+            .bind(MODE_KEY)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
             if switched == 0 {
                 return Ok(());
             }
@@ -1238,7 +1196,7 @@ pub async fn set_mode(
             // Append marks rather than update the roots: this runs inside the
             // caller's repository transaction, which must not hold root row
             // locks the builder's fold takes in another order.
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO rpm_repodata_dirty (repository_id, root) \
                  SELECT repository_id, root FROM rpm_repodata_roots WHERE repository_id = $1",
             )
@@ -1247,7 +1205,7 @@ pub async fn set_mode(
             .await?;
         }
         RepodataMode::OnRequest => {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
             )
@@ -1263,8 +1221,8 @@ pub async fn set_mode(
 
 /// The modes of the hosted RPM repositories among `ids` (other repositories
 /// are absent from the map).
-pub async fn modes(db: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, RepodataMode>> {
-    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+pub async fn modes(db: &StorePool, ids: &[Uuid]) -> Result<HashMap<Uuid, RepodataMode>> {
+    let rows: Vec<(Uuid, Option<String>)> = arsenal_store::query_as(
         "SELECT r.id, c.value FROM repositories r \
            LEFT JOIN repository_config c ON c.repository_id = r.id AND c.key = 'repodata_mode' \
           WHERE r.id = ANY($1) AND r.format = 'rpm' AND r.repo_type = 'local'",
@@ -1289,8 +1247,8 @@ pub async fn modes(db: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, RepodataMo
 /// Whether a rebuild may name `root` of `repo_id`: it lists a package, or
 /// it is already tracked (it had packages, so a build that empties it must
 /// be possible). A made-up root is neither.
-pub async fn root_is_known(db: &PgPool, repo_id: Uuid, root: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
+pub async fn root_is_known(db: &StorePool, repo_id: Uuid, root: &str) -> Result<bool> {
+    Ok(arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM rpm_repodata_roots \
                          WHERE repository_id = $1 AND root = $3) \
              OR EXISTS (SELECT 1 FROM artifacts a \
@@ -1317,8 +1275,8 @@ where
 
 /// The repository's repodata mode (`repodata_mode` in `repository_config`;
 /// absent means [`RepodataMode::Precomputed`]).
-pub async fn mode(db: &PgPool, repo_id: Uuid) -> Result<RepodataMode> {
-    let value: Option<String> = sqlx::query_scalar(
+pub async fn mode(db: &StorePool, repo_id: Uuid) -> Result<RepodataMode> {
+    let value: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)

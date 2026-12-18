@@ -2,8 +2,8 @@
 //!
 //! Handles peer instance registration, health monitoring, and sync coordination.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -319,8 +319,8 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
 "#;
 
 /// Peer instance status
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
-#[sqlx(type_name = "instance_status", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type)]
+#[store(type_name = "instance_status", rename_all = "lowercase")]
 pub enum InstanceStatus {
     Online,
     Offline,
@@ -329,8 +329,8 @@ pub enum InstanceStatus {
 }
 
 /// Replication mode for peer replication policies.
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
-#[sqlx(type_name = "replication_mode", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type)]
+#[store(type_name = "replication_mode", rename_all = "lowercase")]
 pub enum ReplicationMode {
     Push,
     Pull,
@@ -408,8 +408,8 @@ pub fn subscription_effective_state(
 /// have never replicated anything; they are left unchanged so the operator
 /// can pick `push` or `mirror` deliberately. Returns the
 /// `(kind, description)` pairs it warned about.
-pub async fn warn_inactive_pull_replication(db: &PgPool) -> Vec<(String, String)> {
-    let subscriptions: Vec<(String, String)> = sqlx::query_as(
+pub async fn warn_inactive_pull_replication(db: &StorePool) -> Vec<(String, String)> {
+    let subscriptions: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT p.name, r.key \
          FROM peer_repo_subscriptions s \
          JOIN peer_instances p ON p.id = s.peer_instance_id \
@@ -420,7 +420,7 @@ pub async fn warn_inactive_pull_replication(db: &PgPool) -> Vec<(String, String)
     .fetch_all(db)
     .await
     .unwrap_or_default();
-    let policies: Vec<(String,)> = sqlx::query_as(
+    let policies: Vec<(String,)> = arsenal_store::query_as(
         "SELECT name FROM sync_policies WHERE replication_mode = 'pull' ORDER BY name",
     )
     .fetch_all(db)
@@ -529,8 +529,8 @@ const PEER_REPO_SUBSCRIPTION_PEER_FK: &str = "peer_repo_subscriptions_peer_insta
 /// as [`AppError::NotFound`] (HTTP 404) rather than an opaque
 /// [`AppError::Database`] (HTTP 500). All other database errors fall through to
 /// [`AppError::Database`].
-fn map_assign_repository_error(err: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(db_err) = &err {
+fn map_assign_repository_error(err: arsenal_store::Error) -> AppError {
+    if let arsenal_store::Error::Database(db_err) = &err {
         if db_err.code().as_deref() == Some(PG_FOREIGN_KEY_VIOLATION) {
             match db_err.constraint() {
                 Some(PEER_REPO_SUBSCRIPTION_REPO_FK) => {
@@ -548,17 +548,17 @@ fn map_assign_repository_error(err: sqlx::Error) -> AppError {
 
 /// Peer instance service
 pub struct PeerInstanceService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PeerInstanceService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
     /// Register a new peer instance
     pub async fn register(&self, req: RegisterPeerInstanceRequest) -> Result<PeerInstance> {
-        let node = sqlx::query_as!(
+        let node = arsenal_store::query_as!(
             PeerInstance,
             r#"
             INSERT INTO peer_instances (name, endpoint_url, region, cache_size_bytes, sync_filter, api_key)
@@ -613,7 +613,7 @@ impl PeerInstanceService {
         endpoint_url: &str,
         api_key: &str,
     ) -> Result<()> {
-        let updated = sqlx::query(
+        let updated = arsenal_store::query(
             r#"
             UPDATE peer_instances
             SET name = $1,
@@ -637,7 +637,7 @@ impl PeerInstanceService {
 
         // First boot: no local row exists yet. The name-conflict arm adopts a
         // pre-existing row of the same name as local rather than duplicating it.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO peer_instances (name, endpoint_url, status, api_key, is_local)
             VALUES ($1, $2, 'online', $3, true)
@@ -661,7 +661,7 @@ impl PeerInstanceService {
 
     /// Get the local peer instance
     pub async fn get_local_instance(&self) -> Result<PeerInstance> {
-        let node = sqlx::query_as!(
+        let node = arsenal_store::query_as!(
             PeerInstance,
             r#"
             SELECT
@@ -690,7 +690,7 @@ impl PeerInstanceService {
 
     /// Get a peer instance by ID
     pub async fn get_by_id(&self, id: Uuid) -> Result<PeerInstance> {
-        let node = sqlx::query_as!(
+        let node = arsenal_store::query_as!(
             PeerInstance,
             r#"
             SELECT
@@ -719,7 +719,7 @@ impl PeerInstanceService {
 
     /// Get a peer instance by name
     pub async fn get_by_name(&self, name: &str) -> Result<PeerInstance> {
-        let node = sqlx::query_as!(
+        let node = arsenal_store::query_as!(
             PeerInstance,
             r#"
             SELECT
@@ -754,7 +754,7 @@ impl PeerInstanceService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<PeerInstance>, i64)> {
-        let nodes = sqlx::query_as!(
+        let nodes = arsenal_store::query_as!(
             PeerInstance,
             r#"
             SELECT
@@ -784,7 +784,7 @@ impl PeerInstanceService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total = sqlx::query_scalar!(
+        let total = arsenal_store::query_scalar!(
             r#"
             SELECT COUNT(*) as "count!"
             FROM peer_instances
@@ -810,7 +810,7 @@ impl PeerInstanceService {
     ) -> Result<()> {
         let new_status = status.unwrap_or(InstanceStatus::Online);
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE peer_instances
             SET
@@ -840,7 +840,7 @@ impl PeerInstanceService {
         };
 
         let query = if completed {
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 UPDATE peer_instances
                 SET status = $2, last_sync_at = NOW(), updated_at = NOW()
@@ -850,7 +850,7 @@ impl PeerInstanceService {
                 status as InstanceStatus
             )
         } else {
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 UPDATE peer_instances
                 SET status = $2, updated_at = NOW()
@@ -871,7 +871,7 @@ impl PeerInstanceService {
 
     /// Unregister a peer instance
     pub async fn unregister(&self, id: Uuid) -> Result<()> {
-        let result = sqlx::query!("DELETE FROM peer_instances WHERE id = $1", id)
+        let result = arsenal_store::query!("DELETE FROM peer_instances WHERE id = $1", id)
             .execute(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -907,7 +907,7 @@ impl PeerInstanceService {
         // a hand-made subscription, rather than stored and never acted on.
         let replication_mode = ReplicationMode::for_new_subscription(replication_mode)?;
         validate_replication_schedule(replication_schedule.as_deref())?;
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO peer_repo_subscriptions
                 (peer_instance_id, repository_id, sync_enabled, replication_mode, replication_schedule, replication_filter)
@@ -939,7 +939,7 @@ impl PeerInstanceService {
         peer_instance_id: Uuid,
         repository_id: Uuid,
     ) -> Result<crate::models::peer_instance::PeerRepoSubscription> {
-        let sub = sqlx::query_as!(
+        let sub = arsenal_store::query_as!(
             crate::models::peer_instance::PeerRepoSubscription,
             r#"
             SELECT
@@ -977,7 +977,7 @@ impl PeerInstanceService {
             .get_subscription(peer_instance_id, repository_id)
             .await?;
 
-        let inserted: i64 = sqlx::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
+        let inserted: i64 = arsenal_store::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
             .bind(peer_instance_id)
             .bind(repository_id)
             .fetch_one(&self.db)
@@ -987,7 +987,7 @@ impl PeerInstanceService {
         // A run-now pass is a completed whole-repository pass: stamping it
         // means a `mirror` schedule next fires at its first occurrence after
         // this run rather than repeating the same work (#5342).
-        let _ = sqlx::query!(
+        let _ = arsenal_store::query!(
             "UPDATE peer_repo_subscriptions SET last_replicated_at = NOW() WHERE peer_instance_id = $1 AND repository_id = $2",
             peer_instance_id,
             repository_id,
@@ -1018,9 +1018,9 @@ impl PeerInstanceService {
         expected_last: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<Option<i64>> {
-        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
         let mut tx = self.db.begin().await.map_err(db_err)?;
-        let claimed = sqlx::query(
+        let claimed = arsenal_store::query(
             r#"
             UPDATE peer_repo_subscriptions
             SET last_replicated_at = $3
@@ -1042,7 +1042,7 @@ impl PeerInstanceService {
         if claimed == 0 {
             return Ok(None);
         }
-        let queued: i64 = sqlx::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
+        let queued: i64 = arsenal_store::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
             .bind(peer_instance_id)
             .bind(repository_id)
             .fetch_one(&mut *tx)
@@ -1057,7 +1057,7 @@ impl PeerInstanceService {
     /// one [`Self::run_mirror_pass`]. A failure on one subscription is logged
     /// and counted; the others still run.
     pub async fn run_due_mirror_passes(&self, now: DateTime<Utc>) -> Result<MirrorPassSummary> {
-        let peers: Vec<Uuid> = sqlx::query_scalar(
+        let peers: Vec<Uuid> = arsenal_store::query_scalar(
             "SELECT DISTINCT peer_instance_id FROM peer_repo_subscriptions \
              WHERE sync_enabled = true AND replication_mode::text = 'mirror' \
                AND replication_schedule IS NOT NULL",
@@ -1122,7 +1122,7 @@ impl PeerInstanceService {
         peer_instance_id: Uuid,
         repository_id: Uuid,
     ) -> Result<()> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             "DELETE FROM peer_repo_subscriptions WHERE peer_instance_id = $1 AND repository_id = $2",
             peer_instance_id,
             repository_id
@@ -1149,8 +1149,9 @@ impl PeerInstanceService {
         &self,
         peer_instance_id: Uuid,
     ) -> Result<Vec<crate::models::peer_instance::PeerRepoSubscription>> {
-        let subs = sqlx::query_as::<_, crate::models::peer_instance::PeerRepoSubscription>(
-            r#"
+        let subs =
+            arsenal_store::query_as::<_, crate::models::peer_instance::PeerRepoSubscription>(
+                r#"
             SELECT
                 id, peer_instance_id, repository_id, sync_enabled,
                 replication_mode::text as replication_mode,
@@ -1162,18 +1163,18 @@ impl PeerInstanceService {
             WHERE peer_instance_id = $1 AND sync_enabled = true
             ORDER BY created_at, id
             "#,
-        )
-        .bind(peer_instance_id)
-        .fetch_all(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+            )
+            .bind(peer_instance_id)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(subs)
     }
 
     /// Mark stale nodes as offline
     pub async fn mark_stale_offline(&self, stale_threshold_minutes: i32) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE peer_instances
             SET status = 'offline', updated_at = NOW()
@@ -1196,7 +1197,7 @@ impl PeerInstanceService {
         artifact_id: Uuid,
         priority: i32,
     ) -> Result<Uuid> {
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             r#"
             INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority)
             VALUES ($1, $2, $3)
@@ -1221,20 +1222,21 @@ impl PeerInstanceService {
     async fn push_sync_peers<'e, E>(
         executor: E,
         artifact: &PublishedArtifact<'_>,
-    ) -> std::result::Result<Vec<Uuid>, sqlx::Error>
+    ) -> std::result::Result<Vec<Uuid>, arsenal_store::Error>
     where
-        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+        E: arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
     {
-        #[derive(sqlx::FromRow)]
+        #[derive(arsenal_store::FromRow)]
         struct SubWithFilter {
             peer_instance_id: Uuid,
             artifact_filter: Option<serde_json::Value>,
         }
 
-        let subscriptions: Vec<SubWithFilter> = sqlx::query_as(PUSH_MIRROR_SUBSCRIPTIONS_SQL)
-            .bind(artifact.repository_id)
-            .fetch_all(executor)
-            .await?;
+        let subscriptions: Vec<SubWithFilter> =
+            arsenal_store::query_as(PUSH_MIRROR_SUBSCRIPTIONS_SQL)
+                .bind(artifact.repository_id)
+                .fetch_all(executor)
+                .await?;
 
         Ok(subscriptions
             .into_iter()
@@ -1303,13 +1305,13 @@ impl PeerInstanceService {
     /// effects commit together: a crash cannot leave the restored artifact live
     /// with a pending delete that still takes it off a peer.
     pub async fn queue_restored_artifact_sync_tasks(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         artifact: &PublishedArtifact<'_>,
     ) -> Result<usize> {
         let peers = Self::push_sync_peers(&mut *conn, artifact)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        sqlx::query(CANCEL_SUPERSEDED_DELETE_TASKS_SQL)
+        arsenal_store::query(CANCEL_SUPERSEDED_DELETE_TASKS_SQL)
             .bind(artifact.id)
             .bind(&peers)
             .execute(&mut *conn)
@@ -1318,7 +1320,7 @@ impl PeerInstanceService {
 
         let mut queued = 0usize;
         for peer_id in peers {
-            let result = sqlx::query(QUEUE_RESTORED_PUSH_SQL)
+            let result = arsenal_store::query(QUEUE_RESTORED_PUSH_SQL)
                 .bind(peer_id)
                 .bind(artifact.id)
                 .execute(&mut *conn)
@@ -1347,7 +1349,7 @@ impl PeerInstanceService {
     /// delivers them after the rows are gone. Returns the tasks queued or
     /// re-armed.
     pub async fn queue_deletes_before_removal(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         repository_id: Uuid,
         repository_key: &str,
         artifact_ids: &[Uuid],
@@ -1355,14 +1357,14 @@ impl PeerInstanceService {
         if artifact_ids.is_empty() {
             return Ok(0);
         }
-        sqlx::query(ADDRESS_QUEUED_DELETE_TASKS_SQL)
+        arsenal_store::query(ADDRESS_QUEUED_DELETE_TASKS_SQL)
             .bind(artifact_ids)
             .bind(repository_id)
             .bind(repository_key)
             .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        let queued = sqlx::query(QUEUE_REMOVAL_DELETE_TASKS_SQL)
+        let queued = arsenal_store::query(QUEUE_REMOVAL_DELETE_TASKS_SQL)
             .bind(artifact_ids)
             .bind(repository_id)
             .bind(repository_key)
@@ -1384,7 +1386,7 @@ impl PeerInstanceService {
         sent_checksum: Option<&str>,
         sent_metadata: Option<&serde_json::Value>,
     ) -> Result<bool> {
-        let result = sqlx::query(REARM_SUPERSEDED_PUSH_SQL)
+        let result = arsenal_store::query(REARM_SUPERSEDED_PUSH_SQL)
             .bind(task_id)
             .bind(sent_checksum)
             .bind(sent_metadata)
@@ -1400,7 +1402,7 @@ impl PeerInstanceService {
         peer_instance_id: Uuid,
         limit: i64,
     ) -> Result<Vec<SyncTask>> {
-        let tasks = sqlx::query_as!(
+        let tasks = arsenal_store::query_as!(
             SyncTask,
             r#"
             SELECT
@@ -1449,7 +1451,7 @@ impl PeerInstanceService {
             None
         };
 
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE sync_tasks
             SET
@@ -1481,7 +1483,7 @@ impl PeerInstanceService {
         repo_id: Uuid,
         mode: ReplicationMode,
     ) -> Result<()> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             r#"
             UPDATE peer_repo_subscriptions
             SET replication_mode = $3
@@ -1507,7 +1509,7 @@ impl PeerInstanceService {
     /// Returns repo IDs where the effective replication mode (subscription override or
     /// repository default) is `push` and sync is enabled.
     pub async fn get_repos_for_push_sync(&self, peer_instance_id: Uuid) -> Result<Vec<Uuid>> {
-        let repos = sqlx::query_scalar!(
+        let repos = arsenal_store::query_scalar!(
             r#"
             SELECT prs.repository_id
             FROM peer_repo_subscriptions prs
@@ -1533,7 +1535,7 @@ impl PeerInstanceService {
         &self,
         peer_instance_id: Uuid,
     ) -> Result<Vec<MirrorRepo>> {
-        let repos = sqlx::query_as!(
+        let repos = arsenal_store::query_as!(
             MirrorRepo,
             r#"
             SELECT
@@ -1600,8 +1602,8 @@ impl PeerInstanceService {
 }
 
 /// Sync task status
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
-#[sqlx(type_name = "sync_status", rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type)]
+#[store(type_name = "sync_status", rename_all = "snake_case")]
 pub enum SyncStatus {
     Pending,
     InProgress,
@@ -1642,7 +1644,7 @@ mod tests {
         assert!(sql.contains("replication_mode::text IN ('push', 'mirror')"));
     }
 
-    /// Tier-2 (skips without DATABASE_URL): the `is_local` peer row must
+    /// Tier-2 (skips without INDENTIADB_URL): the `is_local` peer row must
     /// follow PEER_INSTANCE_NAME / PEER_PUBLIC_ENDPOINT on every boot, in
     /// place — same row id, no duplicate row — not only at first boot (#2832).
     #[tokio::test]
@@ -1655,7 +1657,7 @@ mod tests {
 
         // Snapshot any pre-existing local row so the shared test database is
         // left exactly as found.
-        let existing: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        let existing: Option<(Uuid, String, String, Option<String>)> = arsenal_store::query_as(
             "SELECT id, name, endpoint_url, api_key FROM peer_instances WHERE is_local = true",
         )
         .fetch_optional(&pool)
@@ -1674,7 +1676,7 @@ mod tests {
         }
 
         let (before_id, _): (Uuid, String) =
-            sqlx::query_as("SELECT id, name FROM peer_instances WHERE is_local = true")
+            arsenal_store::query_as("SELECT id, name FROM peer_instances WHERE is_local = true")
                 .fetch_one(&pool)
                 .await
                 .expect("one local row exists");
@@ -1684,7 +1686,7 @@ mod tests {
             .await
             .expect("reconcile with changed env");
 
-        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String, String)> = arsenal_store::query_as(
             "SELECT id, name, endpoint_url FROM peer_instances WHERE is_local = true",
         )
         .fetch_all(&pool)
@@ -1706,7 +1708,7 @@ mod tests {
         // Restore the database to its pre-test state.
         match existing {
             Some((id, name, endpoint_url, api_key)) => {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE peer_instances SET name = $2, endpoint_url = $3, api_key = $4 \
                      WHERE id = $1",
                 )
@@ -1719,7 +1721,7 @@ mod tests {
                 .expect("restore snapshot");
             }
             None => {
-                sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+                arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                     .bind(before_id)
                     .execute(&pool)
                     .await
@@ -1733,18 +1735,18 @@ mod tests {
     /// scheduled task from a stale queue entry. (Backs the replication-schedule
     /// e2e check, which keys on task timestamp recency.)
     ///
-    /// Requires a migrated PostgreSQL at `DATABASE_URL`. Run with:
-    ///   DATABASE_URL=postgres://... cargo test --lib \
+    /// Requires a migrated PostgreSQL at `INDENTIADB_URL`. Run with:
+    ///   INDENTIADB_URL=http://127.0.0.1:1 cargo test --lib \
     ///     services::peer_instance_service::tests::pending_task_exposes_created_at -- --ignored
     #[tokio::test]
     #[ignore]
     async fn pending_task_exposes_created_at() {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        let url = std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set");
+        let db = arsenal_store::StorePool::connect(&url).await.unwrap();
 
         let suffix = Uuid::new_v4();
         // Minimal repo.
-        let repo_id: Uuid = sqlx::query_scalar(
+        let repo_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'generic', 'local', $1) RETURNING id",
         )
@@ -1754,7 +1756,7 @@ mod tests {
         .unwrap();
 
         // Minimal artifact in that repo.
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, name, path, storage_key, size_bytes, \
              content_type, checksum_sha256) \
              VALUES ($1, 'marker.txt', 'sched/marker.txt', $2, 12, 'text/plain', $3) RETURNING id",
@@ -1792,37 +1794,37 @@ mod tests {
         );
 
         // Cleanup (FK cascade order).
-        sqlx::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
+        arsenal_store::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
             .bind(peer.id)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer.id)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM artifacts WHERE id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
             .bind(artifact_id)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&db)
             .await
             .unwrap();
     }
 
-    /// Connect to the test database when `DATABASE_URL` is set and reachable;
+    /// Connect to the test database when `INDENTIADB_URL` is set and reachable;
     /// otherwise return `None` so `cargo test --lib` still passes without a
     /// running Postgres. Fails loud under `AK_TESTS_REQUIRE_DB` (#4801).
-    async fn test_pool() -> Option<sqlx::PgPool> {
+    async fn test_pool() -> Option<arsenal_store::StorePool> {
         crate::testing::try_pool_with(5).await
     }
 
-    async fn insert_test_repo(pool: &sqlx::PgPool, suffix: &Uuid) -> Uuid {
-        sqlx::query_scalar(
+    async fn insert_test_repo(pool: &arsenal_store::StorePool, suffix: &Uuid) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'generic', 'local', $1) RETURNING id",
         )
@@ -1846,8 +1848,12 @@ mod tests {
         .id
     }
 
-    async fn insert_test_artifact(pool: &sqlx::PgPool, repo_id: Uuid, path: &str) -> Uuid {
-        sqlx::query_scalar(
+    async fn insert_test_artifact(
+        pool: &arsenal_store::StorePool,
+        repo_id: Uuid,
+        path: &str,
+    ) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts \
              (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $2, 1, 'sha', 'application/octet-stream', $2) RETURNING id",
@@ -1859,8 +1865,8 @@ mod tests {
         .unwrap()
     }
 
-    async fn queued_push_peers(pool: &sqlx::PgPool, artifact_id: Uuid) -> Vec<Uuid> {
-        sqlx::query_scalar(
+    async fn queued_push_peers(pool: &arsenal_store::StorePool, artifact_id: Uuid) -> Vec<Uuid> {
+        arsenal_store::query_scalar(
             "SELECT peer_instance_id FROM sync_tasks \
              WHERE artifact_id = $1 AND task_type = 'push' ORDER BY peer_instance_id",
         )
@@ -1942,7 +1948,7 @@ mod tests {
         .unwrap();
         let live = insert_test_artifact(&pool, repo_id, "pkg/live.tgz").await;
         let deleted = insert_test_artifact(&pool, repo_id, "pkg/deleted.tgz").await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(deleted)
             .execute(&pool)
             .await
@@ -1974,7 +1980,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let policy_id: Uuid = sqlx::query_scalar(
+        let policy_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO sync_policies \
              (name, repo_selector, peer_selector, artifact_filter, precedence) \
              VALUES ($1, $2, $3, $4, 0) RETURNING id",
@@ -1986,7 +1992,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE peer_repo_subscriptions SET policy_id = $1 \
              WHERE peer_instance_id = $2 AND repository_id = $3",
         )
@@ -2016,7 +2022,7 @@ mod tests {
         assert_eq!(queued_push_peers(&pool, included).await, vec![peer_id]);
 
         cleanup_assign(&pool, peer_id, repo_id).await;
-        sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+        arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
             .bind(policy_id)
             .execute(&pool)
             .await
@@ -2025,8 +2031,12 @@ mod tests {
 
     /// Store a `pull` subscription directly, as one written before `pull`
     /// was refused at the API (#5293) would be.
-    async fn insert_legacy_pull_subscription(pool: &sqlx::PgPool, peer_id: Uuid, repo_id: Uuid) {
-        sqlx::query(
+    async fn insert_legacy_pull_subscription(
+        pool: &arsenal_store::StorePool,
+        peer_id: Uuid,
+        repo_id: Uuid,
+    ) {
+        arsenal_store::query(
             "INSERT INTO peer_repo_subscriptions \
                  (peer_instance_id, repository_id, sync_enabled, replication_mode) \
              VALUES ($1, $2, true, 'pull')",
@@ -2129,7 +2139,7 @@ mod tests {
         ));
 
         // The column default agrees with the API default (migration 330).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO peer_repo_subscriptions (peer_instance_id, repository_id) VALUES ($1, $2)",
         )
         .bind(peer_id)
@@ -2139,7 +2149,7 @@ mod tests {
         .unwrap();
         let sub = svc.get_subscription(peer_id, repo_id).await.unwrap();
         assert_eq!(sub.replication_mode.as_deref(), Some("push"));
-        sqlx::query("DELETE FROM peer_repo_subscriptions WHERE peer_instance_id = $1")
+        arsenal_store::query("DELETE FROM peer_repo_subscriptions WHERE peer_instance_id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await
@@ -2161,16 +2171,18 @@ mod tests {
             subscription_effective_state(sub.sync_enabled, sub.replication_mode.as_deref()),
             "inactive"
         );
-        let peer_name: String = sqlx::query_scalar("SELECT name FROM peer_instances WHERE id = $1")
-            .bind(peer_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        let repo_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let peer_name: String =
+            arsenal_store::query_scalar("SELECT name FROM peer_instances WHERE id = $1")
+                .bind(peer_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let repo_key: String =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let warned = warn_inactive_pull_replication(&pool).await;
         assert!(
             warned.contains(&(
@@ -2183,14 +2195,14 @@ mod tests {
         cleanup_assign(&pool, peer_id, repo_id).await;
     }
 
-    async fn cleanup_assign(pool: &sqlx::PgPool, peer_id: Uuid, repo_id: Uuid) {
+    async fn cleanup_assign(pool: &arsenal_store::StorePool, peer_id: Uuid, repo_id: Uuid) {
         // peer_repo_subscriptions cascades from both peer and repo deletes.
-        sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await
@@ -2315,7 +2327,7 @@ mod tests {
         );
 
         // Cleanup peer (no subscription was created).
-        sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await
@@ -2374,7 +2386,7 @@ mod tests {
         );
 
         cleanup_assign(&pool, peer_id, enabled_repo).await;
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(disabled_repo)
             .execute(&pool)
             .await
@@ -3007,31 +3019,31 @@ mod tests {
             svc.get_subscription(peer_id, repo_id).await,
             Err(AppError::NotFound(_))
         ));
-        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
             .bind(peer_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
     }
 
     async fn completed_push_fixture(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         svc: &PeerInstanceService,
         versioning_enabled: bool,
     ) -> (Uuid, Uuid, Uuid, Uuid) {
         let suffix = Uuid::new_v4();
         let repo_id = insert_test_repo(pool, &suffix).await;
-        sqlx::query("UPDATE repositories SET versioning_enabled = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET versioning_enabled = $2 WHERE id = $1")
             .bind(repo_id)
             .bind(versioning_enabled)
             .execute(pool)
             .await
             .unwrap();
         let peer_id = register_test_peer(svc, &suffix).await;
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) \
              VALUES ($1, 'ansible-master.tar.gz', 'ansible-master.tar.gz', 1, $2, \
@@ -3044,7 +3056,7 @@ mod tests {
         .await
         .unwrap();
         let task_id = svc.queue_sync_task(peer_id, artifact_id, 0).await.unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() - INTERVAL '1 hour', \
              retry_count = 2, error_message = 'old' WHERE id = $1",
         )
@@ -3055,8 +3067,11 @@ mod tests {
         (repo_id, peer_id, artifact_id, task_id)
     }
 
-    async fn push_task_state(pool: &sqlx::PgPool, task_id: Uuid) -> (String, i32, Option<Uuid>) {
-        sqlx::query_as(
+    async fn push_task_state(
+        pool: &arsenal_store::StorePool,
+        task_id: Uuid,
+    ) -> (String, i32, Option<Uuid>) {
+        arsenal_store::query_as(
             "SELECT status::TEXT, retry_count, claim_token FROM sync_tasks WHERE id = $1",
         )
         .bind(task_id)
@@ -3102,7 +3117,7 @@ mod tests {
         let svc = PeerInstanceService::new(pool.clone());
         let (repo_id, peer_id, artifact_id, task_id) =
             completed_push_fixture(&pool, &svc, false).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, completed_at) \
              VALUES ($1, $2, 'delete', 'completed', NOW() - INTERVAL '30 minutes')",
         )
@@ -3118,7 +3133,7 @@ mod tests {
             ("pending".to_string(), 0, None)
         );
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() WHERE id = $1",
         )
         .bind(task_id)
@@ -3144,12 +3159,12 @@ mod tests {
         let svc = PeerInstanceService::new(pool.clone());
         let (repo_id, peer_id, artifact_id, task_id) =
             completed_push_fixture(&pool, &svc, false).await;
-        sqlx::query("UPDATE repositories SET format = 'pacman' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET format = 'pacman' WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'pacman', '{\"filename\": \"x\"}')",
         )
@@ -3173,7 +3188,7 @@ mod tests {
         svc.queue_sync_task(peer_id, artifact_id, 0).await.unwrap();
         assert_eq!(push_task_state(&pool, task_id).await.0, "completed");
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = metadata || '{\"pgpsig\": \"AAE=\"}' \
              WHERE artifact_id = $1",
         )
@@ -3200,7 +3215,7 @@ mod tests {
         );
 
         // A re-queue after the signature is attached re-arms a finished push.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() WHERE id = $1",
         )
         .bind(task_id)
@@ -3215,13 +3230,13 @@ mod tests {
         // the re-arm now applying to every pacman push, comparing it against
         // a stripped copy would re-queue the package after every delivery.
         let legacy = serde_json::json!({ "filename": "x", "pgpsig": "AAE=", "files": ["usr/"] });
-        sqlx::query("UPDATE artifact_metadata SET metadata = $2 WHERE artifact_id = $1")
+        arsenal_store::query("UPDATE artifact_metadata SET metadata = $2 WHERE artifact_id = $1")
             .bind(artifact_id)
             .bind(&legacy)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() WHERE id = $1",
         )
         .bind(task_id)
@@ -3235,7 +3250,7 @@ mod tests {
             "an unchanged pacman document with an inline file list must not loop"
         );
 
-        sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&pool)
             .await
@@ -3258,12 +3273,14 @@ mod tests {
         for format in ["nuget", "pypi", "debian", "rpm"] {
             let (repo_id, peer_id, artifact_id, task_id) =
                 completed_push_fixture(&pool, &svc, false).await;
-            sqlx::query("UPDATE repositories SET format = $2::repository_format WHERE id = $1")
-                .bind(repo_id)
-                .bind(format)
-                .execute(&pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "UPDATE repositories SET format = $2::repository_format WHERE id = $1",
+            )
+            .bind(repo_id)
+            .bind(format)
+            .execute(&pool)
+            .await
+            .unwrap();
 
             // Nothing was attached when the push finished.
             let no_metadata = serde_json::Value::Null;
@@ -3274,7 +3291,7 @@ mod tests {
 
             // The handler writes metadata immediately after queueing.
             let metadata = serde_json::json!({ "format": format, "late": true });
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
                  VALUES ($1, $2, $3)",
             )
@@ -3293,7 +3310,7 @@ mod tests {
             assert_eq!(push_task_state(&pool, task_id).await.0, "pending");
 
             // The redelivery carries the document; it must not loop forever.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() WHERE id = $1",
             )
             .bind(task_id)
@@ -3321,12 +3338,12 @@ mod tests {
         let svc = PeerInstanceService::new(pool.clone());
         let (repo_id, peer_id, artifact_id, task_id) =
             completed_push_fixture(&pool, &svc, false).await;
-        sqlx::query("UPDATE repositories SET format = 'protobuf' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET format = 'protobuf' WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET path = 'modules/acme/widgets/_labels', \
              updated_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
         )
@@ -3340,12 +3357,14 @@ mod tests {
         assert_eq!(push_task_state(&pool, task_id).await.0, "completed");
 
         // A label move rewrites the row (and its checksum) in place.
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2, updated_at = NOW() WHERE id = $1")
-            .bind(artifact_id)
-            .bind(format!("{:064x}", 2))
-            .execute(&pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE artifacts SET checksum_sha256 = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .bind(format!("{:064x}", 2))
+        .execute(&pool)
+        .await
+        .unwrap();
         svc.queue_sync_task(peer_id, artifact_id, 0).await.unwrap();
         assert_eq!(
             push_task_state(&pool, task_id).await,
@@ -3383,7 +3402,7 @@ mod tests {
         let (repo_id, peer_id, artifact_id, task_id) =
             completed_push_fixture(&pool, &svc, true).await;
         let token = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE sync_tasks SET status = 'in_progress', claim_token = $2, claimed_by = 'worker-a', \
              claim_expires_at = NOW() + INTERVAL '1 minute' WHERE id = $1",
         )

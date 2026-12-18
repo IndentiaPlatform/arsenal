@@ -29,32 +29,12 @@ services:
   # INFRASTRUCTURE SERVICES (Always available)
   # ==========================================================================
 
-  postgres:
-    image: postgres:18-alpine
-    container_name: e2e-test-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    tmpfs:
-      - /var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 2s
-      timeout: 5s
-      retries: 10
-    networks:
-      - e2e-test-network
-
   backend:
     image: arsenal-backend:test
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
     container_name: e2e-test-backend
-    depends_on:
-      postgres:
-        condition: service_healthy
     # THROWAWAY CREDENTIAL — NOT for deployment (#3490). Supplies ADMIN_PASSWORD
     # (and, for the test containers below, ADMIN_PASS). The value is defined
     # ONCE, in .env.test at the repository root, and nowhere else: a default
@@ -71,7 +51,9 @@ services:
     env_file:
       - .env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -614,11 +596,6 @@ services:
       REGISTRY_URL: http://backend:8080
       GRPC_URL: backend:9090
       ADMIN_USER: admin
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USER: registry
-      DB_PASS: registry
-      DB_NAME: artifact_registry
       RESULTS_DIR: /results
       # gRPC server reflection is disabled on purpose, so grpcurl needs the
       # service descriptors to invoke a method at all. Without them test 06
@@ -673,14 +650,9 @@ services:
       REGISTRY_URL: http://backend:8080
       ADMIN_USER: admin
       MOCK_UPSTREAM_URL: http://mock-upstream
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGDATABASE: artifact_registry
-      PGUSER: registry
-      PGPASSWORD: registry
     volumes:
       - ./scripts/native-tests:/scripts:ro
-    entrypoint: ["sh", "-c", "apk add --no-cache curl jq postgresql-client bash > /dev/null 2>&1 && bash /scripts/test-curation.sh"]
+    entrypoint: ["sh", "-c", "apk add --no-cache curl jq bash > /dev/null 2>&1 && bash /scripts/test-curation.sh"]
     networks:
       - e2e-test-network
 

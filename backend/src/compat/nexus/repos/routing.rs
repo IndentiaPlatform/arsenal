@@ -9,6 +9,7 @@
 //! same transaction, so an assignment follows its rule as on Nexus (which
 //! keys it by id). The beta routes are aliases (`beta.rs`).
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -18,7 +19,6 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::auth::{NexusPrincipal, NexusUser};
@@ -57,7 +57,7 @@ pub fn routes() -> Router<SharedState> {
 }
 
 /// A stored or validated rule.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, arsenal_store::FromRow)]
 pub struct Rule {
     pub name: String,
     pub description: String,
@@ -183,8 +183,8 @@ pub fn in_use_error(count: i64) -> NexusError {
 
 // ------------------------------------------------------------------ storage
 
-pub async fn load(db: &PgPool, name: &str) -> Result<Option<Rule>, sqlx::Error> {
-    sqlx::query_as::<_, Rule>(
+pub async fn load(db: &StorePool, name: &str) -> Result<Option<Rule>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, Rule>(
         "SELECT name, description, mode, matchers FROM nexus_routing_rules WHERE name = $1",
     )
     .bind(name)
@@ -192,16 +192,16 @@ pub async fn load(db: &PgPool, name: &str) -> Result<Option<Rule>, sqlx::Error> 
     .await
 }
 
-async fn load_all(db: &PgPool) -> Result<Vec<Rule>, sqlx::Error> {
-    sqlx::query_as::<_, Rule>(
+async fn load_all(db: &StorePool) -> Result<Vec<Rule>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, Rule>(
         "SELECT name, description, mode, matchers FROM nexus_routing_rules ORDER BY name",
     )
     .fetch_all(db)
     .await
 }
 
-async fn exists(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+async fn exists(db: &StorePool, name: &str) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM nexus_routing_rules WHERE name = $1)",
     )
     .bind(name)
@@ -210,8 +210,8 @@ async fn exists(db: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
 }
 
 /// Live repositories whose document references `name`.
-async fn users(db: &PgPool, name: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar::<_, i64>(
+async fn users(db: &StorePool, name: &str) -> Result<i64, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM nexus_repo_config c JOIN repositories r ON r.id = c.repository_id \
          WHERE c.document->>'routingRuleName' = $1 AND NOT starts_with(r.key, $2)",
     )
@@ -221,8 +221,8 @@ async fn users(db: &PgPool, name: &str) -> Result<i64, sqlx::Error> {
     .await
 }
 
-async fn insert(db: &PgPool, r: &Rule) -> Result<(), sqlx::Error> {
-    sqlx::query(
+async fn insert(db: &StorePool, r: &Rule) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO nexus_routing_rules (name, description, mode, matchers) \
          VALUES ($1, $2, $3, $4)",
     )
@@ -236,9 +236,9 @@ async fn insert(db: &PgPool, r: &Rule) -> Result<(), sqlx::Error> {
 }
 
 /// Replace rule `old` by `r` (possibly renamed), moving its references.
-async fn replace(db: &PgPool, old: &str, r: &Rule) -> Result<(), sqlx::Error> {
+async fn replace(db: &StorePool, old: &str, r: &Rule) -> Result<(), arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_routing_rules SET name = $2, description = $3, mode = $4, \
          matchers = $5, updated_at = NOW() WHERE name = $1",
     )
@@ -250,7 +250,7 @@ async fn replace(db: &PgPool, old: &str, r: &Rule) -> Result<(), sqlx::Error> {
     .execute(&mut *tx)
     .await?;
     if old != r.name {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE nexus_repo_config SET document = jsonb_set(document, '{routingRuleName}', \
              to_jsonb($2::text)) WHERE document->>'routingRuleName' = $1",
         )
@@ -282,7 +282,7 @@ pub fn referenced(body: &Map<String, Value>) -> Option<&str> {
 }
 
 /// 400 "Routing rule '<n>' does not exist." for a reference to no rule.
-pub async fn check_reference(db: &PgPool, body: &Map<String, Value>) -> NexusResult<()> {
+pub async fn check_reference(db: &StorePool, body: &Map<String, Value>) -> NexusResult<()> {
     match referenced(body) {
         Some(n) if !exists(db, n).await.map_err(db_err)? => Err(NexusError::star(
             StatusCode::BAD_REQUEST,
@@ -293,8 +293,11 @@ pub async fn check_reference(db: &PgPool, body: &Map<String, Value>) -> NexusRes
 }
 
 /// The rule assigned to the proxy `repository` (exact key), if any.
-pub async fn rule_of_proxy(db: &PgPool, repository: &str) -> Result<Option<Rule>, sqlx::Error> {
-    sqlx::query_as::<_, Rule>(
+pub async fn rule_of_proxy(
+    db: &StorePool,
+    repository: &str,
+) -> Result<Option<Rule>, arsenal_store::Error> {
+    arsenal_store::query_as::<_, Rule>(
         "SELECT g.name, g.description, g.mode, g.matchers FROM nexus_routing_rules g \
          JOIN nexus_repo_config c ON c.document->>'routingRuleName' = g.name \
          JOIN repositories r ON r.id = c.repository_id \
@@ -308,7 +311,7 @@ pub async fn rule_of_proxy(db: &PgPool, repository: &str) -> Result<Option<Rule>
 /// The content-path check (REQ-NEXUS-REPOS-027): the 403 a proxy's rule
 /// gives `path` (below the repository, leading `/`), before any remote
 /// fetch. `None` lets the request through.
-pub async fn gate(db: &PgPool, repository: &str, path: &str) -> Option<Response> {
+pub async fn gate(db: &StorePool, repository: &str, path: &str) -> Option<Response> {
     let rule = rule_of_proxy(db, repository).await.ok()??;
     rule.blocks(path).then(blocked_response)
 }
@@ -451,7 +454,7 @@ async fn delete(
             if n > 0 {
                 return Err(in_use_error(n));
             }
-            sqlx::query("DELETE FROM nexus_routing_rules WHERE name = $1")
+            arsenal_store::query("DELETE FROM nexus_routing_rules WHERE name = $1")
                 .bind(&name)
                 .execute(&state.db)
                 .await

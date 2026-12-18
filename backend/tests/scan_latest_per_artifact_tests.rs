@@ -5,19 +5,19 @@
 //! Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test scan_latest_per_artifact_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::services::scan_result_service::ScanResultService;
 
-async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
+async fn create_repo(pool: &StorePool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-962-{}-{}", suffix, id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
@@ -31,11 +31,11 @@ async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
     id
 }
 
-async fn create_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
+async fn create_artifact(pool: &StorePool, repo_id: Uuid, name: &str) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
     let checksum = format!("{:0>64}", format!("{:x}", id.as_u128() & 0xffff_ffff));
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -56,7 +56,7 @@ async fn create_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
 /// Insert one completed scan with `n_critical + n_high` findings. Returns the
 /// new scan_result id.
 async fn insert_scan(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     scan_type: &str,
@@ -65,7 +65,7 @@ async fn insert_scan(
     n_high: i32,
 ) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (
             id, artifact_id, repository_id, scan_type, status,
@@ -90,7 +90,7 @@ async fn insert_scan(
     .expect("insert scan_result");
 
     for i in 0..n_critical {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
              VALUES ($1, $2, 'critical', $3, 'test')",
         )
@@ -102,7 +102,7 @@ async fn insert_scan(
         .expect("insert critical finding");
     }
     for i in 0..n_high {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
              VALUES ($1, $2, 'high', $3, 'test')",
         )
@@ -116,8 +116,8 @@ async fn insert_scan(
     id
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query(
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query(
         "DELETE FROM scan_findings WHERE scan_result_id IN \
          (SELECT id FROM scan_results WHERE repository_id = $1)",
     )
@@ -125,17 +125,17 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
     .execute(pool)
     .await
     .ok();
-    sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -152,7 +152,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 #[tokio::test]
 #[ignore]
 async fn test_dashboard_summary_uses_latest_scan_per_artifact_not_sum() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("connect");
 
@@ -171,7 +171,7 @@ async fn test_dashboard_summary_uses_latest_scan_per_artifact_not_sum() {
     // Baseline: the bug shape was a raw SUM of all scans' findings_count, so
     // verify the data we just inserted would surface as 150 under the broken
     // logic. This proves the test is actually exercising the bug condition.
-    let raw_sum: (Option<i64>,) = sqlx::query_as(
+    let raw_sum: (Option<i64>,) = arsenal_store::query_as(
         "SELECT SUM(findings_count)::bigint FROM scan_results WHERE artifact_id = $1",
     )
     .bind(artifact_id)
@@ -213,7 +213,7 @@ async fn test_dashboard_summary_uses_latest_scan_per_artifact_not_sum() {
 #[tokio::test]
 #[ignore]
 async fn test_dashboard_summary_excludes_soft_deleted_artifacts() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("connect");
 
@@ -222,7 +222,7 @@ async fn test_dashboard_summary_excludes_soft_deleted_artifacts() {
     let deleted = create_artifact(&pool, repo_id, "deleted-app").await;
 
     // Mark `deleted` as soft-deleted but keep its scan + findings.
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
         .bind(deleted)
         .execute(&pool)
         .await
@@ -245,33 +245,29 @@ async fn test_dashboard_summary_excludes_soft_deleted_artifacts() {
 }
 
 // ---------------------------------------------------------------------------
-// #1030 perf check: the new partial index is the chosen plan
+// #1030 perf check: the working projection has the partial index
 // ---------------------------------------------------------------------------
 
-/// Best-effort sanity check that PostgreSQL has the partial index available
-/// for the latest-scan windowing. We do not assert on plan shape (EXPLAIN
-/// output is environment-dependent), only on index existence.
+/// Verify the partial index used for latest-scan windowing is available.
 #[tokio::test]
 #[ignore]
 async fn test_partial_index_for_latest_scan_exists() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("connect");
 
-    let exists: (bool,) = sqlx::query_as(
+    let exists: (bool,) = arsenal_store::query_as(
         "SELECT EXISTS (
-             SELECT 1 FROM pg_indexes
-             WHERE schemaname = current_schema()
-               AND tablename = 'scan_results'
-               AND indexname = 'idx_scan_results_latest_per_artifact_type'
+             SELECT 1 FROM registry_catalog WHERE type = 'index'
+               AND tbl_name = 'scan_results' AND name = 'idx_scan_results_latest_per_artifact_type'
          )",
     )
     .fetch_one(&pool)
     .await
-    .expect("query pg_indexes");
+    .expect("query projection indexes");
 
     assert!(
         exists.0,
-        "migration 101 must install idx_scan_results_latest_per_artifact_type (#1030)"
+        "the projection must install idx_scan_results_latest_per_artifact_type (#1030)"
     );
 }

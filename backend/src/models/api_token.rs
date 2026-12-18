@@ -1,8 +1,8 @@
 //! API token model.
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::FromRow;
 use uuid::Uuid;
 
 /// API token entity for programmatic access.

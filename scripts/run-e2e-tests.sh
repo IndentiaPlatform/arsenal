@@ -231,7 +231,7 @@ if [ "$RUN_STRESS" = true ]; then
     echo -e "${BLUE}Running stress tests...${NC}"
     if [ -f "$SCRIPT_DIR/stress/run-concurrent-uploads.sh" ]; then
         # Start infrastructure for stress tests
-        docker compose -f docker-compose.test.yml up -d postgres backend
+        docker compose -f docker-compose.test.yml up -d backend
         sleep 15
         "$SCRIPT_DIR/stress/run-concurrent-uploads.sh" || STRESS_EXIT=$?
         if [ -f "$SCRIPT_DIR/stress/validate-results.sh" ]; then

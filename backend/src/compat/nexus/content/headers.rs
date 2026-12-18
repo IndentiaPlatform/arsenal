@@ -9,6 +9,7 @@
 //! here without touching the blob, any other one is forwarded without its
 //! preconditions and the successful native answer gets the Nexus headers.
 
+use arsenal_store::StorePool;
 use axum::{
     body::Body,
     extract::Request,
@@ -16,7 +17,6 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 /// What Nexus derives its read headers from: the stored asset.
@@ -51,15 +51,15 @@ impl Stored {
 /// The live asset at `path` (with or without its leading `/`) of the
 /// repository `repository_id`.
 pub async fn stored(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
-) -> Result<Option<Stored>, sqlx::Error> {
+) -> Result<Option<Stored>, arsenal_store::Error> {
     let bare = path.trim_start_matches('/');
     if bare.is_empty() {
         return Ok(None);
     }
-    let row: Option<(Option<String>, String, DateTime<Utc>)> = sqlx::query_as(
+    let row: Option<(Option<String>, String, DateTime<Utc>)> = arsenal_store::query_as(
         "SELECT COALESCE(NULLIF(btrim(a.checksum_sha1), ''), \
                 CASE WHEN x.digests_for = a.checksum_sha256 THEN x.checksum_sha1 END), \
                 a.checksum_sha256, a.updated_at FROM artifacts a \

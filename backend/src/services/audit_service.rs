@@ -2,7 +2,7 @@
 //!
 //! Tracks all significant actions in the system for compliance and debugging.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use std::net::IpAddr;
 use uuid::Uuid;
 
@@ -968,11 +968,11 @@ impl AuditEntry {
 
 /// Audit service
 pub struct AuditService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl AuditService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -1004,8 +1004,8 @@ impl AuditService {
     /// [`AuditService::log`] and the per-row fallback in
     /// [`AuditService::log_batch`]. Does NOT emit the export record (callers
     /// emit exactly once, before any insert attempt).
-    async fn insert_row(&self, entry: &AuditEntry) -> sqlx::Result<()> {
-        sqlx::query(
+    async fn insert_row(&self, entry: &AuditEntry) -> arsenal_store::Result<()> {
+        arsenal_store::query(
             r#"
             INSERT INTO audit_log (id, user_id, action, resource_type, resource_id, details, ip_address, correlation_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -1070,7 +1070,7 @@ impl AuditService {
     }
 
     /// The batched multi-row INSERT behind [`AuditService::log_batch`].
-    async fn insert_batch_rows(&self, entries: &[AuditEntry]) -> sqlx::Result<()> {
+    async fn insert_batch_rows(&self, entries: &[AuditEntry]) -> arsenal_store::Result<()> {
         let n = entries.len();
         let mut ids: Vec<Uuid> = Vec::with_capacity(n);
         let mut user_ids: Vec<Option<Uuid>> = Vec::with_capacity(n);
@@ -1091,7 +1091,7 @@ impl AuditService {
             correlation_ids.push(&entry.correlation_id);
         }
 
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO audit_log
                 (id, user_id, action, resource_type, resource_id, details, ip_address, correlation_id)
@@ -1135,7 +1135,7 @@ impl AuditService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<AuditLogEntryWithActor>, i64)> {
-        let entries = sqlx::query_as::<_, AuditLogEntryWithActor>(
+        let entries = arsenal_store::query_as::<_, AuditLogEntryWithActor>(
             r#"
             SELECT
                 a.id, a.user_id, a.action, a.resource_type, a.resource_id,
@@ -1168,7 +1168,7 @@ impl AuditService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let total: i64 = sqlx::query_scalar(
+        let total: i64 = arsenal_store::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM audit_log
@@ -1205,7 +1205,7 @@ impl AuditService {
         resource_id: Uuid,
         limit: i64,
     ) -> Result<Vec<AuditLogEntry>> {
-        let entries = sqlx::query_as::<_, AuditLogEntry>(
+        let entries = arsenal_store::query_as::<_, AuditLogEntry>(
             r#"
             SELECT
                 id, user_id, action, resource_type, resource_id,
@@ -1232,7 +1232,7 @@ impl AuditService {
     /// W3C trace IDs, or generated UUIDs. Runtime (non-macro) query so the
     /// type change needs no offline `.sqlx` prepare.
     pub async fn get_by_correlation(&self, correlation_id: &str) -> Result<Vec<AuditLogEntry>> {
-        let entries = sqlx::query_as::<_, AuditLogEntry>(
+        let entries = arsenal_store::query_as::<_, AuditLogEntry>(
             r#"
             SELECT
                 id, user_id, action, resource_type, resource_id,
@@ -1252,7 +1252,7 @@ impl AuditService {
 
     /// Clean up old audit logs
     pub async fn cleanup(&self, retention_days: i32) -> Result<u64> {
-        let result = sqlx::query!(
+        let result = arsenal_store::query!(
             "DELETE FROM audit_log WHERE created_at < NOW() - make_interval(days => $1)",
             retention_days
         )
@@ -1294,7 +1294,7 @@ pub fn changed_fields(before: &serde_json::Value, after: &serde_json::Value) -> 
 /// mint/revoke MUST succeed even when audit is unavailable; the audit trail is
 /// a side effect, never a gate. Mirrors the `audit_auth` fire-and-forget
 /// contract already used on the local-password login path.
-pub async fn audit_fire_and_forget(db: PgPool, entry: AuditEntry) {
+pub async fn audit_fire_and_forget(db: StorePool, entry: AuditEntry) {
     // Actually fire-and-forget (#2522): spawn a detached task so the caller
     // returns WITHOUT awaiting the audit INSERT. On the download hot path this
     // write previously blocked the byte stream on the catalog pool; the emitter
@@ -1319,7 +1319,7 @@ pub async fn audit_fire_and_forget(db: PgPool, entry: AuditEntry) {
 /// any credential material, and is fire-and-forget so an audit-table outage can
 /// never turn a clean 403 into a 500.
 pub async fn audit_admin_permission_denied(
-    db: PgPool,
+    db: StorePool,
     user_id: uuid::Uuid,
     resource_type: ResourceType,
     path: &str,
@@ -1345,7 +1345,7 @@ pub async fn audit_admin_permission_denied(
 /// one place instead of copy-pasting the block per handler (jscpd dedup).
 pub async fn enforce_admin_audited(
     is_admin: bool,
-    db: PgPool,
+    db: StorePool,
     user_id: uuid::Uuid,
     resource_type: ResourceType,
     path: &str,
@@ -1481,7 +1481,7 @@ pub fn sessions_invalidated_audit_entry(subject: Uuid, actor: Uuid, trigger: &st
 }
 
 /// Audit log entry from database
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 pub struct AuditLogEntry {
     pub id: Uuid,
     pub user_id: Option<Uuid>,
@@ -1501,7 +1501,7 @@ pub struct AuditLogEntry {
 /// is `None` for system events (no `user_id`) and for events whose acting
 /// user has since been deleted (`audit_log.user_id` is `ON DELETE SET NULL`);
 /// the row itself is always preserved.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 pub struct AuditLogEntryWithActor {
     pub id: Uuid,
     pub user_id: Option<Uuid>,
@@ -1681,7 +1681,7 @@ async fn bounded_write<F: std::future::Future<Output = ()>>(
 /// [`write_proxy_scan_blocked`] under the replica's write limit
 /// ([`PROXY_SCAN_BLOCK_WRITE_CONCURRENCY`], [`PROXY_SCAN_BLOCK_WRITE_BACKLOG`]).
 async fn write_proxy_scan_blocked_bounded(
-    db: &PgPool,
+    db: &StorePool,
     event: &ProxyScanBlockEvent,
     principal: &BlockPrincipal,
     attempts: u64,
@@ -1778,7 +1778,7 @@ impl BlockPrincipal {
 /// Fire and forget: the write runs detached so the 403 is never delayed, and
 /// a failed write is logged, never surfaced to the client. Must be called on
 /// the request's own task so the principal can be read.
-pub fn record_proxy_scan_blocked(db: &PgPool, event: ProxyScanBlockEvent) {
+pub fn record_proxy_scan_blocked(db: &StorePool, event: ProxyScanBlockEvent) {
     let principal = BlockPrincipal::current();
     let key = (
         event.checksum_sha256.clone(),
@@ -1827,13 +1827,13 @@ pub fn record_proxy_scan_blocked(db: &PgPool, event: ProxyScanBlockEvent) {
 }
 
 async fn write_proxy_scan_blocked(
-    db: &PgPool,
+    db: &StorePool,
     event: &ProxyScanBlockEvent,
     principal: &BlockPrincipal,
     attempts: u64,
     aggregated: bool,
 ) {
-    #[derive(sqlx::FromRow)]
+    #[derive(arsenal_store::FromRow)]
     struct Context {
         repository_key: Option<String>,
         user_id: Option<Uuid>,
@@ -1842,7 +1842,7 @@ async fn write_proxy_scan_blocked(
         findings_count: Option<i32>,
         scanned_at: Option<chrono::DateTime<chrono::Utc>>,
     }
-    let ctx: Option<Context> = sqlx::query_as(
+    let ctx: Option<Context> = arsenal_store::query_as(
         r#"
         SELECT (SELECT key FROM repositories WHERE id = $1) AS repository_key,
                (SELECT id FROM users WHERE username = $2 LIMIT 1) AS user_id,
@@ -2135,17 +2135,17 @@ mod proxy_scan_blocked_4777_tests {
         };
         write_proxy_scan_blocked(&pool, &event, &principal(Some(token)), 1, false).await;
         let with_token = tdh::audit_row_eventually(&pool, repo_id, "PROXY_SCAN_BLOCKED").await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
         write_proxy_scan_blocked(&pool, &event, &principal(None), 1, false).await;
         let without = tdh::audit_row_eventually(&pool, repo_id, "PROXY_SCAN_BLOCKED").await;
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -3355,7 +3355,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // #2366: emit -> query round-trip against a real database. Skips cleanly
-    // when `DATABASE_URL` is unset (the CI coverage job seeds Postgres, so it
+    // when `INDENTIADB_URL` is unset (the CI coverage job seeds Graph, so it
     // is exercised there). Uses `user_id = None` to avoid the users FK.
     // -----------------------------------------------------------------------
 
@@ -3422,7 +3422,7 @@ mod tests {
 
         // Cleanup our row so the table does not accrete across test runs.
         // Runtime (non-macro) query so no offline `.sqlx` prepare is needed.
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&service.db)
             .await;
@@ -3480,7 +3480,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&service.db)
             .await;
@@ -3492,14 +3492,14 @@ mod tests {
     #[tokio::test]
     async fn test_log_emits_record_even_when_db_write_fails() {
         use crate::services::audit_export::test_sink;
-        use sqlx::postgres::PgPoolOptions;
+        use arsenal_store::driver::PoolOptions;
 
         let (buffer, _guard) = test_sink::install();
         // Lazy pool to an unreachable address: connect_lazy never blocks; the
         // execute() inside log() is what fails.
-        let pool = PgPoolOptions::new()
+        let pool = PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(250))
-            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy pool builds");
         let service = AuditService::new(pool);
 
@@ -3587,7 +3587,7 @@ mod tests {
             "deleted actor resolves to NULL username"
         );
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&service.db)
             .await;
@@ -3605,7 +3605,7 @@ mod tests {
     /// Logs two audit entries tagged with the test's unique resource id,
     /// mirroring a production handler that audits twice in one request.
     async fn double_audit_handler(
-        axum::extract::State((pool, resource_id)): axum::extract::State<(PgPool, Uuid)>,
+        axum::extract::State((pool, resource_id)): axum::extract::State<(StorePool, Uuid)>,
     ) -> &'static str {
         let service = AuditService::new(pool);
         service
@@ -3629,8 +3629,8 @@ mod tests {
     /// The `::text` cast reads identically whether the column is the legacy
     /// UUID type or the #2414 TEXT type, so this test compiles and runs
     /// against both schemas — red before the fix, green after.
-    async fn stored_correlations(pool: &PgPool, resource_id: Uuid) -> Vec<String> {
-        sqlx::query_scalar(
+    async fn stored_correlations(pool: &StorePool, resource_id: Uuid) -> Vec<String> {
+        arsenal_store::query_scalar(
             "SELECT correlation_id::text FROM audit_log \
              WHERE resource_id = $1 ORDER BY created_at, id",
         )
@@ -3679,7 +3679,7 @@ mod tests {
              (#2414); got {stored:?}, want {supplied:?}"
         );
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&pool)
             .await;
@@ -3757,7 +3757,7 @@ mod tests {
             .iter()
             .all(|r| r.correlation_id == wanted || r.correlation_id == other));
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&service.db)
             .await;
@@ -3812,7 +3812,7 @@ mod tests {
         assert_eq!(related[0].resource_id, Some(resource_id));
         assert_eq!(related[0].correlation_id, at_cap);
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&service.db)
             .await;
@@ -3839,7 +3839,7 @@ mod tests {
 
         let mut count = 0i64;
         for _ in 0..50 {
-            count = sqlx::query_scalar::<_, i64>(
+            count = arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM audit_log WHERE resource_id = $1",
             )
             .bind(resource_id)
@@ -3856,7 +3856,7 @@ mod tests {
             "spawned fire-and-forget audit write must eventually land"
         );
 
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(resource_id)
             .execute(&pool)
             .await;
@@ -3880,7 +3880,7 @@ mod tests {
             .resource(poison_resource);
         // Pre-occupy the poison entry's client-minted id so its INSERT hits a
         // primary-key violation both in the batch and individually.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO audit_log (id, action, resource_type, correlation_id) \
              VALUES ($1, 'ARTIFACT_DOWNLOADED', 'artifact', $2)",
         )
@@ -3897,7 +3897,7 @@ mod tests {
         assert_eq!(lost, 1, "exactly the poison entry is lost");
 
         let innocent_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE resource_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM audit_log WHERE resource_id = $1")
                 .bind(innocent_resource)
                 .fetch_one(&pool)
                 .await
@@ -3908,7 +3908,7 @@ mod tests {
         );
 
         for r in [poison_resource, innocent_resource] {
-            let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
                 .bind(r)
                 .execute(&pool)
                 .await;

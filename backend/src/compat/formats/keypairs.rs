@@ -237,10 +237,11 @@ macro_rules! with_chain {
 /// Names of the existing key pairs, signing and stored (validation of
 /// `primaryKeyPairRef`).
 pub async fn names(state: &SharedState) -> Result<HashSet<String>, ArtifactoryError> {
-    let names: Vec<String> = sqlx::query_scalar("SELECT pair_name FROM compat_fmt_keypair_names")
-        .fetch_all(&state.db)
-        .await
-        .map_err(db_err)?;
+    let names: Vec<String> =
+        arsenal_store::query_scalar("SELECT pair_name FROM compat_fmt_keypair_names")
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
     Ok(names
         .into_iter()
         .chain(keypairs_ext::names(state).await?)
@@ -368,7 +369,7 @@ fn unlock(state: &SharedState, row: KeyRow) -> Result<KeyPair, AppError> {
 /// metadata key (`repository_signing_config` with `sign_metadata`, an active
 /// key), the one the native indexers sign with too.
 pub async fn for_repo(state: &SharedState, key: &str) -> Result<Option<KeyPair>, AppError> {
-    let row: Option<KeyRow> = sqlx::query_as(
+    let row: Option<KeyRow> = arsenal_store::query_as(
         "SELECT COALESCE(n.pair_name, k.name), k.key_type, k.public_key_pem, \
                 k.private_key_enc, n.passphrase_enc \
          FROM repositories r \
@@ -409,7 +410,7 @@ pub async fn sync_repo(
     }
     match now {
         Some(name) => {
-            sqlx::query(with_chain!(
+            arsenal_store::query(with_chain!(
                 "INSERT INTO repository_signing_config \
                  (repository_id, signing_key_id, sign_metadata) \
                  SELECT $2, cur.id, true \
@@ -424,7 +425,7 @@ pub async fn sync_repo(
             .await?;
         }
         None => {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repository_signing_config \
                  SET signing_key_id = NULL, sign_metadata = false, updated_at = now() \
                  WHERE repository_id = $1",
@@ -439,7 +440,7 @@ pub async fn sync_repo(
 
 /// Public key of a repository's metadata key, or the error to answer.
 async fn repo_public_key(state: &SharedState, key: &str) -> ApiResult<String> {
-    let row: Option<(Option<String>,)> = sqlx::query_as(
+    let row: Option<(Option<String>,)> = arsenal_store::query_as(
         "SELECT k.public_key_pem FROM repositories r \
          LEFT JOIN repository_signing_config c ON c.repository_id = r.id AND c.sign_metadata \
          LEFT JOIN signing_keys k ON k.id = c.signing_key_id AND k.is_active \
@@ -487,7 +488,7 @@ async fn create(
     let (public, native) = checked.map_err(ArtifactoryError::bad_request)?;
     let id = Uuid::new_v4();
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO signing_keys (id, repository_id, name, key_type, fingerprint, key_id, \
              public_key_pem, private_key_enc, algorithm, is_active, created_by) \
          VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, true, $9)",
@@ -504,7 +505,7 @@ async fn create(
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    let named = sqlx::query(
+    let named = arsenal_store::query(
         "INSERT INTO compat_fmt_keypair_names (pair_name, signing_key_id, alias) \
          VALUES ($1, $2, $3) ON CONFLICT (pair_name) DO NOTHING",
     )
@@ -518,7 +519,7 @@ async fn create(
         // Dropping the transaction rolls the key row back.
         return Err(duplicate(&pair.name));
     }
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO signing_key_audit (signing_key_id, action, performed_by, details) \
          VALUES ($1, 'created', $2, $3)",
     )
@@ -538,7 +539,7 @@ async fn create(
 
 /// The document of pair `name` (its newest key after rotations), if any.
 async fn pair_of(state: &SharedState, name: &str) -> ApiResult<Option<Value>> {
-    let row: Option<(String, String, String, String)> = sqlx::query_as(with_chain!(
+    let row: Option<(String, String, String, String)> = arsenal_store::query_as(with_chain!(
         "SELECT n.pair_name, k.key_type, n.alias, k.public_key_pem \
          FROM chain JOIN signing_keys k ON k.id = chain.id \
          JOIN compat_fmt_keypair_names n ON n.pair_name = $1 \
@@ -594,7 +595,7 @@ async fn list(_: CompatUser, State(state): State<SharedState>) -> ApiResult<Resp
 /// count: Terraform destroys the repositories and then the pair in one run
 /// (REQ-TF-105).
 async fn referencing(state: &SharedState, name: &str) -> ApiResult<Vec<String>> {
-    sqlx::query_scalar(with_chain!(
+    arsenal_store::query_scalar(with_chain!(
         "SELECT r.key FROM repositories r WHERE r.id IN ( \
              SELECT repository_id FROM compat_repo_config \
              WHERE config->>'primaryKeyPairRef' = $1 \
@@ -627,16 +628,19 @@ pub fn in_use_refusal(name: &str, keys: &[String]) -> Option<ArtifactoryError> {
 /// is still running can point at them here (`referencing` refused every
 /// other one), so their signing configuration lets go of the key first
 /// instead of failing the delete on its foreign key (REQ-TF-105).
-async fn delete_chain(db: &sqlx::PgPool, name: &str) -> Result<u64, sqlx::Error> {
+async fn delete_chain(
+    db: &arsenal_store::StorePool,
+    name: &str,
+) -> Result<u64, arsenal_store::Error> {
     let mut tx = db.begin().await?;
-    sqlx::query(with_chain!(
+    arsenal_store::query(with_chain!(
         "UPDATE repository_signing_config SET signing_key_id = NULL, updated_at = NOW() \
          WHERE signing_key_id IN (SELECT id FROM chain)"
     ))
     .bind(name)
     .execute(&mut *tx)
     .await?;
-    let deleted = sqlx::query(with_chain!(
+    let deleted = arsenal_store::query(with_chain!(
         "DELETE FROM signing_keys WHERE id IN (SELECT id FROM chain)"
     ))
     .bind(name)
@@ -752,7 +756,7 @@ mod tests {
             return;
         };
         let pair = format!("kp-{}", fx.repo_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_repo_config (repository_id, rclass, package_type, config) \
              VALUES ($1, 'local', 'generic', jsonb_build_object('primaryKeyPairRef', $2::text)) \
              ON CONFLICT (repository_id) DO UPDATE SET config = EXCLUDED.config",
@@ -766,7 +770,7 @@ mod tests {
             referencing(&fx.state, &pair).await.unwrap(),
             vec![fx.repo_key.clone()]
         );
-        sqlx::query("UPDATE repositories SET key = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET key = $2 WHERE id = $1")
             .bind(fx.repo_id)
             .bind(format!("~deleting~{}", fx.repo_id))
             .execute(&fx.pool)
@@ -787,7 +791,7 @@ mod tests {
         };
         let pair = format!("kp-{}", fx.repo_id.simple());
         let key_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO signing_keys (id, name, key_type, public_key_pem, private_key_enc) \
              VALUES ($1, $2, 'rsa', 'pem', '\\x00')",
         )
@@ -796,7 +800,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_fmt_keypair_names (pair_name, signing_key_id, alias) \
              VALUES ($1, $2, $1)",
         )
@@ -805,7 +809,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_signing_config (repository_id, signing_key_id) \
              VALUES ($1, $2)",
         )
@@ -814,7 +818,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE repositories SET key = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET key = $2 WHERE id = $1")
             .bind(fx.repo_id)
             .bind(format!("~deleting~{}", fx.repo_id))
             .execute(&fx.pool)
@@ -822,7 +826,7 @@ mod tests {
             .unwrap();
         assert!(referencing(&fx.state, &pair).await.unwrap().is_empty());
         assert_eq!(delete_chain(&fx.pool, &pair).await.unwrap(), 1);
-        let held: Option<Uuid> = sqlx::query_scalar(
+        let held: Option<Uuid> = arsenal_store::query_scalar(
             "SELECT signing_key_id FROM repository_signing_config WHERE repository_id = $1",
         )
         .bind(fx.repo_id)

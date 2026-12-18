@@ -205,7 +205,7 @@ async fn require_trashed_in_token_scope(
         return Ok(());
     }
     let repository_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await?;
@@ -242,7 +242,7 @@ pub(crate) async fn audit_purge(
 /// that of every Virtual serving the repository, has to go (#5779)
 pub(crate) async fn invalidate_restored_packument(state: &SharedState, restored: &TrashedArtifact) {
     let format: Option<String> =
-        sqlx::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT format::text FROM repositories WHERE id = $1")
             .bind(restored.repository_id)
             .fetch_optional(&state.db)
             .await
@@ -361,7 +361,7 @@ mod tests {
 
         let (out_of_scope, _) = tdh::send(scoped_app(vec![Uuid::new_v4()]), delete(&uri)).await;
         let row_kept: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1)")
+            arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1)")
                 .bind(id)
                 .fetch_one(&fx.pool)
                 .await
@@ -439,7 +439,7 @@ mod tests {
 
         let (out_of_scope, _) = tdh::send(scoped_app(vec![Uuid::new_v4()]), post(&uri)).await;
         let still_trashed: bool =
-            sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
+            arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id = $1")
                 .bind(id)
                 .fetch_one(&fx.pool)
                 .await

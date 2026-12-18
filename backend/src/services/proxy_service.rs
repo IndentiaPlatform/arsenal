@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use moka::future::Cache;
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::stream::{BoxStream, StreamExt};
@@ -19,7 +20,6 @@ use reqwest::header::{
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
@@ -1130,49 +1130,7 @@ pub(crate) fn strip_url_userinfo(url: &str) -> (String, bool) {
     }
 }
 
-/// The string-level half of [`strip_url_userinfo`]. Also the userinfo step
-/// of [`crate::services::artifact_origin::normalize_upstream_url`], whose SQL
-/// twin is `ak_strip_url_userinfo` (migration 271): keep the two in lockstep.
-pub(crate) fn strip_url_userinfo_textual(url: &str) -> (String, bool) {
-    let scheme_len = url.find(':').filter(|&i| {
-        let scheme = &url[..i];
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    });
-    let (prefix_len, special) = match scheme_len {
-        Some(i) => {
-            let slashes = url[i + 1..]
-                .bytes()
-                .take_while(|b| *b == b'/' || *b == b'\\')
-                .count();
-            let special = matches!(
-                url[..i].to_ascii_lowercase().as_str(),
-                "http" | "https" | "ws" | "wss" | "ftp"
-            );
-            // A non-special scheme only counts with a `//` authority marker;
-            // otherwise `user:pass@host/x` (no scheme at all) would keep its
-            // username as a "scheme".
-            if special || url[i + 1..].starts_with("//") {
-                (i + 1 + slashes, special)
-            } else {
-                (0, false)
-            }
-        }
-        None if url.starts_with("//") => (2, false),
-        None => (0, false),
-    };
-    let (prefix, rest) = url.split_at(prefix_len);
-    let authority_end = rest
-        .find(|c: char| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
-        .unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    match authority.rfind('@') {
-        Some(at) => (format!("{prefix}{}{tail}", &authority[at + 1..]), at > 0),
-        None => (url.to_string(), false),
-    }
-}
+pub(crate) use arsenal_store::url::strip_url_userinfo_textual;
 
 /// True when an SSRF refusal appears anywhere in a transport error's
 /// `source()` chain. The refusals are the connect-time DNS guard's
@@ -2666,7 +2624,7 @@ const FILL_ATTRIBUTION_SKEW_SECS: i64 = 60;
 /// Best-effort like the catalog upsert it follows: a failure leaves those
 /// rows reachable through the catalog row for as long as it lives.
 async fn attribute_fill_downloads(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     checksum_sha256: &str,
@@ -3651,7 +3609,7 @@ pub(crate) struct CachePersister {
     /// commit. This is a SEPARATE table from `artifacts`; the format-handler
     /// serve path never reads it, so it cannot re-open the #1278 doubled-prefix
     /// 500 (which was caused by an `artifacts` row, removed under #1280).
-    db: PgPool,
+    db: StorePool,
     storage: Arc<StorageService>,
     /// Per-Remote cache cap (#4660): a commit schedules an eviction run.
     /// `None` in the unit tests that build a persister on its own.
@@ -3660,7 +3618,7 @@ pub(crate) struct CachePersister {
 
 impl CachePersister {
     /// Construct a `CachePersister` over the given DB + storage handles.
-    pub(crate) fn new(db: PgPool, storage: Arc<StorageService>) -> Self {
+    pub(crate) fn new(db: StorePool, storage: Arc<StorageService>) -> Self {
         Self {
             db,
             storage,
@@ -4644,7 +4602,7 @@ enum RealmCredentialForwarding {
 /// The caller-supplied `build_request` closure is what preserves the
 /// **intentional OCI `Accept`-header asymmetry** — see that method's doc.
 pub(crate) struct UpstreamClient {
-    db: PgPool,
+    db: StorePool,
     pub(crate) http_client: Client,
     /// In-memory cache for OCI registry bearer tokens.
     /// Key: [`Self::token_cache_key`], Value: (token, created_at, ttl_secs)
@@ -4736,7 +4694,7 @@ impl UpstreamClient {
     /// Construct an `UpstreamClient` over the given HTTP client and db handle.
     /// Starts with an empty bearer-token cache (matching the previous
     /// `ProxyService::new` initialization exactly).
-    pub(crate) fn new(db: PgPool, http_client: Client) -> Self {
+    pub(crate) fn new(db: StorePool, http_client: Client) -> Self {
         Self {
             db,
             http_client,
@@ -5749,7 +5707,7 @@ impl UpstreamClient {
                 }
             }
         }
-        let ua = sqlx::query_scalar::<_, String>(
+        let ua = arsenal_store::query_scalar::<_, String>(
             "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
         )
         .bind(repo_id)
@@ -6198,7 +6156,7 @@ impl OwnedBufferedFill {
 /// own task (#5220).
 #[derive(Clone)]
 pub struct ProxyService {
-    db: PgPool,
+    db: StorePool,
     storage: Arc<StorageService>,
     /// Per-Remote proxy-cache byte cap (#4660), shared with the persister.
     cache_cap: Arc<ProxyCacheCap>,
@@ -6411,7 +6369,7 @@ impl ProxyService {
     const MAX_CONCURRENT_CATALOG_BACKFILLS: usize = 8;
 
     /// Create a new proxy service
-    pub fn new(db: PgPool, storage: Arc<StorageService>, cache_scope: ProxyCacheScope) -> Self {
+    pub fn new(db: StorePool, storage: Arc<StorageService>, cache_scope: ProxyCacheScope) -> Self {
         let upstream_timeouts = crate::config::ProxyUpstreamSettings::default();
         let http_client = build_upstream_http_client(&upstream_timeouts);
 
@@ -6522,7 +6480,7 @@ impl ProxyService {
     /// The pool this proxy records its catalog against. The buffered virtual
     /// resolvers, which are handed the proxy but not the app state, record a
     /// Remote member's winning serve through it (#3844).
-    pub(crate) fn db(&self) -> &PgPool {
+    pub(crate) fn db(&self) -> &StorePool {
         &self.db
     }
 
@@ -7097,13 +7055,13 @@ impl ProxyService {
              WHERE r.id = $1 AND r.repo_type = 'remote' AND sc.scan_on_proxy";
         let row: Option<(Uuid, String, String, bool, String)> = match repo_ref {
             RemoteRef::Key(key) => {
-                sqlx::query_as(BY_KEY)
+                arsenal_store::query_as(BY_KEY)
                     .bind(key)
                     .fetch_optional(&self.db)
                     .await
             }
             RemoteRef::Id(id) => {
-                sqlx::query_as(BY_ID)
+                arsenal_store::query_as(BY_ID)
                     .bind(id)
                     .fetch_optional(&self.db)
                     .await
@@ -10648,7 +10606,7 @@ impl ProxyService {
         if let Some(hit) = self.ttl_policy_cache.repo_by_key.get(repo_key).await {
             return hit;
         }
-        let found = sqlx::query_as::<_, (Uuid, RepositoryFormat)>(
+        let found = arsenal_store::query_as::<_, (Uuid, RepositoryFormat)>(
             "SELECT id, format FROM repositories WHERE key = $1",
         )
         .bind(repo_key)
@@ -10699,7 +10657,7 @@ impl ProxyService {
         if let Some(hit) = self.ttl_policy_cache.upstream_not_found.get(&repo_id).await {
             return hit;
         }
-        let raw = sqlx::query_scalar::<_, String>(
+        let raw = arsenal_store::query_scalar::<_, String>(
             "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
         )
         .bind(repo_id)
@@ -10784,7 +10742,7 @@ impl ProxyService {
         if let Some(hit) = self.ttl_policy_cache.stale_grace.get(&repo_id).await {
             return hit;
         }
-        let row = sqlx::query_scalar::<_, Option<String>>(
+        let row = arsenal_store::query_scalar::<_, Option<String>>(
             r#"
             SELECT value FROM repository_config
             WHERE repository_id = $1 AND key = 'stale_if_error_grace_secs'
@@ -10852,7 +10810,7 @@ impl ProxyService {
         let raw = if repo.quota_bytes.is_some() {
             repo.quota_bytes
         } else {
-            sqlx::query_scalar::<_, Option<i64>>(
+            arsenal_store::query_scalar::<_, Option<i64>>(
                 "SELECT quota_bytes FROM repositories WHERE id = $1",
             )
             .bind(repo.id)
@@ -10926,7 +10884,7 @@ impl ProxyService {
         let Some((repo_id, _)) = self.repo_identity_by_key(repo_key).await else {
             return cache_classifier::NEGATIVE_CACHE_TTL_SECS;
         };
-        let row: Option<String> = sqlx::query_scalar(
+        let row: Option<String> = arsenal_store::query_scalar(
             "SELECT value FROM repository_config \
              WHERE repository_id = $1 AND key = 'negative_cache_ttl_secs'",
         )
@@ -10950,7 +10908,7 @@ impl ProxyService {
         if let Some(hit) = self.ttl_policy_cache.overrides.get(&repo_id).await {
             return hit;
         }
-        let row = sqlx::query_scalar!(
+        let row = arsenal_store::query_scalar!(
             r#"
             SELECT value FROM repository_config
             WHERE repository_id = $1 AND key = 'cache_ttl_secs'
@@ -11119,7 +11077,7 @@ impl ProxyService {
             }
             RemoteRef::Id(id) => id,
         };
-        let row: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        let row: Option<(Uuid, String, Option<String>)> = arsenal_store::query_as(
             "SELECT id, key, upstream_url FROM repositories \
              WHERE id = $1 AND repo_type = 'remote'",
         )
@@ -11140,7 +11098,7 @@ impl ProxyService {
     async fn origin_policy_gate_for_key(&self, key: &str) -> Result<OriginGatePassed> {
         #[cfg(test)]
         origin_gate_evaluations::record_key_lookup(key);
-        let row: Option<(Uuid, Option<String>)> = sqlx::query_as(
+        let row: Option<(Uuid, Option<String>)> = arsenal_store::query_as(
             "SELECT id, upstream_url FROM repositories \
              WHERE key = $1 AND repo_type = 'remote'",
         )
@@ -12271,7 +12229,7 @@ impl ProxyService {
         {
             return;
         }
-        let proxy_scan_enabled = sqlx::query_scalar!(
+        let proxy_scan_enabled = arsenal_store::query_scalar!(
             r#"SELECT scan_on_proxy FROM scan_configs WHERE repository_id = $1"#,
             repository_id
         )
@@ -12352,7 +12310,7 @@ impl ProxyService {
         // carries `Generic`, not the configured format). A read failure or
         // unparseable format degrades to "not indexed" (best-effort).
         let format_text: Option<String> =
-            sqlx::query_scalar(r#"SELECT format::text FROM repositories WHERE id = $1"#)
+            arsenal_store::query_scalar(r#"SELECT format::text FROM repositories WHERE id = $1"#)
                 .bind(repository_id)
                 .fetch_optional(&self.db)
                 .await
@@ -13013,7 +12971,7 @@ mod tests {
             return;
         };
         let (repo_id, _repo_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold) \
              VALUES ($1, true, false, true, false, 'high')",
@@ -13030,7 +12988,7 @@ mod tests {
             StorageService::calculate_hash(format!("5630-scanned-{}", Uuid::new_v4()).as_bytes());
         let unscanned_digest =
             StorageService::calculate_hash(format!("5630-unscanned-{}", Uuid::new_v4()).as_bytes());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict) \
                      VALUES ($1, $2, 'clean')",
         )
@@ -13092,10 +13050,11 @@ mod tests {
             "#5630: the gap warning must fire at most once per object: {logs}"
         );
 
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = ANY($1)")
-            .bind(vec![scanned_digest, unscanned_digest])
-            .execute(&pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = ANY($1)")
+                .bind(vec![scanned_digest, unscanned_digest])
+                .execute(&pool)
+                .await;
     }
 
     // -----------------------------------------------------------------------
@@ -15062,7 +15021,8 @@ mod tests {
     fn build_proxy_service_with_storage(
         storage: Arc<dyn crate::services::storage_service::StorageBackend>,
     ) -> ProxyService {
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1")
+            .expect("connect_lazy should not fail");
         ProxyService::new(
             pool,
             Arc::new(StorageService::new(storage)),
@@ -15099,10 +15059,13 @@ mod tests {
     /// in-flight backfills rather than drifting.
     #[tokio::test]
     async fn test_lazy_catalog_backfill_permit_is_acquired_then_released() {
-        // Keep this backfill alive long enough to observe its in-flight permit.
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        // R47: a pool that fails without DNS and gives up after 1s, so the
+        // task's lifetime has a known bound. `test_catalog_pool` resolves the
+        // host `invalid`, which under the full parallel run on a workstation
+        // outlived the old fixed 500ms poll.
+        let pool = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(Duration::from_secs(1))
-            .connect_lazy("postgres://invalid@127.0.0.1:1/none")
+            .connect_lazy("http://127.0.0.1:1")
             .unwrap();
         let service = ProxyService::new(
             pool,
@@ -16491,13 +16454,10 @@ mod tests {
         )
     }
 
-    /// These tests deliberately have no catalog. Bound each fallback lookup
-    /// rather than waiting for the default 30-second acquire timeout.
-    pub(super) fn test_catalog_pool() -> PgPool {
-        sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(Duration::from_millis(100))
-            .connect_lazy("postgres://invalid@127.0.0.1:1/none")
-            .unwrap()
+    /// Lazy, never-connecting pool for tests that exercise the persister without
+    /// a live DB; the best-effort catalog write logs and returns.
+    fn test_catalog_pool() -> StorePool {
+        arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap()
     }
 
     fn template() -> CacheMetadataTemplate {
@@ -17905,7 +17865,7 @@ mod tests {
         let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET quota_bytes = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = $1 WHERE id = $2")
             .bind(1_048_576i64)
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -20063,8 +20023,8 @@ mod tests {
 
     /// Point Remote `repo_id` at `upstream_url`, the URL its credentials
     /// belong to (GHSA-24rf-2gv2-j47c).
-    async fn point_remote_at(pool: &sqlx::PgPool, repo_id: Uuid, upstream_url: &str) {
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+    async fn point_remote_at(pool: &arsenal_store::StorePool, repo_id: Uuid, upstream_url: &str) {
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream_url)
             .bind(repo_id)
             .execute(pool)
@@ -21792,7 +21752,7 @@ mod tests {
     // forced the default representation and on JFrog / Harbor surfaced as
     // 404 / 406 outright. fetch_artifact_with_accept must propagate it.
     //
-    // Both tests below need a live `DATABASE_URL` because
+    // Both tests below need a live `INDENTIADB_URL` because
     // `ProxyService::fetch_from_upstream_with_accept` calls
     // `load_upstream_auth` before issuing the HTTP request. They no-op on
     // CI runners that don't expose the test DB, mirroring the rest of the
@@ -22297,7 +22257,9 @@ mod tests {
         let backend = Arc::new(FilesystemBackend::new(tmp.clone()));
         let storage = Arc::new(StorageService::new(backend));
 
-        let pool = test_catalog_pool();
+        // Build the service with a `lazy` StorePool: we never call any
+        // code path that touches the DB on this test.
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let proxy = ProxyService::new(pool, storage, ProxyCacheScope::unscoped())
             .without_origin_policy_gate();
 
@@ -22395,7 +22357,7 @@ mod tests {
     /// `UPSTREAM_FETCHED` row can name it), served by a proxy auditing
     /// upstream requests under `mode` (#5286).
     async fn audited_remote(
-        pool: &PgPool,
+        pool: &StorePool,
         upstream: &str,
         mode: UpstreamFetchAuditMode,
     ) -> (ProxyService, Repository, std::path::PathBuf) {
@@ -22405,7 +22367,7 @@ mod tests {
     /// [`audited_remote`] for a Remote of `format` (its `repositories` row
     /// too).
     async fn audited_remote_of(
-        pool: &PgPool,
+        pool: &StorePool,
         upstream: &str,
         mode: UpstreamFetchAuditMode,
         format: RepositoryFormat,
@@ -22426,8 +22388,8 @@ mod tests {
         (proxy, repo, dir)
     }
 
-    async fn drop_audited_remote(pool: &PgPool, repo: &Repository, dir: &std::path::Path) {
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+    async fn drop_audited_remote(pool: &StorePool, repo: &Repository, dir: &std::path::Path) {
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(repo.id)
             .execute(pool)
             .await;
@@ -22569,7 +22531,7 @@ mod tests {
         )
         .await;
         let head_rows = || async {
-            sqlx::query_scalar::<_, i64>(
+            arsenal_store::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM audit_log WHERE resource_id = $1 \
                  AND action = 'UPSTREAM_FETCHED' AND details->>'method' = 'HEAD'",
             )
@@ -22665,7 +22627,7 @@ mod tests {
 
         assert!(proxy.fetch_artifact(&repo, "broken.json").await.is_err());
         assert!(tdh::audit_count_eventually(&pool, repo.id, "UPSTREAM_FETCHED", 2).await >= 2);
-        let row: (serde_json::Value,) = sqlx::query_as(
+        let row: (serde_json::Value,) = arsenal_store::query_as(
             "SELECT details FROM audit_log WHERE resource_id = $1 AND action = 'UPSTREAM_FETCHED' \
              AND details->>'path' = '/broken.json'",
         )
@@ -22886,7 +22848,7 @@ mod tests {
             .await;
 
         let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "remote", "maven").await;
-        sqlx::query("UPDATE repositories SET quota_bytes = 1000 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET quota_bytes = 1000 WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -22915,7 +22877,7 @@ mod tests {
             .await;
         }
 
-        let catalog_rows: i64 = sqlx::query_scalar(
+        let catalog_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -22923,7 +22885,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("count catalog rows");
-        let downloads: i64 = sqlx::query_scalar(
+        let downloads: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM proxy_download_statistics WHERE repository_id = $1 AND path = $2",
         )
         .bind(repo_id)
@@ -22932,11 +22894,12 @@ mod tests {
         .await
         .expect("count downloads");
 
-        let _ = sqlx::query("DELETE FROM proxy_download_statistics WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM proxy_download_statistics WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -23008,7 +22971,7 @@ mod tests {
 
         // The streaming fetch loads per-repo upstream auth from the DB, so
         // this end-to-end test needs a real database. Skip gracefully when
-        // DATABASE_URL is unset/unreachable (matches the other wiremock
+        // INDENTIADB_URL is unset/unreachable (matches the other wiremock
         // proxy tests). The deterministic unit-level guard for #1365 lives
         // in `test_tee_empty_upstream_is_not_cached`, which needs no DB.
         let Some(pool) = tdh::try_pool().await else {
@@ -24100,7 +24063,7 @@ mod tests {
     // `obtain_bearer_token`, `get_cached_token`, `check_etag_changed`) into
     // `UpstreamClient`. Those network methods load per-repo auth from the DB
     // before issuing the HTTP request, so the unit tests below drive them end
-    // to end against a `wiremock` upstream with a live `DATABASE_URL` (the
+    // to end against a `wiremock` upstream with a live `INDENTIADB_URL` (the
     // same fixture pattern the rest of this suite uses). They no-op on runners
     // without a test DB and run in CI's coverage job, which provisions one.
     //
@@ -24150,7 +24113,7 @@ mod tests {
     async fn test_get_cached_token_returns_fresh_entry_within_90pct_ttl() {
         // A token cached "just now" with a 1000s TTL is well inside the 90%
         // freshness window and must be returned verbatim.
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         {
             let mut cache = client.token_cache.write().await;
@@ -24170,7 +24133,7 @@ mod tests {
     async fn test_get_cached_token_treats_aged_entry_past_90pct_as_miss() {
         // created_at far enough in the past that elapsed() >= ttl*9/10. With a
         // 10s TTL the window is 9s; backdate the entry by 20s so it is stale.
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         {
             let mut cache = client.token_cache.write().await;
@@ -24187,7 +24150,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_cached_token_absent_key_is_miss() {
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         assert!(client.get_cached_token("nope").await.is_none());
     }
@@ -24200,7 +24163,7 @@ mod tests {
         // any token-endpoint request. The realm points at an unroutable host
         // so a network attempt would fail the test; the cache hit makes it
         // never happen.
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = "http://127.0.0.1:0/token";
         let service = "registry.example";
@@ -24238,7 +24201,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
 
@@ -24308,7 +24271,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         // Generated per run so no credential-shaped literal is committed.
         let secret = Uuid::new_v4().simple().to_string();
@@ -24599,7 +24562,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
         let service = "registry.test";
@@ -24912,7 +24875,7 @@ mod tests {
             .expect("clear");
         assert!(get(realm, creds.clone()).await.is_none());
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -25007,7 +24970,7 @@ mod tests {
             logs.push(capture.text());
         }
         for (repo_id, storage_dir) in &repos {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo_id)
                 .execute(&pool)
                 .await
@@ -25129,7 +25092,7 @@ mod tests {
 
         let token_requests = token_service.received_requests().await.expect("recorded");
         let registry_requests = registry.received_requests().await.expect("recorded");
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -25168,7 +25131,7 @@ mod tests {
                 .await;
         }
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
 
         // Same-origin realm: the exchange passes the configured auth through,
@@ -25232,7 +25195,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/realm", server.uri());
 
@@ -25264,7 +25227,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
 
@@ -25294,7 +25257,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let client = UpstreamClient::new(pool, Client::new());
         let realm = format!("{}/token", server.uri());
 
@@ -25837,20 +25800,20 @@ mod tests {
     /// lookups in `repository_config` resolve), with `upstream_url` pointed at
     /// the wiremock server. Returns the model value the proxy calls take.
     async fn quarantined_remote_repo(
-        pool: &PgPool,
+        pool: &StorePool,
         upstream: &str,
         storage_path: &str,
         duration_minutes: i64,
     ) -> Repository {
         use crate::api::handlers::test_db_helpers as tdh;
         let (repo_id, repo_key, _dir) = tdh::create_repo(pool, "remote", "generic").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream)
             .bind(repo_id)
             .execute(pool)
             .await
             .expect("point upstream_url at wiremock");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'quarantine_enabled', 'true'), \
                     ($1, 'quarantine_duration_minutes', $2)",
@@ -25898,9 +25861,9 @@ mod tests {
     /// Poll for the catalog row's quarantine columns. The tee's writer task
     /// commits the catalog upsert AFTER the sidecar put, so a read right after
     /// the sidecar appears can still miss the row.
-    async fn read_catalog_hold(pool: &PgPool, repo_id: Uuid, path: &str) -> Option<CatalogHold> {
+    async fn read_catalog_hold(pool: &StorePool, repo_id: Uuid, path: &str) -> Option<CatalogHold> {
         for _ in 0..100 {
-            let row: Option<HoldRow> = sqlx::query_as(
+            let row: Option<HoldRow> = arsenal_store::query_as(
                 "SELECT quarantine_until, quarantine_released_at FROM proxy_cache_artifacts \
                  WHERE repository_id = $1 AND path = $2",
             )
@@ -26188,7 +26151,7 @@ mod tests {
         );
         let mut hold = None;
         for _ in 0..100 {
-            let row: Option<CommittedHoldRow> = sqlx::query_as(
+            let row: Option<CommittedHoldRow> = arsenal_store::query_as(
                 "SELECT size_bytes, quarantine_until, quarantine_released_at \
                      FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
             )
@@ -26380,7 +26343,7 @@ mod tests {
         gate.notify_one();
         let mut row = None;
         for _ in 0..200 {
-            let r: Option<CommittedHoldRow> = sqlx::query_as(
+            let r: Option<CommittedHoldRow> = arsenal_store::query_as(
                 "SELECT size_bytes, quarantine_until, quarantine_released_at \
                      FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
             )
@@ -27444,7 +27407,7 @@ mod tests {
             proxy.cache_ttl_for_path(&repo, tag_lookup).await,
             cache_classifier::GITHUB_RELEASE_TTL_SECS
         );
-        sqlx::query("INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'cache_ttl_secs', '60') ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value")
+        arsenal_store::query("INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'cache_ttl_secs', '60') ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value")
             .bind(repo.id).execute(&fx.pool).await.unwrap();
         proxy.invalidate_cache_ttl_override(repo.id).await;
         // Precedence: the operator override wins on every mutable path.
@@ -27455,8 +27418,8 @@ mod tests {
 
     /// Upsert a repository's `cache_ttl_secs` row and drop the proxy's
     /// memoised copy, the two things `PUT /cache-ttl` does.
-    async fn set_ttl_override(proxy: &ProxyService, pool: &PgPool, repo_id: Uuid, secs: i64) {
-        sqlx::query(
+    async fn set_ttl_override(proxy: &ProxyService, pool: &StorePool, repo_id: Uuid, secs: i64) {
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'cache_ttl_secs', $2) ON CONFLICT (repository_id, key) \
              DO UPDATE SET value = EXCLUDED.value",
@@ -29659,7 +29622,7 @@ mod tests {
         assert_eq!(uc.get_custom_user_agent(repo_id).await, None);
 
         // Insert a row; the same client must still answer from its cache.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
         )
         .bind(repo_id)
@@ -29682,7 +29645,7 @@ mod tests {
         );
 
         // Delete the row: the second client keeps serving from its cache.
-        sqlx::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
+        arsenal_store::query("DELETE FROM repository_config WHERE repository_id = $1 AND key = $2")
             .bind(repo_id)
             .bind(CUSTOM_USER_AGENT_KEY)
             .execute(&pool)
@@ -29694,7 +29657,7 @@ mod tests {
             "within the TTL the cached value must be served after the row is gone",
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -29824,7 +29787,7 @@ mod tests {
             "expected the same refusal for a host name, got {err:?}",
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -29838,7 +29801,7 @@ mod tests {
     /// (no port is exempt), so the production policy applies to every literal.
     /// The pool is never touched: a refused literal fails before any lookup.
     fn enforcing_upstream_client() -> UpstreamClient {
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let uc = UpstreamClient::new(pool, Client::new());
         uc.restrict_test_loopback_to_ports(&[]);
         uc
@@ -30001,7 +29964,7 @@ mod tests {
     #[tokio::test]
     async fn test_test_loopback_allowance_is_loopback_only() {
         let _env = OutboundPolicyEnv::cleared().await;
-        let pool = test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let uc = UpstreamClient::new(pool, Client::new());
         uc.ensure_initial_destination_allowed("http://127.0.0.1:1234/")
             .expect("default test allowance");
@@ -31122,7 +31085,7 @@ mod upstream_mode_cache_tests {
     /// A Remote over `upstream` with the five fixture paths seeded and the
     /// repository put in `cache_only`.
     async fn cache_only_remote(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         upstream: &MockServer,
     ) -> (Repository, std::path::PathBuf, Arc<ProxyService>) {
         let (repo_id, repo_key, dir) = tdh::create_repo(pool, "remote", "maven").await;
@@ -31567,7 +31530,7 @@ mod cache_read_overlap_tests {
     }
 
     fn service(backend: Arc<SlowSidecarBackend>) -> ProxyService {
-        let pool = super::tests::test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         ProxyService::new(
             pool,
             Arc::new(StorageService::new(backend).with_kind("filesystem")),
@@ -31715,7 +31678,7 @@ mod cache_read_overlap_tests {
         let path = "com/acme/lib/1.0/lib-1.0.jar";
         let (content, metadata) =
             seed(&backend, &repo_key, path, chrono::Duration::seconds(10)).await;
-        let pool = super::tests::test_catalog_pool();
+        let pool = arsenal_store::StorePool::connect_lazy("http://127.0.0.1:1").unwrap();
         let proxy = ProxyService::new(
             pool,
             Arc::new(

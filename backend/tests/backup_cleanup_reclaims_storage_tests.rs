@@ -5,30 +5,30 @@
 //! `storage_path` handle is lost with the row — the opposite of what a
 //! space-reclaiming retention job is supposed to do.
 //!
-//! Set DATABASE_URL and run:
+//! Set INDENTIADB_URL and run:
 //!
-//! DATABASE_URL="postgresql://registry:registry@localhost:30987/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test backup_cleanup_reclaims_storage_tests -- --ignored --nocapture
 
 use std::sync::Arc;
 
 use arsenal_backend::services::backup_service::BackupService;
 use arsenal_backend::services::storage_service::{FilesystemBackend, StorageService};
+use arsenal_store::StorePool;
 use bytes::Bytes;
-use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn reset_backups(pool: &PgPool) {
+async fn reset_backups(pool: &StorePool) {
     // Throwaway DB: isolate this test from any other rows so the global
     // retention query operates on a known set.
-    sqlx::query("DELETE FROM backups")
+    arsenal_store::query("DELETE FROM backups")
         .execute(pool)
         .await
         .expect("reset backups table");
 }
 
-async fn insert_completed_backup(pool: &PgPool, storage_path: &str, age_days: i32) -> Uuid {
-    sqlx::query_scalar::<_, Uuid>(
+async fn insert_completed_backup(pool: &StorePool, storage_path: &str, age_days: i32) -> Uuid {
+    arsenal_store::query_scalar::<_, Uuid>(
         r#"
         INSERT INTO backups (backup_type, status, storage_path, size_bytes, created_at)
         VALUES ('full', 'completed', $1, 1024, NOW() - make_interval(days => $2))
@@ -45,7 +45,7 @@ async fn insert_completed_backup(pool: &PgPool, storage_path: &str, age_days: i3
 #[tokio::test]
 #[ignore]
 async fn cleanup_deletes_backup_archive_from_storage() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -73,11 +73,12 @@ async fn cleanup_deletes_backup_archive_from_storage() {
     assert_eq!(removed, 1, "cleanup should report one backup removed");
 
     // Row is gone...
-    let row_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM backups WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let row_exists: bool =
+        arsenal_store::query_scalar("SELECT EXISTS(SELECT 1 FROM backups WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(!row_exists, "backup row should be deleted");
 
     // ...and so is the archive (this is the #2787 defect: previously leaked).
@@ -90,7 +91,7 @@ async fn cleanup_deletes_backup_archive_from_storage() {
 #[tokio::test]
 #[ignore]
 async fn cleanup_retains_recent_and_young_backups_and_their_archives() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .expect("failed to connect to database");
 
@@ -113,11 +114,12 @@ async fn cleanup_retains_recent_and_young_backups_and_their_archives() {
     // than 30 days, so it must survive and its archive must remain.
     let _ = svc.cleanup(0, 30).await.expect("cleanup");
 
-    let row_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM backups WHERE id = $1)")
-        .bind(young_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let row_exists: bool =
+        arsenal_store::query_scalar("SELECT EXISTS(SELECT 1 FROM backups WHERE id = $1)")
+            .bind(young_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(row_exists, "young backup row must be retained");
     assert!(
         storage.exists(&young_key).await.unwrap(),
@@ -125,7 +127,7 @@ async fn cleanup_retains_recent_and_young_backups_and_their_archives() {
     );
 
     // cleanup of a fresh id.
-    sqlx::query("DELETE FROM backups WHERE id = $1")
+    arsenal_store::query("DELETE FROM backups WHERE id = $1")
         .bind(young_id)
         .execute(&pool)
         .await

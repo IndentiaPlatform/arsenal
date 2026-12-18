@@ -10,7 +10,7 @@ startup:
 | `LOG_ANSI` | `auto`, `true`, `false` | `auto` | ANSI colour in the `text` format. |
 
 `RUST_LOG` still selects which events are logged (default
-`arsenal_backend=debug,tower_http=debug,sqlx::query=info`). The audit
+`arsenal_backend=debug,tower_http=debug,arsenal_store::query=info`). The audit
 stream (`AUDIT_STREAM`) is separate; see [audit-events.md](../audit-events.md).
 
 ## Error responses and their level
@@ -68,26 +68,13 @@ values stdout prints (upstream URLs without credentials, tokens removed from
 request URIs). The `Request completed` event therefore copies `method`, `uri`
 and `status` from the request itself, so a log backend that does not join
 records to traces can still identify the request (#4931). Not exported: SQL
-text (`sqlx::query` events stay stdout-only,
+text (`arsenal_store::query` events stay stdout-only,
 #4455; slow statements still appear as `CLIENT` spans) and events of the
 export's own transport (`opentelemetry*`, `tonic`, `h2`, `hyper`,
 `hyper_util`, `tower`, `reqwest`), which would otherwise feed back into the
 export.
 
-**Database spans (`DB_QUERY_SPANS`).** Each SQL statement sqlx reports can
-become a `CLIENT` span under the span it ran in (`db.system.name`,
-`db.operation.name`, `db.collection.name`, never the SQL text). With `log`, the
-default and the 1.11 behaviour, a statement becomes a span only when `RUST_LOG`
-lets its `sqlx::query` event through, which under the default filter means the
-statements sqlx reports as slow (over 1 s); a span for every statement then
-needs `sqlx::query=debug`, which also prints every statement on stdout. Since
-1.12.0, `all` gives a span for every statement whatever `RUST_LOG` says, while
-stdout and exported log records still show only what `RUST_LOG` asks for (the
-filter is applied to each output separately). `off` turns database spans off.
-Any other value keeps `log` and is reported by a startup warning; the startup
-line shows the mode in its `db_query_spans` field. A busy instance runs many
-statements per request, so `all` multiplies the span volume: pair it with a
-sampler (`OTEL_TRACES_SAMPLER`) where that matters.
+**Database spans (`DB_QUERY_SPANS`).** See [registry operations](tracing.md#registry-operations-client). The store records the operation name and elapsed time. It emits a warning at one second and trace events for faster queries.
 
 **Metrics.** The instruments behind `/metrics` are pushed with the same names
 and labels (`ak_http_requests_total`, `ak_http_request_duration_seconds` with

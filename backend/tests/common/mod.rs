@@ -17,25 +17,24 @@ pub mod upstream_mock;
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::Router;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::config::Config;
 
 /// Test context containing shared resources for tests
 pub struct TestContext {
-    pub pool: PgPool,
+    pub pool: StorePool,
 }
 
 impl TestContext {
     /// Create a new test context with database connection
     pub async fn new() -> Self {
-        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgresql://registry:registry@localhost:5432/artifact_registry".to_string()
-        });
+        let database_url =
+            std::env::var("INDENTIADB_URL").unwrap_or_else(|_| "http://127.0.0.1:1".to_string());
 
-        let pool = PgPool::connect(&database_url)
+        let pool = StorePool::connect(&database_url)
             .await
             .expect("Failed to connect to test database");
 
@@ -43,24 +42,24 @@ impl TestContext {
     }
 
     /// Get a reference to the database pool
-    pub fn pool(&self) -> &PgPool {
+    pub fn pool(&self) -> &StorePool {
         &self.pool
     }
 }
 
-/// Connect to the Postgres instance the DB-gated (`#[ignore]`) integration
-/// tests run against. Panics when `DATABASE_URL` is unset so a missing test
+/// Connect to the IndentiaDB instance the DB-gated (`#[ignore]`) integration
+/// tests run against. Panics when `INDENTIADB_URL` is unset so a missing test
 /// database fails loudly instead of testing nothing.
-pub async fn require_db_pool() -> PgPool {
+pub async fn require_db_pool() -> StorePool {
     let database_url =
-        std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB-gated tests");
-    PgPool::connect(&database_url)
+        std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL must be set for DB-gated tests");
+    StorePool::connect(&database_url)
         .await
         .expect("failed to connect to the test database")
 }
 
 /// Build a `Config` for DB-gated tests. `Config::from_env()` requires
-/// `DATABASE_URL` and `JWT_SECRET`; default the JWT secret when the test
+/// `INDENTIADB_URL` and `JWT_SECRET`; default the JWT secret when the test
 /// runner didn't set one explicitly.
 pub fn test_config_with_default_jwt() -> Arc<Config> {
     if std::env::var("JWT_SECRET").is_err() {
@@ -74,10 +73,10 @@ pub fn test_config_with_default_jwt() -> Arc<Config> {
 
 /// Insert a freshly-minted, active local user with a unique name derived
 /// from `prefix`. Returns the user_id.
-pub async fn insert_active_user(pool: &PgPool, prefix: &str) -> Uuid {
+pub async fn insert_active_user(pool: &StorePool, prefix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("{}-{}", prefix, &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, is_admin, is_active, auth_provider)
         VALUES ($1, $2, $3, NULL, false, true, 'local')

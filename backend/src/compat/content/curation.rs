@@ -67,7 +67,7 @@ async fn first_block(
     package: &str,
     version: Option<&str>,
 ) -> Option<CurationBlock> {
-    let rows: Vec<(Uuid, String, bool, String, String)> = match sqlx::query_as(
+    let rows: Vec<(Uuid, String, bool, String, String)> = match arsenal_store::query_as(
         "SELECT id, key, curation_enabled, curation_default_action, format::text \
          FROM repositories WHERE key = ANY($1) AND repo_type = 'virtual'",
     )

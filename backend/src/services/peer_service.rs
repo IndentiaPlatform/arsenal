@@ -3,8 +3,8 @@
 //! Manages the peer graph between peer instances, tracking network metrics
 //! for optimal swarm-based artifact distribution.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -25,8 +25,8 @@ const PEER_CONNECTION_NO_SELF_LINK: &str = "peer_connections_no_self_link";
 /// error too and surfaces as [`AppError::Validation`] (HTTP 400) as a
 /// defensive fallback (the handler also rejects self-probes up front). All
 /// other database errors fall through to [`AppError::Database`].
-fn map_peer_connection_error(err: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(db_err) = &err {
+fn map_peer_connection_error(err: arsenal_store::Error) -> AppError {
+    if let arsenal_store::Error::Database(db_err) = &err {
         match db_err.code().as_deref() {
             Some(PG_FOREIGN_KEY_VIOLATION) => {
                 return AppError::NotFound("Peer instance not found".to_string());
@@ -45,8 +45,8 @@ fn map_peer_connection_error(err: sqlx::Error) -> AppError {
 }
 
 /// Peer connection status
-#[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
-#[sqlx(type_name = "peer_status", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, arsenal_store::Type)]
+#[store(type_name = "peer_status", rename_all = "lowercase")]
 pub enum PeerStatus {
     Active,
     Probing,
@@ -115,11 +115,11 @@ pub struct PeerAnnouncement {
 
 /// Peer service for mesh discovery and management
 pub struct PeerService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl PeerService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -129,7 +129,7 @@ impl PeerService {
         source_peer_id: Uuid,
         status_filter: Option<PeerStatus>,
     ) -> Result<Vec<PeerConnection>> {
-        let peers = sqlx::query_as!(
+        let peers = arsenal_store::query_as!(
             PeerConnection,
             r#"
             SELECT
@@ -161,7 +161,7 @@ impl PeerService {
         source_peer_id: Uuid,
         result: ProbeResult,
     ) -> Result<PeerConnection> {
-        let peer = sqlx::query_as!(
+        let peer = arsenal_store::query_as!(
             PeerConnection,
             r#"
             INSERT INTO peer_connections
@@ -195,7 +195,7 @@ impl PeerService {
 
     /// Mark a peer as unreachable.
     pub async fn mark_unreachable(&self, source_peer_id: Uuid, target_peer_id: Uuid) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE peer_connections
             SET status = 'unreachable', updated_at = NOW()
@@ -218,7 +218,7 @@ impl PeerService {
         target_peer_id: Uuid,
         bytes: i64,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE peer_connections
             SET transfer_success_count = transfer_success_count + 1,
@@ -243,7 +243,7 @@ impl PeerService {
         source_peer_id: Uuid,
         target_peer_id: Uuid,
     ) -> Result<()> {
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE peer_connections
             SET transfer_failure_count = transfer_failure_count + 1,
@@ -268,7 +268,7 @@ impl PeerService {
         requesting_peer_id: Uuid,
         artifact_id: Uuid,
     ) -> Result<Vec<ScoredPeer>> {
-        let peers = sqlx::query!(
+        let peers = arsenal_store::query!(
             r#"
             SELECT
                 pc.target_peer_id as node_id,
@@ -318,7 +318,7 @@ impl PeerService {
     /// Discover potential peers for a peer instance.
     /// Returns online peer instances that share at least one repository subscription.
     pub async fn discover_peers(&self, peer_instance_id: Uuid) -> Result<Vec<DiscoverablePeer>> {
-        let peers = sqlx::query_as!(
+        let peers = arsenal_store::query_as!(
             DiscoverablePeer,
             r#"
             SELECT DISTINCT
@@ -354,7 +354,7 @@ impl PeerService {
         target_peer_id: Uuid,
     ) -> Result<()> {
         // Count shared artifacts (both peers have in cache)
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             UPDATE peer_connections SET
                 shared_artifacts_count = (
@@ -406,7 +406,7 @@ impl PeerService {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         // UPSERT the announcing peer into peer_instances
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO peer_instances (id, name, endpoint_url, api_key)
             VALUES ($1, $2, $3, $4)
@@ -423,7 +423,7 @@ impl PeerService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         // UPSERT peer connection (local -> remote)
-        sqlx::query!(
+        arsenal_store::query!(
             r#"
             INSERT INTO peer_connections (source_peer_id, target_peer_id, status)
             VALUES ($1, $2, 'active')
@@ -702,28 +702,32 @@ mod tests {
     // The probe handler rejects self-references up front, so the CHECK
     // (`peer_connections_no_self_link`) arm and the generic 500 fall-through
     // are not reachable through the HTTP path. Exercise the mapper directly
-    // against real `sqlx::Error::Database` values produced by the live DB:
+    // against real `arsenal_store::Error::Database` values produced by the live DB:
     //   * foreign-key violation (23503)            -> NotFound (404)
     //   * self-link CHECK violation (23514)        -> Validation (400)
     //   * any other database error                 -> Database (500)
     //
-    // Runtime-skips when no `DATABASE_URL` is set (NOT `#[ignore]`), matching
+    // Runtime-skips when no `INDENTIADB_URL` is set (NOT `#[ignore]`), matching
     // the in-`src` DB-test convention used across this crate.
     // -----------------------------------------------------------------------
     mod map_peer_connection_error_db {
         use super::super::map_peer_connection_error;
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::error::AppError;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use uuid::Uuid;
 
-        async fn make_peer(pool: &PgPool, tag: &str) -> Uuid {
+        async fn make_peer(pool: &StorePool, tag: &str) -> Uuid {
             tdh::register_test_peer(pool, "map-err", tag).await
         }
 
-        /// Attempt a `peer_connections` INSERT and return the raw `sqlx::Error`.
-        async fn insert_connection_err(pool: &PgPool, source: Uuid, target: Uuid) -> sqlx::Error {
-            sqlx::query(
+        /// Attempt a `peer_connections` INSERT and return the raw `arsenal_store::Error`.
+        async fn insert_connection_err(
+            pool: &StorePool,
+            source: Uuid,
+            target: Uuid,
+        ) -> arsenal_store::Error {
+            arsenal_store::query(
                 "INSERT INTO peer_connections \
                  (source_peer_id, target_peer_id, status, last_probed_at) \
                  VALUES ($1, $2, 'active', NOW())",
@@ -750,7 +754,7 @@ mod tests {
                 other => panic!("FK violation must map to NotFound, got {other:?}"),
             }
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(source)
                 .execute(&pool)
                 .await;
@@ -774,7 +778,7 @@ mod tests {
                 }
             }
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer)
                 .execute(&pool)
                 .await;
@@ -788,10 +792,11 @@ mod tests {
             // A syntactically invalid statement yields a database error whose
             // SQLSTATE is neither 23503 nor the self-link CHECK, exercising the
             // generic fall-through to AppError::Database (500).
-            let err = sqlx::query("SELECT * FROM peer_connections WHERE no_such_column = 1")
-                .execute(&pool)
-                .await
-                .expect_err("query was expected to fail");
+            let err =
+                arsenal_store::query("SELECT * FROM peer_connections WHERE no_such_column = 1")
+                    .execute(&pool)
+                    .await
+                    .expect_err("query was expected to fail");
 
             match map_peer_connection_error(err) {
                 AppError::Database(_) => {}
@@ -808,32 +813,35 @@ mod tests {
     // second statement must roll the first back rather than leaving a
     // partially-applied (torn) write.
     //
-    // Runtime-skips when no `DATABASE_URL` is set (NOT `#[ignore]`), matching
+    // Runtime-skips when no `INDENTIADB_URL` is set (NOT `#[ignore]`), matching
     // the in-`src` DB-test convention used across this crate.
     // -----------------------------------------------------------------------
     mod handle_peer_announcement_atomic_db {
         use super::super::{PeerAnnouncement, PeerService};
         use crate::api::handlers::test_db_helpers as tdh;
-        use sqlx::PgPool;
+        use arsenal_store::StorePool;
         use uuid::Uuid;
 
         /// Read back a peer's current endpoint_url/api_key by name.
-        async fn endpoint_and_key(pool: &PgPool, name: &str) -> (String, String) {
-            let row: (String, String) =
-                sqlx::query_as("SELECT endpoint_url, api_key FROM peer_instances WHERE name = $1")
-                    .bind(name)
-                    .fetch_one(pool)
-                    .await
-                    .expect("peer row should exist");
+        async fn endpoint_and_key(pool: &StorePool, name: &str) -> (String, String) {
+            let row: (String, String) = arsenal_store::query_as(
+                "SELECT endpoint_url, api_key FROM peer_instances WHERE name = $1",
+            )
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .expect("peer row should exist");
             row
         }
 
-        async fn peer_name(pool: &PgPool, id: Uuid) -> String {
-            sqlx::query_scalar::<_, String>("SELECT name FROM peer_instances WHERE id = $1")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .expect("peer row should exist")
+        async fn peer_name(pool: &StorePool, id: Uuid) -> String {
+            arsenal_store::query_scalar::<_, String>(
+                "SELECT name FROM peer_instances WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("peer row should exist")
         }
 
         /// A failure of the SECOND statement (connection UPSERT) must roll back
@@ -882,7 +890,7 @@ mod tests {
                 "api_key must be unchanged after a rolled-back announcement"
             );
 
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
                 .bind(peer_id)
                 .execute(&pool)
                 .await;
@@ -916,7 +924,7 @@ mod tests {
             assert_eq!(endpoint_after, "https://remote.example.test/new");
             assert_eq!(key_after, "new-key");
 
-            let connection_count: i64 = sqlx::query_scalar(
+            let connection_count: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM peer_connections \
                  WHERE source_peer_id = $1 AND target_peer_id = $2",
             )
@@ -927,11 +935,11 @@ mod tests {
             .expect("count connections");
             assert_eq!(connection_count, 1, "connection row must have been created");
 
-            let _ = sqlx::query("DELETE FROM peer_connections WHERE source_peer_id = $1")
+            let _ = arsenal_store::query("DELETE FROM peer_connections WHERE source_peer_id = $1")
                 .bind(local_peer_id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = ANY($1)")
+            let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = ANY($1)")
                 .bind(vec![local_peer_id, remote_peer_id])
                 .execute(&pool)
                 .await;

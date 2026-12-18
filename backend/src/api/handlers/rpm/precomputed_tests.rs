@@ -182,7 +182,7 @@ async fn rebuild_wait_ignores_a_mark_predating_the_build_5128() {
     // The upload's mark was consumed by the build. Put back an equivalent
     // one, as the racing fold would have read it before the claim, and fold
     // it after the swap.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO rpm_repodata_dirty (repository_id, root, marked_at) \
          VALUES ($1, '', now() - interval '1 hour')",
     )
@@ -193,7 +193,7 @@ async fn rebuild_wait_ignores_a_mark_predating_the_build_5128() {
     crate::services::rpm_repodata_builder::fold_marks_waiting(&f.pool)
         .await
         .unwrap();
-    let dirty: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let dirty: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
         "SELECT dirty_since FROM rpm_repodata_roots WHERE repository_id = $1 AND root = ''",
     )
     .bind(f.repo_id)
@@ -208,12 +208,12 @@ async fn rebuild_wait_ignores_a_mark_predating_the_build_5128() {
     f.teardown().await;
     // The root row outlives the repository for the GC; drop it so this
     // test's orphan does not crowd the GC's LIMIT 64 for other tests.
-    sqlx::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM rpm_repodata_dirty WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM rpm_repodata_roots WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -231,7 +231,7 @@ async fn rebuild_without_wait_queues_and_validates_the_root_4544() {
     let (status, body) = rebuild(&f, "").await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["status"], "queued");
-    let dirty: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let dirty: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
         "SELECT dirty_since FROM rpm_repodata_roots WHERE repository_id = $1 AND root = ''",
     )
     .bind(f.repo_id)
@@ -253,7 +253,7 @@ async fn rebuild_without_wait_queues_and_validates_the_root_4544() {
     );
     let (status, _) = rebuild(&f, "?root=el9&wait=true").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "no roots at depth zero");
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+    arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
         .bind(f.repo_id)
         .execute(&f.pool)
         .await
@@ -343,11 +343,13 @@ async fn rebuild_requires_repository_write_permission_4544() {
         String::from_utf8_lossy(&body)
     );
 
-    sqlx::query("UPDATE repositories SET is_public = true, visibility = 'public' WHERE id = $1")
-        .bind(f.repo_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE repositories SET is_public = true, visibility = 'public' WHERE id = $1",
+    )
+    .bind(f.repo_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let (stranger, stranger_name) = tdh::create_user(&f.pool).await;
     let (status, _) = tdh::send(as_user(stranger, stranger_name), post()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "public is not writable");
@@ -356,12 +358,12 @@ async fn rebuild_requires_repository_write_permission_4544() {
     let (status, body) = tdh::send(as_user(f.user_id, f.username.clone()), post()).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     for user in [reader, stranger] {
-        sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+        arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
             .bind(user)
             .execute(&f.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user)
             .execute(&f.pool)
             .await

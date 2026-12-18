@@ -37,14 +37,14 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use arsenal_store::{Row, StorePool};
 use uuid::Uuid;
 
 use crate::api::handlers::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
     classify_manifest, extract_manifest_subject, manifest_storage_key, stored_media_type_for,
 };
-use crate::services::cluster_lock::{ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{ClusterLock, RegistryLock};
 use crate::services::manifest_blob_refs_backfill::check_manifest_size;
 use crate::storage::{StorageLocation, StorageRegistry};
 
@@ -77,12 +77,12 @@ impl ManifestRecord {
 /// transaction. A re-commit of the same digest refreshes the media type and
 /// `last_referenced_at`; `created_at` keeps the first commit time.
 pub(crate) async fn upsert_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
     record: &ManifestRecord,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         INSERT INTO oci_manifests
             (repository_id, digest, content_type, size_bytes, subject_digest)
@@ -111,11 +111,11 @@ pub(crate) async fn content_type_of<'e, E>(
     executor: E,
     repo_id: Uuid,
     digest: &str,
-) -> Result<Option<String>, sqlx::Error>
+) -> Result<Option<String>, arsenal_store::Error>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT content_type FROM oci_manifests WHERE repository_id = $1 AND digest = $2",
     )
     .bind(repo_id)
@@ -359,15 +359,15 @@ fn alias_row(t: AliasRowTuple) -> AliasRow {
 /// follows the stored bytes, not one alias. The checksum is compared as
 /// `bpchar` so `idx_artifacts_checksum` serves the lookup (#4426).
 pub(crate) async fn alias_rows(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     repo_id: Uuid,
     digests: &[&str],
-) -> Result<Vec<AliasRow>, sqlx::Error> {
+) -> Result<Vec<AliasRow>, arsenal_store::Error> {
     let hexes: Vec<&str> = digests
         .iter()
         .map(|d| d.split_once(':').map_or(*d, |(_, hex)| hex))
         .collect();
-    let rows: Vec<AliasRowTuple> = sqlx::query_as(alias_rows_sql!(
+    let rows: Vec<AliasRowTuple> = arsenal_store::query_as(alias_rows_sql!(
         "FROM artifacts a WHERE a.repository_id = $1 AND a.checksum_sha256 = ANY($2::bpchar[])"
     ))
     .bind(repo_id)
@@ -413,10 +413,10 @@ pub(crate) enum HoldTarget {
 /// The sha256 hex of `artifact_id` when it is a live OCI manifest row: the
 /// checksum a hold on it binds to. `None` for any other row.
 pub(crate) async fn manifest_checksum(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     artifact_id: Uuid,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(concat!(
+) -> Result<Option<String>, arsenal_store::Error> {
+    arsenal_store::query_scalar(concat!(
         "SELECT TRIM(a.checksum_sha256) FROM artifacts a \
          WHERE a.id = $1 AND a.is_deleted = false AND ",
         crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!()
@@ -444,10 +444,10 @@ fn manifest_row_image(path: &str) -> Option<&str> {
 /// a tag move creates it for a held tag; a digest deleted by digest (its
 /// soft-deleted digest row remains) or no longer recorded is [`HoldTarget::Gone`].
 pub(crate) async fn hold_target(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     seen: &str,
-) -> Result<HoldTarget, sqlx::Error> {
+) -> Result<HoldTarget, arsenal_store::Error> {
     hold_target_with(db, artifact_id, seen, true).await
 }
 
@@ -456,12 +456,12 @@ pub(crate) async fn hold_target(
 /// to release, and creating one would leave a new row behind a refused
 /// request.
 pub(crate) async fn hold_target_with(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     seen: &str,
     create: bool,
-) -> Result<HoldTarget, sqlx::Error> {
-    let current: Option<(Uuid, String, String)> = sqlx::query_as(concat!(
+) -> Result<HoldTarget, arsenal_store::Error> {
+    let current: Option<(Uuid, String, String)> = arsenal_store::query_as(concat!(
         "SELECT a.repository_id, a.path, TRIM(a.checksum_sha256) FROM artifacts a \
          WHERE a.id = $1 AND a.is_deleted = false AND ",
         crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!()
@@ -479,7 +479,7 @@ pub(crate) async fn hold_target_with(
     let moved_to = format!("sha256:{checksum}");
     let image = manifest_row_image(&path);
     let digest_path = image.map(|name| format!("v2/{name}/manifests/{held_digest}"));
-    let alias: Option<Uuid> = sqlx::query_scalar(concat!(
+    let alias: Option<Uuid> = arsenal_store::query_scalar(concat!(
         "SELECT a.id FROM artifacts a \
          WHERE a.repository_id = $1 AND a.checksum_sha256 = $2::bpchar \
            AND a.is_deleted = false AND ",
@@ -494,7 +494,7 @@ pub(crate) async fn hold_target_with(
     let created = match (alias, image, digest_path.as_deref()) {
         (Some(id), _, _) => Some(id),
         (None, Some(name), Some(digest_path)) if create => {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key) \
                  SELECT $1, $2, $3, om.digest, om.size_bytes, $4, om.content_type, $5 \
@@ -544,13 +544,13 @@ pub(crate) fn is_manifest_path(path: &str) -> bool {
 ///
 /// [`enforce_download_gate`]: crate::services::quarantine_service::enforce_download_gate
 pub(crate) async fn enforce_path_download_gate(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     path: &str,
 ) -> crate::error::Result<()> {
     use crate::services::quarantine_service as qs;
     if is_manifest_path(path) {
-        let rows: Vec<AliasRowTuple> = sqlx::query_as(alias_rows_sql!(
+        let rows: Vec<AliasRowTuple> = arsenal_store::query_as(alias_rows_sql!(
             "FROM artifacts r JOIN artifacts a ON a.repository_id = r.repository_id \
                AND a.checksum_sha256 = r.checksum_sha256 \
              WHERE r.id = $1 AND r.is_deleted = false"
@@ -618,15 +618,15 @@ const LIVE_MANIFEST_ROW_REMAINS_SQL: &str = concat!(
 /// (index rows, then `oci_manifests`, then `artifacts`) unchanged. A
 /// non-`sha256:` digest can never match `checksum_sha256`: `false`.
 pub(crate) async fn live_manifest_row_remains_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
     deleted_path: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     let Some(hex) = digest.strip_prefix("sha256:") else {
         return Ok(false);
     };
-    sqlx::query_scalar(LIVE_MANIFEST_ROW_REMAINS_SQL)
+    arsenal_store::query_scalar(LIVE_MANIFEST_ROW_REMAINS_SQL)
         .bind(repo_id)
         .bind(hex)
         .bind(deleted_path)
@@ -638,15 +638,17 @@ pub(crate) async fn live_manifest_row_remains_in_tx(
 /// before a delete decides whether to remove it (#4449). Takes the row in the
 /// #4441 order: after the delete's `oci_tags` rows, before any `artifacts` row.
 pub(crate) async fn lock_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = $2 FOR UPDATE")
-        .bind(repo_id)
-        .bind(digest)
-        .execute(conn)
-        .await?;
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
+        "SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = $2 FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(digest)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -688,11 +690,11 @@ const FORGET_AFTER_DIGEST_DELETE_SQL: &str = concat!(
 /// after its `artifacts` soft-delete; the row was locked by [`lock_in_tx`]
 /// earlier in the same transaction, so the #4441 lock order holds.
 pub(crate) async fn forget_after_digest_delete_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(FORGET_AFTER_DIGEST_DELETE_SQL)
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(FORGET_AFTER_DIGEST_DELETE_SQL)
         .bind(repo_id)
         .bind(digest)
         .execute(conn)
@@ -713,11 +715,11 @@ pub(crate) async fn forget_after_digest_delete_in_tx(
 /// spec lets referrers be pushed before their subject), so re-pushing a
 /// deleted subject lists its referrers again.
 pub(crate) async fn delete_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         r#"
         DELETE FROM oci_manifests om
         WHERE om.repository_id = $1
@@ -986,8 +988,8 @@ struct Candidate {
 /// unreadable manifest. Idempotent — once every manifest has a row the
 /// candidate pages come back empty. Skipped when another replica holds the
 /// backfill lock (that replica does the work).
-pub async fn run_backfill(db: &PgPool, registry: Arc<StorageRegistry>) -> BackfillStats {
-    let lease = match PgAdvisoryLock::new(db.clone())
+pub async fn run_backfill(db: &StorePool, registry: Arc<StorageRegistry>) -> BackfillStats {
+    let lease = match RegistryLock::new(db.clone())
         .try_acquire(BACKFILL_LOCK_CLASS, 0)
         .await
     {
@@ -1007,13 +1009,13 @@ pub async fn run_backfill(db: &PgPool, registry: Arc<StorageRegistry>) -> Backfi
 }
 
 async fn run_backfill_scoped(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
     page_size: i64,
 ) -> BackfillStats {
     let mut stats = BackfillStats::default();
-    let repos = match sqlx::query(REPOSITORIES_SQL)
+    let repos = match arsenal_store::query(REPOSITORIES_SQL)
         .bind(repository_id)
         .fetch_all(db)
         .await
@@ -1050,7 +1052,7 @@ async fn run_backfill_scoped(
 /// failures, so an unreadable manifest is retried on the next start, not
 /// re-fetched forever within this pass.
 async fn backfill_repository(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     repo_id: Uuid,
     location: &StorageLocation,
@@ -1091,13 +1093,13 @@ async fn backfill_repository(
 }
 
 async fn select_page(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     location: &StorageLocation,
     after: &str,
     page_size: i64,
-) -> sqlx::Result<Vec<Candidate>> {
-    let rows = sqlx::query(CANDIDATE_PAGE_SQL)
+) -> arsenal_store::Result<Vec<Candidate>> {
+    let rows = arsenal_store::query(CANDIDATE_PAGE_SQL)
         .bind(repo_id)
         .bind(after)
         .bind(page_size)
@@ -1155,17 +1157,17 @@ fn backfill_content_type(recorded: Option<&str>, body: &[u8]) -> String {
 /// wait for this transaction — so a delete either commits first (and this
 /// returns false) or runs after the insert (and removes the row itself).
 async fn still_known_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     for sql in [
         STILL_TAGGED_SQL,
         STILL_LOCAL_CHILD_SQL,
         STILL_EVIDENCED_SQL,
         STILL_EVIDENCED_INDEX_SQL,
     ] {
-        let hit = sqlx::query(sql)
+        let hit = arsenal_store::query(sql)
             .bind(repo_id)
             .bind(digest)
             .fetch_optional(&mut *conn)
@@ -1183,7 +1185,7 @@ async fn still_known_in_tx(
 /// it was deleted after the candidate scan. Storage I/O stays outside the
 /// transaction.
 async fn process_candidate(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     candidate: &Candidate,
 ) -> Result<bool, String> {
@@ -1204,17 +1206,17 @@ async fn process_candidate(
 }
 
 async fn insert_if_still_known(
-    db: &PgPool,
+    db: &StorePool,
     candidate: &Candidate,
     record: &ManifestRecord,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, arsenal_store::Error> {
     let mut tx = db.begin().await?;
     if !still_known_in_tx(&mut tx, candidate.repository_id, &candidate.digest).await? {
         return Ok(false);
     }
     // DO NOTHING, not an upsert: a live push that raced the backfill wrote the
     // authoritative row and must win.
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         r#"
         INSERT INTO oci_manifests
             (repository_id, digest, content_type, size_bytes, subject_digest,
@@ -1404,9 +1406,13 @@ fn stale_page_sql() -> String {
 /// serializes with a push re-tagging the digest (its `upsert_in_tx` takes the
 /// same row), and the re-check runs as a new statement after the lock is
 /// held, so it sees a reference that push committed. `Ok(true)` when removed.
-async fn remove_if_still_stale(db: &PgPool, repo_id: Uuid, digest: &str) -> sqlx::Result<bool> {
+async fn remove_if_still_stale(
+    db: &StorePool,
+    repo_id: Uuid,
+    digest: &str,
+) -> arsenal_store::Result<bool> {
     let mut tx = db.begin().await?;
-    let locked = sqlx::query(
+    let locked = arsenal_store::query(
         "SELECT 1 AS present FROM oci_manifests \
          WHERE repository_id = $1 AND digest = $2 FOR UPDATE",
     )
@@ -1423,7 +1429,7 @@ async fn remove_if_still_stale(db: &PgPool, repo_id: Uuid, digest: &str) -> sqlx
            AND om.last_referenced_at < NOW() - make_interval(secs => $3::BIGINT) \
            AND {ROW_IS_STALE_SQL}"
     );
-    let removed = sqlx::query(sqlx::AssertSqlSafe(&*sql))
+    let removed = arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
         .bind(repo_id)
         .bind(digest)
         .bind(RECONCILE_MIN_ROW_AGE_SECS)
@@ -1444,7 +1450,7 @@ const RECONCILE_MAX_SWEEPS: usize = 8;
 /// sweep again while the previous sweep removed something (a removed parent
 /// can leave its children stale), up to [`RECONCILE_MAX_SWEEPS`].
 async fn remove_stale_rows(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Option<Uuid>,
     page_size: i64,
     stats: &mut ReconcileStats,
@@ -1466,7 +1472,7 @@ async fn remove_stale_rows(
 /// keeps a manifest from being served by digest after its blobs became
 /// reclaimable. Errors are logged and the row is left for the reconcile.
 /// Returns the number of rows removed.
-pub(crate) async fn retire_rows_if_stale(db: &PgPool, candidates: &[(Uuid, String)]) -> usize {
+pub(crate) async fn retire_rows_if_stale(db: &StorePool, candidates: &[(Uuid, String)]) -> usize {
     let mut removed = 0;
     for (repo_id, digest) in candidates {
         match remove_if_still_stale(db, *repo_id, digest).await {
@@ -1489,7 +1495,7 @@ pub(crate) async fn retire_rows_if_stale(db: &PgPool, candidates: &[(Uuid, Strin
 
 /// One removal sweep over every stale row, page by page.
 async fn remove_stale_rows_once(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Option<Uuid>,
     page_size: i64,
     stats: &mut ReconcileStats,
@@ -1497,7 +1503,7 @@ async fn remove_stale_rows_once(
     let sql = stale_page_sql();
     let mut cursor = (Uuid::nil(), String::new());
     loop {
-        let page = match sqlx::query(sqlx::AssertSqlSafe(&*sql))
+        let page = match arsenal_store::query(arsenal_store::AssertSqlSafe(&*sql))
             .bind(cursor.0)
             .bind(&cursor.1)
             .bind(page_size)
@@ -1553,7 +1559,7 @@ async fn remove_stale_rows_once(
 /// wrapper below): add missing rows, then remove stale ones. `repository_id`
 /// scopes the pass to one repository (tests); production passes `None`.
 async fn reconcile_unlocked(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
     page_size: i64,
@@ -1597,17 +1603,20 @@ async fn reconcile_unlocked(
 /// Must have run clean before any reader (GET/HEAD/DELETE by digest, the
 /// referrers API, the GC orphan predicate) trusts the table. Idempotent,
 /// best-effort, and skipped when another replica holds the lock.
-pub async fn run_reconcile(db: &PgPool, registry: Arc<StorageRegistry>) -> Option<ReconcileStats> {
+pub async fn run_reconcile(
+    db: &StorePool,
+    registry: Arc<StorageRegistry>,
+) -> Option<ReconcileStats> {
     run_reconcile_scoped(db, &registry, None).await
 }
 
 /// [`run_reconcile`] optionally scoped to one repository (tests).
 async fn run_reconcile_scoped(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
 ) -> Option<ReconcileStats> {
-    let locks = PgAdvisoryLock::new(db.clone());
+    let locks = RegistryLock::new(db.clone());
     let backfill_lease = match locks.try_acquire(BACKFILL_LOCK_CLASS, 0).await {
         Ok(Some(lease)) => lease,
         Ok(None) => {
@@ -1646,7 +1655,7 @@ pub(crate) fn parse_reconcile_interval(raw: Option<&str>) -> u64 {
 /// reconcile at startup (which includes the backfill), then one every
 /// `OCI_MANIFESTS_RECONCILE_INTERVAL_SECS`. Never returns while the schedule
 /// is enabled; spawn it.
-pub async fn run_maintenance(db: PgPool, registry: Arc<StorageRegistry>) {
+pub async fn run_maintenance(db: StorePool, registry: Arc<StorageRegistry>) {
     let interval = parse_reconcile_interval(
         std::env::var("OCI_MANIFESTS_RECONCILE_INTERVAL_SECS")
             .ok()
@@ -1657,7 +1666,7 @@ pub async fn run_maintenance(db: PgPool, registry: Arc<StorageRegistry>) {
 
 /// [`run_maintenance`] with the interval given: one pass now, then one every
 /// `interval_secs` seconds; returns after the first pass when it is `0`.
-async fn run_maintenance_every(db: PgPool, registry: Arc<StorageRegistry>, interval: u64) {
+async fn run_maintenance_every(db: StorePool, registry: Arc<StorageRegistry>, interval: u64) {
     run_reconcile(&db, registry.clone()).await;
     if interval == 0 {
         return;
@@ -1808,8 +1817,8 @@ mod tests {
 
     type Row3 = (String, i64, Option<String>);
 
-    async fn manifest_row(pool: &PgPool, repo_id: Uuid, digest: &str) -> Option<Row3> {
-        sqlx::query_as(
+    async fn manifest_row(pool: &StorePool, repo_id: Uuid, digest: &str) -> Option<Row3> {
+        arsenal_store::query_as(
             "SELECT content_type, size_bytes, subject_digest FROM oci_manifests \
              WHERE repository_id = $1 AND digest = $2",
         )
@@ -1820,8 +1829,8 @@ mod tests {
         .expect("select oci_manifests row")
     }
 
-    async fn manifest_times(pool: &PgPool, repo_id: Uuid, digest: &str) -> (Ts, Ts) {
-        sqlx::query_as(
+    async fn manifest_times(pool: &StorePool, repo_id: Uuid, digest: &str) -> (Ts, Ts) {
+        arsenal_store::query_as(
             "SELECT created_at, last_referenced_at FROM oci_manifests \
              WHERE repository_id = $1 AND digest = $2",
         )
@@ -1832,7 +1841,7 @@ mod tests {
         .expect("select oci_manifests times")
     }
 
-    async fn persist_image(pool: &PgPool, repo_id: Uuid, tag: &str, digest: &str, body: &[u8]) {
+    async fn persist_image(pool: &StorePool, repo_id: Uuid, tag: &str, digest: &str, body: &[u8]) {
         persist_tag_and_refs(
             pool,
             repo_id,
@@ -1847,7 +1856,13 @@ mod tests {
         .expect("persist");
     }
 
-    async fn delete(pool: &PgPool, repo_id: Uuid, reference: &str, digest: &str, by_digest: bool) {
+    async fn delete(
+        pool: &StorePool,
+        repo_id: Uuid,
+        reference: &str,
+        digest: &str,
+        by_digest: bool,
+    ) {
         let scope = if by_digest {
             OciIndexDeleteScope::ContentAddressed
         } else {
@@ -1858,8 +1873,8 @@ mod tests {
             .expect("delete manifest content");
     }
 
-    async fn seed_tag(pool: &PgPool, repo_id: Uuid, tag: &str, digest: &str, ct: &str) {
-        sqlx::query(
+    async fn seed_tag(pool: &StorePool, repo_id: Uuid, tag: &str, digest: &str, ct: &str) {
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, 'app', $2, $3, $4)",
         )
@@ -1885,7 +1900,7 @@ mod tests {
     /// What a lifecycle expiry leaves for an image pushed as `app:<tag>`
     /// (`CASCADE_OCI_TAGS_SQL`): the manifest's `artifacts` row in the trash
     /// and its tag gone, with its edge rows untouched.
-    async fn expire_like_lifecycle(pool: &PgPool, repo_id: Uuid, tag: &str, digest: &str) {
+    async fn expire_like_lifecycle(pool: &StorePool, repo_id: Uuid, tag: &str, digest: &str) {
         let id = crate::api::handlers::oci_v2::upsert_manifest_artifact(
             pool,
             repo_id,
@@ -1900,27 +1915,29 @@ mod tests {
         )
         .await
         .expect("seed manifest artifact");
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
             .expect("trash manifest artifact");
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
-            .bind(repo_id)
-            .bind(digest)
-            .execute(pool)
-            .await
-            .expect("prune tag");
+        arsenal_store::query(
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(repo_id)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .expect("prune tag");
     }
 
     /// What a pre-1.11 replica's delete, or the storage GC's blob-ref prune
     /// after a tag removal, leaves: no tag and no `manifest_blob_refs` rows.
-    async fn drop_tag_and_proof(pool: &PgPool, repo_id: Uuid, digest: &str) {
+    async fn drop_tag_and_proof(pool: &StorePool, repo_id: Uuid, digest: &str) {
         for sql in [
             "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
             "DELETE FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
         ] {
-            sqlx::query(sql)
+            arsenal_store::query(sql)
                 .bind(repo_id)
                 .bind(digest)
                 .execute(pool)
@@ -1963,7 +1980,7 @@ mod tests {
         let row = manifest_row(&fx.pool, fx.repo_id, &digest).await;
 
         // Backdate both timestamps so the refresh is observable without a sleep.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_manifests SET created_at = NOW() - INTERVAL '1 day', \
              last_referenced_at = NOW() - INTERVAL '1 day' \
              WHERE repository_id = $1 AND digest = $2",
@@ -2003,7 +2020,13 @@ mod tests {
 
     /// What a push leaves behind besides the index rows: the `artifacts` row
     /// at `v2/app/manifests/<reference>`.
-    async fn push_image(pool: &PgPool, repo_id: Uuid, reference: &str, digest: &str, body: &[u8]) {
+    async fn push_image(
+        pool: &StorePool,
+        repo_id: Uuid,
+        reference: &str,
+        digest: &str,
+        body: &[u8],
+    ) {
         persist_image(pool, repo_id, reference, digest, body).await;
         crate::api::handlers::oci_v2::upsert_manifest_artifact(
             pool,
@@ -2085,7 +2108,7 @@ mod tests {
         let migrated = image_body("migrated");
         let migrated_digest = compute_sha256(&migrated);
         push_image(&fx.pool, fx.repo_id, "v1", &migrated_digest, &migrated).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, 'app/v1/manifest.json', 'app', 1, $2, $3, $4)",
         )
@@ -2204,7 +2227,7 @@ mod tests {
 
         delete(&fx.pool, fx.repo_id, &child_digest, &child_digest, true).await;
         let row = manifest_row(&fx.pool, fx.repo_id, &child_digest).await;
-        let edges: i64 = sqlx::query_scalar(
+        let edges: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM oci_manifest_refs WHERE repository_id = $1 AND child_digest = $2",
         )
         .bind(fx.repo_id)
@@ -2248,7 +2271,7 @@ mod tests {
         seed_tag(&fx.pool, fx.repo_id, "gone", &missing_digest, IMAGE).await;
         seed_tag(&fx.pool, fx.repo_id, "already", &already_digest, IMAGE).await;
         // A second, older tag on the index: the row must be dated to it.
-        let tagged_at: Ts = sqlx::query_scalar(
+        let tagged_at: Ts = arsenal_store::query_scalar(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, \
              manifest_content_type, created_at, updated_at) \
              VALUES ($1, 'app', 'old', $2, '', NOW() - INTERVAL '30 days', \
@@ -2260,7 +2283,7 @@ mod tests {
         .await
         .expect("seed old tag");
         for c in [&child_digest, &remote_only_child] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
                  VALUES ($1, $2, $3)",
             )
@@ -2271,7 +2294,7 @@ mod tests {
             .await
             .expect("seed ref");
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, $2, 'app', $3, $4, $5, $6)",
         )
@@ -2427,7 +2450,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let lease = PgAdvisoryLock::new(pool.clone())
+        let lease = RegistryLock::new(pool.clone())
             .try_acquire(BACKFILL_LOCK_CLASS, 0)
             .await
             .expect("lock query")
@@ -2442,8 +2465,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Backdate a row past the reconcile's minimum row age.
-    async fn age_row(pool: &PgPool, repo_id: Uuid, digest: &str) {
-        sqlx::query(
+    async fn age_row(pool: &StorePool, repo_id: Uuid, digest: &str) {
+        arsenal_store::query(
             "UPDATE oci_manifests SET created_at = NOW() - INTERVAL '1 day', \
              last_referenced_at = NOW() - INTERVAL '1 day' \
              WHERE repository_id = $1 AND digest = $2",
@@ -2512,12 +2535,14 @@ mod tests {
             &by_digest,
         )
         .await;
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
-            .bind(fx.repo_id)
-            .bind(&by_digest_digest)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&by_digest_digest)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         // The untagged child of a tagged index.
         let child = image_body("child-1683");
         let child_digest = compute_sha256(&child);
@@ -2536,7 +2561,7 @@ mod tests {
         )
         .await
         .expect("persist index");
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND tag = 'c1'")
+        arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1 AND tag = 'c1'")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -2553,7 +2578,7 @@ mod tests {
         let young = image_body("young-1683");
         let young_digest = compute_sha256(&young);
         persist_image(&fx.pool, fx.repo_id, "y1", &young_digest, &young).await;
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND tag = 'y1'")
+        arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1 AND tag = 'y1'")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -2675,7 +2700,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
              VALUES ($1, $2, $3)",
         )
@@ -2745,7 +2770,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
              VALUES ($1, $2, $3)",
         )
@@ -2757,7 +2782,7 @@ mod tests {
         .unwrap();
         // The migrated index's `artifacts` row: a generic CAS key, identified
         // only by its checksum.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, 'app/v1/list.manifest.json', 'app', 'v1', 10, $2, $3, $4)",
@@ -2813,7 +2838,7 @@ mod tests {
         let kept = manifest_row(&fx.pool, fx.repo_id, &old_digest)
             .await
             .is_some();
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
         )
         .bind(fx.repo_id)
@@ -2924,14 +2949,16 @@ mod tests {
             persist_image(&fx.pool, fx.repo_id, tag, digest, body).await;
             seed_body(&fx, digest, body).await;
         }
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
-            .bind(fx.repo_id)
-            .bind(&proven_digest)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(&proven_digest)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         expire_like_lifecycle(&fx.pool, fx.repo_id, "e", &expired_digest).await;
-        sqlx::query("DELETE FROM oci_manifests WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM oci_manifests WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -2960,15 +2987,16 @@ mod tests {
         persist_image(&fx.pool, fx.repo_id, "v1", &digest, &body).await;
         drop_tag_and_proof(&fx.pool, fx.repo_id, &digest).await;
         age_row(&fx.pool, fx.repo_id, &digest).await;
-        let stale: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*stale_page_sql()))
-            .bind(Uuid::nil())
-            .bind("")
-            .bind(10_i64)
-            .bind(RECONCILE_MIN_ROW_AGE_SECS)
-            .bind(Some(fx.repo_id))
-            .fetch_all(&fx.pool)
-            .await
-            .unwrap();
+        let stale: Vec<(Uuid, String)> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*stale_page_sql()))
+                .bind(Uuid::nil())
+                .bind("")
+                .bind(10_i64)
+                .bind(RECONCILE_MIN_ROW_AGE_SECS)
+                .bind(Some(fx.repo_id))
+                .fetch_all(&fx.pool)
+                .await
+                .unwrap();
         // The push lands between the scan and the removal.
         seed_tag(&fx.pool, fx.repo_id, "v2", &digest, IMAGE).await;
         let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest)
@@ -3025,7 +3053,7 @@ mod tests {
         age_row(&fx.pool, fx.repo_id, &digest).await;
 
         let stats = run_reconcile_scoped(&fx.pool, &fs_registry(), Some(fx.repo_id)).await;
-        let locks = PgAdvisoryLock::new(fx.pool.clone());
+        let locks = RegistryLock::new(fx.pool.clone());
         let mut free = true;
         for obj in [0, RECONCILE_LOCK_OBJ] {
             match locks.try_acquire(BACKFILL_LOCK_CLASS, obj).await {
@@ -3049,7 +3077,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let locks = PgAdvisoryLock::new(pool.clone());
+        let locks = RegistryLock::new(pool.clone());
         let registry = Arc::new(fs_registry());
 
         let backfill = locks
@@ -3093,7 +3121,7 @@ mod tests {
             return;
         };
         // Hold the lock so the pass is a cheap no-op rather than instance-wide.
-        let lease = PgAdvisoryLock::new(pool.clone())
+        let lease = RegistryLock::new(pool.clone())
             .try_acquire(BACKFILL_LOCK_CLASS, 0)
             .await
             .expect("lock query")

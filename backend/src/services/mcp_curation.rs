@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::formats::mcp::{GateOutcome, HoldKind};
@@ -84,9 +84,9 @@ impl ServePolicy {
 
 /// Load the serve policy of repository `repo_id`. `Err` when a setting
 /// cannot be read: the caller fails closed.
-pub(crate) async fn load_serve_policy(db: &PgPool, repo_id: Uuid) -> Result<ServePolicy, ()> {
+pub(crate) async fn load_serve_policy(db: &StorePool, repo_id: Uuid) -> Result<ServePolicy, ()> {
     let repo_type: String =
-        sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
             .bind(repo_id)
             .fetch_one(db)
             .await
@@ -163,11 +163,11 @@ type RowTuple = (Uuid, String, String, String, bool);
 
 /// Every MCP curation row of `names` in `repo_id`, grouped by name.
 pub(crate) async fn load_curation_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     names: &[String],
 ) -> Result<HashMap<String, Vec<CurationRow>>, ()> {
-    let rows: Vec<RowTuple> = sqlx::query_as(
+    let rows: Vec<RowTuple> = arsenal_store::query_as(
         "SELECT id, package_name, version, status, metadata ? 'contentDrift' \
          FROM curation_packages \
          WHERE staging_repo_id = $1 AND format = 'mcp' AND package_name = ANY($2)",

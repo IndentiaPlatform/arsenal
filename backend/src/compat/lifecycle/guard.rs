@@ -8,11 +8,11 @@
 //!
 //! Reads pass untouched; a write costs one indexed lookup.
 
+use arsenal_store::StorePool;
 use axum::{
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use sqlx::PgPool;
 
 use super::error::ArtifactoryError;
 use super::repo::BUNDLE_PACKAGE_TYPE;
@@ -73,22 +73,15 @@ pub fn normalize(path: &str) -> &str {
 
 /// Look up the repository's package type and a protecting bundle for `path`
 /// (exact match, or anything below it for a folder delete).
-pub async fn lookup(db: &PgPool, repo: &str, path: &str, folder: bool) -> sqlx::Result<Target> {
+pub async fn lookup(
+    db: &StorePool,
+    repo: &str,
+    path: &str,
+    folder: bool,
+) -> arsenal_store::Result<Target> {
     let path = normalize(path);
-    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "WITH r AS (SELECT id FROM repositories WHERE key = $1) \
-         SELECT \
-           (SELECT c.package_type FROM compat_repo_config c WHERE c.repository_id = (SELECT id FROM r)), \
-           b.name, b.version \
-         FROM (SELECT 1) one \
-         LEFT JOIN LATERAL ( \
-           SELECT b.name, b.version FROM compat_lc_promoted_files f \
-           JOIN compat_lc_promotions p ON p.id = f.promotion_id \
-           JOIN compat_lc_bundles b ON b.id = p.bundle_id AND b.deleted_at IS NULL \
-           WHERE f.repository_id = (SELECT id FROM r) \
-             AND (f.path = $2 OR ($3 AND left(f.path, length($2) + 1) = $2 || '/')) \
-           LIMIT 1 \
-         ) b ON true",
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = arsenal_store::query_as(
+        r#"WITH r AS (SELECT id FROM repositories WHERE key = $1) SELECT (SELECT c.package_type FROM compat_repo_config c WHERE c.repository_id = (SELECT id FROM r)), b.name, b.version FROM (SELECT 1) one LEFT JOIN ( SELECT b.name, b.version FROM compat_lc_promoted_files f JOIN compat_lc_promotions p ON p.id = f.promotion_id JOIN compat_lc_bundles b ON b.id = p.bundle_id AND b.deleted_at IS NULL WHERE f.repository_id = (SELECT id FROM r) AND (f.path = $2 OR ($3 AND left(f.path, length($2) + 1) = $2 || '/')) LIMIT 1 ) b ON true"#,
     )
     .bind(repo)
     .bind(path)
@@ -111,7 +104,7 @@ pub async fn lookup(db: &PgPool, repo: &str, path: &str, folder: bool) -> sqlx::
 /// deletes and cleanup runs (merge review finding 5). A `DELETE` covers
 /// everything below `path` (a folder delete).
 pub async fn refusal(
-    db: &PgPool,
+    db: &StorePool,
     repo: &str,
     path: &str,
     method: &Method,
@@ -130,14 +123,19 @@ pub async fn refusal(
 }
 
 /// [`refusal`] as one line of text (for helpers that report `String` errors).
-pub async fn refusal_text(db: &PgPool, repo: &str, path: &str, method: &Method) -> Option<String> {
+pub async fn refusal_text(
+    db: &StorePool,
+    repo: &str,
+    path: &str,
+    method: &Method,
+) -> Option<String> {
     refusal(db, repo, path, method)
         .await
         .map(|e| e.messages.join("; "))
 }
 
 /// Whether deleting the file `repo`/`path` is forbidden (cleanup runs skip it).
-pub async fn delete_refused(db: &PgPool, repo: &str, path: &str) -> bool {
+pub async fn delete_refused(db: &StorePool, repo: &str, path: &str) -> bool {
     match lookup(db, repo, path, false).await {
         Ok(target) => decide(&Method::DELETE, repo, normalize(path), &target).is_some(),
         Err(e) => {
@@ -237,7 +235,7 @@ mod tests {
         assert_eq!(t.package_type.as_deref(), Some(BUNDLE_PACKAGE_TYPE));
         assert!(t.protecting_bundle.is_none());
 
-        let bundle: Uuid = sqlx::query_scalar(
+        let bundle: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_lc_bundles (repository_key, name, version, created_by, created_millis) \
              VALUES ($1, $2, '1', 'admin', 0) RETURNING id",
         )
@@ -246,7 +244,7 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        let promotion: Uuid = sqlx::query_scalar(
+        let promotion: Uuid = arsenal_store::query_scalar(
             "INSERT INTO compat_lc_promotions (bundle_id, environment, created_by, created_millis) \
              VALUES ($1, 'PROD', 'admin', 0) RETURNING id",
         )
@@ -254,7 +252,7 @@ mod tests {
         .fetch_one(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_promoted_files (promotion_id, repository_id, repository_key, path, sha256) \
              VALUES ($1, $2, $3, 'a/imm.txt', 'x')",
         )
@@ -286,7 +284,7 @@ mod tests {
             .protecting_bundle
             .is_none());
 
-        sqlx::query("UPDATE compat_lc_bundles SET deleted_at = now() WHERE id = $1")
+        arsenal_store::query("UPDATE compat_lc_bundles SET deleted_at = now() WHERE id = $1")
             .bind(bundle)
             .execute(&db)
             .await
@@ -302,12 +300,12 @@ mod tests {
             .unwrap();
         assert_eq!(missing, Target::default());
 
-        sqlx::query("DELETE FROM compat_lc_bundles WHERE id = $1")
+        arsenal_store::query("DELETE FROM compat_lc_bundles WHERE id = $1")
             .bind(bundle)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo.id)
             .execute(&db)
             .await

@@ -4,10 +4,10 @@
 //! statements that depend on that key so the build API in [`super::builds`]
 //! only calls into it.
 
+use arsenal_store::StorePool;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -28,8 +28,8 @@ pub struct Run<'a> {
 
 /// Insert a run, or replace the run with the same name, number and start
 /// time (a re-publish of the same run).
-pub async fn upsert(db: &PgPool, run: &Run<'_>) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub async fn upsert(db: &StorePool, run: &Run<'_>) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO compat_build_info (name, number, started, body, build_id, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT (name, number, started) DO UPDATE SET body = EXCLUDED.body, \
@@ -95,12 +95,12 @@ pub fn started_param(query: &[(String, Option<String>)]) -> Result<Option<DateTi
 /// One run of `name`/`number`: the one started at `started`, else the latest.
 /// Returns `(body, created_by)`.
 pub async fn load(
-    db: &PgPool,
+    db: &StorePool,
     name: &str,
     number: &str,
     started: Option<DateTime<Utc>>,
-) -> Result<Option<(Value, Option<Uuid>)>, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+) -> Result<Option<(Value, Option<Uuid>)>, arsenal_store::Error> {
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(format!(
         "SELECT body, created_by FROM compat_build_info WHERE name = $1 AND number = $2 \
            AND ($3::timestamptz IS NULL OR started = $3) {LATEST_FIRST}"
     )))
@@ -114,14 +114,14 @@ pub async fn load(
 /// Delete exactly the given runs `(number, started)` of `name` and their
 /// native twins; returns the runs that were deleted.
 pub async fn delete_runs(
-    db: &PgPool,
+    db: &StorePool,
     name: &str,
     runs: &[(String, DateTime<Utc>)],
-) -> Result<Vec<(String, DateTime<Utc>)>, sqlx::Error> {
+) -> Result<Vec<(String, DateTime<Utc>)>, arsenal_store::Error> {
     let numbers: Vec<&str> = runs.iter().map(|(n, _)| n.as_str()).collect();
     let started: Vec<DateTime<Utc>> = runs.iter().map(|(_, t)| *t).collect();
     let mut tx = db.begin().await?;
-    let gone: Vec<(String, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+    let gone: Vec<(String, DateTime<Utc>, Option<Uuid>)> = arsenal_store::query_as(
         "DELETE FROM compat_build_info c USING unnest($2::text[], $3::timestamptz[]) \
            AS u(number, started) \
          WHERE c.name = $1 AND c.number = u.number AND c.started = u.started \
@@ -133,7 +133,7 @@ pub async fn delete_runs(
     .fetch_all(&mut *tx)
     .await?;
     let twins: Vec<Uuid> = gone.iter().filter_map(|(_, _, id)| *id).collect();
-    sqlx::query("DELETE FROM builds WHERE id = ANY($1)")
+    arsenal_store::query("DELETE FROM builds WHERE id = ANY($1)")
         .bind(&twins)
         .execute(&mut *tx)
         .await?;
@@ -142,8 +142,8 @@ pub async fn delete_runs(
 }
 
 /// How many runs are stored under `name`, visible to the caller or not.
-pub async fn run_count(db: &PgPool, name: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM compat_build_info WHERE name = $1")
+pub async fn run_count(db: &StorePool, name: &str) -> Result<i64, arsenal_store::Error> {
+    arsenal_store::query_scalar("SELECT count(*) FROM compat_build_info WHERE name = $1")
         .bind(name)
         .fetch_one(db)
         .await
@@ -156,15 +156,15 @@ pub async fn run_count(db: &PgPool, name: &str) -> Result<i64, sqlx::Error> {
 /// run that would collide with one already stored under `to` fails the
 /// whole rename.
 pub async fn rename(
-    db: &PgPool,
+    db: &StorePool,
     from: &str,
     to: &str,
     runs: &[(String, DateTime<Utc>)],
-) -> Result<Vec<(String, DateTime<Utc>, Value, Option<Uuid>)>, sqlx::Error> {
+) -> Result<Vec<(String, DateTime<Utc>, Value, Option<Uuid>)>, arsenal_store::Error> {
     let numbers: Vec<&str> = runs.iter().map(|(n, _)| n.as_str()).collect();
     let started: Vec<DateTime<Utc>> = runs.iter().map(|(_, t)| *t).collect();
     let mut tx = db.begin().await?;
-    let rows: Vec<(String, DateTime<Utc>, Value, Option<Uuid>)> = sqlx::query_as(
+    let rows: Vec<(String, DateTime<Utc>, Value, Option<Uuid>)> = arsenal_store::query_as(
         "UPDATE compat_build_info SET name = $2, \
            body = CASE WHEN jsonb_typeof(body) = 'object' \
                   THEN jsonb_set(body, '{name}', to_jsonb($2::text)) ELSE body END \
@@ -178,7 +178,7 @@ pub async fn rename(
     .bind(&started)
     .fetch_all(&mut *tx)
     .await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE builds SET name = $1 WHERE id IN \
            (SELECT build_id FROM compat_build_info WHERE name = $1 AND build_id IS NOT NULL)",
     )
@@ -191,13 +191,13 @@ pub async fn rename(
 
 /// Replace the record of one run (append, REQ-AF-BUILDS-006).
 pub async fn replace_body(
-    db: &PgPool,
+    db: &StorePool,
     name: &str,
     number: &str,
     started: DateTime<Utc>,
     body: &Value,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query(
         "UPDATE compat_build_info SET body = $4 \
          WHERE name = $1 AND number = $2 AND started = $3",
     )
@@ -256,7 +256,7 @@ pub async fn unmirror(state: &SharedState, name: &str, runs: &[(String, DateTime
         .iter()
         .map(|(number, started)| mirror_path(name, number, *started))
         .collect();
-    let rows: Result<Vec<(Uuid, String, String)>, _> = sqlx::query_as(
+    let rows: Result<Vec<(Uuid, String, String)>, _> = arsenal_store::query_as(
         "SELECT a.id, r.storage_backend, r.storage_path FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE r.key = $1 AND a.path = ANY($2) AND a.is_deleted = false",
@@ -290,9 +290,9 @@ mod tests {
     use chrono::TimeZone;
     use serde_json::json;
 
-    async fn user(db: &PgPool) -> Uuid {
+    async fn user(db: &StorePool) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, is_admin) \
              VALUES ($1, $2, $3, 'x', false)",
         )
@@ -366,7 +366,7 @@ mod tests {
             };
             upsert(&db, &run).await.unwrap();
         }
-        let rows: Vec<(DateTime<Utc>, Value, String)> = sqlx::query_as(
+        let rows: Vec<(DateTime<Utc>, Value, String)> = arsenal_store::query_as(
             "SELECT started, body, repo FROM compat_build_info WHERE name = $1 ORDER BY started",
         )
         .bind(&name)
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(load(&db, &name, "7", None).await.unwrap().unwrap().0, b2);
         let never = Utc.with_ymd_and_hms(2001, 1, 1, 0, 0, 0).unwrap();
         assert!(load(&db, &name, "7", Some(never)).await.unwrap().is_none());
-        let latest: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        let latest: Value = arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(format!(
             "SELECT body FROM compat_build_info WHERE name = $1 AND number = '7' {LATEST_FIRST}"
         )))
         .bind(&name)
@@ -425,17 +425,17 @@ mod tests {
             Some(by)
         );
         assert!(load(&db, &to, "7", Some(t1)).await.unwrap().is_none());
-        sqlx::query("DELETE FROM compat_build_info WHERE name = $1")
+        arsenal_store::query("DELETE FROM compat_build_info WHERE name = $1")
             .bind(&to)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM compat_build_info WHERE name = $1")
+        arsenal_store::query("DELETE FROM compat_build_info WHERE name = $1")
             .bind(&name)
             .execute(&db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM users WHERE id = $1")
+        arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(by)
             .execute(&db)
             .await

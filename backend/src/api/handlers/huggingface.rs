@@ -17,6 +17,7 @@
 //! `gpt2`) and once with `:namespace/:name` (two segments, rejoined into
 //! `"namespace/name"` inside the handler). See `router()` below.
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
 #[cfg(test)]
@@ -29,7 +30,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::time::Duration;
 use tracing::info;
 
@@ -254,11 +254,11 @@ fn pick_local_revision(
 
 /// Distinct revisions held for `model_id` in a repository, newest upload first.
 async fn local_model_revisions(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     model_id: &str,
 ) -> Result<Vec<String>, Response> {
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         "SELECT version FROM artifacts \
          WHERE repository_id = $1 \
            AND is_deleted = false \
@@ -373,7 +373,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_huggingface_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_huggingface_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["huggingface"], "a Hugging Face").await
 }
 
@@ -498,8 +498,8 @@ async fn list_models(
 ) -> Result<Response, Response> {
     let repo = resolve_huggingface_repo(&state.db, &repo_key).await?;
 
-    use sqlx::Row;
-    let rows = sqlx::query(
+    use arsenal_store::Row;
+    let rows = arsenal_store::query(
         "SELECT DISTINCT ON (LOWER(a.name)) a.name, a.created_at, am.metadata \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -665,13 +665,13 @@ struct HostedFile {
 
 /// Every live file of `model_id` at `revision` in a repository, by path.
 async fn hosted_revision_files(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     model_id: &str,
     revision: &str,
 ) -> Result<Vec<HostedFile>, Response> {
-    use sqlx::Row;
-    let rows = sqlx::query(
+    use arsenal_store::Row;
+    let rows = arsenal_store::query(
         "SELECT path, name, version, size_bytes, created_at \
          FROM artifacts \
          WHERE repository_id = $1 \
@@ -1459,7 +1459,7 @@ fn insert_header_if_valid(resp: &mut Response, name: &str, value: &str) {
 /// Best-effort like that helper: a database error logs and yields `None` so the
 /// download proceeds without the header.
 async fn virtual_member_checksum(
-    db: &PgPool,
+    db: &StorePool,
     auth: Option<&AuthExtension>,
     virtual_repo_id: uuid::Uuid,
     artifact_path: &str,
@@ -1482,7 +1482,7 @@ async fn virtual_member_checksum(
     // that list (not by the direct `virtual_repo_members.priority`, which a
     // leaf nested inside a member virtual does not have) keeps this row the
     // one `resolve_virtual_download` actually served.
-    match sqlx::query_scalar::<_, Option<String>>(
+    match arsenal_store::query_scalar::<_, Option<String>>(
         "SELECT a.checksum_sha256 FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
          WHERE a.repository_id = ANY($2::uuid[]) \
@@ -1555,17 +1555,17 @@ async fn download_file_namespaced(
 
 /// The stored file at `artifact_path`, with what the resolve route serves it by.
 ///
-/// Runtime query rather than `sqlx::query!` so `checksum_sha256` can be read
+/// Runtime query rather than `arsenal_store::query!` so `checksum_sha256` can be read
 /// alongside the storage key in a single round trip; this is the same
 /// runtime-query + `try_get` shape
 /// `proxy_helpers::find_artifact_by_name_lowercase` uses. The checksum feeds
 /// the resolve ETag (#2915).
 async fn find_stored_file(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     artifact_path: &str,
-) -> Result<Option<sqlx::postgres::PgRow>, Response> {
-    sqlx::query(
+) -> Result<Option<arsenal_store::driver::Record>, Response> {
+    arsenal_store::query(
         "SELECT id, storage_key, size_bytes, checksum_sha256 FROM artifacts \
          WHERE repository_id = $1 \
            AND is_deleted = false \
@@ -1601,7 +1601,7 @@ async fn download_file_impl(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    use sqlx::Row;
+    use arsenal_store::Row;
     let mut artifact = find_stored_file(&state.db, repo.id, &artifact_path).await?;
 
     // `snapshot_download` (and `hf_hub_download` once a ref is cached) asks for
@@ -1981,11 +1981,11 @@ async fn upload_file_impl(
 /// soft-deleted row, so it can run before the body has been received (#5291).
 #[allow(clippy::result_large_err)]
 async fn reject_if_artifact_path_taken(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: uuid::Uuid,
     artifact_path: &str,
 ) -> Result<(), Response> {
-    let existing: Option<uuid::Uuid> = sqlx::query_scalar(
+    let existing: Option<uuid::Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
     .bind(repo_id)
@@ -2057,7 +2057,7 @@ async fn list_files_impl(
     let like_prefix = super::escape_path_prefix(&[&model_id, &local_revision]);
     let path_prefix = format!("{}/{}/", model_id, local_revision);
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT path, size_bytes, checksum_sha256
         FROM artifacts
@@ -2554,11 +2554,13 @@ mod tests {
     }
 
     async fn artifact_count(f: &tdh::Fixture) -> i64 {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
-            .bind(f.repo_id)
-            .fetch_one(&f.pool)
-            .await
-            .expect("count artifacts")
+        arsenal_store::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("count artifacts")
     }
 
     /// The fixture repository's storage backend, resolved from its stored
@@ -2737,7 +2739,7 @@ mod tests {
             .await
             .get("huggingface/acme/streamed/main/model.gguf")
             .await;
-        let row: Option<(i64, String)> = sqlx::query_as(
+        let row: Option<(i64, String)> = arsenal_store::query_as(
             "SELECT size_bytes, checksum_sha256 FROM artifacts \
              WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         )
@@ -3343,9 +3345,8 @@ mod tests {
     /// a Content-Length.")`. Root cause, confirmed by `cargo tree -i
     /// reqwest@0.13.4 -e features`: this crate's `Cargo.toml` requests only
     /// `["json", "stream", "form"]`, but Cargo unifies features for a single
-    /// resolved `reqwest` version across the whole build, and the
-    /// `opensearch` dependency (full-text search) pulls in `reqwest` with
-    /// its `gzip` feature — silently switching EVERY `reqwest::Client` in
+    /// resolved `reqwest` version across the whole build, and enabling gzip in any
+    /// dependency can switch EVERY `reqwest::Client` in
     /// this binary, including the shared upstream client from
     /// `http_client::base_client_builder()`, into auto content-negotiation
     /// mode. That makes the client add `Accept-Encoding: gzip` to outbound
@@ -4052,7 +4053,7 @@ mod tests {
                 .await;
         }
         // Every mutable path expires the moment it is cached.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'cache_ttl_secs', '0')",
         )
@@ -4492,7 +4493,7 @@ mod tests {
         };
         let (member_id, _member_key, member_dir) =
             tdh::create_repo(&f.pool, "local", "huggingface").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -4510,7 +4511,7 @@ mod tests {
         // A full 64-hex digest, so the assertion also shows that a real checksum
         // needs no `CHAR(64)` padding trim.
         let checksum = "b".repeat(64);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts \
              (id, repository_id, name, version, path, storage_key, size_bytes, \
               checksum_sha256, content_type, is_deleted) \
@@ -5621,7 +5622,7 @@ mod range_tests {
     /// Seed `content` into a Local repository at the model's `main/model.bin`.
     async fn seed(
         state: &crate::api::SharedState,
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo: &crate::api::handlers::proxy_helpers::RepoInfo,
         user_id: uuid::Uuid,
         content: &[u8],
@@ -6008,7 +6009,7 @@ mod range_tests {
         };
         let (member_id, member_key, member_dir) =
             tdh::create_repo(&f.pool, "local", "huggingface").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -6152,7 +6153,7 @@ mod cold_head_tests {
         let server = wiremock::MockServer::start().await;
         let (member_id, _member_key, member_dir) =
             tdh::create_repo(&f.pool, "remote", "huggingface").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(server.uri())
             .bind(member_id)
             .execute(&f.pool)

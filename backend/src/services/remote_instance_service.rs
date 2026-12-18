@@ -4,8 +4,8 @@
 //! never needs to hold API keys in the browser. All remote-instance requests
 //! are proxied through the local backend which decrypts the key on-the-fly.
 
+use arsenal_store::{FromRow, Row, StorePool};
 use serde::Serialize;
-use sqlx::{FromRow, PgPool, Row};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -25,8 +25,8 @@ pub struct RemoteInstanceService;
 
 impl RemoteInstanceService {
     /// List all remote instances belonging to `user_id`.
-    pub async fn list(pool: &PgPool, user_id: Uuid) -> Result<Vec<RemoteInstanceResponse>> {
-        let rows: Vec<RemoteInstanceResponse> = sqlx::query_as(
+    pub async fn list(pool: &StorePool, user_id: Uuid) -> Result<Vec<RemoteInstanceResponse>> {
+        let rows: Vec<RemoteInstanceResponse> = arsenal_store::query_as(
             "SELECT id, name, url, created_at FROM remote_instances WHERE user_id = $1 ORDER BY name",
         )
         .bind(user_id)
@@ -38,7 +38,7 @@ impl RemoteInstanceService {
 
     /// Create a new remote instance, encrypting the API key before storage.
     pub async fn create(
-        pool: &PgPool,
+        pool: &StorePool,
         user_id: Uuid,
         name: &str,
         url: &str,
@@ -48,7 +48,7 @@ impl RemoteInstanceService {
         let encrypted = encrypt_credentials(api_key, &key);
         let encrypted_hex = hex::encode(encrypted);
 
-        let row: RemoteInstanceResponse = sqlx::query_as(
+        let row: RemoteInstanceResponse = arsenal_store::query_as(
             r#"INSERT INTO remote_instances (user_id, name, url, api_key_encrypted)
                VALUES ($1, $2, $3, $4)
                RETURNING id, name, url, created_at"#,
@@ -64,13 +64,14 @@ impl RemoteInstanceService {
     }
 
     /// Delete a remote instance (only if it belongs to `user_id`).
-    pub async fn delete(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM remote_instances WHERE id = $1 AND user_id = $2")
-            .bind(id)
-            .bind(user_id)
-            .execute(pool)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    pub async fn delete(pool: &StorePool, id: Uuid, user_id: Uuid) -> Result<()> {
+        let result =
+            arsenal_store::query("DELETE FROM remote_instances WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(user_id)
+                .execute(pool)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound("Remote instance not found".into()));
@@ -79,8 +80,12 @@ impl RemoteInstanceService {
     }
 
     /// Return the (url, decrypted_api_key) for a remote instance.
-    pub async fn get_decrypted(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<(String, String)> {
-        let row = sqlx::query(
+    pub async fn get_decrypted(
+        pool: &StorePool,
+        id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(String, String)> {
+        let row = arsenal_store::query(
             "SELECT url, api_key_encrypted FROM remote_instances WHERE id = $1 AND user_id = $2",
         )
         .bind(id)

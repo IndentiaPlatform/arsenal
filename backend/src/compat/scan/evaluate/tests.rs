@@ -386,7 +386,7 @@ async fn stores_and_reevaluates_violations() {
     };
     let n = Uuid::new_v4().simple().to_string();
     let repo_key = format!("xev-{n}");
-    let repo: Uuid = sqlx::query_scalar(
+    let repo: Uuid = arsenal_store::query_scalar(
         "INSERT INTO repositories (key, name, format, repo_type, storage_backend, storage_path) \
          VALUES ($1, $1, 'npm'::repository_format, 'local', 'filesystem', '/tmp/none') RETURNING id",
     )
@@ -394,7 +394,7 @@ async fn stores_and_reevaluates_violations() {
     .fetch_one(&db)
     .await
     .unwrap();
-    let art: Uuid = sqlx::query_scalar(
+    let art: Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, \
          content_type, storage_key) VALUES ($1, 'p/-/p-1.0.0.tgz', 'p', '1.0.0', 6, $2, \
          'application/octet-stream', 'p') RETURNING id",
@@ -405,7 +405,7 @@ async fn stores_and_reevaluates_violations() {
     .await
     .unwrap();
     let comp_id = format!("npm://xev-{n}:1.0.0");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_components (artifact_id, component_id, short_id, purl, pkg_type, \
          licenses, is_root) VALUES ($1, $2, $2, $2, 'npm', ARRAY['MIT'], true)",
     )
@@ -418,7 +418,7 @@ async fn stores_and_reevaluates_violations() {
         .await
         .unwrap();
     let pname = format!("xev-pol-{n}");
-    let pid: Uuid = sqlx::query_scalar(
+    let pid: Uuid = arsenal_store::query_scalar(
         "INSERT INTO compat_xr_policies (name, type, rules, author, created_at, modified_at) \
          VALUES ($1, 'license', $2, 'admin', now(), now()) RETURNING id",
     )
@@ -430,7 +430,7 @@ async fn stores_and_reevaluates_violations() {
     .fetch_one(&db)
     .await
     .unwrap();
-    let wid: Uuid = sqlx::query_scalar(
+    let wid: Uuid = arsenal_store::query_scalar(
         "INSERT INTO compat_xr_watches (name, active, resources) VALUES ($1, true, $2) RETURNING id",
     )
     .bind(format!("xev-w-{n}"))
@@ -438,16 +438,18 @@ async fn stores_and_reevaluates_violations() {
     .fetch_one(&db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO compat_xr_watch_policies (watch_id, policy_id) VALUES ($1, $2)")
-        .bind(wid)
-        .bind(pid)
-        .execute(&db)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "INSERT INTO compat_xr_watch_policies (watch_id, policy_id) VALUES ($1, $2)",
+    )
+    .bind(wid)
+    .bind(pid)
+    .execute(&db)
+    .await
+    .unwrap();
 
     let watches = active_watches(&db).await.unwrap();
     assert_eq!(evaluate_artifact(&db, art, &watches, &[]).await.unwrap(), 1);
-    let first: (Uuid, String, bool, DateTime<Utc>) = sqlx::query_as(
+    let first: (Uuid, String, bool, DateTime<Utc>) = arsenal_store::query_as(
         "SELECT id, issue_id, is_blocking, created_at FROM compat_xr_violations WHERE artifact_id = $1",
     )
     .bind(art)
@@ -457,19 +459,20 @@ async fn stores_and_reevaluates_violations() {
     assert_eq!((first.1.as_str(), first.2), ("MIT", true));
     // A re-evaluation keeps the row's id and creation time.
     assert_eq!(evaluate_artifact(&db, art, &watches, &[]).await.unwrap(), 1);
-    let again: (Uuid, DateTime<Utc>) =
-        sqlx::query_as("SELECT id, created_at FROM compat_xr_violations WHERE artifact_id = $1")
-            .bind(art)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let again: (Uuid, DateTime<Utc>) = arsenal_store::query_as(
+        "SELECT id, created_at FROM compat_xr_violations WHERE artifact_id = $1",
+    )
+    .bind(art)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(again, (first.0, first.3));
 
     // A change mark is pending until applied; the policy change lifts the
     // violation on the re-evaluation.
     touch(&db).await;
     let mark = pending_change(&db).await.unwrap().expect("pending");
-    sqlx::query("UPDATE compat_xr_policies SET rules = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE compat_xr_policies SET rules = $2 WHERE id = $1")
         .bind(pid)
         .bind(json!([{"name": "r", "criteria": {"banned_licenses": ["GPL-3.0"]}, "actions": {}}]))
         .execute(&db)
@@ -477,26 +480,27 @@ async fn stores_and_reevaluates_violations() {
         .unwrap();
     assert!(reevaluate_all(&db).await.unwrap() >= 1);
     applied(&db, mark).await.unwrap();
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM compat_xr_violations WHERE artifact_id = $1")
-            .bind(art)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let left: i64 = arsenal_store::query_scalar(
+        "SELECT count(*) FROM compat_xr_violations WHERE artifact_id = $1",
+    )
+    .bind(art)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(left, 0);
 
     // An unwatched repository yields nothing; cleanup.
-    sqlx::query("DELETE FROM compat_xr_watches WHERE id = $1")
+    arsenal_store::query("DELETE FROM compat_xr_watches WHERE id = $1")
         .bind(wid)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM compat_xr_policies WHERE id = $1")
+    arsenal_store::query("DELETE FROM compat_xr_policies WHERE id = $1")
         .bind(pid)
         .execute(&db)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo)
         .execute(&db)
         .await

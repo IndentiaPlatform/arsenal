@@ -433,7 +433,7 @@ async fn evaluate_rule(
     .await?;
 
     // Get all non-deleted artifacts in the source repo
-    let artifact_ids: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
+    let artifact_ids: Vec<Uuid> = arsenal_store::query_scalar::<_, Uuid>(
         r#"SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false ORDER BY created_at DESC"#,
     )
     .bind(rule.source_repo_id)
@@ -769,8 +769,8 @@ mod tests {
     // ----------------------------------------------------------------------
 
     #[cfg(test)]
-    async fn seed_rule(pool: &sqlx::PgPool, source: Uuid, target: Uuid) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_rule(pool: &arsenal_store::StorePool, source: Uuid, target: Uuid) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id) \
              VALUES ('r2443', $1, $2) RETURNING id",
         )

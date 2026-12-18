@@ -34,7 +34,7 @@
 //!   (default 25) users of one provider, or more than
 //!   `LDAP_SYNC_MAX_DEACTIVATE_PERCENT` (default 10) percent of them (when
 //!   more than one), deactivates nobody of that provider and logs ERROR;
-//! - one replica runs a pass at a time (session `pg_try_advisory_lock` on a
+//! - one replica runs a pass at a time (session `registry_try_lease` on a
 //!   dedicated connection), each
 //!   directory operation is bounded by [`OP_TIMEOUT`] and the pass by
 //!   [`PASS_TIMEOUT`], and one bound connection per provider is reused for
@@ -44,7 +44,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -273,8 +273,8 @@ pub struct LdapSyncReport {
 }
 
 /// Record the provider a user authenticated through (called at LDAP login).
-pub async fn record_ldap_provider(db: &PgPool, user_id: Uuid, provider_id: Uuid) -> Result<()> {
-    sqlx::query(
+pub async fn record_ldap_provider(db: &StorePool, user_id: Uuid, provider_id: Uuid) -> Result<()> {
+    arsenal_store::query(
         "UPDATE users SET ldap_provider_id = $1 \
          WHERE id = $2 AND auth_provider = 'ldap' \
            AND ldap_provider_id IS DISTINCT FROM $1",
@@ -287,8 +287,8 @@ pub async fn record_ldap_provider(db: &PgPool, user_id: Uuid, provider_id: Uuid)
     Ok(())
 }
 
-async fn active_ldap_users(db: &PgPool) -> Result<Vec<LdapUserRef>> {
-    let rows: Vec<(Uuid, String, String, Option<Uuid>, bool)> = sqlx::query_as(
+async fn active_ldap_users(db: &StorePool) -> Result<Vec<LdapUserRef>> {
+    let rows: Vec<(Uuid, String, String, Option<Uuid>, bool)> = arsenal_store::query_as(
         r#"
         SELECT id, username, external_id, ldap_provider_id, is_admin
         FROM users
@@ -314,7 +314,7 @@ async fn active_ldap_users(db: &PgPool) -> Result<Vec<LdapUserRef>> {
 /// Demote an LDAP admin, revoking their tokens in the same step: before the
 /// write (so nothing issued from here on outlives it) and after it (so a
 /// cache refilled in between is dropped). Returns whether it changed.
-async fn demote_ldap_admin(db: &PgPool, user_id: Uuid) -> Result<bool> {
+async fn demote_ldap_admin(db: &StorePool, user_id: Uuid) -> Result<bool> {
     invalidate_user_token_cache_entries(user_id);
     invalidate_user_tokens(user_id);
     let changed = set_ldap_admin(db, user_id, false).await?;
@@ -324,8 +324,12 @@ async fn demote_ldap_admin(db: &PgPool, user_id: Uuid) -> Result<bool> {
 }
 
 /// The LDAP-managed groups (of this provider) the user is a member of now.
-async fn managed_group_names(db: &PgPool, user_id: Uuid, provider_id: Uuid) -> Result<Vec<String>> {
-    sqlx::query_scalar(
+async fn managed_group_names(
+    db: &StorePool,
+    user_id: Uuid,
+    provider_id: Uuid,
+) -> Result<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT g.name FROM user_group_members m JOIN groups g ON g.id = m.group_id \
          WHERE m.user_id = $1 AND g.external_source = 'ldap' AND g.external_provider_id = $2",
     )
@@ -337,7 +341,7 @@ async fn managed_group_names(db: &PgPool, user_id: Uuid, provider_id: Uuid) -> R
 }
 
 async fn apply_group_sync(
-    db: &PgPool,
+    db: &StorePool,
     user_id: Uuid,
     provider_id: Uuid,
     names: &[String],
@@ -359,18 +363,19 @@ async fn apply_group_sync(
     }
 }
 
-async fn active_admin_count(db: &PgPool) -> Result<usize> {
-    let n: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = true AND is_active = true")
-            .fetch_one(db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+async fn active_admin_count(db: &StorePool) -> Result<usize> {
+    let n: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE is_admin = true AND is_active = true",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(n.max(0) as usize)
 }
 
 /// Set an LDAP user's `is_admin`; returns whether it changed.
-async fn set_ldap_admin(db: &PgPool, user_id: Uuid, is_admin: bool) -> Result<bool> {
-    let changed: Option<Uuid> = sqlx::query_scalar(
+async fn set_ldap_admin(db: &StorePool, user_id: Uuid, is_admin: bool) -> Result<bool> {
+    let changed: Option<Uuid> = arsenal_store::query_scalar(
         "UPDATE users SET is_admin = $1, updated_at = NOW() \
          WHERE id = $2 AND auth_provider = 'ldap' AND is_active = true AND is_admin <> $1 \
          RETURNING id",
@@ -477,7 +482,7 @@ impl ProviderCtx {
     /// read with an empty memberOf must not prune everyone in one pass).
     async fn resync(
         &mut self,
-        db: &PgPool,
+        db: &StorePool,
         user: &LdapUserRef,
         info: &LdapUserInfo,
         report: &mut LdapSyncReport,
@@ -543,20 +548,19 @@ impl ProviderCtx {
 /// One reconcile pass over every enabled LDAP provider (#3830). Returns
 /// `skipped_locked` when another replica is running one.
 pub async fn run_ldap_sync(
-    db: &PgPool,
+    db: &StorePool,
     auth: &AuthService,
     settings: &LdapSyncSettings,
 ) -> Result<LdapSyncReport> {
     // Session-level lock on a dedicated connection taken out of the pool:
     // no transaction sits idle for the length of the pass, and if this task
     // dies the connection closes and Postgres releases the lock.
-    use sqlx::Connection;
     let mut lock_conn = db
         .acquire()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .detach();
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+    let locked: bool = arsenal_store::query_scalar("SELECT registry_try_lease($1)")
         .bind(LDAP_SYNC_LOCK_ID)
         .fetch_one(&mut lock_conn)
         .await
@@ -577,7 +581,7 @@ pub async fn run_ldap_sync(
                 "LDAP directory reconcile pass timed out".into(),
             ))
         });
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+    let _ = arsenal_store::query("SELECT registry_release($1)")
         .bind(LDAP_SYNC_LOCK_ID)
         .execute(&mut lock_conn)
         .await;
@@ -605,7 +609,7 @@ pub async fn run_ldap_sync(
 }
 
 async fn run_pass(
-    db: &PgPool,
+    db: &StorePool,
     auth: &AuthService,
     settings: &LdapSyncSettings,
 ) -> Result<LdapSyncReport> {
@@ -989,7 +993,7 @@ mod tests {
     }
 
     async fn provider(
-        pool: &PgPool,
+        pool: &StorePool,
         name: &str,
         port: u16,
         user_filter: &str,
@@ -1025,7 +1029,7 @@ mod tests {
     }
 
     async fn insert_user(
-        pool: &PgPool,
+        pool: &StorePool,
         username: &str,
         dn: &str,
         provider_id: Option<Uuid>,
@@ -1033,7 +1037,7 @@ mod tests {
         auth_provider: &str,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, auth_provider, external_id, is_active, \
              is_admin, ldap_provider_id) \
              VALUES ($1, $2, $3, $4::auth_provider, $5, true, $6, $7)",
@@ -1051,15 +1055,15 @@ mod tests {
         id
     }
 
-    async fn flags(pool: &PgPool, id: Uuid) -> (bool, bool) {
-        sqlx::query_as("SELECT is_active, is_admin FROM users WHERE id = $1")
+    async fn flags(pool: &StorePool, id: Uuid) -> (bool, bool) {
+        arsenal_store::query_as("SELECT is_active, is_admin FROM users WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
             .unwrap()
     }
 
-    fn auth(pool: &PgPool) -> AuthService {
+    fn auth(pool: &StorePool) -> AuthService {
         AuthService::new(
             pool.clone(),
             std::sync::Arc::new(crate::config::Config::test_config()),
@@ -1316,7 +1320,7 @@ mod tests {
         };
         let pool = &iso.pool;
         let mut other = pool.begin().await.unwrap();
-        let _: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        let _: bool = arsenal_store::query_scalar("SELECT registry_try_tx_lease($1)")
             .bind(LDAP_SYNC_LOCK_ID)
             .fetch_one(&mut *other)
             .await
@@ -1345,7 +1349,7 @@ mod tests {
         let alice = insert_user(pool, "alice", &dn("alice", "people"), None, false, "ldap").await;
         record_ldap_provider(pool, alice, corp).await.unwrap();
         let recorded: Option<Uuid> =
-            sqlx::query_scalar("SELECT ldap_provider_id FROM users WHERE id = $1")
+            arsenal_store::query_scalar("SELECT ldap_provider_id FROM users WHERE id = $1")
                 .bind(alice)
                 .fetch_one(pool)
                 .await
@@ -1464,7 +1468,7 @@ mod tests {
         let pool = &iso.pool;
         // Migrations may seed a built-in admin; this test needs the LDAP
         // user to be the only active admin.
-        sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
+        arsenal_store::query("UPDATE users SET is_admin = false WHERE is_admin = true")
             .execute(pool)
             .await
             .unwrap();
@@ -1498,7 +1502,7 @@ mod tests {
             return;
         };
         let pool = &iso.pool;
-        sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
+        arsenal_store::query("UPDATE users SET is_admin = false WHERE is_admin = true")
             .execute(pool)
             .await
             .unwrap();
@@ -1541,7 +1545,7 @@ mod tests {
             return;
         };
         let pool = &iso.pool;
-        sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
+        arsenal_store::query("UPDATE users SET is_admin = false WHERE is_admin = true")
             .execute(pool)
             .await
             .unwrap();
@@ -1555,8 +1559,8 @@ mod tests {
         assert_eq!(flags(pool, ben).await, (true, true));
     }
 
-    async fn ldap_memberships(pool: &PgPool, user_id: Uuid) -> i64 {
-        sqlx::query_scalar(
+    async fn ldap_memberships(pool: &StorePool, user_id: Uuid) -> i64 {
+        arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM user_group_members m JOIN groups g ON g.id = m.group_id \
              WHERE m.user_id = $1 AND g.external_source = 'ldap'",
         )

@@ -485,7 +485,7 @@ mod common;
 //         still gets 200 with the row. Covers `/checks` and `/checks/:id`.
 //
 // DB-gated (this is the one live-DB seam in this file); run with:
-//   DATABASE_URL="postgresql://.../artifact_registry" \
+//   node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //     cargo test --test security_regression_tests -- --ignored
 // ---------------------------------------------------------------------------
 mod qc_metadata_leak_2437 {
@@ -495,10 +495,10 @@ mod qc_metadata_leak_2437 {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use arsenal_store::StorePool;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Extension;
-    use sqlx::PgPool;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -510,9 +510,9 @@ mod qc_metadata_leak_2437 {
 
     use super::common;
 
-    fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+    fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: storage_path.into(),
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             setup_password_hint: None,
@@ -543,12 +543,12 @@ mod qc_metadata_leak_2437 {
         }
     }
 
-    async fn create_private_repo(pool: &PgPool) -> (Uuid, String) {
+    async fn create_private_repo(pool: &StorePool) -> (Uuid, String) {
         let id = Uuid::new_v4();
         let key = format!("qc2437-{}", &id.to_string()[..8]);
         let dir = std::env::temp_dir().join(&key);
         std::fs::create_dir_all(&dir).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'rpm'::repository_format, false)",
         )
@@ -561,9 +561,9 @@ mod qc_metadata_leak_2437 {
         (id, dir.to_string_lossy().to_string())
     }
 
-    async fn seed_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact(pool: &StorePool, repo_id: Uuid) -> Uuid {
         let path = format!("qc2437/{}", Uuid::new_v4());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by) \
              VALUES ($1, $2, 'qc2437', '1.0', 1, 'deadbeef', 'application/octet-stream', $3, NULL) \
@@ -577,8 +577,8 @@ mod qc_metadata_leak_2437 {
         .expect("seed artifact")
     }
 
-    async fn seed_check(pool: &PgPool, repo_id: Uuid, artifact_id: Uuid) -> Uuid {
-        sqlx::query_scalar::<_, Uuid>(
+    async fn seed_check(pool: &StorePool, repo_id: Uuid, artifact_id: Uuid) -> Uuid {
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO quality_check_results (artifact_id, repository_id, check_type, status) \
              VALUES ($1, $2, 'metadata', 'completed') RETURNING id",
         )
@@ -589,8 +589,8 @@ mod qc_metadata_leak_2437 {
         .expect("seed quality_check_result")
     }
 
-    async fn grant_member(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-        sqlx::query(
+    async fn grant_member(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) \
              SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
              ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -628,21 +628,21 @@ mod qc_metadata_leak_2437 {
         }
     }
 
-    async fn cleanup(pool: &PgPool, repo_id: Uuid, users: &[Uuid]) {
-        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+    async fn cleanup(pool: &StorePool, repo_id: Uuid, users: &[Uuid]) {
+        let _ = arsenal_store::query("DELETE FROM role_assignments WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
         for u in users {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(u)
                 .execute(pool)
                 .await;
@@ -650,9 +650,9 @@ mod qc_metadata_leak_2437 {
     }
 
     #[tokio::test]
-    #[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
     async fn regression_2437_cross_repo_qc_metadata_bola() {
-        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
             .await
             .unwrap();
 
@@ -742,7 +742,7 @@ mod qc_metadata_leak_2437 {
 //         fresh repo).
 //
 // DB-gated; run with:
-//   DATABASE_URL="postgresql://.../artifact_registry" \
+//   node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //     cargo test --test security_regression_tests -- --ignored
 // ---------------------------------------------------------------------------
 mod age_gate_config_2264 {
@@ -752,10 +752,10 @@ mod age_gate_config_2264 {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use arsenal_store::StorePool;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Extension;
-    use sqlx::PgPool;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -765,9 +765,9 @@ mod age_gate_config_2264 {
     use arsenal_backend::config::Config;
     use arsenal_backend::models::access_scope::AccessScope;
 
-    fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+    fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: storage_path.into(),
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             ..Default::default()
@@ -811,12 +811,12 @@ mod age_gate_config_2264 {
 
     /// Insert a remote npm repo (age-gate columns keep migration-146 defaults).
     /// Returns (repo id, repo key, storage dir).
-    async fn create_remote_repo(pool: &PgPool) -> (Uuid, String, String) {
+    async fn create_remote_repo(pool: &StorePool) -> (Uuid, String, String) {
         let id = Uuid::new_v4();
         let key = format!("ag2264-{}", &id.to_string()[..8]);
         let dir = std::env::temp_dir().join(&key);
         std::fs::create_dir_all(&dir).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
              VALUES ($1, $2, $2, $3, 'remote', 'npm'::repository_format, 'https://registry.npmjs.org')",
         )
@@ -831,10 +831,10 @@ mod age_gate_config_2264 {
 
     /// Insert a non-admin user holding exactly the repository `read` action on
     /// `repo_id`: a caller who can read the repository but not administer it.
-    async fn create_reader(pool: &PgPool, repo_id: Uuid) -> Uuid {
+    async fn create_reader(pool: &StorePool, repo_id: Uuid) -> Uuid {
         let user_id = Uuid::new_v4();
         let username = format!("ag2264-reader-{}", &user_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
              VALUES ($1, $2, $3, 'unused', 'local', false, true)",
         )
@@ -844,7 +844,7 @@ mod age_gate_config_2264 {
         .execute(pool)
         .await
         .expect("insert reader user");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ('user', $1, 'repository', $2, ARRAY['read'])",
         )
@@ -884,9 +884,9 @@ mod age_gate_config_2264 {
     }
 
     #[tokio::test]
-    #[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
     async fn regression_2264_age_gate_config_admin_only() {
-        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
             .await
             .unwrap();
         let (repo_id, key, storage) = create_remote_repo(&pool).await;
@@ -945,15 +945,15 @@ mod age_gate_config_2264 {
         assert_eq!(v["enabled"], false);
         assert_eq!(v["min_age_days"], 7);
 
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(reader_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -982,7 +982,7 @@ mod age_gate_config_2264 {
 //         gets 200 on reads + generate.
 //
 // DB-gated; run with:
-//   DATABASE_URL="postgresql://.../artifact_registry" \
+//   node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //     cargo test --test security_regression_tests -- --ignored
 // ---------------------------------------------------------------------------
 mod scan_sbom_leak_2439 {
@@ -992,10 +992,10 @@ mod scan_sbom_leak_2439 {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use arsenal_store::StorePool;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Extension;
-    use sqlx::PgPool;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -1007,9 +1007,9 @@ mod scan_sbom_leak_2439 {
 
     use super::common;
 
-    fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+    fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: storage_path.into(),
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             setup_password_hint: None,
@@ -1038,12 +1038,12 @@ mod scan_sbom_leak_2439 {
         }
     }
 
-    async fn create_private_repo(pool: &PgPool) -> (Uuid, String) {
+    async fn create_private_repo(pool: &StorePool) -> (Uuid, String) {
         let id = Uuid::new_v4();
         let key = format!("sc2439-{}", &id.to_string()[..8]);
         let dir = std::env::temp_dir().join(&key);
         std::fs::create_dir_all(&dir).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'rpm'::repository_format, false)",
         )
@@ -1056,9 +1056,9 @@ mod scan_sbom_leak_2439 {
         (id, dir.to_string_lossy().to_string())
     }
 
-    async fn seed_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact(pool: &StorePool, repo_id: Uuid) -> Uuid {
         let path = format!("sc2439/{}", Uuid::new_v4());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by) \
              VALUES ($1, $2, 'sc2439', '1.0', 1, 'deadbeef', 'application/octet-stream', $3, NULL) \
@@ -1073,8 +1073,8 @@ mod scan_sbom_leak_2439 {
     }
 
     /// Seed a completed scan + one finding for (repo, artifact). Returns scan id.
-    async fn seed_scan(pool: &PgPool, repo_id: Uuid, artifact_id: Uuid) -> Uuid {
-        let scan_id: Uuid = sqlx::query_scalar(
+    async fn seed_scan(pool: &StorePool, repo_id: Uuid, artifact_id: Uuid) -> Uuid {
+        let scan_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                  findings_count, started_at, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', 1, NOW(), NOW()) RETURNING id",
@@ -1084,7 +1084,7 @@ mod scan_sbom_leak_2439 {
         .fetch_one(pool)
         .await
         .expect("seed scan_result");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
                  source, is_acknowledged) \
              VALUES ($1, $2, 'critical', 'seed', 'CVE-2024-1212', 'trivy', false)",
@@ -1097,8 +1097,8 @@ mod scan_sbom_leak_2439 {
         scan_id
     }
 
-    async fn grant_member(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-        sqlx::query(
+    async fn grant_member(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) \
              SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
              ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -1145,8 +1145,8 @@ mod scan_sbom_leak_2439 {
         }
     }
 
-    async fn cleanup(pool: &PgPool, repo_id: Uuid, users: &[Uuid]) {
-        let _ = sqlx::query(
+    async fn cleanup(pool: &StorePool, repo_id: Uuid, users: &[Uuid]) {
+        let _ = arsenal_store::query(
             "DELETE FROM scan_findings WHERE scan_result_id IN \
              (SELECT id FROM scan_results WHERE repository_id = $1)",
         )
@@ -1159,27 +1159,27 @@ mod scan_sbom_leak_2439 {
             "role_assignments",
             "artifacts",
         ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(&*format!(
                 "DELETE FROM {tbl} WHERE repository_id = $1"
             )))
             .bind(repo_id)
             .execute(pool)
             .await;
         }
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
         for u in users {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(u)
                 .execute(pool)
                 .await;
         }
     }
 
-    async fn sbom_count(pool: &PgPool, artifact_id: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1")
+    async fn sbom_count(pool: &StorePool, artifact_id: Uuid) -> i64 {
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1")
             .bind(artifact_id)
             .fetch_one(pool)
             .await
@@ -1187,9 +1187,9 @@ mod scan_sbom_leak_2439 {
     }
 
     #[tokio::test]
-    #[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
     async fn regression_2439_cross_repo_scan_sbom_bola() {
-        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
             .await
             .unwrap();
 
@@ -1302,12 +1302,13 @@ mod scan_sbom_leak_2439 {
 
         // --- convert_sbom (#2439 residual): non-member 404 + no convert row;
         //     member 200. Use the SBOM the member just generated. ------------
-        let sbom_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM sbom_documents WHERE artifact_id = $1 LIMIT 1")
-                .bind(artifact_id)
-                .fetch_one(&pool)
-                .await
-                .expect("member-generated sbom must exist");
+        let sbom_id: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM sbom_documents WHERE artifact_id = $1 LIMIT 1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .expect("member-generated sbom must exist");
 
         let (status, body) = send(
             sb(),
@@ -1320,7 +1321,7 @@ mod scan_sbom_leak_2439 {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "non-member convert must 404");
         assert_no_leak(&body);
-        let spdx_rows: i64 = sqlx::query_scalar(
+        let spdx_rows: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1 AND format = 'spdx'",
         )
         .bind(artifact_id)
@@ -1396,7 +1397,7 @@ mod scan_sbom_leak_2439 {
 //         200. Fresh-slot pool validation exercises the remaining routes.
 //
 // DB-gated; run with:
-//   DATABASE_URL="postgresql://.../artifact_registry" \
+//   node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //     cargo test --test security_regression_tests -- --ignored
 // ---------------------------------------------------------------------------
 mod xrepo_authz_2443 {
@@ -1404,10 +1405,10 @@ mod xrepo_authz_2443 {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use arsenal_store::StorePool;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Extension;
-    use sqlx::PgPool;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -1419,9 +1420,9 @@ mod xrepo_authz_2443 {
 
     use super::common;
 
-    fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+    fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: storage_path.into(),
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             setup_password_hint: None,
@@ -1450,12 +1451,12 @@ mod xrepo_authz_2443 {
         }
     }
 
-    async fn create_private_repo(pool: &PgPool, tag: &str) -> Uuid {
+    async fn create_private_repo(pool: &StorePool, tag: &str) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("sc2443-{}-{}", tag, &id.to_string()[..8]);
         let dir = std::env::temp_dir().join(&key);
         std::fs::create_dir_all(&dir).expect("create storage dir");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'rpm'::repository_format, false)",
         )
@@ -1468,9 +1469,9 @@ mod xrepo_authz_2443 {
         id
     }
 
-    async fn seed_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact(pool: &StorePool, repo_id: Uuid) -> Uuid {
         let path = format!("sc2443/{}", Uuid::new_v4());
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key, uploaded_by) \
              VALUES ($1, $2, 'sc2443', '1.0', 1, 'deadbeef', 'application/octet-stream', $3, NULL) \
@@ -1484,8 +1485,8 @@ mod xrepo_authz_2443 {
         .expect("seed artifact")
     }
 
-    async fn grant_member(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-        sqlx::query(
+    async fn grant_member(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id, repository_id) \
              SELECT $1, r.id, $2 FROM roles r WHERE r.name = 'developer' \
              ON CONFLICT (user_id, role_id, repository_id) DO NOTHING",
@@ -1507,33 +1508,31 @@ mod xrepo_authz_2443 {
         (status, String::from_utf8_lossy(&bytes).to_string())
     }
 
-    async fn cleanup(pool: &PgPool, repos: &[Uuid], users: &[Uuid]) {
+    async fn cleanup(pool: &StorePool, repos: &[Uuid], users: &[Uuid]) {
         for r in repos {
-            for tbl in [
-                "promotion_approvals",
-                "promotion_rules",
-                "curation_packages",
-                "curation_rules",
-                "role_assignments",
-                "artifacts",
+            for sql in [
+                "DELETE FROM promotion_approvals WHERE source_repo_id = $1 OR target_repo_id = $1",
+                "DELETE FROM promotion_rules WHERE source_repo_id = $1 OR target_repo_id = $1",
+                "DELETE FROM curation_packages WHERE staging_repo_id = $1 OR remote_repo_id = $1",
+                "DELETE FROM curation_rules WHERE staging_repo_id = $1",
+                "DELETE FROM role_assignments WHERE repository_id = $1",
+                "DELETE FROM artifacts WHERE repository_id = $1",
             ] {
-                let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
-                    "DELETE FROM {tbl} WHERE staging_repo_id = $1 OR source_repo_id = $1 \
-                     OR repository_id = $1 OR remote_repo_id = $1 OR target_repo_id = $1"
-                )))
-                .bind(r)
-                .execute(pool)
-                .await;
+                arsenal_store::query(sql)
+                    .bind(r)
+                    .execute(pool)
+                    .await
+                    .expect("clean repository fixture");
             }
         }
         for r in repos {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(r)
                 .execute(pool)
                 .await;
         }
         for u in users {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(u)
                 .execute(pool)
                 .await;
@@ -1541,9 +1540,9 @@ mod xrepo_authz_2443 {
     }
 
     #[tokio::test]
-    #[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
     async fn regression_2443_cross_repo_subresource_bola() {
-        let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+        let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
             .await
             .unwrap();
 
@@ -1556,7 +1555,7 @@ mod xrepo_authz_2443 {
         grant_member(&pool, src, user_a).await;
         let artifact_id = seed_artifact(&pool, src).await;
 
-        let rule_id: Uuid = sqlx::query_scalar(
+        let rule_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id) \
              VALUES ('sc2443', $1, $2) RETURNING id",
         )
@@ -1566,7 +1565,7 @@ mod xrepo_authz_2443 {
         .await
         .expect("seed rule");
 
-        let approval_id: Uuid = sqlx::query_scalar(
+        let approval_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO promotion_approvals \
              (artifact_id, source_repo_id, target_repo_id, requested_by, status) \
              VALUES ($1, $2, $3, $4, 'pending') RETURNING id",
@@ -1579,7 +1578,7 @@ mod xrepo_authz_2443 {
         .await
         .expect("seed approval");
 
-        let pkg_id: Uuid = sqlx::query_scalar(
+        let pkg_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO curation_packages \
              (staging_repo_id, remote_repo_id, format, package_name, version, upstream_path) \
              VALUES ($1, $2, 'rpm', 'sc2443', '1.0', '/sc2443') RETURNING id",
@@ -1590,7 +1589,7 @@ mod xrepo_authz_2443 {
         .await
         .expect("seed curation package");
 
-        let cur_rule_id: Uuid = sqlx::query_scalar(
+        let cur_rule_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO curation_rules \
              (staging_repo_id, package_pattern, version_constraint, architecture, action, \
               priority, reason, enabled) \
@@ -1686,7 +1685,7 @@ mod xrepo_authz_2443 {
 //         request is refused so no anonymous capability is ever issued.
 //
 // No live DB: an anonymous request resolves no credential and never reaches
-// Postgres, so these run in the Tier 1 default set. The credentialed half —
+// Graph, so these run in the Tier 1 default set. The credentialed half —
 // that a real login still passes on the same paths — needs bcrypt against a
 // user row and is the `#[ignore]`d case at the end of this module.
 // ---------------------------------------------------------------------------
@@ -1696,12 +1695,12 @@ mod guest_access_oci_3854 {
     #![allow(clippy::disallowed_methods)]
     use std::sync::Arc;
 
+    use arsenal_store::driver::PoolOptions;
     use axum::body::Body;
     use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
     use axum::http::{Request, Response, StatusCode};
     use axum::middleware::from_fn_with_state;
     use axum::Router;
-    use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
     use arsenal_backend::api::handlers::oci_v2;
@@ -1735,15 +1734,15 @@ mod guest_access_oci_3854 {
     /// reach it: no credential resolves before any query is issued. A short
     /// acquire deadline turns a regression that *did* start touching the DB
     /// into a prompt failure rather than a 30s stall.
-    fn unreachable_pool() -> sqlx::PgPool {
-        PgPoolOptions::new()
+    fn unreachable_pool() -> arsenal_store::StorePool {
+        PoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy("postgresql://localhost/__guest_access_oci_3854__")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("lazy connect does not contact the DB")
     }
 
-    fn state(guest_access_enabled: bool, pool: sqlx::PgPool) -> GuestAccessState {
+    fn state(guest_access_enabled: bool, pool: arsenal_store::StorePool) -> GuestAccessState {
         let config = Config {
             jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
             guest_access_enabled,
@@ -1908,12 +1907,12 @@ mod guest_access_oci_3854 {
     // `/v2/token`, and `token()` is what refuses the anonymous mint.
 
     fn real_state(
-        pool: sqlx::PgPool,
+        pool: arsenal_store::StorePool,
         storage_path: &str,
         guest_access_enabled: bool,
     ) -> SharedState {
         let config = Config {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
             storage_path: storage_path.into(),
             jwt_secret: JWT_SECRET.into(),
             setup_password_hint: None,
@@ -1963,16 +1962,22 @@ mod guest_access_oci_3854 {
 
     /// Give `user_id` a real bcrypt password and return its username, so the
     /// OAuth2 password grant (what `docker login` sends) can authenticate it.
-    async fn with_password(pool: &sqlx::PgPool, user_id: uuid::Uuid, password: &str) -> String {
+    async fn with_password(
+        pool: &arsenal_store::StorePool,
+        user_id: uuid::Uuid,
+        password: &str,
+    ) -> String {
         let hash = AuthService::hash_password(password)
             .await
             .expect("hash the test password");
-        sqlx::query_scalar("UPDATE users SET password_hash = $1 WHERE id = $2 RETURNING username")
-            .bind(&hash)
-            .bind(user_id)
-            .fetch_one(pool)
-            .await
-            .expect("store the password hash")
+        arsenal_store::query_scalar(
+            "UPDATE users SET password_hash = $1 WHERE id = $2 RETURNING username",
+        )
+        .bind(&hash)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("store the password hash")
     }
 
     #[tokio::test]
@@ -2020,10 +2025,13 @@ mod guest_access_oci_3854 {
     /// Seed a `public` Local docker repository holding one manifest, the way a
     /// push does: the repository row, the manifest object in storage, and the
     /// tag row that points at it. Returns `(repo_id, key, tag_digest)`.
-    async fn seed_public_image(pool: &sqlx::PgPool, storage_path: &str) -> (uuid::Uuid, String) {
+    async fn seed_public_image(
+        pool: &arsenal_store::StorePool,
+        storage_path: &str,
+    ) -> (uuid::Uuid, String) {
         let id = uuid::Uuid::new_v4();
         let key = format!("ak3854-{}", &id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
         )
@@ -2061,7 +2069,7 @@ mod guest_access_oci_3854 {
             .await
             .expect("write the manifest object");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, $2, 'latest', $3, 'application/vnd.oci.image.manifest.v1+json')",
         )
@@ -2157,15 +2165,15 @@ mod guest_access_oci_3854 {
             None => None,
         };
 
-        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -2214,7 +2222,7 @@ mod guest_access_oci_3854 {
         let hash = AuthService::hash_password(password)
             .await
             .expect("hash the test password");
-        let username: String = sqlx::query_scalar(
+        let username: String = arsenal_store::query_scalar(
             "UPDATE users SET password_hash = $1 WHERE id = $2 RETURNING username",
         )
         .bind(&hash)
@@ -2244,7 +2252,7 @@ mod guest_access_oci_3854 {
             );
         }
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;

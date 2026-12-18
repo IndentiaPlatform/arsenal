@@ -13,10 +13,10 @@
 //! latch the flag to `false` once the DB confirms completion. On DB errors
 //! the lock is kept (fail closed).
 //!
-//! These tests require PostgreSQL with all migrations applied:
+//! These tests require an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:5432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test setup_replica_unlock_tests -- --ignored
 //! ```
 
@@ -27,11 +27,11 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use axum::{middleware, Router};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ fn make_test_config() -> Config {
     cfg
 }
 
-fn build_state(pool: PgPool, cfg: Config) -> SharedState {
+fn build_state(pool: StorePool, cfg: Config) -> SharedState {
     let storage: Arc<dyn StorageBackend> = Arc::new(FilesystemStorage::new(&cfg.storage_path));
     let registry = Arc::new(StorageRegistry::new(
         std::collections::HashMap::new(),
@@ -119,12 +119,12 @@ fn mint_admin_jwt(auth_service: &AuthService, user_id: Uuid, username: &str) -> 
 
 /// Insert a bootstrap-style local admin named `username`: `is_admin = true`,
 /// `must_change_password = true`, known "initialization" password.
-async fn insert_pending_admin(pool: &PgPool, username: &str) -> (Uuid, String) {
+async fn insert_pending_admin(pool: &StorePool, username: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let pw_hash = AuthService::hash_password(INIT_PASSWORD)
         .await
         .expect("hash");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider,
                            is_admin, is_active, must_change_password,
@@ -149,7 +149,7 @@ async fn insert_pending_admin(pool: &PgPool, username: &str) -> (Uuid, String) {
 async fn isolated_db() -> arsenal_backend::testing::IsolatedDb {
     arsenal_backend::testing::try_isolated_pool()
         .await
-        .expect("isolated test database (DATABASE_URL must be set)")
+        .expect("isolated test database (INDENTIADB_URL must be set)")
 }
 
 /// Serve the first-time password change for `user_id` through the real
@@ -157,7 +157,7 @@ async fn isolated_db() -> arsenal_backend::testing::IsolatedDb {
 /// with the initialization password would.
 async fn change_own_password(
     state: &SharedState,
-    pool: &PgPool,
+    pool: &StorePool,
     user_id: Uuid,
     username: &str,
 ) -> (StatusCode, String) {
@@ -190,8 +190,8 @@ async fn change_own_password(
     status_and_body(resp).await
 }
 
-async fn cleanup(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+async fn cleanup(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
@@ -228,7 +228,7 @@ async fn get_path(app: &Router, path: &str) -> (StatusCode, String) {
 /// never cleared, so it keeps blocking and keeps reporting setup mode
 /// until the process is restarted.
 #[tokio::test]
-#[ignore] // requires PostgreSQL (DATABASE_URL)
+#[ignore] // requires a disposable IndentiaDB tenant (INDENTIADB_URL)
 async fn peer_replica_unlocks_without_restart_after_setup_completes() {
     let iso = isolated_db().await;
     let pool = iso.pool.clone();
@@ -308,7 +308,7 @@ async fn peer_replica_unlocks_without_restart_after_setup_completes() {
 /// `admin`; only `admin`'s own rotation unlocks. Pre-fix, any user that had a
 /// pending flag cleared the replica's gate on rotation.
 #[tokio::test]
-#[ignore] // requires PostgreSQL (DATABASE_URL)
+#[ignore] // requires a disposable IndentiaDB tenant (INDENTIADB_URL)
 async fn other_admin_rotating_does_not_unlock_setup_4634() {
     let iso = isolated_db().await;
     let pool = iso.pool.clone();
@@ -346,7 +346,7 @@ async fn other_admin_rotating_does_not_unlock_setup_4634() {
 /// a replica that believes setup is pending must KEEP blocking rather
 /// than fall open.
 #[tokio::test]
-#[ignore] // requires PostgreSQL (DATABASE_URL)
+#[ignore] // requires a disposable IndentiaDB tenant (INDENTIADB_URL)
 async fn guard_keeps_lock_when_db_recheck_fails() {
     // Dedicated pool so closing it cannot disturb other tests.
     let dedicated = require_db_pool().await;

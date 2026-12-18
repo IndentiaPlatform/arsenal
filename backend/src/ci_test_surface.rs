@@ -54,23 +54,23 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "download_ticket_tests",
-        "reads TEST_BASE_URL and drives a running HTTP backend; CI provisions Postgres only",
+        "needs a dedicated running HTTP backend via TEST_BASE_URL and its own fixtures",
     ),
     (
         "integration_tests",
-        "reads TEST_BASE_URL and drives a running HTTP backend; CI provisions Postgres only",
+        "needs a dedicated running HTTP backend via TEST_BASE_URL and its own fixtures",
     ),
     (
         "replication_integration",
-        "reads TEST_BASE_URL and drives a running HTTP backend; CI provisions Postgres only",
+        "needs a dedicated running HTTP backend via TEST_BASE_URL and its own fixtures",
     ),
     (
         "storage_backend_tests",
-        "reads TEST_BASE_URL and drives a running HTTP backend; CI provisions Postgres only",
+        "needs a dedicated running HTTP backend via TEST_BASE_URL and its own fixtures",
     ),
     (
         "tag_filtered_replication_tests",
-        "reads TEST_BASE_URL and drives a running HTTP backend; CI provisions Postgres only",
+        "needs a dedicated running HTTP backend via TEST_BASE_URL and its own fixtures",
     ),
 ];
 
@@ -442,10 +442,10 @@ mod tests {
 fn plain() {}
 
 #[tokio::test]
-#[ignore] // requires PostgreSQL
+#[ignore] // requires an IndentiaDB tenant
 async fn db_backed() {}
 
-#[ignore = "requires DATABASE_URL"]
+#[ignore = "requires INDENTIADB_URL"]
 #[tokio::test]
 // a comment between attrs and fn
 async fn db_backed_reversed_attrs() {}

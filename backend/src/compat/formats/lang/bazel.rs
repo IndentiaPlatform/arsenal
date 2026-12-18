@@ -333,7 +333,7 @@ pub async fn after_forward(
 /// Rewrite the generated files of `module` from what is stored.
 async fn rebuild(state: &SharedState, repo: &FmtRepo, module: &str) -> Result<(), String> {
     let prefix = format!("{MODULES}/{module}/");
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false AND starts_with(path, $2)",
     )
@@ -384,7 +384,7 @@ async fn rebuild(state: &SharedState, repo: &FmtRepo, module: &str) -> Result<()
 
 /// The modules with stored files.
 async fn modules(state: &SharedState, repo: &FmtRepo) -> Result<Vec<String>, String> {
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT split_part(path, '/', 2) FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false AND starts_with(path, 'modules/') \
          UNION SELECT DISTINCT split_part(path, '/', 2) FROM compat_properties \

@@ -95,7 +95,7 @@ pub async fn serve(
     }
     let path = path.trim_matches('/');
     let image = image_of(path)?;
-    let repo_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+    let repo_id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(key)
         .fetch_optional(&state.db)
         .await

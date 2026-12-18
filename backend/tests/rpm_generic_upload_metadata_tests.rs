@@ -11,10 +11,10 @@
 //! 3. non-RPM companion objects in an RPM repo record no metadata and never
 //!    fail the upload.
 //!
-//! Requires a PostgreSQL database with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test rpm_generic_upload_metadata_tests -- --ignored
 //! ```
 
@@ -26,9 +26,9 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -48,9 +48,9 @@ const TEST_RPM_SOURCE_RPM: &str = "ak-meta-test-1.0-1.src.rpm";
 // Test helpers
 // ===========================================================================
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let config = Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -81,9 +81,9 @@ fn admin_auth(user_id: Uuid) -> AuthExtension {
     }
 }
 
-async fn create_admin_user(pool: &PgPool) -> Uuid {
+async fn create_admin_user(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active) \
          VALUES ($1, $2, $3, NULL, 'local', true, true)",
     )
@@ -97,12 +97,12 @@ async fn create_admin_user(pool: &PgPool) -> Uuid {
 }
 
 /// Create an rpm-format local repo. Returns (repo_id, key, storage_path).
-async fn create_rpm_repo(pool: &PgPool, label: &str) -> (Uuid, String, PathBuf) {
+async fn create_rpm_repo(pool: &StorePool, label: &str) -> (Uuid, String, PathBuf) {
     let id = Uuid::new_v4();
     let key = format!("rpm2588-{}-{}", label, &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(&key);
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, 'local', 'rpm'::repository_format, true)",
     )
@@ -115,7 +115,7 @@ async fn create_rpm_repo(pool: &PgPool, label: &str) -> (Uuid, String, PathBuf) 
     (id, key, storage_path)
 }
 
-async fn cleanup(pool: &PgPool, repo_ids: &[Uuid], user_id: Uuid) {
+async fn cleanup(pool: &StorePool, repo_ids: &[Uuid], user_id: Uuid) {
     for id in repo_ids {
         for q in [
             "DELETE FROM upload_sessions WHERE repository_id = $1",
@@ -124,14 +124,14 @@ async fn cleanup(pool: &PgPool, repo_ids: &[Uuid], user_id: Uuid) {
             "DELETE FROM artifacts WHERE repository_id = $1",
             "DELETE FROM repositories WHERE id = $1",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(q))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(q))
                 .bind(id)
                 .execute(pool)
                 .await
                 .ok();
         }
     }
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
@@ -222,8 +222,11 @@ async fn generic_upload(
     Uuid::parse_str(json_body(resp).await["artifact_id"].as_str().unwrap()).unwrap()
 }
 
-async fn fetch_metadata(pool: &PgPool, artifact_id: Uuid) -> Option<(String, serde_json::Value)> {
-    sqlx::query_as::<_, (String, serde_json::Value)>(
+async fn fetch_metadata(
+    pool: &StorePool,
+    artifact_id: Uuid,
+) -> Option<(String, serde_json::Value)> {
+    arsenal_store::query_as::<_, (String, serde_json::Value)>(
         "SELECT format, metadata FROM artifact_metadata WHERE artifact_id = $1",
     )
     .bind(artifact_id)
@@ -239,7 +242,7 @@ async fn fetch_metadata(pool: &PgPool, artifact_id: Uuid) -> Option<(String, ser
 #[tokio::test]
 #[ignore]
 async fn test_generic_upload_rpm_records_header_metadata() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let user_id = create_admin_user(&pool).await;
@@ -308,7 +311,7 @@ async fn test_generic_upload_rpm_records_header_metadata() {
 #[tokio::test]
 #[ignore]
 async fn test_generic_upload_rpm_metadata_matches_native_path() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let user_id = create_admin_user(&pool).await;
@@ -335,7 +338,7 @@ async fn test_generic_upload_rpm_metadata_matches_native_path() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED, "native RPM PUT");
-    let nat_artifact_id: Uuid = sqlx::query_scalar(
+    let nat_artifact_id: Uuid = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
     )
     .bind(nat_repo_id)
@@ -380,7 +383,7 @@ async fn test_generic_upload_rpm_metadata_matches_native_path() {
 #[tokio::test]
 #[ignore]
 async fn test_generic_upload_non_rpm_object_records_no_metadata() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let user_id = create_admin_user(&pool).await;

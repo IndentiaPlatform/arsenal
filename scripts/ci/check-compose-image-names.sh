@@ -3,13 +3,13 @@
 # Regression gate for #4479: every image in the stock docker-compose.yml must
 # be fully qualified with its registry host.
 #
-# A short name such as `postgres:18-alpine` is resolved by the container
+# A short name such as `alpine:3.24` is resolved by the container
 # engine, not by the compose file. Under podman with the Fedora default
 # `short-name-mode = "enforcing"` it matched a locally cached
-# `postgres:18-alpine` before any registry
+# `alpine:3.24` before any registry
 # was consulted, and on hosts with several `unqualified-search-registries` it
 # needs an alias or a TTY prompt that compose does not have. Naming the
-# registry (`docker.io/library/postgres:18-alpine`) makes every host pull the
+# registry (`docker.io/library/alpine:3.24`) makes every host pull the
 # same image.
 #
 # An image reference is fully qualified when its first path component is a

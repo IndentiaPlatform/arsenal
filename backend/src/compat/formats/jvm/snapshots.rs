@@ -223,7 +223,7 @@ fn now_timestamp() -> String {
 /// Paths stored in the folder `dir` of a repository.
 async fn folder_paths(state: &SharedState, repo: &FmtRepo, dir: &str) -> Vec<String> {
     let prefix = format!("{dir}/");
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND starts_with(path, $2) LIMIT $3",
     )

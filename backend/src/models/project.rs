@@ -6,9 +6,9 @@
 //! `repository_service::permissions_grant_exists` for the read plane and
 //! `permission_service` for the write plane).
 
+use arsenal_store::FromRow;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use utoipa::ToSchema;
 use uuid::Uuid;
 

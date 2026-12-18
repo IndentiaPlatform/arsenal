@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/../indentiadb/fixture.sh"
 
 # OIDC Bootstrap E2E Test
 # Verifies:
@@ -109,39 +110,33 @@ run_test "Backend logs show OIDC bootstrap message" '
 '
 
 run_test "oidc_configs table has exactly 1 row" '
-    count=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT count(*) FROM oidc_configs;" | tr -d " ")
+    count=$(registry_fixture oidc count | tr -d " ")
     [[ "$count" == "1" ]]
 '
 
 run_test "Bootstrapped config has correct issuer_url" '
-    issuer=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT issuer_url FROM oidc_configs LIMIT 1;" | tr -d " ")
+    issuer=$(registry_fixture oidc issuer_url | tr -d " ")
     [[ "$issuer" == "http://keycloak:8080/realms/artifact-keeper" ]]
 '
 
 run_test "Bootstrapped config has custom name from OIDC_NAME" '
-    name=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT name FROM oidc_configs LIMIT 1;" | sed "s/^ *//;s/ *$//")
+    name=$(registry_fixture oidc name | sed "s/^ *//;s/ *$//")
     [[ "$name" == "Test Keycloak OIDC" ]]
 '
 
 run_test "Bootstrapped config has groups_claim=roles in attribute_mapping" '
-    mapping=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT attribute_mapping FROM oidc_configs LIMIT 1;")
+    mapping=$(registry_fixture oidc attribute_mapping)
     echo "$mapping" | grep -q '"groups_claim"' && echo "$mapping" | grep -q '"roles"'
 '
 
 run_test "Bootstrapped config has redirect_uri in attribute_mapping" '
-    mapping=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT attribute_mapping FROM oidc_configs LIMIT 1;")
+    mapping=$(registry_fixture oidc attribute_mapping)
     echo "$mapping" | grep -q '"redirect_uri"'
 '
 
 run_test "Bootstrapped config has encrypted client_secret (not plaintext)" '
-    secret=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT client_secret_encrypted FROM oidc_configs LIMIT 1;" | tr -d " ")
-    [[ "$secret" != "artifact-keeper-secret" ]] && [[ -n "$secret" ]]
+    secret=$(registry_fixture oidc encrypted | tr -d " ")
+    [[ "$secret" == true ]]
 '
 
 # ============================================================================
@@ -177,8 +172,7 @@ $KCADM create realms -s realm=artifact-keeper -s enabled=true 2>/dev/null || tru
 $KCADM update realms/artifact-keeper -s sslRequired=none 2>/dev/null || true
 
 # Get the bootstrapped OIDC config ID from the database
-OIDC_ID=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-    psql -U registry -d artifact_registry -t -c "SELECT id FROM oidc_configs LIMIT 1;" | tr -d " ")
+OIDC_ID=$(registry_fixture oidc id | tr -d " ")
 log_info "Bootstrapped OIDC config ID: ${OIDC_ID}"
 
 # Create OIDC client in Keycloak with matching redirect URI
@@ -277,8 +271,7 @@ run_test "Restart backend does not create duplicate OIDC config" '
         curl -sf "${BACKEND_URL}/health" &>/dev/null && break
         sleep 2
     done
-    count=$(docker compose -f "$COMPOSE_FILE" exec -T postgres \
-        psql -U registry -d artifact_registry -t -c "SELECT count(*) FROM oidc_configs;" | tr -d " ")
+    count=$(registry_fixture oidc count | tr -d " ")
     [[ "$count" == "1" ]]
 '
 

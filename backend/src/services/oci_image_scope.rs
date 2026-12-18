@@ -40,7 +40,7 @@
 
 use std::sync::OnceLock;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 /// The image name of a legacy marker row ([`legacy_applies`]).
@@ -98,11 +98,11 @@ pub(crate) fn blob_scope_mode() -> BlobScopeMode {
 /// Whether repository `repo_id` resolves digests per image: its pre-363
 /// content has been backfilled. Until then the reads keep the old
 /// repository-wide rule.
-pub(crate) async fn scope_enforced<'e, E>(executor: E, repo_id: Uuid) -> sqlx::Result<bool>
+pub(crate) async fn scope_enforced<'e, E>(executor: E, repo_id: Uuid) -> arsenal_store::Result<bool>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_image_scope_backfill WHERE repository_id = $1)",
     )
     .bind(repo_id)
@@ -117,11 +117,11 @@ where
 /// under any name. A no-op for a repository already marked or holding other
 /// manifests (the backfill marks those).
 pub(crate) async fn mark_if_new_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     digest: &str,
-) -> sqlx::Result<()> {
-    sqlx::query(
+) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO oci_image_scope_backfill (repository_id, last_scanned_at) \
          SELECT $1, NOW() \
          WHERE NOT EXISTS (SELECT 1 FROM oci_image_scope_backfill WHERE repository_id = $1) \
@@ -144,11 +144,11 @@ pub(crate) async fn link_manifest<'e, E>(
     repo_id: Uuid,
     image: &str,
     digest: &str,
-) -> sqlx::Result<()>
+) -> arsenal_store::Result<()>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_image_manifests (repository_id, image, digest) \
          SELECT m.repository_id, $2, m.digest FROM oci_manifests m \
          WHERE m.repository_id = $1 AND m.digest = $3 \
@@ -169,11 +169,11 @@ pub(crate) async fn link_blob<'e, E>(
     repo_id: Uuid,
     image: &str,
     digest: &str,
-) -> sqlx::Result<()>
+) -> arsenal_store::Result<()>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_image_blobs (repository_id, image, digest) \
          SELECT b.repository_id, $2, b.digest FROM oci_blobs b \
          WHERE b.repository_id = $1 AND b.digest = $3 \
@@ -197,14 +197,14 @@ where
 ///   records one too) names the digest. A tag overwrite is not a delete and
 ///   keeps the link (#1681).
 pub(crate) async fn unlink_manifest_in_tx(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
     image: &str,
     digest: &str,
     by_digest: bool,
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     if by_digest {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM oci_image_manifests \
              WHERE repository_id = $1 AND digest = $3 AND image IN ($2, '')",
         )
@@ -214,7 +214,7 @@ pub(crate) async fn unlink_manifest_in_tx(
         .execute(conn)
         .await?;
     } else {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM oci_image_manifests l \
              WHERE l.repository_id = $1 AND l.image = $2 AND l.digest = $3 \
                AND NOT EXISTS (SELECT 1 FROM oci_tags t \
@@ -241,11 +241,11 @@ pub(crate) async fn unlink_manifest_in_tx(
 pub(crate) async fn unlink_deleted_manifests<'e, E>(
     executor: E,
     repo_id: Option<Uuid>,
-) -> sqlx::Result<u64>
+) -> arsenal_store::Result<u64>
 where
-    E: sqlx::PgExecutor<'e>,
+    E: arsenal_store::GraphExecutor<'e>,
 {
-    Ok(sqlx::query(UNLINK_DELETED_MANIFESTS_SQL)
+    Ok(arsenal_store::query(UNLINK_DELETED_MANIFESTS_SQL)
         .bind(repo_id)
         .execute(executor)
         .await?
@@ -274,12 +274,12 @@ const UNLINK_DELETED_MANIFESTS_SQL: &str = r#"
 
 /// Whether `image` holds a link to manifest `digest`.
 pub(crate) async fn manifest_linked(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     image: &str,
     digest: &str,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
+) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_image_manifests \
                         WHERE repository_id = $1 AND image = $2 AND digest = $3)",
     )
@@ -295,15 +295,15 @@ pub(crate) async fn manifest_linked(
 /// caller has already checked that none of the image's manifest rows for the
 /// digest is in the trash (#4525).
 pub(crate) async fn legacy_applies(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     image: &str,
     digest: &str,
-) -> sqlx::Result<bool> {
+) -> arsenal_store::Result<bool> {
     if image == LEGACY_IMAGE {
         return Ok(false);
     }
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM oci_image_manifests \
                         WHERE repository_id = $1 AND image = '' AND digest = $3) \
             AND (EXISTS (SELECT 1 FROM oci_image_manifests \
@@ -358,17 +358,18 @@ const BLOB_LINK_STATE_SQL: &str = r#"
 
 /// [`BLOB_LINK_STATE_SQL`] for one blob read.
 pub(crate) async fn blob_link_state(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     image: &str,
     digest: &str,
-) -> sqlx::Result<BlobLinkState> {
-    let (blob_exists, linked, referenced): (bool, bool, bool) = sqlx::query_as(BLOB_LINK_STATE_SQL)
-        .bind(repo_id)
-        .bind(image)
-        .bind(digest)
-        .fetch_one(db)
-        .await?;
+) -> arsenal_store::Result<BlobLinkState> {
+    let (blob_exists, linked, referenced): (bool, bool, bool) =
+        arsenal_store::query_as(BLOB_LINK_STATE_SQL)
+            .bind(repo_id)
+            .bind(image)
+            .bind(digest)
+            .fetch_one(db)
+            .await?;
     Ok(BlobLinkState {
         blob_exists,
         linked,
@@ -380,12 +381,12 @@ pub(crate) async fn blob_link_state(
 /// for the caller to resolve under the image one by one (an index child or a
 /// legacy-marked manifest).
 pub(crate) async fn blob_candidate_manifests(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     digest: &str,
     limit: i64,
-) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
+) -> arsenal_store::Result<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT DISTINCT manifest_digest FROM manifest_blob_refs \
          WHERE blob_digest = $2 AND repository_id = $1 \
          ORDER BY manifest_digest LIMIT $3",
@@ -461,9 +462,9 @@ const HOSTED_OCI_REPOSITORIES_SQL: &str = r#"
 /// them (or only `repository_id`'s). Best-effort and idempotent: a failure is
 /// logged, counted and retried on the next pass. The caller holds the
 /// `oci_manifests` maintenance lock.
-pub async fn run_backfill(db: &PgPool, repository_id: Option<Uuid>) -> ScopeBackfillStats {
+pub async fn run_backfill(db: &StorePool, repository_id: Option<Uuid>) -> ScopeBackfillStats {
     let mut stats = ScopeBackfillStats::default();
-    let repos: Vec<Uuid> = match sqlx::query_scalar(HOSTED_OCI_REPOSITORIES_SQL)
+    let repos: Vec<Uuid> = match arsenal_store::query_scalar(HOSTED_OCI_REPOSITORIES_SQL)
         .bind(repository_id)
         .fetch_all(db)
         .await
@@ -582,13 +583,13 @@ const LEGACY_MARKERS_SQL: &str = r#"
 "#;
 
 async fn backfill_repository(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     stats: &mut ScopeBackfillStats,
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     type Ts = chrono::DateTime<chrono::Utc>;
     let (completed, last_scanned, pass_started): (Option<Ts>, Option<Ts>, Ts) =
-        sqlx::query_as(PASS_STATE_SQL)
+        arsenal_store::query_as(PASS_STATE_SQL)
             .bind(repo_id)
             .fetch_one(db)
             .await?;
@@ -602,7 +603,7 @@ async fn backfill_repository(
     // Deletes a 1.11 replica (or any path that trashes rows without the
     // unlink) made since the last pass.
     unlink_deleted_manifests(db, Some(repo_id)).await?;
-    stats.links_inserted += sqlx::query(LINK_FROM_TAGS_SQL)
+    stats.links_inserted += arsenal_store::query(LINK_FROM_TAGS_SQL)
         .bind(repo_id)
         .bind(since)
         .execute(db)
@@ -610,7 +611,7 @@ async fn backfill_repository(
         .rows_affected();
     stats.links_inserted += link_from_manifest_rows(db, repo_id, since).await?;
     for _ in 0..MAX_CHILD_DEPTH {
-        let added = sqlx::query(LINK_CHILDREN_SQL)
+        let added = arsenal_store::query(LINK_CHILDREN_SQL)
             .bind(repo_id)
             .bind(since)
             .execute(db)
@@ -623,7 +624,7 @@ async fn backfill_repository(
     }
 
     if completed.is_some() {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_image_scope_backfill SET last_scanned_at = $2 WHERE repository_id = $1",
         )
         .bind(repo_id)
@@ -637,7 +638,7 @@ async fn backfill_repository(
     // together, so a repository's reads switch to the per-image rule only
     // once every manifest it holds is attributed or marked.
     let mut tx = db.begin().await?;
-    let claimed: Option<Uuid> = sqlx::query_scalar(CLAIM_FIRST_BACKFILL_SQL)
+    let claimed: Option<Uuid> = arsenal_store::query_scalar(CLAIM_FIRST_BACKFILL_SQL)
         .bind(repo_id)
         .bind(pass_started)
         .fetch_optional(&mut *tx)
@@ -646,7 +647,7 @@ async fn backfill_repository(
         tx.rollback().await?;
         return Ok(());
     }
-    let markers = sqlx::query(LEGACY_MARKERS_SQL)
+    let markers = arsenal_store::query(LEGACY_MARKERS_SQL)
         .bind(repo_id)
         .execute(&mut *tx)
         .await?
@@ -667,20 +668,21 @@ fn rescan_slack() -> chrono::Duration {
 /// their path (the canonical `v2/<image>/manifests/<ref>` shape and the
 /// migrated source layouts, as the reindex reads them).
 async fn link_from_manifest_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     since: Option<chrono::DateTime<chrono::Utc>>,
-) -> sqlx::Result<u64> {
+) -> arsenal_store::Result<u64> {
     let mut inserted = 0;
     let mut cursor = Uuid::nil();
     loop {
-        let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(LIVE_MANIFEST_ROWS_PAGE_SQL)
-            .bind(repo_id)
-            .bind(cursor)
-            .bind(since)
-            .bind(ARTIFACT_PAGE_SIZE)
-            .fetch_all(db)
-            .await?;
+        let rows: Vec<(Uuid, String, String, String)> =
+            arsenal_store::query_as(LIVE_MANIFEST_ROWS_PAGE_SQL)
+                .bind(repo_id)
+                .bind(cursor)
+                .bind(since)
+                .bind(ARTIFACT_PAGE_SIZE)
+                .fetch_all(db)
+                .await?;
         let Some(last) = rows.last() else {
             return Ok(inserted);
         };
@@ -694,7 +696,7 @@ async fn link_from_manifest_rows(
             })
             .unzip();
         if !images.is_empty() {
-            inserted += sqlx::query(LINK_BULK_SQL)
+            inserted += arsenal_store::query(LINK_BULK_SQL)
                 .bind(repo_id)
                 .bind(&images)
                 .bind(&digests)
@@ -713,9 +715,12 @@ async fn link_from_manifest_rows(
 /// backfill. A restore from an archive that predates migration 363 carries
 /// no links, and the per-image rule would otherwise answer 404 for every
 /// restored digest that no tag names.
-pub(crate) async fn reset_backfill(db: &PgPool, repository_ids: &[Uuid]) -> sqlx::Result<u64> {
+pub(crate) async fn reset_backfill(
+    db: &StorePool,
+    repository_ids: &[Uuid],
+) -> arsenal_store::Result<u64> {
     Ok(
-        sqlx::query("DELETE FROM oci_image_scope_backfill WHERE repository_id = ANY($1)")
+        arsenal_store::query("DELETE FROM oci_image_scope_backfill WHERE repository_id = ANY($1)")
             .bind(repository_ids)
             .execute(db)
             .await?

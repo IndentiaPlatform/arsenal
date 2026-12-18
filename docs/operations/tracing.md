@@ -183,27 +183,9 @@ strings, and the repository "test upstream" check, the curation sync and the
 popularity lookups sent no span at all. The scheduled curation sync runs
 outside any request, so each of its fetches is the root of a trace of its own.
 
-### Database statements (kind `CLIENT`)
+### Registry operations (`CLIENT`)
 
-One span per SQL statement, built from the statement sqlx reports when it
-finishes and backdated by its duration, as a child of the span the statement
-ran under. A statement that runs outside any span (startup, a background job)
-produces none. The SQL text is never exported.
-
-| Attribute | Type | Value |
-|---|---|---|
-| (span name) | | `db.query.summary`: `"<operation> <table>"`, for example `SELECT repositories`, or the operation alone. |
-| `db.system.name` | string | `postgresql`. |
-| `db.query.summary` | string | As the span name. |
-| `db.operation.name` | string | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, ... |
-| `db.collection.name` | string | The table, when one is recognised (a best-effort scan, not a SQL parser). |
-| `db.response.returned_rows` | integer | Rows returned. |
-| `artifact_keeper.db.slow_statement` | boolean | `true` when sqlx flagged the statement as slow (over 1 s). |
-
-Which statements become spans depends on `DB_QUERY_SPANS` (see
-[logging.md](logging.md)). The default, `log`, follows `RUST_LOG`, so under the
-default filter only slow statements become spans. `all` makes a span of every
-statement without logging them on stdout, and `off` turns database spans off.
+Enable `DB_QUERY_SPANS` to capture the operation, duration and row count. The client emits events under `arsenal_store::query` and identifies `db.system.name` as `indentiadb`. Only the operation name is emitted. Bound values and raw query text may include tenant data. The slow threshold is one second.
 
 ### Storage operations (kind `CLIENT`; `INTERNAL` for the filesystem backend)
 

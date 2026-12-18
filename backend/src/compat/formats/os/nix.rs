@@ -433,7 +433,7 @@ async fn unstage(state: &SharedState, key: &str, hash: &str) -> Result<(), Strin
     let Some(repo) = hooks::repo(state, key).await else {
         return Ok(());
     };
-    let staged: Vec<String> = sqlx::query_scalar(
+    let staged: Vec<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
            AND (path = $2 OR path LIKE $3 ESCAPE '\\')",
     )
@@ -595,7 +595,7 @@ async fn releases(
     };
     let mut found: Vec<(chrono::DateTime<chrono::Utc>, String, String, String)> = Vec::new();
     for (id, key) in sources {
-        let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = arsenal_store::query_as(
             "SELECT path, updated_at FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false \
                AND path LIKE 'channels/%/nixexprs.tar.xz'",

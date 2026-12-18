@@ -238,7 +238,7 @@ async fn import_task(
     if let Err(refused) = readable(headers, &repo.key).await {
         return refused;
     }
-    let created: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let created: Option<chrono::DateTime<chrono::Utc>> = arsenal_store::query_scalar(
         "SELECT created_at FROM artifacts \
          WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false \
          ORDER BY created_at DESC LIMIT 1",

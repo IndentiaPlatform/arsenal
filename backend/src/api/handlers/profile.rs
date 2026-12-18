@@ -45,7 +45,7 @@ async fn list_access_tokens(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<ApiTokenListResponse>> {
-    let tokens = sqlx::query!(
+    let tokens = arsenal_store::query!(
         r#"
         SELECT id, name, token_prefix, scopes, expires_at, last_used_at, created_at
         FROM api_tokens
@@ -381,19 +381,19 @@ mod db_test_support {
             .layer(AxumExtension::<AuthExtension>(auth))
     }
 
-    pub(super) async fn setup() -> Option<(sqlx::PgPool, SharedState, Uuid, String)> {
+    pub(super) async fn setup() -> Option<(arsenal_store::StorePool, SharedState, Uuid, String)> {
         let pool = tdh::try_pool().await?;
         let (user_id, username) = tdh::create_user(&pool).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
         Some((pool, state, user_id, username))
     }
 
-    pub(super) async fn cleanup(pool: &sqlx::PgPool, user_id: Uuid) {
-        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+    pub(super) async fn cleanup(pool: &arsenal_store::StorePool, user_id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -507,7 +507,7 @@ mod mint_scope_validation_db_tests {
         let token_id = Uuid::parse_str(v["id"].as_str().unwrap()).unwrap();
 
         let persisted: Vec<String> =
-            sqlx::query_scalar("SELECT scopes FROM api_tokens WHERE id = $1")
+            arsenal_store::query_scalar("SELECT scopes FROM api_tokens WHERE id = $1")
                 .bind(token_id)
                 .fetch_one(&pool)
                 .await

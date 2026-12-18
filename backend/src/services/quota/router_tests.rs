@@ -1,5 +1,5 @@
 //! The instance quotas through the production router (#5912), against a real
-//! database (each test skips without `DATABASE_URL`).
+//! database (each test skips without `INDENTIADB_URL`).
 //!
 //! Instance usage is the sum over every repository's usage ledger, which the
 //! other tests sharing the database change concurrently. So each test pins
@@ -11,13 +11,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use serde_json::Value;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ const GIB: i64 = 1 << 30;
 const MAX_UPLOAD: u64 = 1 << 20;
 
 struct Fx {
-    pool: PgPool,
+    pool: StorePool,
     app: Router,
     auth: String,
     user_id: Uuid,
@@ -57,7 +57,7 @@ impl Fx {
         let user_id = Uuid::new_v4();
         let username = format!("quota5912-{user_id}");
         let hash = bcrypt::hash("quotapass", 4).unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
              is_active, password_changed_at, privileges_changed_at, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, 'local', true, true, NOW() - INTERVAL '60 seconds', \
@@ -83,7 +83,7 @@ impl Fx {
         // The filler: a hosted row in the first repository, charged to the
         // ledger by its trigger; starts at 3 GiB (1 GiB of headroom left).
         let filler = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'filler/big.bin', 'big.bin', '1', $3, $4, \
@@ -111,7 +111,7 @@ impl Fx {
 
     /// Put instance usage `over` bytes past the quota (negative: under it).
     async fn set_usage_relative_to_quota(&self, over: i64) {
-        sqlx::query("UPDATE artifacts SET size_bytes = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET size_bytes = $2 WHERE id = $1")
             .bind(self.filler)
             .bind(4 * GIB + over)
             .execute(&self.pool)
@@ -155,7 +155,7 @@ impl Fx {
     async fn teardown(self) {
         let ids: Vec<Uuid> = self.repos.iter().map(|r| r.0).collect();
         for table in ["oci_blobs", "artifacts"] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE repository_id = ANY($1)"
             )))
             .bind(&ids)
@@ -363,11 +363,12 @@ async fn oci_chunked_push_is_refused_at_the_storage_quota_5912() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     refused(&body);
-    let blobs: i64 = sqlx::query_scalar("SELECT count(*) FROM oci_blobs WHERE repository_id = $1")
-        .bind(fx.repos[0].0)
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
+    let blobs: i64 =
+        arsenal_store::query_scalar("SELECT count(*) FROM oci_blobs WHERE repository_id = $1")
+            .bind(fx.repos[0].0)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
     assert_eq!(blobs, 0);
 
     fx.teardown().await;
@@ -493,7 +494,7 @@ async fn transfer_quota_through_the_router_5912() {
 
     // The month's row is shared; clean it for the next run.
     let period = super::transfer::period_start(chrono::Utc::now());
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE transfer_quota_usage SET bytes = GREATEST(bytes - 140, 0) WHERE period_start = $1",
     )
     .bind(period)
@@ -504,11 +505,11 @@ async fn transfer_quota_through_the_router_5912() {
 }
 
 /// A local user with a bcrypt password, as `Basic` credentials.
-async fn basic_user(pool: &PgPool, tag: &str) -> (Uuid, String) {
+async fn basic_user(pool: &StorePool, tag: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let username = format!("quota-{tag}-{id}");
     let hash = bcrypt::hash("quotapass", 4).unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
          is_active, password_changed_at, privileges_changed_at, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, 'local', false, true, NOW() - INTERVAL '60 seconds', \
@@ -536,7 +537,7 @@ async fn basic_user(pool: &PgPool, tag: &str) -> (Uuid, String) {
 /// The over-quota write of each upload surface the pre-check covers, against
 /// public repositories with a 16-byte repository quota.
 struct WriteGateFx {
-    pool: PgPool,
+    pool: StorePool,
     app: Router,
     /// Public: generic (REST artifact API), docker (`/v2`), maven, npm.
     /// Then private: generic, docker, on which `reader` holds no grant.
@@ -563,7 +564,7 @@ impl WriteGateFx {
             ("docker", false),
         ] {
             let repo = tdh::create_repo(&pool, "local", format).await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET visibility = $2::repository_visibility, \
                  is_public = $3, quota_bytes = 16 WHERE id = $1",
             )
@@ -666,7 +667,7 @@ impl WriteGateFx {
             tdh::cleanup_member_repo(&self.pool, *id, dir).await;
         }
         for user in [self.writer.0, self.reader.0] {
-            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+            let _ = arsenal_store::query("DELETE FROM role_assignments WHERE user_id = $1")
                 .bind(user)
                 .execute(&self.pool)
                 .await;
@@ -829,11 +830,12 @@ async fn over_quota_oci_push_verifies_a_basic_password_once_5912() {
     let uri = format!("/v2/{}/app/blobs/uploads/", fx.repos[1].1);
     let wrong = {
         use base64::Engine;
-        let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
-            .bind(fx.writer.0)
-            .fetch_one(&fx.pool)
-            .await
-            .unwrap();
+        let username: String =
+            arsenal_store::query_scalar("SELECT username FROM users WHERE id = $1")
+                .bind(fx.writer.0)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
         format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(format!("{username}:wrongpass"))
@@ -847,11 +849,12 @@ async fn over_quota_oci_push_verifies_a_basic_password_once_5912() {
         String::from_utf8_lossy(&body)
     );
     assert_no_quota_figures("oci wrong password", &body);
-    let failed: i32 = sqlx::query_scalar("SELECT failed_login_attempts FROM users WHERE id = $1")
-        .bind(fx.writer.0)
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
+    let failed: i32 =
+        arsenal_store::query_scalar("SELECT failed_login_attempts FROM users WHERE id = $1")
+            .bind(fx.writer.0)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
     assert_eq!(failed, 1, "one request, one failed login");
 
     let (status, body, polled) = fx.send(Method::POST, &uri, Some(&fx.writer.1)).await;

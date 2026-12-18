@@ -5,7 +5,7 @@
 #   (scheduled-tests.yml runs exactly this nightly, job `mesh-e2e`, #1936)
 #   docker compose -f docker-compose.mesh-e2e.yml down -v
 #
-# Spins up two independent backend peers (each with its own Postgres) and runs
+# Spins up two backend peers with distinct IndentiaDB tenants and runs
 # mesh replication tests that verify peer registration, sync policies, artifact
 # replication, and heartbeat functionality.
 
@@ -14,43 +14,9 @@ services:
   # PEER A - Database
   # ==========================================================================
 
-  postgres-peer-a:
-    image: postgres:18-alpine
-    container_name: mesh-e2e-db-peer-a
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    tmpfs:
-      - /var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 2s
-      timeout: 5s
-      retries: 10
-    networks:
-      - mesh-e2e-network
-
   # ==========================================================================
   # PEER B - Database
   # ==========================================================================
-
-  postgres-peer-b:
-    image: postgres:18-alpine
-    container_name: mesh-e2e-db-peer-b
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    tmpfs:
-      - /var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 2s
-      timeout: 5s
-      retries: 10
-    networks:
-      - mesh-e2e-network
 
   # ==========================================================================
   # PEER A - Backend
@@ -64,15 +30,14 @@ services:
       context: .
       dockerfile: docker/Dockerfile.backend
     container_name: mesh-e2e-backend-peer-a
-    depends_on:
-      postgres-peer-a:
-        condition: service_healthy
     # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
     # ONCE in .env.test and nowhere else (#3490). NOT for deployment.
     env_file:
       - .env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres-peer-a:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL_PEER_A:?Set INDENTIADB_URL_PEER_A for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT_PEER_A:?Set ARSENAL_TENANT_PEER_A for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN_PEER_A:?Set INDENTIADB_TOKEN_PEER_A for the Arsenal tenant}"
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins
@@ -119,15 +84,14 @@ services:
       context: .
       dockerfile: docker/Dockerfile.backend
     container_name: mesh-e2e-backend-peer-b
-    depends_on:
-      postgres-peer-b:
-        condition: service_healthy
     # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
     # ONCE in .env.test and nowhere else (#3490). NOT for deployment.
     env_file:
       - .env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres-peer-b:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL_PEER_B:?Set INDENTIADB_URL_PEER_B for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT_PEER_B:?Set ARSENAL_TENANT_PEER_B for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN_PEER_B:?Set INDENTIADB_TOKEN_PEER_B for the Arsenal tenant}"
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins

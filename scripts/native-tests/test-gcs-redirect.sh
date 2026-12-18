@@ -33,6 +33,7 @@
 # Cost estimate: ~$0.01 (minimal object operations)
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/../indentiadb/fixture.sh"
 
 API_URL="${API_URL:-http://localhost:8080}"
 GCS_BUCKET="${GCS_BUCKET:-}"
@@ -152,11 +153,7 @@ pass "Repository created"
 
 # Configure for GCS storage
 info "Configuring GCS storage backend..."
-docker exec artifact-keeper-db psql -U registry -d artifact_registry -c "
-    UPDATE repositories
-    SET storage_backend = 'gcs', storage_path = '${TEST_REPO}'
-    WHERE key = '${TEST_REPO}'
-" > /dev/null 2>&1 || fail "Failed to configure storage"
+registry_fixture storage "$TEST_REPO" gcs > /dev/null 2>&1 || fail "Failed to configure storage"
 pass "Storage configured"
 
 # Upload test artifact
@@ -173,10 +170,7 @@ curl -sf -X PUT "${API_URL}/api/v1/repositories/${TEST_REPO}/artifacts/test/gcs-
     --data-binary "@${TEST_FILE}" > /dev/null || fail "Upload failed"
 
 # Get storage key and upload to GCS
-STORAGE_KEY=$(docker exec artifact-keeper-db psql -U registry -d artifact_registry -t -c "
-    SELECT storage_key FROM artifacts
-    WHERE repository_id = '$REPO_ID' AND path = 'test/gcs-test.txt'
-" | tr -d ' \n')
+STORAGE_KEY=$(registry_fixture artifact "$TEST_REPO" "test/gcs-test.txt" "storage_key" | tr -d ' \n')
 
 info "Uploading to GCS..."
 gsutil -q cp "$TEST_FILE" "gs://${GCS_BUCKET}/${STORAGE_KEY}" || fail "GCS upload failed"

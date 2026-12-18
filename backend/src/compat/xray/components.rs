@@ -330,7 +330,7 @@ async fn osv_cves(feeds: &Feeds, scheme: &str, name: &str, version: &str) -> Opt
 
 /// The CVEs of a component the registry has seen, `None` when unseen.
 async fn known_cves(state: &SharedState, id: &str) -> Result<Option<Vec<String>>, XrayError> {
-    let seen: bool = sqlx::query_scalar(
+    let seen: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM compat_xr_components WHERE component_id = $1) \
          OR EXISTS (SELECT 1 FROM compat_xr_findings WHERE component_id = $1)",
     )
@@ -341,7 +341,7 @@ async fn known_cves(state: &SharedState, id: &str) -> Result<Option<Vec<String>>
     if !seen {
         return Ok(None);
     }
-    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Vec<String>)> = arsenal_store::query_as(
         "SELECT DISTINCT i.issue_key, i.aliases FROM compat_xr_findings f \
          JOIN compat_xr_issues i ON i.issue_id = f.issue_id WHERE f.component_id = $1",
     )
@@ -393,7 +393,7 @@ async fn search_by_cves(
         }
         let mut out = Vec::new();
         for cve in cves {
-            let ids: Vec<String> = sqlx::query_scalar(
+            let ids: Vec<String> = arsenal_store::query_scalar(
                 "SELECT DISTINCT c.component_id FROM ( \
                    SELECT component_id, issue_id FROM compat_xr_findings \
                    UNION ALL SELECT component_id, issue_id FROM compat_xr_component_issues \
@@ -418,7 +418,7 @@ async fn component_by_name(
     Path(name): Path<String>,
 ) -> Response {
     let run = async {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = arsenal_store::query_as(
             "SELECT DISTINCT short_id, pkg_type FROM compat_xr_components \
              WHERE left(short_id, length($1) + 1) = $1 || ':' LIMIT 200",
         )

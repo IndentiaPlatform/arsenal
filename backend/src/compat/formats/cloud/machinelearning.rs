@@ -449,7 +449,7 @@ async fn uploaded(
     lead: &str,
 ) -> Result<Vec<Uploaded>, String> {
     let prefix = format!("{lead}/");
-    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+    let rows: Vec<(String, i64, String)> = arsenal_store::query_as(
         "SELECT path, size_bytes, checksum_sha256 FROM artifacts \
          WHERE repository_id = $1 AND is_deleted = false AND starts_with(path, $2)",
     )

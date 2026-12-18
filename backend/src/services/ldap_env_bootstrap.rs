@@ -35,7 +35,7 @@
 //! admin-set value the environment does not currently set. Every value the
 //! reconcile overwrites or removes is logged at WARN, never silently.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -532,11 +532,11 @@ pub fn admin_changed_fields(
 }
 
 /// Drop `fields` from a provider's env-ownership record (#3904).
-pub async fn release_env_ownership(pool: &PgPool, id: Uuid, fields: &[String]) -> Result<()> {
+pub async fn release_env_ownership(pool: &StorePool, id: Uuid, fields: &[String]) -> Result<()> {
     if fields.is_empty() {
         return Ok(());
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE ldap_configs          SET env_owned_fields = ARRAY(SELECT f FROM unnest(env_owned_fields) AS f                                       WHERE f <> ALL($1))          WHERE id = $2 AND env_owned_fields IS NOT NULL",
     )
     .bind(fields)
@@ -564,8 +564,8 @@ pub enum LdapEnvOutcome {
 
 /// The stored row, without decrypting the bind password: the reconcile never
 /// needs the plaintext, and a key rotation must not fail the boot.
-async fn load_ldap_row(pool: &PgPool, id: Uuid) -> Result<LdapConfigRow> {
-    sqlx::query_as::<_, LdapConfigRow>(
+async fn load_ldap_row(pool: &StorePool, id: Uuid) -> Result<LdapConfigRow> {
+    arsenal_store::query_as::<_, LdapConfigRow>(
         r#"
         SELECT id, name, server_url, bind_dn, bind_password_encrypted,
                user_base_dn, user_filter, group_base_dn, group_filter,
@@ -584,9 +584,9 @@ async fn load_ldap_row(pool: &PgPool, id: Uuid) -> Result<LdapConfigRow> {
     .ok_or_else(|| AppError::NotFound(format!("LDAP config {id} not found")))
 }
 
-async fn load_env_owned_fields(pool: &PgPool, id: Uuid) -> Result<Option<Vec<String>>> {
+async fn load_env_owned_fields(pool: &StorePool, id: Uuid) -> Result<Option<Vec<String>>> {
     let owned: Option<Option<Vec<String>>> =
-        sqlx::query_scalar("SELECT env_owned_fields FROM ldap_configs WHERE id = $1")
+        arsenal_store::query_scalar("SELECT env_owned_fields FROM ldap_configs WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await
@@ -594,8 +594,8 @@ async fn load_env_owned_fields(pool: &PgPool, id: Uuid) -> Result<Option<Vec<Str
     Ok(owned.flatten())
 }
 
-async fn store_env_owned_fields(pool: &PgPool, id: Uuid, fields: &[String]) -> Result<()> {
-    sqlx::query("UPDATE ldap_configs SET env_owned_fields = $1 WHERE id = $2")
+async fn store_env_owned_fields(pool: &StorePool, id: Uuid, fields: &[String]) -> Result<()> {
+    arsenal_store::query("UPDATE ldap_configs SET env_owned_fields = $1 WHERE id = $2")
         .bind(fields)
         .bind(id)
         .execute(pool)
@@ -606,7 +606,7 @@ async fn store_env_owned_fields(pool: &PgPool, id: Uuid, fields: &[String]) -> R
 
 /// Write a planned reconcile: the env-derivable columns, the password per
 /// [`SecretAction`], and the ownership record, in one UPDATE.
-async fn apply_ldap_reconcile(pool: &PgPool, id: Uuid, plan: &LdapReconcile) -> Result<()> {
+async fn apply_ldap_reconcile(pool: &StorePool, id: Uuid, plan: &LdapReconcile) -> Result<()> {
     let (write_password, password_hex) = match &plan.bind_password {
         SecretAction::Keep => (false, None),
         SecretAction::Set(pw) => (
@@ -616,7 +616,7 @@ async fn apply_ldap_reconcile(pool: &PgPool, id: Uuid, plan: &LdapReconcile) -> 
         SecretAction::Clear => (true, None),
     };
     let d = &plan.desired;
-    sqlx::query(
+    arsenal_store::query(
         r#"
         UPDATE ldap_configs
         SET server_url = $1, user_base_dn = $2, bind_dn = $3, user_filter = $4,
@@ -654,7 +654,7 @@ async fn apply_ldap_reconcile(pool: &PgPool, id: Uuid, plan: &LdapReconcile) -> 
 /// Reconcile the env-managed LDAP provider for this boot (#3904). See the
 /// module docs for the ownership rule.
 pub async fn reconcile_ldap_from_env(
-    pool: &PgPool,
+    pool: &StorePool,
     req: CreateLdapConfigRequest,
 ) -> Result<LdapEnvOutcome> {
     let existing = AuthConfigService::list_ldap(pool).await?;
@@ -1065,7 +1065,7 @@ mod tests {
     // reconcile_ldap_from_env across two boots, against a real database
     // -----------------------------------------------------------------------
 
-    async fn stored(pool: &PgPool, id: Uuid) -> (LdapConfigRow, Option<Vec<String>>) {
+    async fn stored(pool: &StorePool, id: Uuid) -> (LdapConfigRow, Option<Vec<String>>) {
         (
             load_ldap_row(pool, id).await.expect("row"),
             load_env_owned_fields(pool, id).await.expect("owned"),

@@ -78,6 +78,7 @@
 //! is returned as a `4xx` from the upload itself and `_call_galaxy` raises on
 //! any non-2xx.
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Multipart, OriginalUri, Path, State};
 use axum::http::header::CONTENT_TYPE;
@@ -90,7 +91,6 @@ use axum::Router;
 use bytes::Bytes;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
@@ -325,7 +325,7 @@ async fn api_v3_root(
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_ansible_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_ansible_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["ansible"], "an Ansible").await
 }
 
@@ -1097,11 +1097,11 @@ async fn list_collections(
 
 /// The collections one repository holds, newest version of each.
 async fn held_collections(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     base: &str,
 ) -> Result<Vec<serde_json::Value>, Response> {
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT DISTINCT ON (LOWER(name)) name, version
         FROM artifacts
@@ -1460,7 +1460,7 @@ async fn version_info_from(
     .await?;
 
     if let Some(artifact) = local {
-        let download_count: i64 = sqlx::query_scalar!(
+        let download_count: i64 = arsenal_store::query_scalar!(
             "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
             artifact.id
         )
@@ -2073,7 +2073,7 @@ async fn import_status(
         return Err(not_found());
     };
 
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         r#"
         SELECT name, version, created_at
         FROM artifacts
@@ -2298,7 +2298,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // DB-backed router tests for the proxy_helpers-call paths.
     //
-    // No-op without DATABASE_URL; the CI coverage job seeds Postgres so
+    // No-op without INDENTIADB_URL; the CI coverage job seeds Postgres so
     // these run there and instrument the refactored helper-call sites.
     // -----------------------------------------------------------------------
 
@@ -4205,7 +4205,7 @@ mod tests {
             .await;
         let (remote_id, _remote_key, remote_dir) =
             tdh::create_repo(&v.pool, "remote", "ansible").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(server.uri())
             .bind(remote_id)
             .execute(&v.pool)
@@ -4360,7 +4360,7 @@ mod tests {
         // value comes back space-padded and would make this test assert the
         // padding instead of the guard.
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE repository_id = $2")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE repository_id = $2")
             .bind(digest)
             .bind(f.repo_id)
             .execute(&f.pool)
@@ -4385,7 +4385,7 @@ mod tests {
         // The column is NOT NULL, so the realizable bad state is an empty
         // string (an out-of-band import or migration writing ''); the handler
         // guards NULL and '' identically.
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = '' WHERE repository_id = $1")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = '' WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await

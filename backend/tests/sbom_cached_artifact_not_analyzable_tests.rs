@@ -15,15 +15,15 @@
 //! a hosted npm artifact and a hosted Docker manifest artifact both resolve,
 //! while the synthetic cached id resolves to nothing.
 //!
-//! Requires a PostgreSQL database with migrations applied. Run:
+//! Requires an isolated IndentiaDB tenant. Run:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test sbom_cached_artifact_not_analyzable_tests -- --ignored
 //! ```
 
+use arsenal_store::StorePool;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Recompute the synthetic proxy-cache id exactly as
@@ -40,10 +40,10 @@ fn synthetic_cached_id(repo_key: &str, path: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-async fn create_repo(pool: &PgPool, format: &str) -> (Uuid, String) {
+async fn create_repo(pool: &StorePool, format: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("test-2227-{}-{}", format, id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', $5::repository_format)",
     )
@@ -59,14 +59,14 @@ async fn create_repo(pool: &PgPool, format: &str) -> (Uuid, String) {
 }
 
 async fn insert_hosted_artifact(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     name: &str,
     path: &str,
     content_type: &str,
 ) -> Uuid {
     let id = Uuid::new_v4();
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -91,23 +91,24 @@ async fn insert_hosted_artifact(
 /// `repository_id ... AND NOT is_deleted`, and the `trigger_scan` pre-check
 /// selects `id ... AND is_deleted = false`. All agree for these fixtures, so a
 /// single existence probe models the honest-404-vs-resolves decision.
-async fn artifact_resolves(pool: &PgPool, artifact_id: Uuid) -> bool {
-    let row: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM artifacts WHERE id = $1 AND is_deleted = false")
-            .bind(artifact_id)
-            .fetch_optional(pool)
-            .await
-            .expect("resolution query failed");
+async fn artifact_resolves(pool: &StorePool, artifact_id: Uuid) -> bool {
+    let row: Option<Uuid> = arsenal_store::query_scalar(
+        "SELECT id FROM artifacts WHERE id = $1 AND is_deleted = false",
+    )
+    .bind(artifact_id)
+    .fetch_optional(pool)
+    .await
+    .expect("resolution query failed");
     row.is_some()
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
@@ -117,7 +118,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid) {
 #[tokio::test]
 #[ignore] // Requires database
 async fn hosted_npm_and_docker_artifacts_resolve_but_synthetic_cached_id_does_not() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("failed to connect to database");
 

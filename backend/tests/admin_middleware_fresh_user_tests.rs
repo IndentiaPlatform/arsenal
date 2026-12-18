@@ -52,19 +52,19 @@
 //!    request #2 hit the sync fast-path against the cached watermark and
 //!    was rejected with 401 by the conflated `<=` semantic.
 //!
-//! Requires PostgreSQL with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test admin_middleware_fresh_user_tests -- --ignored
 //! ```
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::{middleware, routing::get, Router};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -87,11 +87,11 @@ fn test_config() -> Arc<Config> {
 /// `password_changed_at` value (`NOW() - INTERVAL '2 seconds'`) is the
 /// load-bearing detail under test — it is what guarantees `iat > watermark`
 /// for any access JWT minted from the immediately subsequent login.
-async fn insert_user_like_create_user_handler(pool: &PgPool) -> (Uuid, String) {
+async fn insert_user_like_create_user_handler(pool: &StorePool) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let username = format!("rbac-fresh-{}", &id.to_string()[..8]);
     let email = format!("{}@test.local", username);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider,
                            is_admin, is_active, failed_login_attempts,
@@ -120,11 +120,11 @@ async fn insert_user_like_create_user_handler(pool: &PgPool) -> (Uuid, String) {
 /// whether the JWT-mint code path takes long enough to tick the wall-clock
 /// second forward — so we instead push the watermark explicitly ahead.
 /// The semantic under test is the same: `iat <= watermark` MUST 401.
-async fn insert_user_with_future_watermark(pool: &PgPool) -> (Uuid, String) {
+async fn insert_user_with_future_watermark(pool: &StorePool) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let username = format!("rbac-future-{}", &id.to_string()[..8]);
     let email = format!("{}@test.local", username);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider,
                            is_admin, is_active, failed_login_attempts,
@@ -148,11 +148,11 @@ async fn insert_user_with_future_watermark(pool: &PgPool) -> (Uuid, String) {
 /// immediately afterwards. This is the actual production shape — the
 /// helper above intentionally backdates by 2s and is NOT
 /// representative of what `POST /api/v1/users` produces.
-async fn insert_user_like_production_create_user(pool: &PgPool) -> (Uuid, String) {
+async fn insert_user_like_production_create_user(pool: &StorePool) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let username = format!("rbac-prod-{}", &id.to_string()[..8]);
     let email = format!("{}@test.local", username);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider,
                            is_admin, is_active, failed_login_attempts)
@@ -168,8 +168,8 @@ async fn insert_user_like_production_create_user(pool: &PgPool) -> (Uuid, String
     (id, username)
 }
 
-async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
@@ -239,11 +239,11 @@ async fn run_through_admin_middleware(app: Router, bearer: &str) -> StatusCode {
 #[tokio::test]
 #[ignore]
 async fn non_admin_jwt_minted_immediately_after_user_creation_returns_403() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -290,11 +290,11 @@ async fn non_admin_jwt_minted_immediately_after_user_creation_returns_403() {
 #[tokio::test]
 #[ignore]
 async fn boundary_pin_jwt_iat_equal_to_watermark_is_rejected() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -356,11 +356,11 @@ async fn boundary_pin_jwt_iat_equal_to_watermark_is_rejected() {
 #[tokio::test]
 #[ignore]
 async fn two_sequential_admin_requests_with_fresh_jwt_both_return_403() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };

@@ -5,14 +5,14 @@
 
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::error::{AppError, Result};
-use crate::models::user::{AuthProvider, User};
+use crate::models::user::User;
 use crate::services::federated_email::{resolve_federated_email, LDAP_NO_EMAIL_DOMAIN};
 
 /// LDAP configuration parsed from environment
@@ -200,7 +200,7 @@ pub enum DnLookup {
 ///
 /// Uses ldap3 for real LDAP/LDAPS bind and search operations.
 pub struct LdapService {
-    db: PgPool,
+    db: StorePool,
     config: LdapConfig,
     #[allow(dead_code)]
     http_client: Client,
@@ -234,7 +234,7 @@ impl LdapService {
     }
 
     /// Create a new LDAP service
-    pub fn new(db: PgPool, app_config: Arc<Config>) -> Result<Self> {
+    pub fn new(db: StorePool, app_config: Arc<Config>) -> Result<Self> {
         let config = LdapConfig::from_config(&app_config)
             .ok_or_else(|| AppError::Config("LDAP configuration not set".into()))?;
         if config.no_tls_verify {
@@ -250,7 +250,7 @@ impl LdapService {
     /// Create LDAP service from database-stored config
     #[allow(clippy::too_many_arguments)]
     pub fn from_db_config(
-        db: PgPool,
+        db: StorePool,
         name: &str,
         server_url: &str,
         bind_dn: Option<&str>,
@@ -315,7 +315,7 @@ impl LdapService {
     }
 
     /// Create LDAP service from explicit config
-    pub fn with_config(db: PgPool, config: LdapConfig) -> Self {
+    pub fn with_config(db: StorePool, config: LdapConfig) -> Self {
         if config.no_tls_verify {
             tracing::warn!("LDAP TLS verification is disabled (LDAP_INSECURE_TLS=true). Do not use in production.");
         }
@@ -427,7 +427,7 @@ impl LdapService {
     /// Get or create a user from LDAP information
     pub async fn get_or_create_user(&self, ldap_user: &LdapUserInfo) -> Result<User> {
         // Check if user already exists by external_id (DN)
-        let existing_user = sqlx::query_as!(
+        let existing_user = arsenal_store::query_as!(
             User,
             r#"
             SELECT
@@ -450,7 +450,7 @@ impl LdapService {
             // Update user info from LDAP
             let is_admin = self.is_admin_from_groups(&ldap_user.groups);
 
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"
                 UPDATE users
                 SET email = $1, display_name = $2, is_admin = $3,
@@ -484,7 +484,7 @@ impl LdapService {
         let user_id = Uuid::new_v4();
         let is_admin = self.is_admin_from_groups(&ldap_user.groups);
 
-        let user = sqlx::query_as!(
+        let user = arsenal_store::query_as!(
             User,
             r#"
             INSERT INTO users (id, username, email, display_name, auth_provider, external_id, is_admin, is_active, is_service_account)
@@ -1390,7 +1390,7 @@ pub(crate) mod tests {
             scan_worker_concurrency: None,
             scan_worker_trivy_adapter_url: None,
             scan_rescan_max_per_day: 0,
-            database_url: "postgres://localhost/test".into(),
+            database_url: "http://127.0.0.1:1".into(),
             bind_address: "0.0.0.0:8080".into(),
             log_level: "info".into(),
             storage_backend: "filesystem".into(),
@@ -1419,11 +1419,11 @@ pub(crate) mod tests {
             trivy_ignore_embedded_pom_declarations: false,
             openscap_url: None,
             openscap_profile: "xccdf_org.ssgproject.content_profile_standard".into(),
-            opensearch_url: None,
-            opensearch_username: None,
-            opensearch_password: None,
-            opensearch_allow_invalid_certs: false,
-            opensearch_index_prefix: String::new(),
+            indentiadb_search_url: None,
+            indentiadb_search_username: None,
+            indentiadb_search_password: None,
+            indentiadb_search_allow_invalid_certs: false,
+            indentiadb_search_index_prefix: String::new(),
             scan_workspace_path: "/scan-workspace".into(),
             demo_mode: false,
             guest_access_enabled: true,
@@ -1476,11 +1476,7 @@ pub(crate) mod tests {
             grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
             database_max_connections: 20,
-            database_min_connections: 5,
             database_acquire_timeout_secs: 30,
-            database_idle_timeout_secs: 600,
-            database_max_lifetime_secs: 1800,
-            database_tcp_keepalives: true,
             auth_max_concurrency: crate::services::auth_service::TEST_AUTH_MAX_CONCURRENCY,
             global_max_concurrency: 512,
             global_request_timeout_secs: 120,
@@ -1590,7 +1586,7 @@ pub(crate) mod tests {
     }
 
     fn make_test_service(config: LdapConfig) -> LdapService {
-        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         LdapService::with_config(db, config)
     }
 
@@ -1948,7 +1944,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_from_db_config_sets_tls_defaults() {
-        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let svc = LdapService::from_db_config(
             db,
             "test-ldap",
@@ -1983,7 +1979,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_from_db_config_per_provider_skip_verify_and_inline_ca() {
         const TEST_CA_PEM: &str = include_str!("../../tests/fixtures/test-ca.pem");
-        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let svc = LdapService::from_db_config(
             db,
             "test-ldap",
@@ -2022,7 +2018,7 @@ pub(crate) mod tests {
         if std::env::var("LDAP_INSECURE_TLS").is_ok() {
             return;
         }
-        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let svc = LdapService::from_db_config(
             db,
             "test-ldap",
@@ -3050,7 +3046,7 @@ pub(crate) mod tests {
     async fn test_with_config_insecure_tls_creates_valid_service() {
         let mut config = make_test_ldap_config();
         config.no_tls_verify = true;
-        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let svc = LdapService::with_config(db, config);
         // Service created successfully despite insecure TLS (warning logged but no error)
         assert!(svc.is_configured());
@@ -3060,7 +3056,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_with_config_normal_tls_no_warning() {
         let config = make_test_ldap_config(); // no_tls_verify = false
-        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let db = StorePool::connect_lazy("http://127.0.0.1:1").expect("lazy pool");
         let svc = LdapService::with_config(db, config);
         assert!(svc.is_configured());
         assert!(!svc.config.no_tls_verify);

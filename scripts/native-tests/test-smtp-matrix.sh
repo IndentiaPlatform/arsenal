@@ -43,7 +43,7 @@
 #   AK_BIN=target/release/arsenal ./scripts/native-tests/test-smtp-matrix.sh
 #   AK_IMAGE=ghcr.io/indentiaplatform/arsenal-backend:dev ./scripts/native-tests/test-smtp-matrix.sh
 #
-#   ./test-smtp-matrix.sh up      start the SMTP servers (and Postgres) and leave them running
+#   ./test-smtp-matrix.sh up      start the SMTP servers and leave them running
 #   ./test-smtp-matrix.sh run     run the matrix (default; starts servers if needed, stops them after)
 #   ./test-smtp-matrix.sh cell SERVER MODE AUTH [EXTRA]
 #                                 run one cell and print the response and log line
@@ -52,8 +52,7 @@
 # Environment:
 #   AK_BIN / AK_IMAGE   backend to test (one is required; the test is skipped
 #                       when neither is set, or when no container runtime exists)
-#   DATABASE_URL        Postgres for the backend; when unset the script starts
-#                       aksmtp-matrix-pg on 127.0.0.1:$PG_PORT
+#   Use a disposable IndentiaDB tenant reachable from the backend.
 #   SMTP_MATRIX_PROFILE "current" (default) or "baseline". Baseline drops the
 #                       starttls-opportunistic mode and the CA / skip-verify
 #                       cells, for backends that predate them.
@@ -78,7 +77,6 @@ NET="$PREFIX-net"
 MAILPIT_IMAGE="${MAILPIT_IMAGE:-docker.io/axllent/mailpit:v1.31.4}"
 PYTHON_IMAGE="${PYTHON_IMAGE:-docker.io/library/python:3.13-slim}"
 AIOSMTPD_VERSION="${AIOSMTPD_VERSION:-1.4.6}"
-PG_IMAGE="${PG_IMAGE:-docker.io/library/postgres:18-alpine}"
 
 PORT_BASE="${SMTP_MATRIX_PORT_BASE:-54400}"
 P_MP_TLS=$((PORT_BASE + 1))
@@ -91,7 +89,6 @@ API_MP_TLS=$((PORT_BASE + 11))
 API_MP_STARTTLS=$((PORT_BASE + 12))
 API_MP_PLAIN=$((PORT_BASE + 13))
 API_SINK=$((PORT_BASE + 14))
-PG_PORT=$((PORT_BASE + 20))
 AK_PORT="${AK_PORT:-$((PORT_BASE + 80))}"
 AK_URL="http://127.0.0.1:$AK_PORT"
 
@@ -191,15 +188,7 @@ prepare_state() {
     SMTP_PASS="$(cat "$STATE_DIR/smtp-pass")"
     printf '%s:%s\n' "$SMTP_USER" "$SMTP_PASS" > "$STATE_DIR/mailpit-auth"
     chmod 644 "$STATE_DIR/mailpit-auth"
-    if [ -z "${DATABASE_URL:-}" ]; then
-        if [ ! -s "$STATE_DIR/pg-pass" ]; then
-            openssl rand -hex 16 > "$STATE_DIR/pg-pass"
-        fi
-        DATABASE_URL="postgres://registry:$(cat "$STATE_DIR/pg-pass")@127.0.0.1:$PG_PORT/artifact_registry"
-        OWN_PG=1
-    else
-        OWN_PG=0
-    fi
+    : "${INDENTIADB_URL:?Supply an isolated IndentiaDB URL}" "${ARSENAL_TENANT:?Set a disposable tenant}" "${INDENTIADB_TOKEN:?Supply a tenant token}"
 }
 
 # ---------------------------------------------------------------------------
@@ -235,20 +224,6 @@ start_aiosmtpd() {
          && exec python -u /fixture/exchange_like_smtpd.py" >/dev/null
 }
 
-start_postgres() {
-    [ "$OWN_PG" = "1" ] || return 0
-    running "$PREFIX-pg" && return 0
-    rt rm -f "$PREFIX-pg" >/dev/null 2>&1
-    rt run -d --name "$PREFIX-pg" -p "127.0.0.1:$PG_PORT:5432" \
-        -e POSTGRES_USER=registry -e POSTGRES_PASSWORD="$(cat "$STATE_DIR/pg-pass")" \
-        -e POSTGRES_DB=artifact_registry "$PG_IMAGE" postgres >/dev/null
-    for _ in $(seq 1 60); do
-        rt exec "$PREFIX-pg" pg_isready -U registry >/dev/null 2>&1 && return 0
-        sleep 1
-    done
-    echo "ERROR: Postgres did not become ready"
-    exit 1
-}
 
 # Wait for a server's own "listening" log line. A TCP probe is not enough:
 # rootless port forwarders accept connections before the process listens.
@@ -270,7 +245,6 @@ wait_ready() {
 servers_up() {
     rt network exists "$NET" >/dev/null 2>&1 || rt network inspect "$NET" >/dev/null 2>&1 \
         || rt network create "$NET" >/dev/null
-    start_postgres
     local mp_auth=(--smtp-auth-file /state/mailpit-auth)
     local mp_tls=(--smtp-tls-cert /state/tls/server.pem --smtp-tls-key /state/tls/server.key)
     start_mailpit mailpit-tls "$P_MP_TLS" "$API_MP_TLS" "${mp_auth[@]}" "${mp_tls[@]}" --smtp-require-tls
@@ -325,7 +299,9 @@ backend_env() {
     local data="$STATE_DIR"
     [ -n "${AK_IMAGE:-}" ] && [ -z "${AK_BIN:-}" ] && data="/tmp/aksmtp"
     BENV=(
-        "DATABASE_URL=$DATABASE_URL"
+        "INDENTIADB_URL=$INDENTIADB_URL"
+        "INDENTIADB_TOKEN=$INDENTIADB_TOKEN"
+        "ARSENAL_TENANT=$ARSENAL_TENANT"
         "JWT_SECRET=aksmtp-matrix-jwt-secret-with-enough-entropy-0123456789"
         "ADMIN_PASSWORD=$ADMIN_PASS"
         "BIND_ADDRESS=127.0.0.1:$AK_PORT"

@@ -7,17 +7,17 @@ use crate::models::sbom::{
     SbomDocument, SbomFormat, SbomSummary,
 };
 use crate::services::open_findings::{vulnerabilities_cte, FindingScope};
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::collections::HashSet;
 use uuid::Uuid;
 
 /// Row aggregating scan_findings into a single CVE detection record per
 /// (artifact_id, cve_id). Used by the scan-derived CVE history projection
 /// added for #1375.
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ScanFindingCveRow {
     artifact_id: Uuid,
     cve_id: Option<String>,
@@ -30,7 +30,7 @@ struct ScanFindingCveRow {
     all_acknowledged: bool,
     /// Whether the artifact's latest completed scans still report this CVE
     /// (#4338). Only the per-artifact history selects it; `None` elsewhere.
-    #[sqlx(default)]
+    #[store(default)]
     in_latest_scan: Option<bool>,
 }
 
@@ -474,6 +474,28 @@ fn cve_drilldown_sql(scope: FindingScope) -> String {
       AND (${ack}::bool IS NULL OR v.acknowledged = ${ack})
     ORDER BY v.severity_rank DESC, a.path, v.advisory, v.artifact_id
     LIMIT ${limit} OFFSET ${offset}
+), ranked AS (
+    SELECT pg.advisory, sf.*,
+           ROW_NUMBER() OVER (PARTITION BY pg.artifact_id, pg.advisory
+                              ORDER BY sf.created_at DESC, sf.id) AS latest_rank,
+           ROW_NUMBER() OVER (PARTITION BY pg.artifact_id, pg.advisory
+                              ORDER BY sf.is_acknowledged DESC, sf.acknowledged_at DESC, sf.id) AS ack_rank
+    FROM page pg
+    JOIN scan_findings_effective sf ON sf.artifact_id = pg.artifact_id AND {key} = pg.advisory
+    JOIN latest_scans ls ON ls.id = sf.scan_result_id
+), details AS (
+    SELECT artifact_id, advisory,
+           MAX(title) FILTER (WHERE latest_rank = 1) AS title,
+           MAX(affected_component) FILTER (WHERE latest_rank = 1) AS affected_component,
+           MAX(affected_version) FILTER (WHERE latest_rank = 1) AS affected_version,
+           MAX(fixed_version) FILTER (WHERE latest_rank = 1) AS fixed_version,
+           MAX(source_url) FILTER (WHERE latest_rank = 1) AS source_url,
+           MAX(acknowledged_by) FILTER (WHERE is_acknowledged AND ack_rank = 1) AS acknowledged_by_id,
+           MAX(acknowledged_reason) FILTER (WHERE is_acknowledged AND ack_rank = 1) AS acknowledged_reason,
+           MAX(acknowledged_at) FILTER (WHERE is_acknowledged) AS acknowledged_at,
+           MIN(acknowledgement_expires_at) FILTER (WHERE is_acknowledged) AS acknowledgement_expires_at,
+           MIN(created_at) AS first_in_latest
+    FROM ranked GROUP BY artifact_id, advisory
 )
 SELECT
     pg.artifact_id,
@@ -500,37 +522,12 @@ SELECT
     d.acknowledgement_expires_at,
     u.username AS acknowledged_by,
     -- Across every scan, not just the latest, so it survives a rescan.
-    COALESCE(fs.first_seen, d.first_in_latest) AS first_detected_at
+    COALESCE((SELECT MIN(sf.created_at) FROM scan_findings sf
+              WHERE sf.artifact_id = pg.artifact_id AND {key} = pg.advisory),
+             d.first_in_latest) AS first_detected_at
 FROM page pg
 JOIN repositories r ON r.id = pg.repository_id
-LEFT JOIN LATERAL (
-    SELECT (ARRAY_AGG(sf.title ORDER BY sf.created_at DESC))[1] AS title,
-           (ARRAY_AGG(sf.affected_component ORDER BY sf.created_at DESC))[1]
-               AS affected_component,
-           (ARRAY_AGG(sf.affected_version ORDER BY sf.created_at DESC))[1]
-               AS affected_version,
-           (ARRAY_AGG(sf.fixed_version ORDER BY sf.created_at DESC))[1]
-               AS fixed_version,
-           (ARRAY_AGG(sf.source_url ORDER BY sf.created_at DESC))[1] AS source_url,
-           (ARRAY_AGG(sf.acknowledged_by ORDER BY sf.acknowledged_at DESC NULLS LAST)
-               FILTER (WHERE sf.is_acknowledged))[1] AS acknowledged_by_id,
-           (ARRAY_AGG(sf.acknowledged_reason ORDER BY sf.acknowledged_at DESC NULLS LAST)
-               FILTER (WHERE sf.is_acknowledged))[1] AS acknowledged_reason,
-           MAX(sf.acknowledged_at) FILTER (WHERE sf.is_acknowledged) AS acknowledged_at,
-           MIN(sf.acknowledgement_expires_at) FILTER (WHERE sf.is_acknowledged)
-               AS acknowledgement_expires_at,
-           MIN(sf.created_at) AS first_in_latest
-    FROM scan_findings_effective sf
-    JOIN latest_scans ls ON ls.id = sf.scan_result_id
-    WHERE sf.artifact_id = pg.artifact_id
-      AND {key} = pg.advisory
-) d ON TRUE
-LEFT JOIN LATERAL (
-    SELECT MIN(sf.created_at) AS first_seen
-    FROM scan_findings sf
-    WHERE sf.artifact_id = pg.artifact_id
-      AND {key} = pg.advisory
-) fs ON TRUE
+LEFT JOIN details d ON d.artifact_id = pg.artifact_id AND d.advisory = pg.advisory
 LEFT JOIN users u ON u.id = d.acknowledged_by_id
 ORDER BY pg.severity_rank DESC, pg.artifact_path, pg.advisory, pg.artifact_id
 "#,
@@ -795,11 +792,11 @@ FROM (
 /// SBOM service for generating and managing SBOMs.
 #[derive(Clone)]
 pub struct SbomService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl SbomService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -901,11 +898,11 @@ impl SbomService {
         // leave orphaned component rows, since sbom_components is keyed
         // on sbom_id which the upsert path preserves.
         if let Some(doc) = existing {
-            sqlx::query("DELETE FROM sbom_components WHERE sbom_id = $1")
+            arsenal_store::query("DELETE FROM sbom_components WHERE sbom_id = $1")
                 .bind(doc.id)
                 .execute(&self.db)
                 .await?;
-            sqlx::query("DELETE FROM sbom_documents WHERE id = $1")
+            arsenal_store::query("DELETE FROM sbom_documents WHERE id = $1")
                 .bind(doc.id)
                 .execute(&self.db)
                 .await?;
@@ -920,7 +917,7 @@ impl SbomService {
             .collect();
 
         // Insert SBOM document
-        let doc = sqlx::query_as::<_, SbomDocument>(
+        let doc = arsenal_store::query_as::<_, SbomDocument>(
             r#"
             INSERT INTO sbom_documents (
                 artifact_id, repository_id, format, format_version, spec_version,
@@ -949,7 +946,7 @@ impl SbomService {
 
         // Insert components
         for component in &components {
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO sbom_components (
                     sbom_id, name, version, purl, cpe, component_type,
@@ -981,7 +978,7 @@ impl SbomService {
         artifact_id: Uuid,
         format: SbomFormat,
     ) -> Result<Option<SbomDocument>> {
-        let doc = sqlx::query_as::<_, SbomDocument>(
+        let doc = arsenal_store::query_as::<_, SbomDocument>(
             "SELECT * FROM sbom_documents WHERE artifact_id = $1 AND format = $2",
         )
         .bind(artifact_id)
@@ -994,17 +991,19 @@ impl SbomService {
 
     /// Get SBOM by ID.
     pub async fn get_sbom(&self, id: Uuid) -> Result<Option<SbomDocument>> {
-        let doc = sqlx::query_as::<_, SbomDocument>("SELECT * FROM sbom_documents WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.db)
-            .await?;
+        let doc = arsenal_store::query_as::<_, SbomDocument>(
+            "SELECT * FROM sbom_documents WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.db)
+        .await?;
 
         Ok(doc)
     }
 
     /// List SBOMs for an artifact.
     pub async fn list_sboms_for_artifact(&self, artifact_id: Uuid) -> Result<Vec<SbomSummary>> {
-        let docs = sqlx::query_as::<_, SbomDocument>(
+        let docs = arsenal_store::query_as::<_, SbomDocument>(
             "SELECT * FROM sbom_documents WHERE artifact_id = $1 ORDER BY created_at DESC",
         )
         .bind(artifact_id)
@@ -1016,7 +1015,7 @@ impl SbomService {
 
     /// Get components for an SBOM.
     pub async fn get_sbom_components(&self, sbom_id: Uuid) -> Result<Vec<SbomComponent>> {
-        let components = sqlx::query_as::<_, SbomComponent>(
+        let components = arsenal_store::query_as::<_, SbomComponent>(
             "SELECT * FROM sbom_components WHERE sbom_id = $1 ORDER BY name",
         )
         .bind(sbom_id)
@@ -1080,7 +1079,7 @@ impl SbomService {
 
     /// Delete SBOM.
     pub async fn delete_sbom(&self, id: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM sbom_documents WHERE id = $1")
+        arsenal_store::query("DELETE FROM sbom_documents WHERE id = $1")
             .bind(id)
             .execute(&self.db)
             .await?;
@@ -1102,7 +1101,7 @@ impl SbomService {
         scan_result_id: Option<Uuid>,
     ) -> Result<CveHistoryEntry> {
         // Upsert: update last_detected_at if exists, insert if not
-        let entry = sqlx::query_as::<_, CveHistoryEntry>(
+        let entry = arsenal_store::query_as::<_, CveHistoryEntry>(
             r#"
             INSERT INTO cve_history (
                 artifact_id, cve_id, severity, affected_component,
@@ -1232,7 +1231,7 @@ impl SbomService {
             return Ok(entries);
         }
         let artifact_ids: Vec<Uuid> = entries.iter().map(|e| e.artifact_id).collect();
-        let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        let rows: Vec<(Uuid, Uuid)> = arsenal_store::query_as(
             r#"
             SELECT id, repository_id FROM artifacts
             WHERE id = ANY($1) AND NOT is_deleted
@@ -1276,12 +1275,12 @@ impl SbomService {
         // shows up as `high` rather than the lexicographically-larger but
         // operationally-lower `medium`. Same fix as `get_cve_trends`. (#1375)
         let rows: Vec<ScanFindingCveRow> = if let Some(artifact_id) = artifact_filter {
-            sqlx::query_as::<_, ScanFindingCveRow>(SCAN_FINDINGS_BY_ARTIFACT_SQL.as_str())
+            arsenal_store::query_as::<_, ScanFindingCveRow>(SCAN_FINDINGS_BY_ARTIFACT_SQL.as_str())
                 .bind(artifact_id)
                 .fetch_all(&self.db)
                 .await?
         } else if let Some(cve_id) = cve_filter {
-            sqlx::query_as::<_, ScanFindingCveRow>(SCAN_FINDINGS_BY_CVE_SQL)
+            arsenal_store::query_as::<_, ScanFindingCveRow>(SCAN_FINDINGS_BY_CVE_SQL)
                 .bind(cve_id)
                 .fetch_all(&self.db)
                 .await?
@@ -1330,7 +1329,7 @@ impl SbomService {
         scope: AccessScope,
     ) -> Result<CveHistoryEntry> {
         let scope_for_decision = scope.clone();
-        let curated = sqlx::query_as::<_, CveHistoryEntry>(
+        let curated = arsenal_store::query_as::<_, CveHistoryEntry>(
             r#"
             UPDATE cve_history SET
                 status = $2,
@@ -1370,7 +1369,7 @@ impl SbomService {
 
         // Neither a curated row nor a resolvable synth id: genuinely unknown.
         // Preserve the legacy 404 contract (handler maps RowNotFound -> 404).
-        Err(AppError::Sqlx(sqlx::Error::RowNotFound))
+        Err(AppError::Store(arsenal_store::Error::RowNotFound))
     }
 
     /// Resolve a synthetic CVE id (see [`synth_cve_id`]) back to the
@@ -1392,7 +1391,7 @@ impl SbomService {
         // candidates (deny-by-default) (#1617).
         let pairs: Vec<(Uuid, String)> = match scope {
             AccessScope::Admin => {
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                 SELECT DISTINCT sf.artifact_id, sf.cve_id
                 FROM scan_findings sf
@@ -1405,7 +1404,7 @@ impl SbomService {
                 .await?
             }
             AccessScope::Restricted(repo_ids) => {
-                sqlx::query_as(
+                arsenal_store::query_as(
                     r#"
                 SELECT DISTINCT sf.artifact_id, sf.cve_id
                 FROM scan_findings sf
@@ -1582,12 +1581,12 @@ impl SbomService {
         // label, so multi-scanner overlap doesn't flatten a `high`
         // finding to `medium` via lexicographic MAX.
         let timeline_rows: Vec<ScanFindingCveRow> = if let Some(repo_id) = repository_id {
-            sqlx::query_as::<_, ScanFindingCveRow>(CVE_TRENDS_TIMELINE_REPO_SQL)
+            arsenal_store::query_as::<_, ScanFindingCveRow>(CVE_TRENDS_TIMELINE_REPO_SQL)
                 .bind(repo_id)
                 .fetch_all(&self.db)
                 .await?
         } else {
-            sqlx::query_as::<_, ScanFindingCveRow>(CVE_TRENDS_TIMELINE_ALL_SQL)
+            arsenal_store::query_as::<_, ScanFindingCveRow>(CVE_TRENDS_TIMELINE_ALL_SQL)
                 .fetch_all(&self.db)
                 .await?
         };
@@ -1599,12 +1598,12 @@ impl SbomService {
         // scan_type (i.e. they "fell off" on rescan). #1616/#1620 dropped the
         // dead `cve_history` curated-fixed half, which was always empty.
         let fixed_cves: i64 = if let Some(repo_id) = repository_id {
-            sqlx::query_scalar(FIXED_CVES_COUNT_REPO_SQL)
+            arsenal_store::query_scalar(FIXED_CVES_COUNT_REPO_SQL)
                 .bind(repo_id)
                 .fetch_one(&self.db)
                 .await?
         } else {
-            sqlx::query_scalar(FIXED_CVES_COUNT_ALL_SQL)
+            arsenal_store::query_scalar(FIXED_CVES_COUNT_ALL_SQL)
                 .fetch_one(&self.db)
                 .await?
         };
@@ -1634,9 +1633,9 @@ impl SbomService {
         Vec<crate::api::handlers::admin_security::CveFindingRow>,
         i64,
     )> {
-        use sqlx::Row;
+        use arsenal_store::Row;
         let scope = drilldown_scope(repository_id);
-        let query = sqlx::query(sqlx::AssertSqlSafe(cve_drilldown_sql(scope)));
+        let query = arsenal_store::query(arsenal_store::AssertSqlSafe(cve_drilldown_sql(scope)));
         // Same shape as `open_findings::severity_counts`: the scope's id is
         // $1 when it has one, and the filters shift down when it does not.
         let query = match repository_id {
@@ -1694,9 +1693,11 @@ impl SbomService {
         Vec<crate::api::handlers::admin_security::AffectedArtifactRow>,
         i64,
     )> {
-        use sqlx::Row;
+        use arsenal_store::Row;
         let scope = drilldown_scope(repository_id);
-        let query = sqlx::query(sqlx::AssertSqlSafe(cve_drilldown_by_artifact_sql(scope)));
+        let query = arsenal_store::query(arsenal_store::AssertSqlSafe(
+            cve_drilldown_by_artifact_sql(scope),
+        ));
         // Same shape as `open_findings::severity_counts`: the scope's id is
         // $1 when it has one, and the filters shift down when it does not.
         let query = match repository_id {
@@ -1743,7 +1744,7 @@ impl SbomService {
     ) -> Result<Option<LicensePolicy>> {
         // Try repo-specific first, fall back to global
         let policy = if let Some(repo_id) = repository_id {
-            sqlx::query_as::<_, LicensePolicy>(
+            arsenal_store::query_as::<_, LicensePolicy>(
                 r#"
                 SELECT * FROM license_policies
                 WHERE repository_id = $1 AND is_enabled = true
@@ -1763,7 +1764,7 @@ impl SbomService {
         }
 
         // Fall back to global policy
-        sqlx::query_as::<_, LicensePolicy>(
+        arsenal_store::query_as::<_, LicensePolicy>(
             r#"
             SELECT * FROM license_policies
             WHERE repository_id IS NULL AND is_enabled = true
@@ -2761,7 +2762,7 @@ mod tests {
     /// A service whose pool never connects: `generate_ephemeral` is pure
     /// in-memory assembly, so the lazy pool is never used.
     fn lazy_service() -> SbomService {
-        let pool = PgPool::connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+        let pool = StorePool::connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy never errors on construction");
         SbomService::new(pool)
     }
@@ -3216,7 +3217,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // check_license_compliance (pure function on &self + LicensePolicy)
     //
-    // NOTE: SbomService has a PgPool field, so we cannot construct it in
+    // NOTE: SbomService has a StorePool field, so we cannot construct it in
     // tests. However, check_license_compliance only uses &self and the
     // LicensePolicy argument, never touching the database. We duplicate
     // the logic here to test it. The engineering expert should extract this
@@ -4870,9 +4871,9 @@ mod tests {
     // update_cve_status_by_artifact_cve (#1426)
     //
     // DB-backed coverage for the synth-id acknowledge path. These tests
-    // require a live `DATABASE_URL` (provided by CI's coverage job, which
+    // require a live `INDENTIADB_URL` (provided by CI's coverage job, which
     // seeds Postgres + applies migrations before `cargo llvm-cov --lib`).
-    // Locally they no-op when `DATABASE_URL` is unset, so `cargo test --lib`
+    // Locally they no-op when `INDENTIADB_URL` is unset, so `cargo test --lib`
     // stays green without Postgres.
     //
     // What we cover:
@@ -4895,9 +4896,9 @@ mod tests {
     //     detection timestamps, and `all_acknowledged` reflects both rows.
     // -----------------------------------------------------------------------
 
-    /// Connect to the test database when `DATABASE_URL` is set; otherwise
+    /// Connect to the test database when `INDENTIADB_URL` is set; otherwise
     /// return `None` so the test skips cleanly.
-    async fn try_pool() -> Option<PgPool> {
+    async fn try_pool() -> Option<StorePool> {
         // Skip only when no DB is configured/reachable AND not required; a
         // connect failure under AK_TESTS_REQUIRE_DB panics (no fiction-green,
         // #2924).
@@ -4905,11 +4906,11 @@ mod tests {
     }
 
     /// Seed a repository row with a unique key/storage path.
-    async fn seed_repo(pool: &PgPool) -> Uuid {
+    async fn seed_repo(pool: &StorePool) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("sbom-cve-test-{}", id);
         let storage = format!("/tmp/sbom-cve-test/{}", id);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'local', 'generic')",
         )
@@ -4925,10 +4926,10 @@ mod tests {
 
     /// Seed an artifact row. `name` is uniquified to avoid (repository_id,
     /// path) collisions across parallel test runs.
-    async fn seed_artifact(pool: &PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact(pool: &StorePool, repo_id: Uuid) -> Uuid {
         let id = Uuid::new_v4();
         let path = format!("{}/{}", repo_id, id);
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (id, repository_id, name, path, version,
                                    size_bytes, checksum_sha256, content_type,
@@ -4950,9 +4951,9 @@ mod tests {
 
     /// Seed a completed scan_results row tied to (artifact, repo). Returns
     /// the scan_result id so the caller can attach scan_findings to it.
-    async fn seed_scan_result(pool: &PgPool, artifact_id: Uuid, repo_id: Uuid) -> Uuid {
+    async fn seed_scan_result(pool: &StorePool, artifact_id: Uuid, repo_id: Uuid) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_results (id, artifact_id, repository_id, scan_type,
                                       status, findings_count, started_at,
@@ -4971,14 +4972,14 @@ mod tests {
 
     /// Seed an unacknowledged scan_findings row carrying the given CVE id.
     async fn seed_finding(
-        pool: &PgPool,
+        pool: &StorePool,
         scan_result_id: Uuid,
         artifact_id: Uuid,
         cve_id: &str,
         severity: &str,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO scan_findings (id, scan_result_id, artifact_id, severity,
                                        title, cve_id, source, is_acknowledged)
@@ -4998,23 +4999,23 @@ mod tests {
     }
 
     /// Drop everything owned by the given repo so tests don't leak state.
-    async fn teardown(pool: &PgPool, repo_id: Uuid) {
-        let _ = sqlx::query(
+    async fn teardown(pool: &StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query(
             "DELETE FROM scan_findings WHERE scan_result_id IN \
              (SELECT id FROM scan_results WHERE repository_id = $1)",
         )
         .bind(repo_id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
@@ -5023,11 +5024,11 @@ mod tests {
     /// Read back is_acknowledged + audit fields for one (artifact, cve)
     /// scan_findings row. Returns `None` when no row matches.
     async fn read_ack(
-        pool: &PgPool,
+        pool: &StorePool,
         artifact_id: Uuid,
         cve_id: &str,
     ) -> Option<(bool, Option<Uuid>, Option<String>, Option<DateTime<Utc>>)> {
-        sqlx::query_as::<_, (bool, Option<Uuid>, Option<String>, Option<DateTime<Utc>>)>(
+        arsenal_store::query_as::<_, (bool, Option<Uuid>, Option<String>, Option<DateTime<Utc>>)>(
             "SELECT is_acknowledged, acknowledged_by, acknowledged_reason, acknowledged_at \
              FROM scan_findings_effective \
              WHERE artifact_id = $1 AND LOWER(cve_id) = LOWER($2) \
@@ -5320,7 +5321,7 @@ mod tests {
         assert_eq!(entry.status, "acknowledged");
 
         // Direct count verification: both rows must be ack'd.
-        let acked: (i64,) = sqlx::query_as(
+        let acked: (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM scan_findings_effective \
              WHERE artifact_id = $1 AND cve_id = $2 AND is_acknowledged = true",
         )
@@ -5363,7 +5364,7 @@ mod tests {
         // The id the read path hands clients for this (artifact, cve) pair.
         let synth_id = synth_cve_id(artifact_id, "CVE-2024-8888");
 
-        // Before the fix this returned AppError::Sqlx(RowNotFound) -> 404.
+        // Before the fix this returned AppError::Store(RowNotFound) -> 404.
         let entry = service
             .update_cve_status(
                 synth_id,
@@ -5415,7 +5416,7 @@ mod tests {
             .expect_err("unknown id must 404");
 
         assert!(
-            matches!(err, AppError::Sqlx(sqlx::Error::RowNotFound)),
+            matches!(err, AppError::Store(arsenal_store::Error::RowNotFound)),
             "unknown id must surface RowNotFound (handler maps to 404), got {err:?}"
         );
 
@@ -5450,7 +5451,10 @@ mod tests {
             )
             .await
             .expect_err("synth id outside repo scope must 404");
-        assert!(matches!(err, AppError::Sqlx(sqlx::Error::RowNotFound)));
+        assert!(matches!(
+            err,
+            AppError::Store(arsenal_store::Error::RowNotFound)
+        ));
 
         // The finding must remain unacknowledged.
         let (ack, _, _, _) = read_ack(&pool, artifact_a, "CVE-2024-7001")
@@ -5470,7 +5474,10 @@ mod tests {
             )
             .await
             .expect_err("empty scope must deny (404)");
-        assert!(matches!(err, AppError::Sqlx(sqlx::Error::RowNotFound)));
+        assert!(matches!(
+            err,
+            AppError::Store(arsenal_store::Error::RowNotFound)
+        ));
 
         // Scoped to repo_a: now it resolves and persists.
         let entry = service
@@ -5491,7 +5498,7 @@ mod tests {
 
     /// Record a decision the way the API does since #5153.
     async fn decide(
-        pool: &PgPool,
+        pool: &StorePool,
         finding_id: Uuid,
         actor: &AckActor,
         reason: Option<&str>,
@@ -5525,7 +5532,7 @@ mod tests {
         let scan_3 = seed_scan_result(&pool, art_b, repo).await;
         // A second scanner is a second scan type, a same-type rescan would
         // replace scan_1 under the latest-scan rule (#4338).
-        sqlx::query("UPDATE scan_results SET scan_type = 'grype' WHERE id = $1")
+        arsenal_store::query("UPDATE scan_results SET scan_type = 'grype' WHERE id = $1")
             .bind(scan_2)
             .execute(&pool)
             .await
@@ -5537,7 +5544,7 @@ mod tests {
         // the list, state and details alike.
         let legacy = seed_finding(&pool, scan_1, art_a, "CVE-1000-1", "critical").await;
         seed_finding(&pool, scan_2, art_a, "CVE-1000-1", "high").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_findings SET is_acknowledged = true, \
              acknowledged_reason = 'legacy flag' WHERE id = $1",
         )
@@ -5549,7 +5556,7 @@ mod tests {
         let acked = seed_finding(&pool, scan_1, art_a, "CVE-1000-2", "high").await;
         let other = seed_finding(&pool, scan_2, art_a, "CVE-1000-2", "high").await;
         for (id, component) in [(acked, "libfoo"), (other, "libbar")] {
-            sqlx::query("UPDATE scan_findings SET affected_component = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE scan_findings SET affected_component = $2 WHERE id = $1")
                 .bind(id)
                 .bind(component)
                 .execute(&pool)
@@ -5737,7 +5744,7 @@ mod tests {
         let art = seed_artifact(&pool, repo).await;
         let old_scan = seed_scan_result(&pool, art, repo).await;
         let new_scan = seed_scan_result(&pool, art, repo).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_results SET completed_at = NOW() - INTERVAL '10 days' WHERE id = $1",
         )
         .bind(old_scan)
@@ -5745,7 +5752,7 @@ mod tests {
         .await
         .expect("age the old scan");
         let old = seed_finding(&pool, old_scan, art, "CVE-1001-1", "high").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_findings SET created_at = NOW() - INTERVAL '10 days' WHERE id = $1",
         )
         .bind(old)
@@ -5754,7 +5761,7 @@ mod tests {
         .expect("age the old finding");
         let cur = seed_finding(&pool, new_scan, art, "CVE-1001-1", "high").await;
         // The version is part of a decision's identity, so it is set first.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_findings SET affected_version = '1.0.0', fixed_version = '1.0.1' \
              WHERE id = $1",
         )
@@ -5796,7 +5803,7 @@ mod tests {
         assert!(!row.repository_key.is_empty());
 
         teardown(&pool, repo).await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user)
             .execute(&pool)
             .await;

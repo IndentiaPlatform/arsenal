@@ -9,6 +9,7 @@
 //! bundle repository outlives it (the native FK sets `project_id` to NULL), as
 //! on the original.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -18,7 +19,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::auth::CompatAdmin;
@@ -35,7 +35,7 @@ pub fn routes() -> Router<SharedState> {
 }
 
 /// A project as stored natively.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct ProjectRow {
     pub key: String,
     pub name: String,
@@ -130,13 +130,13 @@ fn not_found(key: &str) -> AccessError {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     tracing::error!("compat projects: {e}");
     AccessError::new(StatusCode::INTERNAL_SERVER_ERROR, "database error")
 }
 
-pub async fn load(db: &PgPool, key: &str) -> Result<Option<ProjectRow>, AccessError> {
-    sqlx::query_as::<_, ProjectRow>(
+pub async fn load(db: &StorePool, key: &str) -> Result<Option<ProjectRow>, AccessError> {
+    arsenal_store::query_as::<_, ProjectRow>(
         "SELECT key, name, description, quota_bytes FROM projects WHERE key = $1",
     )
     .bind(key)
@@ -146,8 +146,8 @@ pub async fn load(db: &PgPool, key: &str) -> Result<Option<ProjectRow>, AccessEr
 }
 
 /// Insert a new project; `409` when the key exists.
-pub async fn insert(db: &PgPool, row: &ProjectRow) -> Result<(), AccessError> {
-    let inserted = sqlx::query(
+pub async fn insert(db: &StorePool, row: &ProjectRow) -> Result<(), AccessError> {
+    let inserted = arsenal_store::query(
         "INSERT INTO projects (key, name, description, quota_bytes) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (key) DO NOTHING",
     )
@@ -173,9 +173,9 @@ pub async fn insert(db: &PgPool, row: &ProjectRow) -> Result<(), AccessError> {
 /// subscriptions go with the row (trigger of migration 803, which also
 /// covers the native API); its repositories stay, unassigned. `false` when
 /// it did not exist.
-pub async fn delete(db: &PgPool, key: &str) -> Result<bool, AccessError> {
+pub async fn delete(db: &StorePool, key: &str) -> Result<bool, AccessError> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM permissions WHERE target_type = 'project' \
          AND target_id = (SELECT id FROM projects WHERE key = $1)",
     )
@@ -183,7 +183,7 @@ pub async fn delete(db: &PgPool, key: &str) -> Result<bool, AccessError> {
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    let gone = sqlx::query("DELETE FROM projects WHERE key = $1")
+    let gone = arsenal_store::query("DELETE FROM projects WHERE key = $1")
         .bind(key)
         .execute(&mut *tx)
         .await
@@ -199,7 +199,7 @@ fn parse_doc(body: &[u8]) -> Result<ProjectDoc, AccessError> {
 }
 
 async fn list(State(state): State<SharedState>, _: CompatAdmin) -> Response {
-    let rows = sqlx::query_as::<_, ProjectRow>(
+    let rows = arsenal_store::query_as::<_, ProjectRow>(
         "SELECT key, name, description, quota_bytes FROM projects \
          WHERE key <> '_default' ORDER BY key",
     )
@@ -243,7 +243,7 @@ async fn update(
         .await?
         .ok_or_else(|| not_found(&key))?;
     let row = apply_update(row, doc);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE projects SET name = $2, description = $3, quota_bytes = $4, updated_at = now() \
          WHERE key = $1",
     )
@@ -362,7 +362,7 @@ mod tests {
         );
         assert_eq!(load(&db, &key).await.unwrap(), Some(row));
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_stages (name, project_key, category) VALUES ($1, $2, 'promote')",
         )
         .bind(format!("{key}-qa"))
@@ -370,7 +370,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_lc_lifecycles (project_key, promote_stages) VALUES ($1, $2)",
         )
         .bind(&key)
@@ -382,7 +382,7 @@ mod tests {
         assert!(delete(&db, &key).await.unwrap());
         assert!(!delete(&db, &key).await.unwrap());
         assert_eq!(load(&db, &key).await.unwrap(), None);
-        let left: i64 = sqlx::query_scalar(
+        let left: i64 = arsenal_store::query_scalar(
             "SELECT (SELECT count(*) FROM compat_lc_stages WHERE project_key = $1) \
                   + (SELECT count(*) FROM compat_lc_lifecycles WHERE project_key = $1)",
         )

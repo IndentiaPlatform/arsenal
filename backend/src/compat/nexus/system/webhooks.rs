@@ -16,6 +16,7 @@
 
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use axum::{
     body::{to_bytes, Body},
     extract::Request,
@@ -27,7 +28,6 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Map, Value};
 use sha1::Sha1;
-use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -393,9 +393,9 @@ pub fn component_deleted(a: AssetRef) {
 }
 
 /// The live asset at `path` of `repository_id`: `(id, storage key)`.
-pub async fn live_asset(db: &PgPool, repository_id: Uuid, path: &str) -> Option<(Uuid, String)> {
+pub async fn live_asset(db: &StorePool, repository_id: Uuid, path: &str) -> Option<(Uuid, String)> {
     let bare = path.trim_start_matches('/');
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT id, storage_key FROM artifacts \
           WHERE repository_id = $1 AND path IN ($2, '/' || $2) AND is_deleted = false \
           ORDER BY updated_at DESC LIMIT 1",
@@ -658,7 +658,7 @@ pub async fn audit_layer(request: Request, next: Next) -> Response {
 // ------------------------------------------------------------- delivery
 
 /// Start the delivery worker (once per process).
-pub fn install(db: PgPool) {
+pub fn install(db: StorePool) {
     if QUEUE_TX.get().is_some() {
         return;
     }
@@ -668,7 +668,7 @@ pub fn install(db: PgPool) {
     }
 }
 
-async fn worker(db: PgPool, mut rx: mpsc::Receiver<Envelope>) {
+async fn worker(db: StorePool, mut rx: mpsc::Receiver<Envelope>) {
     // The connection resolves through the SSRF guard (with the Nexus
     // allow-list), so a name that re-resolves to an internal address after
     // `check_host` passed it is still refused. Never the unguarded default.

@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use arsenal_store::StorePool;
 use reqwest::RequestBuilder;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -129,7 +129,7 @@ pub enum UpstreamAuthMode {
 /// anonymous fetch cannot pick up credentials on any code path — there is
 /// nothing loaded for a later `apply_upstream_auth` or bearer retry to attach.
 pub async fn load_upstream_auth_for_mode(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     mode: UpstreamAuthMode,
 ) -> Result<Option<UpstreamAuthType>> {
@@ -141,7 +141,7 @@ pub async fn load_upstream_auth_for_mode(
 
 /// Load upstream auth credentials for a repository.
 /// Returns None if no auth is configured.
-pub async fn load_upstream_auth(db: &PgPool, repo_id: Uuid) -> Result<Option<UpstreamAuthType>> {
+pub async fn load_upstream_auth(db: &StorePool, repo_id: Uuid) -> Result<Option<UpstreamAuthType>> {
     // Fast path: skip the repository_config query for repos recently confirmed
     // to have no upstream auth (the common public-upstream case on the hot path).
     if is_cached_no_upstream_auth(repo_id) {
@@ -149,7 +149,7 @@ pub async fn load_upstream_auth(db: &PgPool, repo_id: Uuid) -> Result<Option<Ups
     }
 
     // Load auth type
-    let auth_type: Option<String> = sqlx::query_scalar(
+    let auth_type: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'upstream_auth_type'",
     )
     .bind(repo_id)
@@ -167,7 +167,7 @@ pub async fn load_upstream_auth(db: &PgPool, repo_id: Uuid) -> Result<Option<Ups
     };
 
     // Load and decrypt credentials
-    let encrypted_hex: String = sqlx::query_scalar(
+    let encrypted_hex: String = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'upstream_auth_credentials'",
     )
     .bind(repo_id)
@@ -218,7 +218,7 @@ fn aws_api_client() -> &'static reqwest::Client {
 /// every resolve so an upstream edited *after* the credentials were configured
 /// can never be handed an AWS-minted token.
 async fn resolve_aws_upstream_auth(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     auth_type: &str,
     credentials_json: &str,
@@ -230,7 +230,7 @@ async fn resolve_aws_upstream_auth(
     let config = aws::parse_provider_config(auth_type, &value)?;
 
     let row: Option<(RepositoryFormat, Option<String>)> =
-        sqlx::query_as("SELECT format, upstream_url FROM repositories WHERE id = $1")
+        arsenal_store::query_as("SELECT format, upstream_url FROM repositories WHERE id = $1")
             .bind(repo_id)
             .fetch_optional(db)
             .await
@@ -296,8 +296,8 @@ pub fn credentials_may_follow(target: &str, configured: &[String]) -> bool {
 /// The URLs an administrator configured for repository `repo_id` that its
 /// upstream credentials belong to: `upstream_url` and, when set, the
 /// `index_upstream_url` override (Cargo, Debian, Maven).
-pub async fn configured_upstream_urls(db: &PgPool, repo_id: Uuid) -> Result<Vec<String>> {
-    sqlx::query_scalar(
+pub async fn configured_upstream_urls(db: &StorePool, repo_id: Uuid) -> Result<Vec<String>> {
+    arsenal_store::query_scalar(
         "SELECT upstream_url FROM repositories WHERE id = $1 AND upstream_url IS NOT NULL \
          UNION ALL \
          SELECT value FROM repository_config \
@@ -322,24 +322,24 @@ pub fn apply_upstream_auth(builder: RequestBuilder, auth: &UpstreamAuthType) -> 
 /// Store upstream auth credentials for a repository.
 /// Encrypts credentials before writing to repository_config.
 pub async fn save_upstream_auth(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     auth_type: &str,
     credentials_json: &str,
 ) -> Result<()> {
     let encrypted_hex = encrypt_credentials_hex(credentials_json, &encryption_key());
-    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
     let mut tx = db.begin().await.map_err(db_err)?;
     // #4467: serialise with an `upstream_url` change, which holds this row
     // FOR UPDATE while it checks whether credentials are configured.
-    sqlx::query("SELECT 1 FROM repositories WHERE id = $1 FOR SHARE")
+    arsenal_store::query("SELECT 1 FROM repositories WHERE id = $1 FOR SHARE")
         .bind(repo_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
 
     // Upsert auth type
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) \
          VALUES ($1, 'upstream_auth_type', $2) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $2, updated_at = NOW()",
@@ -351,7 +351,7 @@ pub async fn save_upstream_auth(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Upsert encrypted credentials
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) \
          VALUES ($1, 'upstream_auth_credentials', $2) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = $2, updated_at = NOW()",
@@ -371,8 +371,8 @@ pub async fn save_upstream_auth(
 }
 
 /// Remove upstream auth credentials for a repository.
-pub async fn remove_upstream_auth(db: &PgPool, repo_id: Uuid) -> Result<()> {
-    sqlx::query(
+pub async fn remove_upstream_auth(db: &StorePool, repo_id: Uuid) -> Result<()> {
+    arsenal_store::query(
         "DELETE FROM repository_config WHERE repository_id = $1 \
          AND key IN ('upstream_auth_type', 'upstream_auth_credentials')",
     )
@@ -396,8 +396,8 @@ pub async fn remove_upstream_auth(db: &PgPool, repo_id: Uuid) -> Result<()> {
 /// resolves a dynamic AWS provider, and a decryption failure is reported as
 /// `None` rather than an error, so reading audit context can never fail the
 /// write it describes.
-pub async fn stored_credentials_json(db: &PgPool, repo_id: Uuid) -> Result<Option<String>> {
-    let encrypted_hex: Option<String> = sqlx::query_scalar(
+pub async fn stored_credentials_json(db: &StorePool, repo_id: Uuid) -> Result<Option<String>> {
+    let encrypted_hex: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 \
          AND key = 'upstream_auth_credentials'",
     )
@@ -415,7 +415,7 @@ pub async fn stored_credentials_json(db: &PgPool, repo_id: Uuid) -> Result<Optio
 
 /// Check whether upstream auth is configured for a repository.
 /// Returns the auth type string (e.g. "basic", "bearer") or None.
-pub async fn get_upstream_auth_type(db: &PgPool, repo_id: Uuid) -> Result<Option<String>> {
+pub async fn get_upstream_auth_type(db: &StorePool, repo_id: Uuid) -> Result<Option<String>> {
     let mut conn = db
         .acquire()
         .await
@@ -425,10 +425,10 @@ pub async fn get_upstream_auth_type(db: &PgPool, repo_id: Uuid) -> Result<Option
 
 /// [`get_upstream_auth_type`] on a caller's connection or transaction.
 pub(crate) async fn get_upstream_auth_type_in(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     repo_id: Uuid,
 ) -> Result<Option<String>> {
-    let val: Option<String> = sqlx::query_scalar(
+    let val: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'upstream_auth_type'",
     )
     .bind(repo_id)
@@ -850,19 +850,13 @@ mod tests {
 
     /// A pool whose every acquire fails: any code path that touches the
     /// credential store through it errors instead of returning data.
-    fn unreachable_pool() -> PgPool {
-        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-        PgPoolOptions::new()
+    fn unreachable_pool() -> StorePool {
+        use arsenal_store::driver::PoolOptions;
+        PoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy_with(
-                PgConnectOptions::new()
-                    .host("127.0.0.1")
-                    .port(1)
-                    .username("invalid")
-                    .password("invalid")
-                    .database("invalid"),
-            )
+            .connect_lazy("http://127.0.0.1:1")
+            .unwrap()
     }
 
     /// Anonymous mode must resolve to "no credentials" WITHOUT consulting the
@@ -905,7 +899,7 @@ mod tests {
         assert!(!is_cached_no_upstream_auth(id));
     }
 
-    // DATABASE_URL-gated: proves load caches the "no auth" result and that a
+    // INDENTIADB_URL-gated: proves load caches the "no auth" result and that a
     // subsequent load is served from the cache, and that remove invalidates it.
     #[tokio::test]
     async fn test_load_upstream_auth_negative_cache_and_invalidation() {
@@ -932,7 +926,7 @@ mod tests {
         fx.teardown().await;
     }
 
-    // DATABASE_URL-gated: saving credentials must flush a stale "no auth" entry
+    // INDENTIADB_URL-gated: saving credentials must flush a stale "no auth" entry
     // immediately. `save_upstream_auth` encrypts via `encryption_key()`, which
     // requires an encryption secret, so skip when neither is configured.
     #[tokio::test]
@@ -1056,8 +1050,8 @@ mod aws_provider_db_tests {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    async fn set_upstream_url(pool: &PgPool, repo_id: Uuid, url: &str) {
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+    async fn set_upstream_url(pool: &StorePool, repo_id: Uuid, url: &str) {
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(url)
             .bind(repo_id)
             .execute(pool)
@@ -1078,7 +1072,7 @@ mod aws_provider_db_tests {
             configured_upstream_urls(&pool, repo_id).await.unwrap(),
             vec!["https://dl.example.com".to_string()]
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'index_upstream_url', 'https://index.example.com')",
         )
@@ -1172,7 +1166,7 @@ mod aws_provider_db_tests {
 
         // Nothing AWS-vended is persisted: the stored credential blob is the
         // provider config, and the API only ever reports the type.
-        let stored: String = sqlx::query_scalar(
+        let stored: String = arsenal_store::query_scalar(
             "SELECT value FROM repository_config WHERE repository_id = $1 \
              AND key = 'upstream_auth_credentials'",
         )

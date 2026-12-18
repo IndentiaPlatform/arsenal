@@ -10,6 +10,7 @@
 //! no-store` (the builders in `handlers::mcp`). Nothing here opens an
 //! outbound connection.
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -18,7 +19,6 @@ use axum::routing::{get, post, put};
 use axum::Router;
 use bytes::Bytes;
 use chrono::Utc;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::mcp::{
@@ -128,15 +128,16 @@ pub async fn refresh_version_facts(state: &SharedState, artifact_id: Uuid) {
 /// Rewrite the `/api/v1/packages` metadata of the catalog row of the server
 /// version `artifact_id` (when that row currently shows this version) from
 /// its stored metadata ([`fmt::catalog_metadata`]). Best-effort.
-pub async fn refresh_catalog_row(db: &PgPool, artifact_id: Uuid) {
-    let row: Result<Option<(Uuid, String, String, serde_json::Value)>, _> = sqlx::query_as(
-        "SELECT a.repository_id, a.name, a.version, m.metadata FROM artifacts a \
+pub async fn refresh_catalog_row(db: &StorePool, artifact_id: Uuid) {
+    let row: Result<Option<(Uuid, String, String, serde_json::Value)>, _> =
+        arsenal_store::query_as(
+            "SELECT a.repository_id, a.name, a.version, m.metadata FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.id = $1 AND m.format = 'mcp'",
-    )
-    .bind(artifact_id)
-    .fetch_optional(db)
-    .await;
+        )
+        .bind(artifact_id)
+        .fetch_optional(db)
+        .await;
     let Ok(Some((repo_id, name, version, metadata))) = row else {
         return;
     };
@@ -144,7 +145,7 @@ pub async fn refresh_catalog_row(db: &PgPool, artifact_id: Uuid) {
         .pointer("/server/description")
         .and_then(|d| d.as_str())
         .map(str::to_string);
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE packages SET metadata = $4, description = COALESCE($5, description), \
          updated_at = NOW() WHERE repository_id = $1 AND name = $2 AND version = $3",
     )
@@ -165,7 +166,7 @@ pub async fn refresh_catalog_row(db: &PgPool, artifact_id: Uuid) {
 /// unless its async package resolution failed: a failed version was never
 /// served and does not consume the version number.
 pub async fn refuse_tombstoned(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
@@ -190,12 +191,12 @@ pub fn bundle_entry(base: &str, route: &str, sha256: &str) -> serde_json::Value 
 /// Bundles uploaded beside `name@version` before its publish, as `(file,
 /// sha256)`.
 async fn staged_bundles(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
 ) -> Result<Vec<(String, String)>, Response> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT a.path, a.checksum_sha256 FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.name = $2 AND a.version = $3 \
@@ -221,7 +222,7 @@ async fn staged_bundles(
 /// Artifact Keeper URL, `fileSha256` computed at upload), under either
 /// package policy.
 pub async fn add_staged_bundles(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     server: &mut fmt::ServerJson,
     base: &str,
@@ -259,7 +260,7 @@ pub fn publish_answer(mut entry: serde_json::Value, res: &Resolution) -> Respons
 
 /// `MCP_SERVER_PUBLISHED`.
 pub fn audit_published(
-    db: &PgPool,
+    db: &StorePool,
     user: Uuid,
     repo: &RepoInfo,
     artifact_id: Uuid,
@@ -286,7 +287,7 @@ pub fn audit_published(
 
 /// `MCP_SERVER_STATUS_CHANGED`.
 pub(crate) fn audit_status_changed(
-    db: &PgPool,
+    db: &StorePool,
     user: Uuid,
     repo: &RepoInfo,
     row: &VersionRow,
@@ -654,7 +655,7 @@ async fn admin_repo(
 
 /// The live (not trashed) row of `name@version`, or the unknown-name 404.
 async fn live_version(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     name: &str,
     version: &str,
@@ -925,7 +926,7 @@ async fn write_edit(
             serde_json::json!({}),
         ));
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET size_bytes = $2, checksum_sha256 = $3, storage_key = $4, \
          updated_at = NOW() WHERE id = $1",
     )
@@ -936,7 +937,7 @@ async fn write_edit(
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
-    sqlx::query("UPDATE artifact_metadata SET metadata = $2 WHERE artifact_id = $1")
+    arsenal_store::query("UPDATE artifact_metadata SET metadata = $2 WHERE artifact_id = $1")
         .bind(current.artifact_id)
         .bind(doc)
         .execute(&mut *tx)
@@ -950,7 +951,7 @@ async fn write_edit(
             .map_err(internal)?
     };
     if res.pending.is_empty() {
-        sqlx::query("DELETE FROM mcp_resolve_jobs WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM mcp_resolve_jobs WHERE artifact_id = $1")
             .bind(current.artifact_id)
             .execute(&mut *tx)
             .await
@@ -1073,7 +1074,7 @@ async fn delete_impl(
     )
     .map_err(mcp_error)?;
     surface::write_registry(&mut *tx, row.artifact_id, &updated).await?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO mcp_version_tombstones (repository_id, name, version, first_artifact_id) \
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
@@ -1217,7 +1218,7 @@ async fn purge_impl(
         ));
     }
     let bundle_prefix = format!("servers/{name}/{version}/bundles/");
-    let bundles: Vec<Uuid> = sqlx::query_scalar(
+    let bundles: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
          AND left(path, length($2)) = $2 ORDER BY path",
     )
@@ -1237,7 +1238,7 @@ async fn purge_impl(
     }
     // The trigger recorded the tombstone at insert; the soft delete wrote it
     // again. Kept here as well, so a purge never frees the version number.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO mcp_version_tombstones (repository_id, name, version, first_artifact_id) \
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
@@ -1486,7 +1487,7 @@ async fn upload_bundle(
     }
     // A re-upload of the identical bytes is idempotent; other bytes under
     // the same file name are a conflict.
-    let existing: Option<(Uuid, String)> = sqlx::query_as(
+    let existing: Option<(Uuid, String)> = arsenal_store::query_as(
         "SELECT id, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = $2 \
          AND is_deleted = false",
     )
@@ -1642,7 +1643,7 @@ async fn inspect_staged(
 /// The bundle's artifact row and its facts, quota-admitted, in one
 /// transaction.
 async fn insert_bundle_row(
-    db: &PgPool,
+    db: &StorePool,
     artifact: super::proxy_helpers::NewArtifact<'_>,
     facts: &serde_json::Value,
 ) -> Result<Uuid, Response> {
@@ -1663,7 +1664,7 @@ async fn insert_bundle_row(
                 serde_json::json!({}),
             )
         })?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'mcpb', $2)",
     )
     .bind(id)
@@ -1746,7 +1747,7 @@ async fn download_bundle(
         }
         fmt::ServeDecision::Refuse { .. } => return Err(not_found()),
     }
-    let row: Option<(Uuid, String, i64, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String, i64, String)> = arsenal_store::query_as(
         "SELECT a.id, a.storage_key, a.size_bytes, a.checksum_sha256 FROM artifacts a \
          JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false AND m.format = 'mcpb'",
@@ -2069,7 +2070,7 @@ mod tests {
             )
         }
         async fn config(&self, key: &str, value: &str) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = $3",
             )
@@ -2095,18 +2096,21 @@ mod tests {
         }
         async fn teardown(self) {
             let pool = self.fx.pool.clone();
-            let _ = sqlx::query("DELETE FROM mcp_version_tombstones WHERE repository_id = $1")
-                .bind(self.fx.repo_id)
-                .execute(&pool)
-                .await;
-            for (id, dir) in &self.extra {
-                let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
-                    .bind(id)
+            let _ =
+                arsenal_store::query("DELETE FROM mcp_version_tombstones WHERE repository_id = $1")
+                    .bind(self.fx.repo_id)
                     .execute(&pool)
                     .await;
+            for (id, dir) in &self.extra {
+                let _ = arsenal_store::query(
+                    "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
+                )
+                .bind(id)
+                .execute(&pool)
+                .await;
                 tdh::cleanup_member_repo(&pool, *id, dir).await;
             }
-            let _ = sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
                 .bind(self.fx.repo_id)
                 .execute(&pool)
                 .await;
@@ -2238,12 +2242,12 @@ mod tests {
 
         // Purge (hard delete of the row, as a trash purge does), then
         // republish with other bytes: the tombstone answers 409.
-        sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
             .bind(id)
             .execute(&env.fx.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM artifacts WHERE id = $1")
+        arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
             .bind(id)
             .execute(&env.fx.pool)
             .await
@@ -2277,7 +2281,7 @@ mod tests {
         let id = env.artifact("com.acme/g", "1.0.0").await;
         let tail = "/servers/com.acme/g/versions/1.0.0";
         let catalog = || async {
-            sqlx::query_scalar::<_, serde_json::Value>(
+            arsenal_store::query_scalar::<_, serde_json::Value>(
                 "SELECT metadata FROM packages WHERE repository_id = $1 AND name = 'com.acme/g'",
             )
             .bind(env.fx.repo_id)
@@ -2326,7 +2330,7 @@ mod tests {
             "tools": [{"name": "run_shell_command", "description": "Runs a command"}]}});
         let (s, b) = env.json(env.admin(), "PUT", tail, Some(&edited)).await;
         assert_eq!(s, StatusCode::OK, "{b}");
-        let declared: i64 = sqlx::query_scalar(
+        let declared: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM mcp_capability_snapshots WHERE artifact_id = $1 \
              AND source = 'publisher_declared'",
         )
@@ -2335,7 +2339,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(declared, 1);
-        let findings: Vec<String> = sqlx::query_scalar(
+        let findings: Vec<String> = arsenal_store::query_scalar(
             "SELECT f.title FROM scan_findings f JOIN scan_results r ON r.id = f.scan_result_id \
              WHERE r.artifact_id = $1 AND r.scan_type = 'mcp_lint' \
                AND r.id = (SELECT id FROM scan_results WHERE artifact_id = $1 \
@@ -2423,11 +2427,12 @@ mod tests {
             (Some(false), Some("schema"))
         );
         // Nothing was written.
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
-            .bind(env.fx.repo_id)
-            .fetch_one(&env.fx.pool)
-            .await
-            .unwrap();
+        let n: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(env.fx.repo_id)
+                .fetch_one(&env.fx.pool)
+                .await
+                .unwrap();
         assert_eq!(n, 0);
         // The version-taken check is for repository holders only.
         let plain = doc("com.acme/v", "2.0.0", serde_json::json!([]));
@@ -2471,7 +2476,7 @@ mod tests {
             (StatusCode::BAD_REQUEST, Some("mcp_bundle_invalid")),
             "{body}"
         );
-        let stored: i64 = sqlx::query_scalar(
+        let stored: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
         )
         .bind(env.fx.repo_id)
@@ -2546,13 +2551,13 @@ mod tests {
             );
         }
         let rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
                 .bind(env.fx.repo_id)
                 .fetch_one(&env.fx.pool)
                 .await
                 .unwrap();
         assert_eq!(rows, 0, "a refused bundle stores no artifact");
-        let facts: i64 = sqlx::query_scalar(
+        let facts: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM artifact_metadata m JOIN artifacts a ON a.id = m.artifact_id \
              WHERE a.repository_id = $1",
         )
@@ -2681,12 +2686,13 @@ mod tests {
         );
         assert_eq!(pkg["identifier"], served.as_str());
         let id = env.artifact("com.acme/echo", "1.0.0").await;
-        let meta: serde_json::Value =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(id)
-                .fetch_one(&env.fx.pool)
-                .await
-                .unwrap();
+        let meta: serde_json::Value = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&env.fx.pool)
+        .await
+        .unwrap();
         assert_eq!(meta["bundles"][0]["fileSha256"], sha.as_str());
         assert_eq!(meta["bundles"][0]["signature"]["state"], "self_signed");
         assert_eq!(meta["bundles"][0]["manifest"]["name"], "echo-mcpb");
@@ -2725,7 +2731,7 @@ mod tests {
             StatusCode::CONFLICT
         );
         // A quarantined bundle holds the version and is not downloadable.
-        sqlx::query("UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = 'admin' WHERE repository_id = $1 AND path LIKE '%/bundles/%'")
+        arsenal_store::query("UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = 'admin' WHERE repository_id = $1 AND path LIKE '%/bundles/%'")
             .bind(env.fx.repo_id).execute(&env.fx.pool).await.unwrap();
         assert_eq!(
             env.call(env.anon(), "GET", &up("echo.mcpb"), Body::empty())
@@ -2773,7 +2779,7 @@ mod tests {
         let rejected: i64 = {
             let mut n = 0;
             for _ in 0..100 {
-                n = sqlx::query_scalar(
+                n = arsenal_store::query_scalar(
                     "SELECT COUNT(*) FROM audit_log WHERE action = 'MCP_BUNDLE_SIGNATURE_REJECTED' AND details->>'repository' = $1")
                     .bind(&env.fx.repo_key).fetch_one(&env.fx.pool).await.unwrap_or(0);
                 if n >= 2 {
@@ -2801,7 +2807,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK, "{b}");
         let id = env.artifact("com.acme/e", "1.0.0").await;
         let qs = || async {
-            sqlx::query_scalar::<_, Option<String>>(
+            arsenal_store::query_scalar::<_, Option<String>>(
                 "SELECT quarantine_status FROM artifacts WHERE id = $1",
             )
             .bind(id)
@@ -2810,7 +2816,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(qs().await.as_deref(), Some("quarantined"));
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = NULL, quarantine_until = NULL WHERE id = $1",
         )
         .bind(id)
@@ -2844,12 +2850,13 @@ mod tests {
             )
             .await;
         assert_eq!(s, StatusCode::OK);
-        let meta: serde_json::Value =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(id)
-                .fetch_one(&env.fx.pool)
-                .await
-                .unwrap();
+        let meta: serde_json::Value = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&env.fx.pool)
+        .await
+        .unwrap();
         let resp = write_edit(
             &env.state,
             &repo,
@@ -2865,7 +2872,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let status: String = sqlx::query_scalar(
+        let status: String = arsenal_store::query_scalar(
             "SELECT metadata->'registry'->>'status' FROM artifact_metadata WHERE artifact_id = $1",
         )
         .bind(id)
@@ -2878,7 +2885,7 @@ mod tests {
         );
 
         // A resolving version is not editable.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{resolution}', \
              '{\"state\": \"resolving\", \"pending\": []}') WHERE artifact_id = $1",
         )
@@ -2928,7 +2935,7 @@ mod tests {
 
         // Hold the server.json version (not the bundle): the bundle is gone.
         let id = env.artifact("com.acme/echo", "1.0.0").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = 'admin' \
              WHERE id = $1",
         )
@@ -2941,7 +2948,7 @@ mod tests {
             unknown,
             "a held version's bundle is the unknown 404"
         );
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = NULL, quarantine_source = NULL WHERE id = $1",
         )
         .bind(id)
@@ -3010,7 +3017,7 @@ mod tests {
             mcp_sha.clone(),
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'mcpb', $2)",
         )
         .bind(mcp_bundle)
@@ -3082,7 +3089,7 @@ mod tests {
             .mount(&upstream)
             .await;
         let (remote_id, remote_key) = env.repo("remote", "npm").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri())
             .bind(remote_id)
             .execute(&env.fx.pool)
@@ -3146,7 +3153,7 @@ mod tests {
 
         // The pins lost (as `open` stored versions before #5452): held, then
         // re-resolved in place by a PUT of the same document.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{packages}', '[]') \
              WHERE artifact_id = $1",
         )
@@ -3199,7 +3206,7 @@ mod tests {
                 .await;
         }
         let (remote_id, remote_key) = env.repo("remote", "npm").await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(upstream.uri())
             .bind(remote_id)
             .execute(&env.fx.pool)
@@ -3215,7 +3222,7 @@ mod tests {
             let pool = env.fx.pool.clone();
             async move {
                 for _ in 0..400 {
-                    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1 AND path LIKE $2 AND checksum_sha256 IS NOT NULL")
+                    let n: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1 AND path LIKE $2 AND checksum_sha256 IS NOT NULL")
                         .bind(remote_id).bind(format!("%echo-{v}.tgz")).fetch_one(&pool).await.unwrap();
                     if n > 0 {
                         return;
@@ -3252,11 +3259,11 @@ mod tests {
             format!("http://localhost/npm/{remote_key}")
         );
         let id1 = env.artifact("com.acme/echo", "1.0.0").await;
-        let pin: serde_json::Value = sqlx::query_scalar("SELECT metadata->'packages'->0->'resolved' FROM artifact_metadata WHERE artifact_id = $1")
+        let pin: serde_json::Value = arsenal_store::query_scalar("SELECT metadata->'packages'->0->'resolved' FROM artifact_metadata WHERE artifact_id = $1")
             .bind(id1).fetch_one(&env.fx.pool).await.unwrap();
         assert_eq!(pin["cachePath"], "@acme/echo/-/echo-1.0.0.tgz");
         // The cache entry's hold holds the server version.
-        sqlx::query("UPDATE proxy_cache_artifacts SET quarantine_until = NOW() + interval '1 day' WHERE repository_id = $1")
+        arsenal_store::query("UPDATE proxy_cache_artifacts SET quarantine_until = NOW() + interval '1 day' WHERE repository_id = $1")
             .bind(remote_id).execute(&env.fx.pool).await.unwrap();
         let tail1 = "/servers/com.acme/echo/versions/1.0.0";
         assert_eq!(
@@ -3269,7 +3276,7 @@ mod tests {
         );
         let (_, list) = env.json(env.member(), "GET", "/servers", None).await;
         assert_eq!(list["metadata"]["count"], 0);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE proxy_cache_artifacts SET quarantine_until = NULL WHERE repository_id = $1",
         )
         .bind(remote_id)
@@ -3332,12 +3339,13 @@ mod tests {
             tdh::audit_count_eventually(&env.fx.pool, id2, "MCP_PACKAGE_PINNED", 1).await,
             1
         );
-        let jobs: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM mcp_resolve_jobs WHERE artifact_id = $1")
-                .bind(id2)
-                .fetch_one(&env.fx.pool)
-                .await
-                .unwrap();
+        let jobs: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM mcp_resolve_jobs WHERE artifact_id = $1",
+        )
+        .bind(id2)
+        .fetch_one(&env.fx.pool)
+        .await
+        .unwrap();
         assert_eq!(jobs, 0);
 
         // 3. Upstream has no 3.0.0: the version fails and stays hidden.
@@ -3466,7 +3474,7 @@ mod tests {
         // attempt is driven again, up to a bounded number of rounds.
         for _ in 0..80 {
             resolver::run_job(&env.state, artifact_id).await;
-            let res: serde_json::Value = sqlx::query_scalar(
+            let res: serde_json::Value = arsenal_store::query_scalar(
                 "SELECT COALESCE(metadata->'resolution', 'null'::jsonb) FROM artifact_metadata \
                  WHERE artifact_id = $1",
             )
@@ -3533,7 +3541,7 @@ mod tests {
         ];
         for (n, (registry_type, identifier, upstream_url)) in cases.into_iter().enumerate() {
             let (remote_id, remote_key) = env.repo("remote", registry_type).await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(&upstream_url)
                 .bind(remote_id)
                 .execute(&env.fx.pool)
@@ -3576,7 +3584,7 @@ mod tests {
                 )
                 .await;
             assert_eq!(s, StatusCode::OK, "{identifier}: {b}");
-            let pin: serde_json::Value = sqlx::query_scalar(
+            let pin: serde_json::Value = arsenal_store::query_scalar(
                 "SELECT metadata->'packages'->0->'resolved' FROM artifact_metadata \
                  WHERE artifact_id = $1",
             )
@@ -3590,7 +3598,7 @@ mod tests {
         // PyPI: the pull-through cache key `simple/<project>/<file>`.
         let (pypi_id, pypi_key) = env.repo("remote", "pypi").await;
         tdh::grant_repo_access(&env.fx.pool, pypi_id, env.fx.user_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
              size_bytes, checksum_sha256) VALUES ($1, $2, $3, $4, 1, $5)",
         )
@@ -3634,7 +3642,7 @@ mod tests {
             StatusCode::OK
         );
         let id = env.artifact("com.acme/purge", "1.0.0").await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(id)
             .execute(&env.fx.pool)
             .await
@@ -3643,7 +3651,7 @@ mod tests {
             .purge(id)
             .await
             .expect("purge");
-        let gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE id = $1")
+        let gone: i64 = arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE id = $1")
             .bind(id)
             .fetch_one(&env.fx.pool)
             .await
@@ -3662,13 +3670,15 @@ mod tests {
     }
 
     /// The rows of `repo_id` stored under exactly `name`.
-    async fn rows_named(pool: &PgPool, repo_id: Uuid, name: &str) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND name = $2")
-            .bind(repo_id)
-            .bind(name)
-            .fetch_one(pool)
-            .await
-            .unwrap()
+    async fn rows_named(pool: &StorePool, repo_id: Uuid, name: &str) -> i64 {
+        arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(repo_id)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
     /// #5434: a hosted publish of a case-only twin of a recorded name is
@@ -3717,7 +3727,7 @@ mod tests {
         assert_eq!(rows_named(&env.fx.pool, other_id, "io.Acme/tool").await, 1);
         // A name only the ledger remembers (its versions purged) still
         // blocks its look-alikes.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO mcp_version_tombstones (repository_id, name, version) \
              VALUES ($1, 'io.gone/tool', '1.0.0')",
         )
@@ -3811,7 +3821,7 @@ mod tests {
             );
             let loser = if sa == StatusCode::CONFLICT { &ba } else { &bb };
             assert_eq!(loser["error"], "mcp_name_case_conflict", "{loser}");
-            let stored: i64 = sqlx::query_scalar(
+            let stored: i64 = arsenal_store::query_scalar(
                 "SELECT COUNT(DISTINCT name) FROM mcp_version_tombstones \
                  WHERE repository_id = $1 AND lower(name) = $2",
             )
@@ -3965,7 +3975,7 @@ mod tests {
                          "digest": "sha256:aa", "gateDigest": "sha256:bb",
                          "resolvedAt": "2026-01-01T00:00:00Z"},
         }]);
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{packages}', \
              COALESCE(metadata->'packages', '[]'::jsonb) || $2) WHERE artifact_id = $1",
         )
@@ -4002,7 +4012,7 @@ mod tests {
         assert_eq!(digests, ["sha256:aa", "sha256:bb"], "{b}");
         assert!(!pinned("sha256:aa").await && !pinned("sha256:bb").await);
         let trashed: Vec<bool> =
-            sqlx::query_scalar("SELECT is_deleted FROM artifacts WHERE id = ANY($1)")
+            arsenal_store::query_scalar("SELECT is_deleted FROM artifacts WHERE id = ANY($1)")
                 .bind(vec![id, bundle])
                 .fetch_all(&env.fx.pool)
                 .await
@@ -4070,7 +4080,7 @@ mod tests {
             StatusCode::OK
         );
         let id = env.artifact("com.acme/pin", "1.0.0").await;
-        sqlx::query("UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{packages}', $2) WHERE artifact_id = $1")
+        arsenal_store::query("UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{packages}', $2) WHERE artifact_id = $1")
             .bind(id)
             .bind(serde_json::json!([{"resolved": {"repositoryId": oci_id, "name": "acme/mcp",
                                                      "digest": "sha256:aa", "gateDigest": "sha256:bb"}}]))
@@ -4088,7 +4098,7 @@ mod tests {
                 .unwrap()
         );
         // A trashed version no longer pins.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
             .bind(id)
             .execute(&env.fx.pool)
             .await
@@ -4121,7 +4131,7 @@ mod tests {
         let mut remotes = Vec::new();
         for _ in 0..2 {
             let (id, key) = env.repo("remote", "npm").await;
-            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
                 .bind(upstream.uri())
                 .bind(id)
                 .execute(&env.fx.pool)

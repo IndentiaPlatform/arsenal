@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -29,7 +30,6 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -62,8 +62,8 @@ pub const MAX_EXPORT: i64 = 100_000;
 
 /// Records one event. A failure is logged, never returned: the audit log
 /// does not decide whether the change itself succeeds.
-pub async fn record(db: &PgPool, event: &str, subject: &str, details: Value, user: &str) {
-    let done = sqlx::query(
+pub async fn record(db: &StorePool, event: &str, subject: &str, details: Value, user: &str) {
+    let done = arsenal_store::query(
         "INSERT INTO compat_xr_audit_log (event_name, event_subject, event_details, triggered_by)
          VALUES ($1, $2, $3, $4)",
     )
@@ -279,7 +279,7 @@ pub fn next_offset(p: Paging, got: usize) -> i64 {
 // Rows
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct Event {
     pub id: Uuid,
     pub event_name: String,
@@ -353,7 +353,12 @@ pub fn export_name(at: DateTime<Utc>) -> String {
     format!("audit_logs_{}.csv", at.format("%Y-%m-%dT%H-%M-%SZ"))
 }
 
-async fn load(db: &PgPool, f: &Filters, start: i64, rows: i64) -> sqlx::Result<Vec<Event>> {
+async fn load(
+    db: &StorePool,
+    f: &Filters,
+    start: i64,
+    rows: i64,
+) -> arsenal_store::Result<Vec<Event>> {
     let dir = if f.ascending { "ASC" } else { "DESC" };
     // `order_by` is one of the fixed column names of [`COLUMNS`].
     let sql = format!(
@@ -366,7 +371,7 @@ async fn load(db: &PgPool, f: &Filters, start: i64, rows: i64) -> sqlx::Result<V
           LIMIT $3 OFFSET $4",
         col = f.order_by,
     );
-    sqlx::query_as::<_, Event>(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as::<_, Event>(arsenal_store::AssertSqlSafe(sql))
         .bind(f.from)
         .bind(f.to)
         .bind(rows)
@@ -436,7 +441,7 @@ async fn export(State(state): State<SharedState>, _admin: XrayAdmin, body: Bytes
 }
 
 async fn purge_all(State(state): State<SharedState>, _admin: XrayAdmin) -> Response {
-    match sqlx::query("DELETE FROM compat_xr_audit_log")
+    match arsenal_store::query("DELETE FROM compat_xr_audit_log")
         .execute(&state.db)
         .await
     {

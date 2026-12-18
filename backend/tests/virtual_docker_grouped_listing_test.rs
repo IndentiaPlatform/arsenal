@@ -7,10 +7,10 @@
 //! filtered by the virtual repo's own id and came back empty even though the
 //! flat view (which expands members) listed the same artifacts.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test virtual_docker_grouped_listing_test -- --ignored
 //! ```
 
@@ -19,9 +19,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::extract::{Path, Query, State};
 use axum::Extension;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use arsenal_backend::api::handlers::repositories::{
@@ -34,7 +34,7 @@ mod common;
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -42,7 +42,7 @@ fn test_config(storage_path: &str) -> Config {
     }
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -57,12 +57,12 @@ fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
     ))
 }
 
-async fn create_repo(pool: &PgPool, label: &str, repo_type: &str) -> (Uuid, String) {
+async fn create_repo(pool: &StorePool, label: &str, repo_type: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("vdg-{}-{}-{}", label, repo_type, &id.to_string()[..8]);
     let storage_path = format!("/tmp/vdg-{}", id);
     std::fs::create_dir_all(&storage_path).unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $2, $3, $4::repository_type, 'docker'::repository_format, true)",
     )
@@ -76,8 +76,8 @@ async fn create_repo(pool: &PgPool, label: &str, repo_type: &str) -> (Uuid, Stri
     (id, key)
 }
 
-async fn add_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
-    sqlx::query(
+async fn add_member(pool: &StorePool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
+    arsenal_store::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
          VALUES ($1, $2, $3)",
     )
@@ -91,8 +91,8 @@ async fn add_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: 
 
 /// Insert the `oci_tags` row plus the matching `artifacts` row the grouped
 /// listing JOINs on (`a.path = 'v2/' || name || '/manifests/' || tag`).
-async fn insert_tag(pool: &PgPool, repo_id: Uuid, image: &str, tag: &str, digest: &str) {
-    sqlx::query(
+async fn insert_tag(pool: &StorePool, repo_id: Uuid, image: &str, tag: &str, digest: &str) {
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
          VALUES ($1, $2, $3, $4, 'application/vnd.oci.image.manifest.v1+json')",
     )
@@ -104,7 +104,7 @@ async fn insert_tag(pool: &PgPool, repo_id: Uuid, image: &str, tag: &str, digest
     .await
     .expect("insert oci_tags");
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifacts \
              (repository_id, path, name, version, size_bytes, checksum_sha256, \
               content_type, storage_key) \
@@ -142,23 +142,23 @@ async fn list_grouped(state: &SharedState, key: &str) -> ArtifactListResponse {
     .0
 }
 
-async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
+async fn cleanup(pool: &StorePool, ids: &[Uuid]) {
     for id in ids {
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
         )
         .bind(id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
             .bind(id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -169,7 +169,7 @@ async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
 /// surface the member's pushed tags in the `group_by=docker_tag` grouped
 /// view (previously empty, while the flat view listed them).
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn virtual_docker_grouped_view_lists_member_tags() {
     let pool = common::require_db_pool().await;
     let (virtual_id, virtual_key) = create_repo(&pool, "list", "virtual").await;
@@ -214,7 +214,7 @@ async fn virtual_docker_grouped_view_lists_member_tags() {
 /// row, with the higher-priority member's manifest winning — matching the flat
 /// listing's `DISTINCT ON (path)` shadowing contract.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn virtual_docker_grouped_view_dedupes_shadowed_tags() {
     let pool = common::require_db_pool().await;
     let (virtual_id, virtual_key) = create_repo(&pool, "dedup", "virtual").await;
@@ -253,7 +253,7 @@ async fn virtual_docker_grouped_view_dedupes_shadowed_tags() {
 /// Two members with non-overlapping images: the virtual grouped view must be
 /// the union, in `(image, tag)` order, with the exact total matching.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn virtual_docker_grouped_view_unions_disjoint_members() {
     let pool = common::require_db_pool().await;
     let (virtual_id, virtual_key) = create_repo(&pool, "union", "virtual").await;

@@ -25,10 +25,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use moka::future::Cache as MokaCache;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -126,12 +126,12 @@ pub async fn invalidate_cached_mode(repo_id: Uuid) {
 
 /// The repository's stored mode, ignoring the instance override. An absent or
 /// unrecognized row is `online`; a database error is returned, never cached.
-pub async fn stored_upstream_mode(db: &PgPool, repo_id: Uuid) -> Result<UpstreamMode> {
+pub async fn stored_upstream_mode(db: &StorePool, repo_id: Uuid) -> Result<UpstreamMode> {
     if let Some(hit) = MODE_CACHE.get(&repo_id).await {
         return Ok(hit);
     }
     let generation = MODE_GENERATION.load(Ordering::SeqCst);
-    let raw = sqlx::query_scalar::<_, String>(
+    let raw = arsenal_store::query_scalar::<_, String>(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)
@@ -148,7 +148,7 @@ pub async fn stored_upstream_mode(db: &PgPool, repo_id: Uuid) -> Result<Upstream
 
 /// The mode the proxy enforces for `repo_id`: cache-only when the instance
 /// override says so, else the stored row.
-pub async fn effective_upstream_mode(db: &PgPool, repo_id: Uuid) -> Result<UpstreamMode> {
+pub async fn effective_upstream_mode(db: &StorePool, repo_id: Uuid) -> Result<UpstreamMode> {
     if instance_forces_cache_only() {
         return Ok(UpstreamMode::CacheOnly);
     }
@@ -157,8 +157,8 @@ pub async fn effective_upstream_mode(db: &PgPool, repo_id: Uuid) -> Result<Upstr
 
 /// Persist `mode` for `repo_id` and invalidate the cached copy here and,
 /// through the shared upstream-gate event, on every other replica.
-pub async fn save_upstream_mode(db: &PgPool, repo_id: Uuid, mode: UpstreamMode) -> Result<()> {
-    sqlx::query(
+pub async fn save_upstream_mode(db: &StorePool, repo_id: Uuid, mode: UpstreamMode) -> Result<()> {
+    arsenal_store::query(
         r#"
         INSERT INTO repository_config (repository_id, key, value)
         VALUES ($1, $2, $3)
@@ -196,7 +196,7 @@ pub fn is_cache_only_refusal(err: &AppError) -> bool {
 /// Refuse upstream contact for a cache-only Remote (#5282). Called first by the
 /// shared upstream gate, so every upstream contact inherits it.
 pub async fn ensure_upstream_contact_allowed(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     repo_key: &str,
 ) -> Result<()> {

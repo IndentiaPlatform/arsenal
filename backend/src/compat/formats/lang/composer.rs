@@ -457,7 +457,7 @@ pub async fn serve(
 /// for a virtual, whose members change independently).
 async fn last_modified(state: &SharedState, repo: &FmtRepo, name: &str) -> Option<String> {
     let at: Option<chrono::DateTime<chrono::Utc>> = if hosted(&repo.rclass) {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT MAX(updated_at) FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = false AND LOWER(name) = LOWER($2)",
         )
@@ -691,7 +691,7 @@ async fn local_rows(
         Option<Value>,
         Option<String>,
     );
-    let rows: Vec<DbRow> = sqlx::query_as(
+    let rows: Vec<DbRow> = arsenal_store::query_as(
         "SELECT a.path, a.version, btrim(a.checksum_sha1::text), m.metadata, \
                 (SELECT p.value FROM compat_properties p WHERE p.repository_id = a.repository_id \
                    AND p.path = a.path AND p.key = $3 ORDER BY p.value LIMIT 1) \
@@ -741,7 +741,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
     if package_of(&format!("{name}.json")).is_none() {
         return Ok(false);
     }
-    let row: Option<(Uuid,)> = sqlx::query_as(
+    let row: Option<(Uuid,)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = COALESCE($4, version) \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false RETURNING id",
     )
@@ -759,7 +759,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         "name": name,
         "composer": serde_json::to_value(&composer).unwrap_or_default(),
     });
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'composer', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -793,7 +793,7 @@ pub async fn on_created(state: &SharedState, key: &str) {
     };
     // The declared `url` (the VCS host) is kept in the compat row, as for
     // any remote whose native upstream is another URL.
-    if let Err(e) = sqlx::query(
+    if let Err(e) = arsenal_store::query(
         "UPDATE compat_repo_config c SET config = c.config || jsonb_build_object('url', r.upstream_url) \
          FROM repositories r \
          WHERE c.repository_id = $1 AND r.id = $1 AND NOT (c.config ? 'url') \
@@ -806,7 +806,7 @@ pub async fn on_created(state: &SharedState, key: &str) {
     {
         tracing::warn!(error = %e, key, "Composer remote url not kept");
     }
-    if let Err(e) = sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+    if let Err(e) = arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
         .bind(repo.id)
         .bind(&registry)
         .execute(&state.db)
@@ -857,7 +857,7 @@ impl FormatHooks for ComposerHooks {
         repo: &FmtRepo,
         _scope: &str,
     ) -> Result<(), String> {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND LOWER(a.path) LIKE '%.zip' AND a.is_deleted = false \

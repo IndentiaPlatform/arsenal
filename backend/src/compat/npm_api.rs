@@ -272,7 +272,7 @@ pub async fn reindex(
         .map(|s| s.into_owned())
         .unwrap_or_else(|_| key.to_string());
     let format: Option<String> =
-        sqlx::query_scalar("SELECT format::text FROM repositories WHERE key = $1")
+        arsenal_store::query_scalar("SELECT format::text FROM repositories WHERE key = $1")
             .bind(&key)
             .fetch_optional(&state.db)
             .await
@@ -494,16 +494,17 @@ async fn search_rows(
     q: &SearchQuery,
     caller: Option<&AuthExtension>,
 ) -> crate::error::Result<Vec<VersionRow>> {
-    let db_err = |e: sqlx::Error| crate::error::AppError::Database(e.to_string());
-    let Some(own): Option<Uuid> = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
-        .bind(key)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(db_err)?
+    let db_err = |e: arsenal_store::Error| crate::error::AppError::Database(e.to_string());
+    let Some(own): Option<Uuid> =
+        arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?
     else {
         return Ok(Vec::new());
     };
-    let candidates: Vec<(Uuid, RepositoryVisibility)> = sqlx::query_as(
+    let candidates: Vec<(Uuid, RepositoryVisibility)> = arsenal_store::query_as(
         "SELECT r.id, r.visibility FROM virtual_repo_members m \
          JOIN repositories r ON r.id = m.member_repo_id \
          WHERE m.virtual_repo_id = $1 ORDER BY m.priority",
@@ -516,7 +517,7 @@ async fn search_rows(
     // R15: the token restriction AND a read entitlement, never either alone.
     let visible = super::auth::readable_repo_ids(state, caller, &candidates).await?;
     let repos = search_scope(own, &members, &visible);
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT a.name, a.version, am.metadata->'version_data'->>'description', a.created_at \
          FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = ANY($1) AND a.is_deleted = false \

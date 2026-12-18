@@ -35,8 +35,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use arsenal_store::{StoreConnection, StorePool};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -53,7 +53,7 @@ pub type Target = (&'static str, Uuid);
 /// The environment a project repository without one belongs to.
 const DEFAULT_ENVIRONMENT: &str = "DEV";
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     tracing::error!(error = %e, "access member grants: database error");
     AppError::Database("database error while updating project member grants".into()).into()
 }
@@ -167,11 +167,11 @@ pub fn removed_natively(
 
 /// The compat-added actions of one principal in one project.
 async fn previous_grants(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     project_id: Uuid,
     (ptype, pid): (&'static str, Uuid),
 ) -> AccessResult<BTreeMap<Target, BTreeSet<String>>> {
-    let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Uuid, Vec<String>)> = arsenal_store::query_as(
         "SELECT target_type, target_id, added FROM compat_ax_member_grants \
          WHERE project_id = $1 AND principal_type = $2 AND principal_id = $3 FOR UPDATE",
     )
@@ -196,11 +196,11 @@ async fn previous_grants(
 
 /// The native row's actions, `None` when it does not exist.
 async fn native_row(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     (ptype, pid): (&'static str, Uuid),
     (tt, tid): Target,
 ) -> AccessResult<Option<BTreeSet<String>>> {
-    let row: Option<Vec<String>> = sqlx::query_scalar(
+    let row: Option<Vec<String>> = arsenal_store::query_scalar(
         "SELECT actions FROM permissions WHERE principal_type = $1 AND principal_id = $2 \
            AND target_type = $3 AND target_id = $4 FOR UPDATE",
     )
@@ -216,7 +216,7 @@ async fn native_row(
 
 /// Write one native row and its ownership record.
 async fn write_row(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     project_id: Uuid,
     who: (&'static str, Uuid),
     target: Target,
@@ -229,7 +229,7 @@ async fn write_row(
     let row_v: Vec<String> = row.iter().cloned().collect();
     if row.is_empty() {
         if native.is_some() {
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM permissions WHERE principal_type = $1 AND principal_id = $2 \
                    AND target_type = $3 AND target_id = $4",
             )
@@ -242,7 +242,7 @@ async fn write_row(
             .map_err(db_err)?;
         }
     } else if native != Some(row) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (principal_type, principal_id, target_type, target_id) \
@@ -258,7 +258,7 @@ async fn write_row(
         .map_err(db_err)?;
     }
     if added.is_empty() {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM compat_ax_member_grants WHERE project_id = $1 AND principal_type = $2 \
                AND principal_id = $3 AND target_type = $4 AND target_id = $5",
         )
@@ -272,7 +272,7 @@ async fn write_row(
         .map_err(db_err)?;
     } else {
         let added_v: Vec<String> = added.iter().cloned().collect();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_ax_member_grants \
                (project_id, principal_type, principal_id, target_type, target_id, added) \
              VALUES ($1, $2, $3, $4, $5, $6) \
@@ -296,7 +296,7 @@ async fn write_row(
 /// Returns `false` (and writes nothing) when a native admin removed the
 /// member: see [`removed_natively`].
 async fn apply(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     project_id: Uuid,
     who: (&'static str, Uuid),
     desired: &BTreeMap<Target, BTreeSet<String>>,
@@ -328,7 +328,7 @@ async fn apply(
 
 /// Remove every compat-added grant of one principal in `project_id`.
 async fn revoke_in(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     project_id: Uuid,
     who: (&'static str, Uuid),
 ) -> AccessResult<()> {
@@ -341,7 +341,7 @@ async fn revoke_in(
 /// Drop the compat-added native grants of one principal (the native grant
 /// API's own actions stay).
 pub async fn revoke(
-    db: &PgPool,
+    db: &StorePool,
     project_id: Uuid,
     user_id: Option<Uuid>,
     group_id: Option<Uuid>,
@@ -356,10 +356,10 @@ pub async fn revoke(
 
 /// Every environment `project_id` can hold.
 async fn project_environments(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     project_id: Uuid,
 ) -> AccessResult<BTreeSet<String>> {
-    let envs: Vec<String> = sqlx::query_scalar(
+    let envs: Vec<String> = arsenal_store::query_scalar(
         "SELECT name FROM compat_ax_environments WHERE project_id IS NULL OR project_id = $1",
     )
     .bind(project_id)
@@ -371,10 +371,10 @@ async fn project_environments(
 
 /// The project's repositories with their environments.
 async fn project_repositories(
-    tx: &mut PgConnection,
+    tx: &mut StoreConnection,
     project_id: Uuid,
 ) -> AccessResult<Vec<(Uuid, Vec<String>)>> {
-    let repos: Vec<(Uuid, Option<Value>)> = sqlx::query_as(
+    let repos: Vec<(Uuid, Option<Value>)> = arsenal_store::query_as(
         "SELECT r.id, c.config -> 'environments' FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.project_id = $1 AND r.key NOT LIKE '~%'",
@@ -391,9 +391,9 @@ async fn project_repositories(
 
 /// Rewrite the native grants of every Access member of `project_id`, and
 /// drop the compat-added grants of principals that are no longer members.
-async fn sync_project_in(tx: &mut PgConnection, project_id: Uuid) -> AccessResult<()> {
+async fn sync_project_in(tx: &mut StoreConnection, project_id: Uuid) -> AccessResult<()> {
     type MemberRow = (Uuid, Option<Uuid>, Option<Uuid>, Vec<String>);
-    let members: Vec<MemberRow> = sqlx::query_as(
+    let members: Vec<MemberRow> = arsenal_store::query_as(
         "SELECT id, user_id, group_id, roles FROM compat_ax_project_members \
          WHERE project_id = $1 FOR UPDATE",
     )
@@ -409,7 +409,7 @@ async fn sync_project_in(tx: &mut PgConnection, project_id: Uuid) -> AccessResul
             continue;
         };
         seen.insert(who);
-        let defs: Vec<(Vec<String>, Vec<String>)> = sqlx::query_as(
+        let defs: Vec<(Vec<String>, Vec<String>)> = arsenal_store::query_as(
             "SELECT environments, actions FROM compat_ax_roles \
              WHERE name = ANY($2) AND (project_id = $1 OR project_id IS NULL)",
         )
@@ -421,7 +421,7 @@ async fn sync_project_in(tx: &mut PgConnection, project_id: Uuid) -> AccessResul
         let desired = desired_grants(project_id, &envs, &repos, &defs);
         if !apply(tx, project_id, who, &desired).await? {
             // A native admin removed the member: so does Access.
-            sqlx::query("DELETE FROM compat_ax_project_members WHERE id = $1")
+            arsenal_store::query("DELETE FROM compat_ax_project_members WHERE id = $1")
                 .bind(member_id)
                 .execute(&mut *tx)
                 .await
@@ -429,7 +429,7 @@ async fn sync_project_in(tx: &mut PgConnection, project_id: Uuid) -> AccessResul
             revoke_in(tx, project_id, who).await?;
         }
     }
-    let stale: Vec<(String, Uuid)> = sqlx::query_as(
+    let stale: Vec<(String, Uuid)> = arsenal_store::query_as(
         "SELECT DISTINCT principal_type, principal_id FROM compat_ax_member_grants \
          WHERE project_id = $1",
     )
@@ -452,7 +452,7 @@ async fn sync_project_in(tx: &mut PgConnection, project_id: Uuid) -> AccessResul
 
 /// Rewrite the native grants of every Access member of `project_id`, in one
 /// transaction.
-pub async fn sync_project(db: &PgPool, project_id: Uuid) -> AccessResult<()> {
+pub async fn sync_project(db: &StorePool, project_id: Uuid) -> AccessResult<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
     sync_project_in(&mut tx, project_id).await?;
     tx.commit().await.map_err(db_err)
@@ -460,9 +460,9 @@ pub async fn sync_project(db: &PgPool, project_id: Uuid) -> AccessResult<()> {
 
 /// Rewrite the native grants of every project that has Access members (a
 /// global role changed), in one transaction.
-pub async fn sync_all(db: &PgPool) -> AccessResult<()> {
+pub async fn sync_all(db: &StorePool) -> AccessResult<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let projects: Vec<Uuid> = sqlx::query_scalar(
+    let projects: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT project_id FROM compat_ax_project_members \
          UNION SELECT project_id FROM compat_ax_member_grants",
     )
@@ -634,7 +634,7 @@ mod tests {
             return;
         };
         let tag = Uuid::new_v4().simple().to_string();
-        let project: Uuid = sqlx::query_scalar(
+        let project: Uuid = arsenal_store::query_scalar(
             "INSERT INTO projects (key, name, quota_bytes) VALUES ($1, $1, NULL) RETURNING id",
         )
         .bind(format!("mg{}", &tag[..10]))
@@ -643,7 +643,7 @@ mod tests {
         .unwrap();
         let mut users = Vec::new();
         for n in ["a", "b"] {
-            let u: Uuid = sqlx::query_scalar(
+            let u: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO users (username, email) VALUES ($1, $1 || '@x.test') RETURNING id",
             )
             .bind(format!("mg-{n}-{tag}"))
@@ -653,7 +653,7 @@ mod tests {
             users.push(u);
         }
         let (admin, dev) = (users[0], users[1]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions)              VALUES ('user', $1, 'project', $2, ARRAY['admin','read','write','delete'])",
         )
         .bind(admin)
@@ -662,7 +662,7 @@ mod tests {
         .await
         .unwrap();
         for u in [admin, dev] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_ax_project_members (project_id, user_id, roles)                  VALUES ($1, $2, ARRAY['Viewer'])",
             )
             .bind(project)
@@ -674,7 +674,7 @@ mod tests {
         let actions = |u: Uuid| {
             let db = db.clone();
             async move {
-                let a: Option<Vec<String>> = sqlx::query_scalar(
+                let a: Option<Vec<String>> = arsenal_store::query_scalar(
                     "SELECT actions FROM permissions WHERE principal_type = 'user'                        AND principal_id = $1 AND target_type = 'project' AND target_id = $2",
                 )
                 .bind(u)
@@ -693,12 +693,14 @@ mod tests {
         assert_eq!(actions(dev).await, Some(set(&["read"])));
 
         // Removing the admin's Access membership keeps the native grant.
-        sqlx::query("DELETE FROM compat_ax_project_members WHERE project_id = $1 AND user_id = $2")
-            .bind(project)
-            .bind(admin)
-            .execute(&db)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "DELETE FROM compat_ax_project_members WHERE project_id = $1 AND user_id = $2",
+        )
+        .bind(project)
+        .bind(admin)
+        .execute(&db)
+        .await
+        .unwrap();
         revoke(&db, project, Some(admin), None).await.unwrap();
         assert_eq!(
             actions(admin).await,
@@ -707,7 +709,7 @@ mod tests {
 
         // A native admin removes the dev's grant: the next sync (any global
         // role edit) drops the Access member instead of re-granting.
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM permissions WHERE principal_type = 'user' AND principal_id = $1                AND target_type = 'project' AND target_id = $2",
         )
         .bind(dev)
@@ -717,7 +719,7 @@ mod tests {
         .unwrap();
         sync_project(&db, project).await.unwrap();
         assert_eq!(actions(dev).await, None);
-        let left: i64 = sqlx::query_scalar(
+        let left: i64 = arsenal_store::query_scalar(
             "SELECT count(*) FROM compat_ax_project_members WHERE project_id = $1",
         )
         .bind(project)
@@ -726,18 +728,18 @@ mod tests {
         .unwrap();
         assert_eq!(left, 0);
 
-        sqlx::query("DELETE FROM projects WHERE id = $1")
+        arsenal_store::query("DELETE FROM projects WHERE id = $1")
             .bind(project)
             .execute(&db)
             .await
             .unwrap();
         for u in users {
-            sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            arsenal_store::query("DELETE FROM permissions WHERE principal_id = $1")
                 .bind(u)
                 .execute(&db)
                 .await
                 .unwrap();
-            sqlx::query("DELETE FROM users WHERE id = $1")
+            arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(u)
                 .execute(&db)
                 .await

@@ -6,8 +6,8 @@
 //! Jobs carry a storage reference, never the bytes, and that reference may
 //! dangle: the proxy cache write is best-effort, so the worker retries then drops.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -304,7 +304,7 @@ impl ScanJobKind {
 
 /// A queued job. Payload columns are nullable per kind, each branch reads only
 /// what its CHECK constraint guarantees.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ScanJob {
     pub id: Uuid,
     pub kind: String,
@@ -362,7 +362,7 @@ impl ScanJob {
 }
 
 /// Depth for one `(kind, state)`, the scaling signal.
-#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, arsenal_store::FromRow, serde::Serialize, utoipa::ToSchema)]
 pub struct ScanQueueDepth {
     pub kind: String,
     pub state: String,
@@ -394,12 +394,12 @@ pub struct ScanQueueJobRow {
 /// Enqueue / claim / finalize over `scan_queue`.
 #[derive(Clone)]
 pub struct ScanQueue {
-    db: PgPool,
+    db: StorePool,
     backfill_aging: std::time::Duration,
 }
 
 impl ScanQueue {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             db,
             backfill_aging: DEFAULT_BACKFILL_AGING,
@@ -427,8 +427,8 @@ impl ScanQueue {
         expected: Option<&crate::services::scanner_service::ExpectedComponent>,
         priority: i16,
     ) -> Result<bool> {
-        use sqlx::Row;
-        let result = sqlx::query(
+        use arsenal_store::Row;
+        let result = arsenal_store::query(
             r#"
             INSERT INTO scan_queue
                 (kind, priority, repository_id, cache_path, digest, content_type, size_bytes,
@@ -478,7 +478,7 @@ impl ScanQueue {
         bypass_dedup: bool,
         priority: i16,
     ) -> Result<bool> {
-        let claimed = sqlx::query(
+        let claimed = arsenal_store::query(
             r#"
             INSERT INTO scan_queue (kind, priority, artifact_id, prepared, bypass_dedup)
             VALUES ('hosted_artifact', $1, $2, $3, $4)
@@ -515,7 +515,7 @@ impl ScanQueue {
     /// is pending dedups into it; while it is running, the job is marked to run
     /// again once it completes, since the worker may have read the old bytes.
     pub async fn enqueue_hosted_upload(&self, artifact_id: Uuid, priority: i16) -> Result<bool> {
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             r#"
                 INSERT INTO scan_queue (kind, priority, artifact_id)
                 VALUES ('hosted_upload', $1, $2)
@@ -546,7 +546,7 @@ impl ScanQueue {
         digest: &str,
         priority: i16,
     ) -> Result<bool> {
-        let row = sqlx::query(
+        let row = arsenal_store::query(
             r#"
                 INSERT INTO scan_queue (kind, priority, repository_id, digest)
                 VALUES ('hosted_image', $1, $2, $3)
@@ -569,9 +569,9 @@ impl ScanQueue {
 
     /// Decode a hosted enqueue's `RETURNING (xmax = 0) AS inserted`.
     fn hosted_enqueued(
-        row: std::result::Result<sqlx::postgres::PgRow, sqlx::Error>,
+        row: std::result::Result<arsenal_store::driver::Record, arsenal_store::Error>,
     ) -> Result<bool> {
-        use sqlx::Row;
+        use arsenal_store::Row;
         let row = row.map_err(|e| AppError::Database(e.to_string()))?;
         let inserted: bool = row.try_get("inserted").unwrap_or(false);
         if inserted {
@@ -614,9 +614,9 @@ impl ScanQueue {
         claim_ttl_secs: f64,
         max_rescans: i64,
     ) -> Result<Vec<Claimed<ScanJob>>> {
-        use sqlx::{FromRow, Row};
+        use arsenal_store::{FromRow, Row};
 
-        let rows = sqlx::query(
+        let rows = arsenal_store::query(
             r#"
             WITH waiting AS (
                 SELECT q.id, q.priority, q.created_at,
@@ -688,7 +688,7 @@ impl ScanQueue {
             ),
             -- The best `limit` of all four, in the one claim order. A row
             -- locked above but not chosen stays pending.
-            candidate AS (
+            candidate AS MATERIALIZED (
                 SELECT c.id,
                        row_number() OVER (
                            ORDER BY c.band, c.claim_at, c.priority DESC, c.created_at, c.id
@@ -714,8 +714,8 @@ impl ScanQueue {
                     updated_at = NOW()
                 -- An id array, not a join: a generic plan cannot size
                 -- `LIMIT $1` and hash-joined the whole table.
-                WHERE q.id = ANY(ARRAY(SELECT id FROM candidate))
-                RETURNING q.*
+                WHERE q.id IN (SELECT id FROM candidate)
+                RETURNING q.*, (SELECT ord FROM candidate WHERE candidate.id = scan_queue.id) AS claim_position
             )
             SELECT
                 c.id, c.kind, c.priority,
@@ -725,8 +725,7 @@ impl ScanQueue {
                 c.attempts, c.max_attempts, c.created_at,
                 c.claim_token, c.claimed_by, c.claim_expires_at
             FROM claimed c
-            JOIN candidate ON candidate.id = c.id
-            ORDER BY candidate.ord
+            ORDER BY c.claim_position
             "#,
         )
         .bind(limit)
@@ -777,7 +776,7 @@ impl ScanQueue {
         // delete miss, so look once more rather than leave the row running
         // until its lease lapses.
         for _ in 0..3 {
-            let requeued = sqlx::query(
+            let requeued = arsenal_store::query(
                 r#"
                 UPDATE scan_queue
                 SET state = 'pending',
@@ -801,7 +800,7 @@ impl ScanQueue {
                 enqueue_signal().notify_one();
                 return Ok(true);
             }
-            let deleted = sqlx::query(
+            let deleted = arsenal_store::query(
                 "DELETE FROM scan_queue \
                  WHERE id = $1 AND state = 'running' AND claim_token = $2 AND NOT requeue",
             )
@@ -813,7 +812,7 @@ impl ScanQueue {
             if deleted.rows_affected() == 1 {
                 return Ok(true);
             }
-            let still_ours: bool = sqlx::query_scalar(
+            let still_ours: bool = arsenal_store::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM scan_queue \
                  WHERE id = $1 AND state = 'running' AND claim_token = $2)",
             )
@@ -841,7 +840,7 @@ impl ScanQueue {
         error: &str,
         backoff_secs: f64,
     ) -> Result<bool> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE scan_queue
             SET attempts = CASE WHEN requeue THEN 0 ELSE attempts + 1 END,
@@ -877,7 +876,7 @@ impl ScanQueue {
     /// Hand a claimed job back without charging an attempt: being saturated is a
     /// fact about this pod, and [`Self::fail`] would burn one of three tries.
     pub async fn release(&self, job_id: Uuid, claim_token: Uuid) -> Result<bool> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE scan_queue
             SET state = 'pending',
@@ -901,7 +900,7 @@ impl ScanQueue {
     /// Drop terminal rows past `retain_secs`. Kept only for an operator to read
     /// `last_error`, and no other queue here grows without a sweep.
     pub async fn purge_failed(&self, retain_secs: f64) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             "DELETE FROM scan_queue \
              WHERE state = 'failed' AND updated_at < NOW() - make_interval(secs => $1)",
         )
@@ -921,7 +920,7 @@ impl ScanQueue {
         claim_token: Uuid,
         error: &str,
     ) -> Result<bool> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE scan_queue
             SET state = CASE WHEN requeue THEN 'pending' ELSE 'failed' END,
@@ -950,7 +949,7 @@ impl ScanQueue {
     /// Requeue work abandoned by a crashed replica, charging the lost attempt so a
     /// job that kills its worker cannot spin forever. Safe from every replica.
     pub async fn recover_expired_claims(&self, backoff_secs: f64) -> Result<u64> {
-        let result = sqlx::query(
+        let result = arsenal_store::query(
             r#"
             UPDATE scan_queue
             SET attempts = CASE WHEN requeue THEN 0 ELSE attempts + 1 END,
@@ -984,8 +983,8 @@ impl ScanQueue {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<ScanQueueJobRow>, i64)> {
-        use sqlx::Row;
-        let rows = sqlx::query(
+        use arsenal_store::Row;
+        let rows = arsenal_store::query(
             r#"
             SELECT
                 id, kind, state, priority, attempts, max_attempts,
@@ -1017,7 +1016,7 @@ impl ScanQueue {
             Some(r) => r.try_get("total").unwrap_or(0),
             // Past the last page the window has no row to ride on, so count
             // separately rather than report an empty queue.
-            None if offset > 0 => sqlx::query_scalar(
+            None if offset > 0 => arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM scan_queue \
                  WHERE ($1::text IS NULL OR state = $1) AND ($2::text IS NULL OR kind = $2)",
             )
@@ -1058,7 +1057,7 @@ impl ScanQueue {
     /// capacity exactly when a worker has vanished, which is when the number
     /// matters most.
     pub async fn consumers(&self) -> Result<i64> {
-        sqlx::query_scalar::<_, i64>(
+        arsenal_store::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(DISTINCT claimed_by)::BIGINT
             FROM scan_queue
@@ -1075,7 +1074,7 @@ impl ScanQueue {
     /// Depth per `(kind, state)` plus the oldest due job's age. Depth alone cannot
     /// tell a draining queue from a stuck one.
     pub async fn depth(&self) -> Result<Vec<ScanQueueDepth>> {
-        sqlx::query_as::<_, ScanQueueDepth>(
+        arsenal_store::query_as::<_, ScanQueueDepth>(
             r#"
             SELECT
                 kind,
@@ -1246,21 +1245,21 @@ mod tests {
     // nextest group, which is also what makes the `DELETE FROM scan_queue`
     // below safe and the claim-order assertions exact.
 
-    /// Skips cleanly with no `DATABASE_URL`, panics under
+    /// Skips cleanly with no `INDENTIADB_URL`, panics under
     /// `AK_TESTS_REQUIRE_DB` rather than reporting a green that proved nothing.
-    async fn try_pool() -> Option<sqlx::PgPool> {
+    async fn try_pool() -> Option<arsenal_store::StorePool> {
         crate::testing::try_pool_with(3).await
     }
 
     /// Fresh repo plus an empty queue, so claim order is exact.
-    async fn fresh_queue(pool: &sqlx::PgPool) -> Uuid {
-        sqlx::query("DELETE FROM scan_queue")
+    async fn fresh_queue(pool: &arsenal_store::StorePool) -> Uuid {
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(pool)
             .await
             .expect("clear queue");
         let id = Uuid::new_v4();
         let key = format!("scan-queue-test-{id}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'cargo')",
         )
@@ -1274,16 +1273,16 @@ mod tests {
     }
 
     /// Rows cascade from the repository, so dropping it is the cleanup.
-    async fn drop_repo(pool: &sqlx::PgPool, repo_id: Uuid) {
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+    async fn drop_repo(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(pool)
             .await
             .expect("cleanup repository");
     }
 
-    async fn pending_count(pool: &sqlx::PgPool, digest: &str) -> i64 {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scan_queue WHERE digest = $1")
+    async fn pending_count(pool: &arsenal_store::StorePool, digest: &str) -> i64 {
+        arsenal_store::query_scalar::<_, i64>("SELECT count(*) FROM scan_queue WHERE digest = $1")
             .bind(digest)
             .fetch_one(pool)
             .await
@@ -1324,7 +1323,7 @@ mod tests {
         assert_eq!(q.consumers().await.expect("count"), 2);
 
         // Expire worker-a's claims: it is no longer a consumer.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_queue SET claim_expires_at = NOW() - INTERVAL '1 minute'
              WHERE claimed_by = 'worker-a' AND digest = ANY($1)",
         )
@@ -1447,11 +1446,12 @@ mod tests {
             "still one job for the digest, so this reports no insert"
         );
 
-        let priority =
-            sqlx::query_scalar::<_, i16>("SELECT priority FROM scan_queue WHERE digest = 'prio01'")
-                .fetch_one(&pool)
-                .await
-                .expect("read priority");
+        let priority = arsenal_store::query_scalar::<_, i16>(
+            "SELECT priority FROM scan_queue WHERE digest = 'prio01'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read priority");
         assert_eq!(
             priority, PRIORITY_CLIENT_WAITING,
             "the waiting client's band must win"
@@ -1463,11 +1463,12 @@ mod tests {
         q.enqueue_proxy_file(repo, "a/x.crate", "prio01", None, 10, None, PRIORITY_HOSTED)
             .await
             .expect("late low-priority enqueue");
-        let priority =
-            sqlx::query_scalar::<_, i16>("SELECT priority FROM scan_queue WHERE digest = 'prio01'")
-                .fetch_one(&pool)
-                .await
-                .expect("read priority again");
+        let priority = arsenal_store::query_scalar::<_, i16>(
+            "SELECT priority FROM scan_queue WHERE digest = 'prio01'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read priority again");
         assert_eq!(priority, PRIORITY_CLIENT_WAITING, "GREATEST never demotes");
 
         drop_repo(&pool, repo).await;
@@ -1493,7 +1494,7 @@ mod tests {
         );
 
         let (state, attempts) =
-            sqlx::query_as::<_, (String, i32)>("SELECT state, attempts FROM scan_queue")
+            arsenal_store::query_as::<_, (String, i32)>("SELECT state, attempts FROM scan_queue")
                 .fetch_one(&pool)
                 .await
                 .expect("read row");
@@ -1677,7 +1678,7 @@ mod tests {
             .expect("fail"));
 
         let state: String =
-            sqlx::query_scalar("SELECT state FROM scan_queue WHERE digest = 'flaky001'")
+            arsenal_store::query_scalar("SELECT state FROM scan_queue WHERE digest = 'flaky001'")
                 .fetch_one(&pool)
                 .await
                 .expect("state");
@@ -1720,7 +1721,7 @@ mod tests {
             .expect("one job");
 
         // The pod dies: nothing heartbeats the claim, so it lapses.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_queue SET claim_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
         )
         .bind(job.id)
@@ -1824,7 +1825,7 @@ mod tests {
         let Some(pool) = try_pool().await else { return };
         let repo = fresh_queue(&pool).await;
         let artifact_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'p/a.jar', 'a.jar', 1, 'abc', 'application/java-archive', 'k')",
@@ -1869,7 +1870,7 @@ mod tests {
         let Some(pool) = try_pool().await else { return };
         let repo_a = fresh_queue(&pool).await;
         let repo_b = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'docker')",
         )
@@ -1938,7 +1939,7 @@ mod tests {
             .complete(job.id, job.claim_token())
             .await
             .expect("complete"));
-        let (state, attempts, requeue) = sqlx::query_as::<_, (String, i32, bool)>(
+        let (state, attempts, requeue) = arsenal_store::query_as::<_, (String, i32, bool)>(
             "SELECT state, attempts, requeue FROM scan_queue WHERE digest = 'again01'",
         )
         .fetch_one(&pool)
@@ -1980,7 +1981,7 @@ mod tests {
                 .await
                 .expect("enqueue");
             // Two attempts already spent: this claim is the last one.
-            sqlx::query("UPDATE scan_queue SET attempts = max_attempts - 1")
+            arsenal_store::query("UPDATE scan_queue SET attempts = max_attempts - 1")
                 .execute(&pool)
                 .await
                 .expect("spend attempts");
@@ -2010,7 +2011,7 @@ mod tests {
                         .expect("terminal"));
                 }
                 _ => {
-                    sqlx::query(
+                    arsenal_store::query(
                         "UPDATE scan_queue SET claim_expires_at = NOW() - INTERVAL '1 second'",
                     )
                     .execute(&pool)
@@ -2020,7 +2021,7 @@ mod tests {
                 }
             }
 
-            let (state, attempts, requeue) = sqlx::query_as::<_, (String, i32, bool)>(
+            let (state, attempts, requeue) = arsenal_store::query_as::<_, (String, i32, bool)>(
                 "SELECT state, attempts, requeue FROM scan_queue WHERE digest = 'last01'",
             )
             .fetch_one(&pool)
@@ -2057,7 +2058,7 @@ mod tests {
             let pool = pool.clone();
             async move {
                 let id = Uuid::new_v4();
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
                      checksum_sha256, content_type, storage_key) \
                      VALUES ($1, $2, $3, 'n', 1, $4, 'application/octet-stream', $3)",
@@ -2091,7 +2092,7 @@ mod tests {
                 .await
                 .expect("enqueue");
         }
-        let mut jobs: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+        let mut jobs: Vec<(String, Option<String>, Option<Uuid>)> = arsenal_store::query_as(
             "SELECT kind, digest, artifact_id FROM scan_queue ORDER BY kind, digest",
         )
         .fetch_all(&pool)
@@ -2108,7 +2109,7 @@ mod tests {
         expected.sort();
         assert_eq!(jobs, expected);
         for digest in [&noname01, &noref01] {
-            let rows: Vec<Uuid> = sqlx::query_scalar(HOSTED_IMAGE_ROWS_SQL)
+            let rows: Vec<Uuid> = arsenal_store::query_scalar(HOSTED_IMAGE_ROWS_SQL)
                 .bind(repo)
                 .bind(digest)
                 .fetch_all(&pool)
@@ -2117,7 +2118,7 @@ mod tests {
             assert!(rows.is_empty(), "not a manifest row: {digest}");
         }
         for (digest, id) in [(&slash01, slashed), (&plain01, plain)] {
-            let rows: Vec<Uuid> = sqlx::query_scalar(HOSTED_IMAGE_ROWS_SQL)
+            let rows: Vec<Uuid> = arsenal_store::query_scalar(HOSTED_IMAGE_ROWS_SQL)
                 .bind(repo)
                 .bind(digest)
                 .fetch_all(&pool)
@@ -2135,7 +2136,7 @@ mod tests {
         let Some(pool) = try_pool().await else { return };
         let repo = fresh_queue(&pool).await;
         let artifact_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'p/u.jar', 'u.jar', 1, 'abc', 'application/java-archive', 'k')",
@@ -2164,21 +2165,22 @@ mod tests {
             )
             .await
             .expect("hosted_artifact"));
-        let kinds: Vec<String> =
-            sqlx::query_scalar("SELECT kind FROM scan_queue WHERE artifact_id = $1 ORDER BY kind")
-                .bind(artifact_id)
-                .fetch_all(&pool)
-                .await
-                .expect("kinds");
+        let kinds: Vec<String> = arsenal_store::query_scalar(
+            "SELECT kind FROM scan_queue WHERE artifact_id = $1 ORDER BY kind",
+        )
+        .bind(artifact_id)
+        .fetch_all(&pool)
+        .await
+        .expect("kinds");
         assert_eq!(kinds, vec!["hosted_artifact", "hosted_upload"]);
 
         drop_repo(&pool, repo).await;
     }
 
     /// Seed one artifact row in `repo` for a `hosted_upload` job.
-    async fn seed_artifact(pool: &sqlx::PgPool, repo: Uuid, name: &str) -> Uuid {
+    async fn seed_artifact(pool: &arsenal_store::StorePool, repo: Uuid, name: &str) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $3, $4, 1, $5, 'application/java-archive', $3)",
@@ -2197,17 +2199,17 @@ mod tests {
     /// Queue `n` fail-open proxy scans, the oldest `oldest_secs` ago and one
     /// second apart, as a cold-proxy burst leaves them.
     async fn seed_backfill(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo: Uuid,
         prefix: &str,
         n: i32,
         oldest_secs: i64,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_queue (kind, priority, repository_id, cache_path, digest, created_at) \
              SELECT 'proxy_file', $1, $2, $3 || g, $3 || g, \
                     NOW() - make_interval(secs => ($4 - g + 1)::float8) \
-             FROM generate_series(1, $5) g",
+             FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $5 UNION ALL SELECT g + 1 FROM nums WHERE g < $5) SELECT g FROM nums) AS g",
         )
         .bind(PRIORITY_BACKFILL)
         .bind(repo)
@@ -2258,7 +2260,7 @@ mod tests {
         assert_eq!(third.digest.as_deref(), Some("burst1"));
 
         // A multi-slot claim takes the same order in one statement.
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .expect("reset");
@@ -2309,7 +2311,7 @@ mod tests {
         assert_eq!(picked, vec!["aged1", "hosted_upload", "young1"]);
 
         // The window is the knob: with none, plain age order.
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();
@@ -2335,7 +2337,7 @@ mod tests {
         q.enqueue_hosted_image(repo, "legacy01", PRIORITY_HOSTED_1_12_0)
             .await
             .expect("legacy hosted");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE scan_queue SET created_at = NOW() - interval '1 minute' WHERE digest = 'legacy01'",
         )
         .execute(&pool)
@@ -2343,7 +2345,7 @@ mod tests {
         .unwrap();
         assert_eq!(claim_one(&q).await.digest.as_deref(), Some("legacy01"));
 
-        sqlx::query("UPDATE scan_queue SET state = 'pending', claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL WHERE digest = 'legacy01'")
+        arsenal_store::query("UPDATE scan_queue SET state = 'pending', claim_token = NULL, claimed_by = NULL, claim_expires_at = NULL WHERE digest = 'legacy01'")
             .execute(&pool)
             .await
             .unwrap();
@@ -2366,7 +2368,7 @@ mod tests {
         q.enqueue_hosted_upload(upload, PRIORITY_HOSTED)
             .await
             .expect("upload");
-        sqlx::query("UPDATE scan_queue SET created_at = NOW() - interval '1 day' WHERE kind = 'hosted_upload'")
+        arsenal_store::query("UPDATE scan_queue SET created_at = NOW() - interval '1 day' WHERE kind = 'hosted_upload'")
             .execute(&pool)
             .await
             .unwrap();
@@ -2386,13 +2388,15 @@ mod tests {
         drop_repo(&pool, repo).await;
     }
 
-    async fn enqueue_rescan(pool: &sqlx::PgPool, digest: &str) {
-        sqlx::query("INSERT INTO scan_queue (kind, priority, digest) VALUES ('rescan', $1, $2)")
-            .bind(PRIORITY_RESCAN)
-            .bind(digest)
-            .execute(pool)
-            .await
-            .expect("enqueue rescan");
+    async fn enqueue_rescan(pool: &arsenal_store::StorePool, digest: &str) {
+        arsenal_store::query(
+            "INSERT INTO scan_queue (kind, priority, digest) VALUES ('rescan', $1, $2)",
+        )
+        .bind(PRIORITY_RESCAN)
+        .bind(digest)
+        .execute(pool)
+        .await
+        .expect("enqueue rescan");
     }
 
     /// #5947: a pending rescan is claimed only after every job of a higher
@@ -2426,7 +2430,7 @@ mod tests {
         }
         assert_eq!(picked, vec!["wait01", "host01", "back01", "resc01"]);
 
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();
@@ -2440,9 +2444,9 @@ mod tests {
         let Some(pool) = try_pool().await else { return };
         let repo = fresh_queue(&pool).await;
         let q = ScanQueue::new(pool.clone());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_queue (kind, priority, digest) \
-             SELECT 'rescan', $1, 'backlog' || g FROM generate_series(1, 200) g",
+             SELECT 'rescan', $1, 'backlog' || g FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 200 UNION ALL SELECT g + 1 FROM nums WHERE g < 200) SELECT g FROM nums) AS g",
         )
         .bind(PRIORITY_RESCAN)
         .execute(&pool)
@@ -2464,7 +2468,7 @@ mod tests {
         assert_eq!(next.digest.as_deref(), Some("late01"));
         assert_eq!(next.kind, "hosted_image");
 
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();
@@ -2501,7 +2505,7 @@ mod tests {
             .expect("claim");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, "rescan");
-        let (pending, touched): (i64, i64) = sqlx::query_as(
+        let (pending, touched): (i64, i64) = arsenal_store::query_as(
             "SELECT COUNT(*) FILTER (WHERE state = 'pending'), \
                     COUNT(*) FILTER (WHERE state = 'pending' AND (attempts > 0 OR claimed_by IS NOT NULL)) \
              FROM scan_queue WHERE kind = 'rescan'",
@@ -2516,7 +2520,7 @@ mod tests {
             q.claim(10, "w", CLAIM_TTL_SECS).await.expect("claim").len(),
             2
         );
-        sqlx::query("DELETE FROM scan_queue")
+        arsenal_store::query("DELETE FROM scan_queue")
             .execute(&pool)
             .await
             .unwrap();

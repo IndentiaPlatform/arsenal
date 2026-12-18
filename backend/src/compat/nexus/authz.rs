@@ -29,6 +29,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::{
     async_trait,
     extract::{Request, State},
@@ -36,7 +37,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use sqlx::PgPool;
 
 use super::auth::{challenge_scope, NexusPrincipal};
 use super::error::{ChallengeScope, NexusError};
@@ -585,7 +585,7 @@ pub async fn effective_permissions(
 /// are the built-ins and `nexus_role_config` (N4.2), and privileges resolve
 /// to the built-ins until the privilege store (N4.3) extends this.
 pub struct NativeCatalog {
-    pub db: PgPool,
+    pub db: StorePool,
 }
 
 /// The roles of a Nexus user id. The built-in `anonymous` user is listed
@@ -594,8 +594,8 @@ pub struct NativeCatalog {
 /// built-in `nx-anonymous` role, as it does on a fresh Nexus. Without this
 /// the production setting (anonymous access on, user `anonymous`) granted
 /// anonymous callers nothing.
-async fn user_id_roles(db: &PgPool, name: &str) -> sqlx::Result<Vec<String>> {
-    let roles = sqlx::query_scalar::<_, String>(
+async fn user_id_roles(db: &StorePool, name: &str) -> arsenal_store::Result<Vec<String>> {
+    let roles = arsenal_store::query_scalar::<_, String>(
         "SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
          JOIN users u ON u.id = ur.user_id WHERE u.username = $1 ORDER BY r.name",
     )
@@ -606,7 +606,7 @@ async fn user_id_roles(db: &PgPool, name: &str) -> sqlx::Result<Vec<String>> {
         return Ok(roles);
     }
     let native: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username = $1)")
+        arsenal_store::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE username = $1)")
             .bind(name)
             .fetch_one(db)
             .await?;
@@ -622,7 +622,7 @@ impl SecurityCatalog for NativeCatalog {
     async fn subject_roles(&self, subject: &Subject) -> Vec<String> {
         let (rows, admin) = match subject {
             Subject::Native { user_id, is_admin } => (
-                sqlx::query_scalar::<_, String>(
+                arsenal_store::query_scalar::<_, String>(
                     "SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
                      WHERE ur.user_id = $1 ORDER BY r.name",
                 )
@@ -654,7 +654,7 @@ impl SecurityCatalog for NativeCatalog {
             return Some(def);
         }
         // The Nexus roles (N4.2, migration 641), read fresh every time.
-        let row: Option<(Vec<String>, Vec<String>)> = sqlx::query_as(
+        let row: Option<(Vec<String>, Vec<String>)> = arsenal_store::query_as(
             "SELECT c.privileges, c.child_roles FROM roles r \
              JOIN nexus_role_config c ON c.role_id = r.id WHERE r.name = $1",
         )
@@ -682,7 +682,7 @@ impl SecurityCatalog for NativeCatalog {
     }
 
     async fn repository_keys(&self, ids: &[uuid::Uuid]) -> Vec<String> {
-        sqlx::query_scalar::<_, String>("SELECT key FROM repositories WHERE id = ANY($1)")
+        arsenal_store::query_scalar::<_, String>("SELECT key FROM repositories WHERE id = ANY($1)")
             .bind(ids)
             .fetch_all(&self.db)
             .await
@@ -1854,7 +1854,7 @@ pub struct Authz {
 }
 
 impl Authz {
-    pub fn native(db: PgPool) -> Self {
+    pub fn native(db: StorePool) -> Self {
         Self {
             catalog: Arc::new(NativeCatalog { db }),
         }

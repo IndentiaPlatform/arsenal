@@ -193,16 +193,18 @@ async fn roots_isolate_identical_nevra_bytes_and_all_metadata_4216() {
         get(&f, &format!("{base}/b/repodata/repomd.xml")).await.1,
         sibling
     );
-    sqlx::query("UPDATE artifacts SET is_deleted = false WHERE repository_id=$1 AND path=$2")
-        .bind(f.repo_id)
-        .bind(format!("a/{RPM}"))
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET is_deleted = false WHERE repository_id=$1 AND path=$2",
+    )
+    .bind(f.repo_id)
+    .bind(format!("a/{RPM}"))
+    .execute(&f.pool)
+    .await
+    .unwrap();
     assert_eq!(get(&f, &format!("{base}/a/{RPM}")).await.1, "root-a");
     let (_, restored) = get(&f, &format!("{base}/a/repodata/repomd.xml")).await;
     assert_ne!(after, restored);
-    sqlx::query("UPDATE artifact_metadata SET metadata = metadata || '{\"summary\":\"enriched after upload\"}'::jsonb \
+    arsenal_store::query("UPDATE artifact_metadata SET metadata = metadata || '{\"summary\":\"enriched after upload\"}'::jsonb \
         WHERE artifact_id=(SELECT id FROM artifacts WHERE repository_id=$1 AND path=$2)")
         .bind(f.repo_id).bind(format!("a/{RPM}")).execute(&f.pool).await.unwrap();
     let (_, enriched) = get(&f, &format!("{base}/a/repodata/primary.xml.gz")).await;
@@ -486,12 +488,13 @@ async fn chunk_completion_keeps_full_path_and_rechecks_layout_4216() {
             assert_eq!(bytes, payload);
         } else {
             assert_eq!(status, StatusCode::NOT_FOUND);
-            let count: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id=$1")
-                    .bind(f.repo_id)
-                    .fetch_one(&f.pool)
-                    .await
-                    .unwrap();
+            let count: i64 = arsenal_store::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE repository_id=$1",
+            )
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
             assert_eq!(count, 0);
         }
     }
@@ -526,11 +529,12 @@ async fn held_configuration_lock_returns_conflict_without_partial_artifacts_4216
         );
     }
     config.commit().await.unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id=$1")
-        .bind(f.repo_id)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
+    let count: i64 =
+        arsenal_store::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id=$1")
+            .bind(f.repo_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
     assert_eq!(count, 0);
     f.teardown().await;
 }
@@ -549,7 +553,7 @@ async fn create_contract_permissions_and_unsupported_settings_are_atomic_4216() 
             serde_json::json!({"key":key,"name":key,"format":format,"repo_type":kind,"repodata_depth":2}).to_string()).await;
         assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
         let row: Option<uuid::Uuid> =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE key=$1")
+            arsenal_store::query_scalar("SELECT id FROM repositories WHERE key=$1")
                 .bind(&key)
                 .fetch_optional(&f.pool)
                 .await
@@ -559,7 +563,7 @@ async fn create_contract_permissions_and_unsupported_settings_are_atomic_4216() 
             assert_eq!(body["repodata_depth"], 2);
             assert_eq!(body["repodata_depth_editable"], true);
             assert_eq!(body["repo_type"], "local");
-            sqlx::query("DELETE FROM repositories WHERE id=$1")
+            arsenal_store::query("DELETE FROM repositories WHERE id=$1")
                 .bind(row.unwrap())
                 .execute(&f.pool)
                 .await
@@ -600,7 +604,7 @@ async fn create_contract_permissions_and_unsupported_settings_are_atomic_4216() 
         String::from_utf8_lossy(&body)
     );
     let (name, curated): (String, bool) =
-        sqlx::query_as("SELECT name,curation_enabled FROM repositories WHERE id=$1")
+        arsenal_store::query_as("SELECT name,curation_enabled FROM repositories WHERE id=$1")
             .bind(f.repo_id)
             .fetch_one(&f.pool)
             .await
@@ -615,7 +619,7 @@ async fn production_router_loopback_http_contract_4216() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
         return;
     };
-    sqlx::query("UPDATE users SET is_admin=true,must_change_password=false WHERE id=$1")
+    arsenal_store::query("UPDATE users SET is_admin=true,must_change_password=false WHERE id=$1")
         .bind(f.user_id)
         .execute(&f.pool)
         .await
@@ -823,13 +827,11 @@ async fn resending_the_current_depth_does_not_contend_with_uploads_4216() {
     depth(&f, 1, StatusCode::OK).await;
     // An in-flight artifact write holds the shared layout lock until commit.
     let mut upload = f.pool.begin().await.unwrap();
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock_shared(hashtextextended('rpm-depth:' || $1::text, 0))",
-    )
-    .bind(f.repo_id)
-    .execute(&mut *upload)
-    .await
-    .unwrap();
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended('rpm-depth:' || $1::text, 0))")
+        .bind(f.repo_id)
+        .execute(&mut *upload)
+        .await
+        .unwrap();
     let unchanged = depth(&f, 1, StatusCode::OK).await;
     assert_eq!(unchanged["repodata_depth"], 1);
     let (status, body) = request(
@@ -901,14 +903,15 @@ async fn transient_heal_failures_do_not_rotate_a_depth_root_4216() {
     upload(&f, &path, "heal-me").await;
     // A package without a current repodata block whose stored object cannot
     // be read: every heal attempt is a transient failure (#3801).
-    let (id, storage_key): (uuid::Uuid, String) =
-        sqlx::query_as("SELECT id, storage_key FROM artifacts WHERE repository_id=$1 AND path=$2")
-            .bind(f.repo_id)
-            .bind(&path)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    sqlx::query(
+    let (id, storage_key): (uuid::Uuid, String) = arsenal_store::query_as(
+        "SELECT id, storage_key FROM artifacts WHERE repository_id=$1 AND path=$2",
+    )
+    .bind(f.repo_id)
+    .bind(&path)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    arsenal_store::query(
         "UPDATE artifact_metadata SET metadata = metadata - 'repodata' WHERE artifact_id=$1",
     )
     .bind(id)
@@ -926,8 +929,8 @@ async fn transient_heal_failures_do_not_rotate_a_depth_root_4216() {
     let (status, first) = get(&f, &format!("{base}/a/repodata/repomd.xml")).await;
     assert_eq!(status, StatusCode::OK);
     let renders = f.state.rpm_repodata_cache.renders();
-    let failures = |pool: sqlx::PgPool| async move {
-        sqlx::query_scalar::<_, Option<i64>>(
+    let failures = |pool: arsenal_store::StorePool| async move {
+        arsenal_store::query_scalar::<_, Option<i64>>(
             "SELECT (metadata ->> 'repodata_heal_failures')::bigint FROM artifact_metadata \
              WHERE artifact_id=$1",
         )
@@ -953,7 +956,7 @@ async fn transient_heal_failures_do_not_rotate_a_depth_root_4216() {
     );
     assert_eq!(failures(f.pool.clone()).await, Some(1));
     // A real metadata change still moves the root.
-    sqlx::query("UPDATE artifact_metadata SET metadata = metadata || '{\"summary\":\"changed\"}'::jsonb WHERE artifact_id=$1")
+    arsenal_store::query("UPDATE artifact_metadata SET metadata = metadata || '{\"summary\":\"changed\"}'::jsonb WHERE artifact_id=$1")
         .bind(id)
         .execute(&f.pool)
         .await

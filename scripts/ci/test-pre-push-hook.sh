@@ -32,7 +32,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/stub" "$tmp/empty"
 cat >"$tmp/stub/cargo" <<'EOF'
 #!/bin/sh
-echo "$* | offline=${SQLX_OFFLINE:-} require_db=${AK_TESTS_REQUIRE_DB:-} jwt=${JWT_SECRET:-}" >>"$STUB_LOG"
+echo "$* | require_db=${AK_TESTS_REQUIRE_DB:-} jwt=${JWT_SECRET:-}" >>"$STUB_LOG"
 case "$1" in
   check) exit "${STUB_CHECK_RC:-0}" ;;
   nextest)
@@ -53,7 +53,7 @@ out="$tmp/output"
 run_hook() { # <VAR=value>... ; sets $status
   : >"$log"
   status=0
-  env -u AK_PRE_PUSH_TESTS -u DATABASE_URL -u JWT_SECRET -u AK_TESTS_REQUIRE_DB -u SQLX_OFFLINE \
+  env -u AK_PRE_PUSH_TESTS -u INDENTIADB_URL -u JWT_SECRET -u AK_TESTS_REQUIRE_DB \
     STUB_LOG="$log" PATH="$tmp/stub:$PATH" "$@" sh "$HOOK" >"$out" 2>&1 || status=$?
 }
 
@@ -82,8 +82,8 @@ echo "pre-push hook self-test"
 # The clean checkout: cargo and nothing else.
 run_hook
 expect "default run passes with only cargo" 0 1
-mentions "default run checks the whole workspace offline" "$log" \
-  "check --workspace --all-targets | offline=true"
+mentions "default run checks the whole workspace" "$log" \
+  "check --workspace --all-targets |"
 mentions "default run says the tests were not run" "$out" "unit tests not run here"
 
 run_hook STUB_CHECK_RC=1
@@ -97,7 +97,7 @@ env -u AK_PRE_PUSH_TESTS PATH="$tmp/empty" /bin/sh "$HOOK" >"$out" 2>&1 || statu
 expect "no cargo skips the checks" 0 0
 
 # The opt-in run stops on what is missing, before spending a test build.
-run_hook AK_PRE_PUSH_TESTS=1 STUB_NEXTEST_VERSION_RC=101 DATABASE_URL=postgresql://h/db
+run_hook AK_PRE_PUSH_TESTS=1 STUB_NEXTEST_VERSION_RC=101 INDENTIADB_URL=https://fixture.invalid
 expect "opt-in without nextest fails before testing" 1 1
 mentions "opt-in without nextest says how to install it" "$out" "cargo install cargo-nextest"
 
@@ -106,15 +106,15 @@ expect "opt-in without a database fails before testing" 1 1
 mentions "opt-in without a database says how to get one" "$out" "./scripts/dev.sh start"
 
 # The opt-in run itself.
-run_hook AK_PRE_PUSH_TESTS=1 DATABASE_URL=postgresql://h/db
+run_hook AK_PRE_PUSH_TESTS=1 INDENTIADB_URL=https://fixture.invalid
 expect "opt-in with its setup passes" 0 2
 mentions "opt-in runs CI's runner and fails on an unreachable database" "$log" \
-  "nextest run --workspace --lib --test-threads 8 | offline=true require_db=1 jwt=pre-push-hook"
+  "nextest run --workspace --lib --test-threads 8 | require_db=1 jwt=pre-push-hook"
 
-run_hook AK_PRE_PUSH_TESTS=1 DATABASE_URL=postgresql://h/db JWT_SECRET=mine
+run_hook AK_PRE_PUSH_TESTS=1 INDENTIADB_URL=https://fixture.invalid JWT_SECRET=mine
 mentions "opt-in keeps the caller's JWT_SECRET" "$log" "jwt=mine"
 
-run_hook AK_PRE_PUSH_TESTS=1 DATABASE_URL=postgresql://h/db STUB_NEXTEST_RC=100
+run_hook AK_PRE_PUSH_TESTS=1 INDENTIADB_URL=https://fixture.invalid STUB_NEXTEST_RC=100
 expect "a failing test blocks the push" 1 2
 mentions "a failing test says so" "$out" "Unit tests failed"
 

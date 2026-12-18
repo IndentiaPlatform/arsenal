@@ -757,7 +757,7 @@ async fn sign_artifact(
     // Resolve the artifact and its storage location. Proxy-cached remote objects
     // are listed with synthetic ids and have no `artifacts` row, so they cannot
     // be signed -> 404 (fail-closed), consistent with SBOM/scan eligibility.
-    let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String, String, String)> = arsenal_store::query_as(
         "SELECT a.repository_id, a.storage_key, r.storage_backend, r.storage_path
          FROM artifacts a JOIN repositories r ON r.id = a.repository_id
          WHERE a.id = $1 AND a.is_deleted = false",
@@ -1591,8 +1591,8 @@ mod tests {
     // #2044: create_key validates a repository-scoped key names an existing
     // repository BEFORE the signing service, so a bad repository_id yields a
     // clean 404 instead of an opaque 500 from the FK violation at INSERT.
-    // DB-backed: runtime-skips when DATABASE_URL is unset (no-op locally,
-    // runs in CI which seeds Postgres).
+    // DB-backed: runtime-skips when INDENTIADB_URL is unset (no-op locally,
+    // runs in CI which seeds Graph).
     // -----------------------------------------------------------------------
 
     #[tokio::test]
@@ -1648,15 +1648,15 @@ mod tests {
             "create_key against an existing repo must succeed; got {:?}",
             res.err()
         );
-        let _ = sqlx::query("DELETE FROM signing_keys WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM signing_keys WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1689,11 +1689,11 @@ mod tests {
             "global (no repository_id) create_key must succeed; got {:?}",
             res.err()
         );
-        let _ = sqlx::query("DELETE FROM signing_keys WHERE name = $1")
+        let _ = arsenal_store::query("DELETE FROM signing_keys WHERE name = $1")
             .bind(&name)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1737,7 +1737,7 @@ mod tests {
         assert!(seen.is_ok(), "member must see signing config: {seen:?}");
 
         // Public flip: an unrelated user now passes the gate.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1803,7 +1803,7 @@ mod tests {
             "DELETE FROM signing_keys WHERE repository_id = $1",
             "DELETE FROM repositories WHERE id = $1",
         ] {
-            let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            let _ = arsenal_store::query(sql).bind(repo_id).execute(&pool).await;
         }
         tdh::cleanup_user(&pool, user_id).await;
 
@@ -1863,7 +1863,7 @@ mod tests {
             .await
             .expect("issuer key");
         let issuer_full: crate::models::signing_key::SigningKey =
-            sqlx::query_as("SELECT * FROM signing_keys WHERE id = $1")
+            arsenal_store::query_as("SELECT * FROM signing_keys WHERE id = $1")
                 .bind(issuer.id)
                 .fetch_one(&pool)
                 .await
@@ -1906,7 +1906,7 @@ mod tests {
             "DELETE FROM signing_keys WHERE repository_id = $1",
             "DELETE FROM repositories WHERE id = $1",
         ] {
-            let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            let _ = arsenal_store::query(sql).bind(repo_id).execute(&pool).await;
         }
         tdh::cleanup_user(&pool, user_id).await;
 
@@ -1994,7 +1994,7 @@ mod config_route_key_capability_tests {
     }
 
     async fn bound_key(f: &tdh::Fixture) -> Option<Uuid> {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT signing_key_id FROM repository_signing_config WHERE repository_id = $1",
         )
         .bind(f.repo_id)
@@ -2005,12 +2005,12 @@ mod config_route_key_capability_tests {
     }
 
     async fn delete_keys(f: &tdh::Fixture, keys: &[Uuid]) {
-        sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
             .bind(f.repo_id)
             .execute(&f.pool)
             .await
             .expect("delete signing config");
-        sqlx::query("DELETE FROM signing_keys WHERE id = ANY($1)")
+        arsenal_store::query("DELETE FROM signing_keys WHERE id = ANY($1)")
             .bind(keys)
             .execute(&f.pool)
             .await

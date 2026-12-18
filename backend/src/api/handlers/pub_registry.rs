@@ -11,6 +11,7 @@
 //!   POST /pub/{repo_key}/api/packages/versions/newUpload           - Upload package
 //!   GET  /pub/{repo_key}/api/packages/versions/newUploadFinish     - Finalize upload
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -19,7 +20,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::Router;
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
@@ -31,7 +31,7 @@ use crate::models::repository::RepositoryType;
 use uuid::Uuid;
 
 /// Row type for pub artifact queries (used in virtual member resolution).
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 #[allow(dead_code)]
 struct PubArtifactRow {
     id: Uuid,
@@ -77,7 +77,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_pub_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_pub_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["pub"], "a Pub").await
 }
 
@@ -107,7 +107,7 @@ async fn package_info(
 ) -> Result<Response, Response> {
     let repo = resolve_pub_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -160,7 +160,7 @@ async fn package_info(
             for member in &members {
                 match member.repo_type {
                     RepositoryType::Local | RepositoryType::Staging => {
-                        let member_artifacts = sqlx::query_as::<_, PubArtifactRow>(
+                        let member_artifacts = arsenal_store::query_as::<_, PubArtifactRow>(
                             "SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256, \
                               am.metadata \
                               FROM artifacts a \
@@ -277,7 +277,7 @@ async fn version_info(
 ) -> Result<Response, Response> {
     let repo = resolve_pub_repo(&state.db, &repo_key).await?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -329,7 +329,7 @@ async fn version_info(
                 for member in &members {
                     match member.repo_type {
                         RepositoryType::Local | RepositoryType::Staging => {
-                            let member_artifact = sqlx::query_as::<_, PubArtifactRow>(
+                            let member_artifact = arsenal_store::query_as::<_, PubArtifactRow>(
                                 "SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256, \
                                   am.metadata \
                                   FROM artifacts a \
@@ -473,7 +473,7 @@ async fn download_archive(
         &[pkg_name, version],
     )?;
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes
         FROM artifacts
@@ -747,7 +747,7 @@ async fn upload_package(
     let artifact_path = format!("{}/{}/{}", pkg_name, pkg_version, filename);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -804,7 +804,7 @@ async fn upload_package(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -839,7 +839,7 @@ async fn upload_package(
     .await;
 
     // Store metadata
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'pub', $2)
@@ -852,7 +852,7 @@ async fn upload_package(
     .await;
 
     // Update repository timestamp
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -1982,7 +1982,7 @@ dev_dependencies:
             .mount(&mock_server)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock_server.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -2070,7 +2070,7 @@ dev_dependencies:
             .mount(&mock_server)
             .await;
 
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(mock_server.uri())
             .bind(fx.repo_id)
             .execute(&fx.pool)
@@ -2153,7 +2153,7 @@ dev_dependencies:
         let storage_dir = std::env::temp_dir().join(format!("ph-test-{}", virtual_id));
         std::fs::create_dir_all(&storage_dir).expect("create storage dir");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'pub'::repository_format)",
         )
@@ -2165,7 +2165,7 @@ dev_dependencies:
         .await
         .expect("create virtual repo");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )
@@ -2257,7 +2257,7 @@ dev_dependencies:
         let storage_dir = std::env::temp_dir().join(format!("ph-test-{}", virtual_id));
         std::fs::create_dir_all(&storage_dir).expect("create storage dir");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $3, $4, 'virtual'::repository_type, 'pub'::repository_format)",
         )
@@ -2269,7 +2269,7 @@ dev_dependencies:
         .await
         .expect("create virtual repo");
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
         )

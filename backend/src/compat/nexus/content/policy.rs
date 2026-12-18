@@ -3,6 +3,7 @@
 //! validation. The native routes know neither, so the dispatcher checks
 //! them before it forwards a `PUT`.
 
+use arsenal_store::StorePool;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -10,7 +11,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::{stream, StreamExt};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::compat::nexus::error::NexusError;
@@ -120,12 +120,12 @@ fn redeployable(format: &str, path: &str) -> bool {
 /// The SHA-256 of the live artifact stored at `path` (with or without the
 /// leading `/` the format stores it under), `None` when the path is free.
 pub async fn current(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, arsenal_store::Error> {
     let bare = path.trim_start_matches('/');
-    sqlx::query_scalar::<_, String>(
+    arsenal_store::query_scalar::<_, String>(
         "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 \
          AND path IN ($2, '/' || $2) AND is_deleted = false LIMIT 1",
     )
@@ -142,12 +142,12 @@ pub async fn current(
 /// is dropped so the `If-Match` swap goes through (the upload makes the same
 /// guess again; nothing in Nexus raw reads it).
 pub async fn unversion_raw(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let bare = path.trim_start_matches('/');
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET version = NULL WHERE repository_id = $1 \
          AND path IN ($2, '/' || $2) AND version IS NOT NULL",
     )

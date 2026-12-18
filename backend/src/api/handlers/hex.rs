@@ -10,6 +10,7 @@
 //!   GET  /hex/{repo_key}/versions                      - List all packages with versions
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::CONTENT_TYPE;
@@ -20,7 +21,6 @@ use axum::Extension;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_hex_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_hex_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["hex"], "a Hex").await
 }
 
@@ -171,7 +171,7 @@ async fn backfill_release_facts(
     // read side), so this upserts. `metadata || patch` merges at the top level,
     // preserving whatever else the row carries and making a concurrent
     // write-back of the same facts idempotent.
-    let result = sqlx::query!(
+    let result = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'hex', $2)
@@ -375,7 +375,7 @@ async fn package_info(
         }
     }
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT a.id, a.name, a.version, a.size_bytes, a.checksum_sha256,
                a.storage_key, a.created_at,
@@ -564,7 +564,7 @@ async fn package_info(
 
     // Get download count across all versions
     let artifact_ids: Vec<uuid::Uuid> = artifacts.iter().map(|a| a.id).collect();
-    let download_count: i64 = sqlx::query_scalar!(
+    let download_count: i64 = arsenal_store::query_scalar!(
         "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = ANY($1)",
         &artifact_ids
     )
@@ -717,11 +717,11 @@ async fn download_tarball(
 /// the exact-path fallback of the case-sensitive resolver.
 #[allow(clippy::result_large_err)]
 async fn find_hosted_tarball_case_insensitive(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     filename: &str,
 ) -> Result<Option<proxy_helpers::LocalArtifactHit>, Response> {
-    use sqlx::Row as _;
+    use arsenal_store::Row as _;
 
     let lowered = filename.to_lowercase();
     let mut with_slash = String::with_capacity(lowered.len() + 1);
@@ -730,7 +730,7 @@ async fn find_hosted_tarball_case_insensitive(
     let reversed: String = with_slash.chars().rev().collect();
     let reversed_pattern = super::escape_like_literal(&reversed);
 
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT id, storage_key FROM artifacts \
          WHERE repository_id = $1 \
            AND is_deleted = false \
@@ -759,7 +759,7 @@ async fn find_hosted_tarball_case_insensitive(
 ///
 /// Falls back to `false` if the filename does not parse as a hex tarball.
 async fn virtual_local_owns_tarball_name(
-    db: &PgPool,
+    db: &StorePool,
     virtual_repo_id: uuid::Uuid,
     filename: &str,
 ) -> Result<bool, Response> {
@@ -1128,7 +1128,7 @@ async fn list_names(
 ) -> Result<Response, Response> {
     let repo = resolve_hex_repo(&state.db, &repo_key).await?;
 
-    let name_rows = sqlx::query!(
+    let name_rows = arsenal_store::query!(
         r#"
         SELECT name, MAX(created_at) AS "updated_at!"
         FROM artifacts
@@ -1293,7 +1293,7 @@ async fn list_versions(
 ) -> Result<Response, Response> {
     let repo = resolve_hex_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT name, version, created_at
         FROM artifacts
@@ -1459,11 +1459,11 @@ async fn fetch_package_info_from_member(
     virtual_repo_key: &str,
     name: &str,
 ) -> Result<Option<Response>, Response> {
-    use sqlx::Row;
+    use arsenal_store::Row;
 
-    // Uses runtime `sqlx::query` (not `query!`) so we avoid adding a
+    // Uses runtime `arsenal_store::query` (not `query!`) so we avoid adding a
     // `.sqlx/` offline cache entry for the lowercased-name lookup.
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         "SELECT a.id, a.version, a.checksum_sha256 \
          FROM artifacts a \
          WHERE a.repository_id = $1 \
@@ -1495,7 +1495,7 @@ async fn fetch_package_info_from_member(
         })
         .collect();
 
-    let download_count: i64 = sqlx::query_scalar!(
+    let download_count: i64 = arsenal_store::query_scalar!(
         "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = ANY($1)",
         &artifact_ids
     )
@@ -1551,12 +1551,12 @@ fn build_package_info_json(
 /// as `artifacts` rows by `ProxyService`, and a virtual repo's `/names`
 /// index must surface those alongside locally hosted ones (#973).
 async fn query_local_member_names(
-    db: &PgPool,
+    db: &StorePool,
     members: &[Repository],
 ) -> Result<Vec<String>, Response> {
     let mut all_names = Vec::new();
     for member in members {
-        let names = sqlx::query_scalar!(
+        let names = arsenal_store::query_scalar!(
             r#"
         SELECT DISTINCT name
         FROM artifacts
@@ -1580,13 +1580,13 @@ async fn query_local_member_names(
 /// Includes Remote members because their proxy cache populates `artifacts`
 /// rows on pull-through (#973).
 async fn query_local_member_versions(
-    db: &PgPool,
+    db: &StorePool,
     members: &[Repository],
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, Response> {
     let mut packages: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for member in members {
-        let artifacts = sqlx::query!(
+        let artifacts = arsenal_store::query!(
             r#"
         SELECT name, version
         FROM artifacts
@@ -3608,7 +3608,7 @@ mod tests {
         }
 
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(f.repo_id)
                 .fetch_one(&f.pool)
                 .await
@@ -3732,7 +3732,7 @@ mod tests {
             tdh::create_repo(&pool, "virtual", "hex").await;
         let state = tdh::build_state(pool.clone(), local_storage_dir.to_str().unwrap());
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -3748,7 +3748,7 @@ mod tests {
         // with private members because the predicate fell open for any
         // authenticated caller; that fail-open is the bug.) Authorization is
         // covered by `repositories::virtual_member_authz_tests`.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![local_repo_id])
             .execute(&pool)
             .await
@@ -3871,7 +3871,7 @@ mod tests {
 
         // Link the local repo as a member of the virtual repo so the guard
         // sees a non-Remote member that owns the `phoenix` name.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 0)",
         )
@@ -3887,7 +3887,7 @@ mod tests {
         // with private members because the predicate fell open for any
         // authenticated caller; that fail-open is the bug.) Authorization is
         // covered by `repositories::virtual_member_authz_tests`.
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = ANY($1)")
             .bind(vec![local_repo_id])
             .execute(&pool)
             .await
@@ -3999,7 +3999,7 @@ mod tests {
 
         // `seed_artifact` stores a placeholder checksum; the registry needs a
         // real 32-byte digest to advertise as `outer_checksum`.
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
             .bind("9c3091fb556d0b0aa0bd5df5a40466b1c18bac00538d0169a35e067598ff7456")
             .bind(artifact_id)
             .execute(&f.pool)
@@ -4007,7 +4007,7 @@ mod tests {
             .expect("set checksum");
 
         // Pre-change rows have no registry facts recorded.
-        sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
+        arsenal_store::query("DELETE FROM artifact_metadata WHERE artifact_id = $1")
             .bind(artifact_id)
             .execute(&f.pool)
             .await
@@ -4017,12 +4017,13 @@ mod tests {
     }
 
     async fn recorded_inner_checksum(f: &tdh::Fixture, artifact_id: Uuid) -> Option<String> {
-        let row: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_optional(&f.pool)
-                .await
-                .expect("read metadata");
+        let row: Option<serde_json::Value> = arsenal_store::query_scalar(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&f.pool)
+        .await
+        .expect("read metadata");
         row.and_then(|m| {
             m.get("inner_checksum")
                 .and_then(|v| v.as_str())
@@ -4151,7 +4152,7 @@ mod tests {
         for (spelling, micros) in [("foo", 100u32), ("Foo", 500u32)] {
             let stamp = chrono::DateTime::from_timestamp(same_second, micros * 1_000)
                 .expect("valid seed timestamp");
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET created_at = $1 WHERE repository_id = $2 AND name = $3",
             )
             .bind(stamp)
@@ -4243,7 +4244,7 @@ mod tests {
         )
         .await;
         let checksum = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&tar));
-        sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
             .bind(checksum)
             .bind(artifact_id)
             .execute(&f.pool)
@@ -4257,7 +4258,7 @@ mod tests {
     async fn pin_created_at(f: &tdh::Fixture, artifact_id: Uuid, secs: i64, micros: u32) {
         let stamp =
             chrono::DateTime::from_timestamp(secs, micros * 1_000).expect("valid seed timestamp");
-        sqlx::query("UPDATE artifacts SET created_at = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE artifacts SET created_at = $1 WHERE id = $2")
             .bind(stamp)
             .bind(artifact_id)
             .execute(&f.pool)
@@ -4586,7 +4587,7 @@ mod tests {
         }
 
         for id in [virt_coded_id, coded_member_id, virt_plain_id, plain_id] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&fx.pool)
                 .await;

@@ -31,7 +31,7 @@ that builds the whole router (`create_router`) reaches every handler and
 adds ~2.5 GiB by itself, and every further such module adds almost nothing.
 Those modules therefore share one shard (`router`) instead of lifting all
 of them. Five shards keep every leg at or under ~10 GiB, inside a standard
-16 GB GitHub-hosted runner with room for Postgres and the OS.
+16 GB GitHub-hosted runner with room for IndentiaDB and the OS.
 
 "Can reach" includes every `pub async fn` the build compiles, whether or not
 anything calls it: rustc makes the body of a `pub async fn` a codegen root

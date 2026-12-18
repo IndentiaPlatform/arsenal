@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::StatusCode;
@@ -30,7 +31,6 @@ use axum::routing::{get, post};
 use axum::Router;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::extractors::RequestBaseUrl;
@@ -122,7 +122,7 @@ pub fn admit_declared(server: &fmt::ServerJson) -> Result<(), McpError> {
 /// After a version is stored: record its declared snapshots and queue the
 /// introspection jobs its repository's settings allow. Failures are logged;
 /// the publish already succeeded.
-pub async fn after_publish(db: &PgPool, artifact_id: Uuid, user_id: Option<Uuid>) {
+pub async fn after_publish(db: &StorePool, artifact_id: Uuid, user_id: Option<Uuid>) {
     if let Err(e) = caps::record_declared_snapshot(db, artifact_id).await {
         tracing::warn!(error = %e, %artifact_id, "declared MCP capabilities not recorded");
     }
@@ -586,7 +586,7 @@ async fn default_from(
     if let Some(prev) = caps::pick_previous(&rows, to) {
         return Ok(Some(prev.clone()));
     }
-    let versions: Vec<String> = sqlx::query_scalar(
+    let versions: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT server_version FROM mcp_capability_snapshots \
          WHERE repository_id = $1 AND server_name = $2",
     )
@@ -1380,7 +1380,7 @@ mod db_tests {
         ) -> Vec<Option<Uuid>> {
             let deadline = std::time::Instant::now() + wait;
             loop {
-                let users: Vec<Option<Uuid>> = sqlx::query_scalar(
+                let users: Vec<Option<Uuid>> = arsenal_store::query_scalar(
                     "SELECT user_id FROM audit_log \
                      WHERE action = 'MCP_CAPABILITIES_INGESTED' AND resource_id = $1 \
                        AND details->>'source' = 'remote_probe'",
@@ -1407,7 +1407,7 @@ mod db_tests {
             b["current"].clone()
         }
         async fn artifact(&self, version: &str) -> Uuid {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT id FROM artifacts WHERE repository_id = $1 \
                    AND name = 'com.acme/weather' AND version = $2",
             )
@@ -1441,7 +1441,7 @@ mod db_tests {
             jobs::enqueue_for_artifact(&self.fx.pool, artifact_id, None)
                 .await
                 .unwrap();
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "UPDATE mcp_introspection_jobs SET status = 'claimed', \
                    attempts = attempts + 1, claimed_by = 'test', claimed_at = NOW(), \
                    lease_expires_at = NOW() + INTERVAL '10 minutes', claim_token_hash = $3, \
@@ -1460,14 +1460,14 @@ mod db_tests {
             jobs::get_job(&self.fx.pool, id).await.unwrap().unwrap()
         }
         async fn exec(&self, sql: &'static str, id: Uuid) {
-            sqlx::query(sql)
+            arsenal_store::query(sql)
                 .bind(id)
                 .execute(&self.fx.pool)
                 .await
                 .unwrap();
         }
         async fn snapshots(&self, artifact_id: Uuid, source: Source) -> i64 {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT COUNT(*) FROM mcp_capability_snapshots \
                  WHERE artifact_id = $1 AND source = $2",
             )
@@ -1483,7 +1483,7 @@ mod db_tests {
                 "DELETE FROM repository_config WHERE repository_id = $1",
                 "DELETE FROM packages WHERE repository_id = $1",
             ] {
-                let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                     .bind(self.fx.repo_id)
                     .execute(&self.fx.pool)
                     .await;
@@ -1491,7 +1491,7 @@ mod db_tests {
             self.fx.teardown().await;
         }
         async fn config(&self, key: &str, value: &str) {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = $3",
             )
@@ -1599,7 +1599,7 @@ mod db_tests {
         assert!(b["drift"]["scanId"].is_string(), "{b}");
         // The reported tools are linted onto the server.json artifact under
         // their own source.
-        let titles: Vec<String> = sqlx::query_scalar(
+        let titles: Vec<String> = arsenal_store::query_scalar(
             "SELECT f.title FROM scan_findings f JOIN scan_results r ON r.id = f.scan_result_id \
              WHERE r.repository_id = $1 AND r.scan_type = 'mcp_lint' \
                AND f.source = 'mcp_lint/capabilities:ci_reported'",
@@ -1697,7 +1697,7 @@ mod db_tests {
         .await;
         assert_eq!(s, StatusCode::OK, "{b}");
         assert_eq!(b["status"], "retry");
-        sqlx::query("UPDATE mcp_introspection_jobs SET not_before = NOW() WHERE id = $1")
+        arsenal_store::query("UPDATE mcp_introspection_jobs SET not_before = NOW() WHERE id = $1")
             .bind(Uuid::parse_str(id).unwrap())
             .execute(&env.fx.pool)
             .await
@@ -1734,7 +1734,7 @@ mod db_tests {
 
         // Scheduler pass: nothing expired, the fresh probe is not due.
         jobs::scheduler_tick(&env.fx.pool).await;
-        let open: i64 = sqlx::query_scalar(
+        let open: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM mcp_introspection_jobs WHERE repository_id = $1 AND status = 'pending'",
         )
         .bind(env.fx.repo_id)
@@ -1743,7 +1743,7 @@ mod db_tests {
         .unwrap();
         assert_eq!(open, 0);
         // An old probe is re-queued.
-        sqlx::query("UPDATE mcp_introspection_jobs SET completed_at = NOW() - INTERVAL '7 hours' WHERE repository_id = $1")
+        arsenal_store::query("UPDATE mcp_introspection_jobs SET completed_at = NOW() - INTERVAL '7 hours' WHERE repository_id = $1")
             .bind(env.fx.repo_id)
             .execute(&env.fx.pool)
             .await
@@ -1753,14 +1753,14 @@ mod db_tests {
         let w = env.worker(Some(vec![INTROSPECT_SCOPE.into()]));
         let (s, _) = call(w, "POST", "/jobs/claim", None).await;
         assert_eq!(s, StatusCode::OK);
-        sqlx::query("UPDATE mcp_introspection_jobs SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE repository_id = $1 AND status = 'claimed'")
+        arsenal_store::query("UPDATE mcp_introspection_jobs SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE repository_id = $1 AND status = 'claimed'")
             .bind(env.fx.repo_id)
             .execute(&env.fx.pool)
             .await
             .unwrap();
         assert_eq!(jobs::reap_expired(&env.fx.pool).await.unwrap(), 1);
 
-        let _ = sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
             .bind(env.fx.repo_id)
             .execute(&env.fx.pool)
             .await;
@@ -1818,7 +1818,7 @@ mod db_tests {
         )
         .await;
         let set_ns = |ns: &'static str| {
-            sqlx::query("UPDATE permissions SET conditions = $2 WHERE id = $1")
+            arsenal_store::query("UPDATE permissions SET conditions = $2 WHERE id = $1")
                 .bind(rule)
                 .bind(json!({"mcp_namespaces": [ns]}))
                 .execute(&env.fx.pool)
@@ -1835,7 +1835,7 @@ mod db_tests {
             "DELETE FROM repository_config WHERE repository_id = $1",
             "DELETE FROM packages WHERE repository_id = $1",
         ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                 .bind(env.fx.repo_id)
                 .execute(&env.fx.pool)
                 .await;
@@ -1907,7 +1907,7 @@ mod db_tests {
             .await;
         let (s, b) = call(env.admin(), "POST", &env.url("/probe"), None).await;
         assert_eq!(s, StatusCode::ACCEPTED, "{b}");
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 AND name = 'com.acme/weather'",
         )
         .bind(env.fx.repo_id)
@@ -1932,7 +1932,7 @@ mod db_tests {
                 .is_ok(),
             "a servable version's probe is handed out"
         );
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = 'admin' \
              WHERE id = $1",
         )
@@ -1949,7 +1949,7 @@ mod db_tests {
             "DELETE FROM repository_config WHERE repository_id = $1",
             "DELETE FROM packages WHERE repository_id = $1",
         ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                 .bind(env.fx.repo_id)
                 .execute(&env.fx.pool)
                 .await;
@@ -2047,7 +2047,7 @@ mod db_tests {
         let done = jobs::get_job(&env.fx.pool, job.id).await.unwrap().unwrap();
         assert_eq!(done.status, "completed");
         assert_eq!(done.snapshot_id, Some(snapshot.id));
-        let drift_scans: i64 = sqlx::query_scalar(
+        let drift_scans: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1 AND scan_type = 'external'",
         )
         .bind(artifact_id)
@@ -2100,7 +2100,7 @@ mod db_tests {
 
     /// The job row fields a denied claim or completion must leave alone.
     async fn job_state(
-        pool: &PgPool,
+        pool: &StorePool,
         id: Uuid,
     ) -> (
         String,
@@ -2135,7 +2135,7 @@ mod db_tests {
             return;
         };
         let (a, b) = (Env { fx: fa }, Env { fx: fb });
-        let private: i64 = sqlx::query_scalar(
+        let private: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM repositories WHERE id = ANY($1) AND is_public = false",
         )
         .bind(vec![a.fx.repo_id, b.fx.repo_id])
@@ -2149,7 +2149,7 @@ mod db_tests {
         a.publish("1.0.0").await;
         b.publish("1.0.0").await;
         let (art_a, art_b) = (a.artifact("1.0.0").await, b.artifact("1.0.0").await);
-        let job_b: Uuid = sqlx::query_scalar(
+        let job_b: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM mcp_introspection_jobs WHERE artifact_id = $1 AND status = 'pending'",
         )
         .bind(art_b)
@@ -2244,7 +2244,7 @@ mod db_tests {
 
         // Target binding: a job filed under A for B's server version is
         // neither handed to nor completable by the A worker.
-        let forged: Uuid = sqlx::query_scalar(
+        let forged: Uuid = arsenal_store::query_scalar(
             "INSERT INTO mcp_introspection_jobs (repository_id, artifact_id, kind, target_key) \
              VALUES ($1, $2, 'remote_probe', 'remote:forged') RETURNING id",
         )
@@ -2259,7 +2259,7 @@ mod db_tests {
             StatusCode::NO_CONTENT,
             "mis-bound job handed out: {body}"
         );
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE mcp_introspection_jobs SET status = 'claimed', attempts = 1, \
                lease_expires_at = NOW() + INTERVAL '10 minutes', claim_token_hash = $2, \
                claimed_by_user_id = $3 \
@@ -2309,7 +2309,7 @@ mod db_tests {
         // B's job, due decades earlier, is first in line.
         let mut queued = Vec::new();
         for (env, due) in [(&b, "1999-01-01"), (&a, "2000-01-01")] {
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO mcp_introspection_jobs (repository_id, artifact_id, kind, \
                    target_key, not_before, created_at) \
                  VALUES ($1, $2, 'remote_probe', 'remote:0', $3::timestamptz, $3::timestamptz) \
@@ -2348,19 +2348,11 @@ mod db_tests {
         env.snapshots(artifact_id, Source::RemoteProbe).await
     }
 
-    /// Post every result in `results` to `job` at once, deterministically
-    /// interleaved: a side connection holds the job row `FOR UPDATE` while
-    /// the completions pass the handler's token check and queue on the claim
-    /// lock (as many as the completion cap of the fixture pool lets open a
-    /// transaction, `jobs::gated_completions`, #5533), and only then lets
-    /// them go. Without the claim lock's
-    /// re-check (#5389) every queued completion would store.
+    /// Hold the shared projection until competing completion requests are
+    /// queued. The claim must still be consumed only once.
     async fn race(env: &Env, job: Uuid, results: Vec<Value>) -> Vec<(StatusCode, Value)> {
-        // Two side connections: the lock holder, and a poller outside its
-        // transaction (`pg_stat_activity` is a snapshot within one).
-        let side = crate::testing::try_pool_with(2).await.expect("side pool");
-        let mut holder = side.begin().await.unwrap();
-        sqlx::query("SELECT id FROM mcp_introspection_jobs WHERE id = $1 FOR UPDATE")
+        let mut holder = env.fx.pool.begin().await.unwrap();
+        arsenal_store::query("SELECT id FROM mcp_introspection_jobs WHERE id = $1 FOR UPDATE")
             .bind(job)
             .execute(&mut *holder)
             .await
@@ -2379,15 +2371,8 @@ mod db_tests {
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                   AND query LIKE '%FROM mcp_introspection_jobs j%FOR UPDATE OF j%'",
-            )
-            .fetch_one(&side)
-            .await
-            .unwrap();
-            if waiting as usize >= queued {
+            let waiting = env.fx.pool.projection_waiters();
+            if waiting >= queued {
                 break;
             }
             assert!(
@@ -2648,11 +2633,7 @@ mod db_tests {
         // A concurrent writer holds the version row, so the completion waits
         // at its version lock.
         let mut blocker = pool.begin().await.unwrap();
-        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *blocker)
-            .await
-            .unwrap();
-        sqlx::query("SELECT id FROM artifacts WHERE id = $1 FOR UPDATE")
+        arsenal_store::query("SELECT id FROM artifacts WHERE id = $1 FOR UPDATE")
             .bind(version)
             .execute(&mut *blocker)
             .await
@@ -2661,24 +2642,22 @@ mod db_tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut blocked = false;
             while std::time::Instant::now() < deadline {
-                blocked = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(blocker_pid)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+                blocked = pool.projection_waiters() > 0;
                 if blocked {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            env.config(
-                crate::services::mcp_settings::SERVER_DENY_KEY,
-                &json!(["com.acme/weather"]).to_string(),
+            arsenal_store::query(
+                "INSERT INTO repository_config (repository_id,key,value) VALUES ($1,$2,$3)
+                ON CONFLICT(repository_id,key) DO UPDATE SET value=excluded.value",
             )
-            .await;
+            .bind(env.fx.repo_id)
+            .bind(crate::services::mcp_settings::SERVER_DENY_KEY)
+            .bind(json!(["com.acme/weather"]).to_string())
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
             blocker.commit().await.unwrap();
             blocked
         };
@@ -2766,7 +2745,7 @@ mod db_tests {
             "version": "1.0.0", "transport": {"type": "stdio"}}]);
         env.publish_doc(d).await;
         let version = env.artifact("1.0.0").await;
-        let pinned: i64 = sqlx::query_scalar(
+        let pinned: i64 = arsenal_store::query_scalar(
             "SELECT COALESCE(jsonb_array_length(metadata->'packages'), 0)::bigint FROM artifact_metadata \
              WHERE artifact_id = $1",
         )
@@ -2956,7 +2935,7 @@ mod db_tests {
         assert_eq!(snapshot_count(&env, version).await, 2, "history kept");
         assert_eq!(fresh_body["current"], true, "{fresh_body}");
         assert_eq!(b["current"], false, "a stale observation is history: {b}");
-        let drift_scans: i64 = sqlx::query_scalar(
+        let drift_scans: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1 AND scan_type = 'external'",
         )
         .bind(version)
@@ -3110,12 +3089,13 @@ mod db_tests {
             (StatusCode::OK, Some("stored")),
             "{body}"
         );
-        let reported_by: Option<Uuid> =
-            sqlx::query_scalar("SELECT reported_by FROM mcp_capability_snapshots WHERE id = $1")
-                .bind(Uuid::parse_str(body["snapshotId"].as_str().unwrap()).unwrap())
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let reported_by: Option<Uuid> = arsenal_store::query_scalar(
+            "SELECT reported_by FROM mcp_capability_snapshots WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(body["snapshotId"].as_str().unwrap()).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(reported_by, Some(env.fx.user_id));
         let audits = env
             .ingest_audits(version, 1, std::time::Duration::from_secs(5))
@@ -3156,7 +3136,7 @@ mod db_tests {
         assert_eq!(snapshot_count(&env, version).await, 1);
 
         env.cleanup().await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(b_user)
             .execute(&pool)
             .await;
@@ -3219,7 +3199,7 @@ mod db_tests {
         // job row locked elsewhere it still answers at once.
         let side = crate::testing::try_pool_with(1).await.expect("side pool");
         let mut holder = side.begin().await.unwrap();
-        sqlx::query("SELECT id FROM mcp_introspection_jobs WHERE id = $1 FOR UPDATE")
+        arsenal_store::query("SELECT id FROM mcp_introspection_jobs WHERE id = $1 FOR UPDATE")
             .bind(job.id)
             .execute(&mut *holder)
             .await
@@ -3270,7 +3250,7 @@ mod db_tests {
             "{b}"
         );
         let (observed_at, ttl_ms, scope): (DateTime<Utc>, Option<i64>, Option<String>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT observed_at, ttl_ms, cache_scope FROM mcp_capability_snapshots \
                  WHERE id = $1",
             )
@@ -3432,7 +3412,7 @@ mod db_tests {
             let pool = pool.clone();
             let repo = env.fx.repo_id;
             async move {
-                let id: Uuid = sqlx::query_scalar(
+                let id: Uuid = arsenal_store::query_scalar(
                     "INSERT INTO mcp_capability_snapshots (repository_id, artifact_id, \
                        server_name, server_version, source, provenance, origin, outcome, \
                        observed_at, tools_hash, content_hash, created_at) \
@@ -3450,7 +3430,7 @@ mod db_tests {
             }
         };
         for (id, days) in [(a.snapshot.id, 10.0), (b.snapshot.id, 9.0)] {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE mcp_capability_snapshots SET \
                    created_at = NOW() - make_interval(secs => $2) WHERE id = $1",
             )
@@ -3463,7 +3443,7 @@ mod db_tests {
         let by_newest_job = insert_failed(8).await;
         let by_older_job = insert_failed(7).await;
         for i in 0..25 {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO mcp_capability_snapshots (repository_id, artifact_id, \
                    server_name, server_version, source, provenance, origin, outcome, \
                    observed_at, tools_hash, content_hash, created_at) \
@@ -3480,7 +3460,7 @@ mod db_tests {
         }
         let mut job_ids = Vec::new();
         for (snapshot, days) in [(by_older_job, 3.0), (by_newest_job, 2.0)] {
-            let id: Uuid = sqlx::query_scalar(
+            let id: Uuid = arsenal_store::query_scalar(
                 "INSERT INTO mcp_introspection_jobs (repository_id, artifact_id, kind, \
                    target_key, status, snapshot_id, completed_at, created_at) \
                  VALUES ($1, $2, 'remote_probe', 'remote:0', 'completed', $3, NOW(), \
@@ -3554,7 +3534,7 @@ mod db_tests {
         let (v1, v2) = (env.artifact("1.0.0").await, env.artifact("2.0.0").await);
         // Every probe done 7 h ago; both versions published 60 days ago, so
         // only 2.0.0 (the latest) is due.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE mcp_introspection_jobs SET status = 'completed', \
                completed_at = NOW() - INTERVAL '7 hours', claim_token_hash = NULL \
              WHERE repository_id = $1",
@@ -3566,7 +3546,7 @@ mod db_tests {
         let published = |id: Uuid, days: i32| {
             let pool = env.fx.pool.clone();
             async move {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, \
                        '{registry,publishedAt}', to_jsonb(to_char((NOW() - make_interval(days => $2)) \
                        AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))) \
@@ -3584,7 +3564,7 @@ mod db_tests {
         let pending = |id: Uuid| {
             let pool = env.fx.pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
+                arsenal_store::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM mcp_introspection_jobs \
                      WHERE artifact_id = $1 AND status = 'pending'",
                 )
@@ -3594,7 +3574,7 @@ mod db_tests {
                 .unwrap()
             }
         };
-        let latest: Vec<(String, Option<bool>)> = sqlx::query_as(
+        let latest: Vec<(String, Option<bool>)> = arsenal_store::query_as(
             "SELECT a.version, (m.metadata->'registry'->>'isLatest')::boolean FROM artifacts a \
              JOIN artifact_metadata m ON m.artifact_id = a.id WHERE a.repository_id = $1 \
              ORDER BY a.version",

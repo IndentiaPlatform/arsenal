@@ -14,8 +14,8 @@
 //! - `hardFail` is read per request from `compat_repo_config` by
 //!   [`crate::compat::content`] (see [`super::super::content::policy`]).
 
+use arsenal_store::StorePool;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::model::RClass;
@@ -86,8 +86,8 @@ pub fn native_rows(
     rows
 }
 
-async fn upsert(db: &PgPool, repo_id: Uuid, key: &str, value: &str) -> Result<()> {
-    sqlx::query(
+async fn upsert(db: &StorePool, repo_id: Uuid, key: &str, value: &str) -> Result<()> {
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
          ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )

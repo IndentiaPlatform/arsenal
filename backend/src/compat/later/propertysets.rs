@@ -158,7 +158,7 @@ pub fn delete_outcome(sent: &[String], missing: &[String]) -> (StatusCode, Optio
 }
 
 async fn list_handler(_: CompatAdmin, State(state): State<SharedState>) -> ApiResult<Response> {
-    let rows: Vec<(String, i32)> = sqlx::query_as(
+    let rows: Vec<(String, i32)> = arsenal_store::query_as(
         "SELECT name, jsonb_array_length(properties) FROM compat_lt_property_sets \
          ORDER BY created_at, name",
     )
@@ -173,7 +173,7 @@ async fn list_handler(_: CompatAdmin, State(state): State<SharedState>) -> ApiRe
 }
 
 async fn load(state: &SharedState, name: &str) -> ApiResult<Option<Value>> {
-    sqlx::query_scalar("SELECT properties FROM compat_lt_property_sets WHERE name = $1")
+    arsenal_store::query_scalar("SELECT properties FROM compat_lt_property_sets WHERE name = $1")
         .bind(name)
         .fetch_optional(&state.db)
         .await
@@ -204,7 +204,7 @@ async fn create_handler(
         Ok(d) => d,
         Err(e) => return Ok(answer(StatusCode::BAD_REQUEST, "error", e)),
     };
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "INSERT INTO compat_lt_property_sets (name, properties) VALUES ($1, $2) \
          ON CONFLICT (name) DO NOTHING",
     )
@@ -242,7 +242,7 @@ async fn update_handler(
         Ok(d) => d,
         Err(e) => return Ok(answer(StatusCode::BAD_REQUEST, "error", e)),
     };
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "UPDATE compat_lt_property_sets SET properties = $2, updated_at = now() WHERE name = $1",
     )
     .bind(&name)
@@ -263,13 +263,12 @@ async fn update_handler(
 
 /// Remove the sets `names` from every repository's `propertySets`.
 async fn unassign(state: &SharedState, names: &[String]) -> ApiResult<()> {
-    sqlx::query(
-        "UPDATE compat_repo_config SET config = jsonb_set(config, '{propertySets}', \
-             COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(config->'propertySets') e \
-                       WHERE NOT (e #>> '{}' = ANY($1))), '[]'::jsonb)), \
-             updated_at = now() \
-         WHERE jsonb_typeof(config->'propertySets') = 'array' \
-           AND config->'propertySets' ?| $1",
+    arsenal_store::query(
+        r#"UPDATE compat_repo_config SET config = json_set(config,'$.propertySets',
+    (SELECT json_group_array(e.value) FROM json_each(config->'propertySets') e
+     WHERE e.value NOT IN (SELECT value FROM json_each($1)))), updated_at=clock_time()
+   WHERE json_type(config,'$.propertySets')='array'
+     AND EXISTS (SELECT 1 FROM json_each(config->'propertySets') e JOIN json_each($1) keys ON e.value=keys.value)"#,
     )
     .bind(names)
     .execute(&state.db)
@@ -288,7 +287,7 @@ async fn delete_handler(
         .and_then(|v| v.get("propertySetNames").cloned())
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let deleted: Vec<String> = sqlx::query_scalar(
+    let deleted: Vec<String> = arsenal_store::query_scalar(
         "DELETE FROM compat_lt_property_sets WHERE name = ANY($1) RETURNING name",
     )
     .bind(&sent)

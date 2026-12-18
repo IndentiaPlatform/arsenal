@@ -13,20 +13,20 @@
 //! Run with:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test promotion_block_unscanned_tests -- --ignored
 //! ```
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use arsenal_backend::models::sbom::PolicyAction;
 use arsenal_backend::services::promotion_policy_service::PromotionPolicyService;
 
-async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
+async fn create_repo(pool: &StorePool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("test-1643-{}-{}", suffix, id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
          VALUES ($1, $2, $3, $4, 'local', 'generic')",
     )
@@ -40,11 +40,11 @@ async fn create_repo(pool: &PgPool, suffix: &str) -> Uuid {
     id
 }
 
-async fn create_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
+async fn create_artifact(pool: &StorePool, repo_id: Uuid, name: &str) -> Uuid {
     let id = Uuid::new_v4();
     let path = format!("{}/{}", repo_id, name);
     let checksum = format!("{:0>64}", format!("{:x}", id.as_u128() & 0xffff_ffff));
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256,
                                content_type, storage_key, is_deleted)
@@ -65,8 +65,8 @@ async fn create_artifact(pool: &PgPool, repo_id: Uuid, name: &str) -> Uuid {
 /// Insert a repo-scoped scan policy. `block_unscanned` controls the toggle
 /// under test; other gates are left permissive so the only thing that can fail
 /// is the block-unscanned check.
-async fn insert_policy(pool: &PgPool, repo_id: Uuid, block_unscanned: bool) {
-    sqlx::query(
+async fn insert_policy(pool: &StorePool, repo_id: Uuid, block_unscanned: bool) {
+    arsenal_store::query(
         "INSERT INTO scan_policies (id, name, repository_id, max_severity, block_unscanned, \
          block_on_fail, is_enabled) \
          VALUES ($1, $2, $3, 'critical', $4, false, true)",
@@ -84,13 +84,13 @@ async fn insert_policy(pool: &PgPool, repo_id: Uuid, block_unscanned: bool) {
 /// scans carry zero findings so no CVE gate fires -- isolating the
 /// block-unscanned behavior.
 async fn insert_scan(
-    pool: &PgPool,
+    pool: &StorePool,
     artifact_id: Uuid,
     repo_id: Uuid,
     status: &str,
     err: Option<&str>,
 ) {
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO scan_results (
             id, artifact_id, repository_id, scan_type, status,
@@ -110,31 +110,31 @@ async fn insert_scan(
     .expect("insert scan_result");
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid) {
-    sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+async fn cleanup(pool: &StorePool, repo_id: Uuid) {
+    arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
 }
 
-async fn connect() -> PgPool {
-    PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL"))
+async fn connect() -> StorePool {
+    StorePool::connect(&std::env::var("INDENTIADB_URL").expect("INDENTIADB_URL"))
         .await
         .expect("connect")
 }
@@ -330,12 +330,13 @@ async fn test_existing_policy_stored_false_unchanged_by_default_flip() {
     // Explicitly stored false, simulating a pre-existing operator choice.
     insert_policy(&pool, repo_id, false).await;
 
-    let stored: bool =
-        sqlx::query_scalar("SELECT block_unscanned FROM scan_policies WHERE repository_id = $1")
-            .bind(repo_id)
-            .fetch_one(&pool)
-            .await
-            .expect("read stored value");
+    let stored: bool = arsenal_store::query_scalar(
+        "SELECT block_unscanned FROM scan_policies WHERE repository_id = $1",
+    )
+    .bind(repo_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read stored value");
     assert!(
         !stored,
         "existing stored false must remain false after the default flip"

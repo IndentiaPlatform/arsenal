@@ -21,7 +21,7 @@
 //!
 //! ```sh
 //! AK_TESTS_REQUIRE_DB=1 \
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo nextest run --run-ignored ignored-only --test compat_formats_security_tests
 //! ```
 
@@ -31,11 +31,11 @@
 
 mod common;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -54,7 +54,7 @@ struct Reply {
 }
 
 struct Fixture {
-    pool: PgPool,
+    pool: StorePool,
     state: SharedState,
     router: Router,
     tag: String,
@@ -189,7 +189,7 @@ impl Fixture {
             self.send("DELETE", &uri, &self.admin_bearer, None).await;
         }
         for id in self.users.iter().chain(std::iter::once(&self.admin.id)) {
-            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
                 .bind(id)
                 .execute(&self.pool)
                 .await;
@@ -197,15 +197,15 @@ impl Fixture {
     }
 }
 
-fn mint(pool: &PgPool, state: &SharedState, user: &User) -> String {
+fn mint(pool: &StorePool, state: &SharedState, user: &User) -> String {
     let auth = AuthService::new(pool.clone(), std::sync::Arc::new(state.config.clone()));
     auth.generate_tokens_with_scope(user, None, None)
         .expect("mint token")
         .access_token
 }
 
-async fn seed_user(pool: &PgPool, username: &str, is_admin: bool) -> User {
-    sqlx::query_as(
+async fn seed_user(pool: &StorePool, username: &str, is_admin: bool) -> User {
+    arsenal_store::query_as(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
                             is_active, must_change_password, password_changed_at) \
          VALUES ($1, $2, $3, 'unused', 'local', $4, true, false, NOW() - INTERVAL '2 seconds') \
@@ -457,7 +457,7 @@ async fn key_pairs_are_native_signing_keys(fx: &mut Fixture) {
         r.status,
         r.body
     );
-    let repo_id: Uuid = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+    let repo_id: Uuid = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
         .bind(&deb)
         .fetch_one(&fx.pool)
         .await
@@ -478,7 +478,7 @@ async fn key_pairs_are_native_signing_keys(fx: &mut Fixture) {
         .unwrap()
         .expect("native signature");
     verify_detached(&public, b"Release\n", &sig).unwrap();
-    let created: i64 = sqlx::query_scalar(
+    let created: i64 = arsenal_store::query_scalar(
         "SELECT count(*) FROM signing_key_audit WHERE signing_key_id = $1 AND action = 'created'",
     )
     .bind(key.id)
@@ -520,7 +520,7 @@ async fn key_pairs_are_native_signing_keys(fx: &mut Fixture) {
     );
     let r = fx.send("DELETE", &pair_uri, &fx.admin_bearer, None).await;
     assert_eq!(r.status, StatusCode::OK, "delete: {}", r.body);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM signing_keys WHERE id = $1")
+    let left: i64 = arsenal_store::query_scalar("SELECT count(*) FROM signing_keys WHERE id = $1")
         .bind(key.id)
         .fetch_one(&fx.pool)
         .await
@@ -543,7 +543,7 @@ async fn run_all() {
 /// router, whose futures are large in a debug build: the scenario runs on a
 /// thread with a server-sized stack.
 #[test]
-#[ignore = "requires PostgreSQL (DATABASE_URL)"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 fn format_apis_authorise_every_write_and_hide_unseen_repositories() {
     std::thread::Builder::new()
         .stack_size(256 << 20)

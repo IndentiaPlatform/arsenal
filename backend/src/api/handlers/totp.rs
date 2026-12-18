@@ -96,14 +96,14 @@ fn decode_secret(encoded: &str) -> Result<Vec<u8>> {
 /// the two flows to drift (different issuer, different digit count) and produce
 /// codes one endpoint accepts and the other rejects.
 async fn provision_totp_secret(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     user_id: uuid::Uuid,
 ) -> Result<TotpSetupResponse> {
     let secret = Secret::generate_secret();
     let secret_base32 = secret.to_encoded().to_string();
 
     // Get username for the TOTP label
-    let user = sqlx::query!("SELECT username FROM users WHERE id = $1", user_id)
+    let user = arsenal_store::query!("SELECT username FROM users WHERE id = $1", user_id)
         .fetch_one(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -115,7 +115,7 @@ async fn provision_totp_secret(
     let qr_code_url = totp.get_url();
 
     // Store the secret (not yet enabled)
-    sqlx::query!(
+    arsenal_store::query!(
         "UPDATE users SET totp_secret = $2 WHERE id = $1",
         user_id,
         secret_base32
@@ -133,11 +133,11 @@ async fn provision_totp_secret(
 /// Check `code` against the secret stored for `user_id` by
 /// [`provision_totp_secret`]. Shared by `/enable` and `/enroll/complete`.
 async fn check_provisioned_totp_code(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     user_id: uuid::Uuid,
     code: &str,
 ) -> Result<()> {
-    let user = sqlx::query!(
+    let user = arsenal_store::query!(
         "SELECT totp_secret, username FROM users WHERE id = $1",
         user_id
     )
@@ -198,12 +198,12 @@ async fn mint_backup_codes() -> Result<(Vec<String>, String)> {
 /// Flip `users` into the TOTP-enabled state with the given backup codes and
 /// credential-change watermark.
 async fn mark_totp_enabled(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     user_id: uuid::Uuid,
     hashed_json: &str,
     verified_ts: DateTime<Utc>,
 ) -> Result<()> {
-    sqlx::query!(
+    arsenal_store::query!(
         "UPDATE users SET totp_enabled = true, totp_backup_codes = $2, totp_verified_at = $3 WHERE id = $1",
         user_id,
         hashed_json,
@@ -402,7 +402,7 @@ pub async fn verify_totp(
     auth_service.consume_totp_pending_jti(&claims).await?;
 
     // Fetch user
-    let user_row = sqlx::query!(
+    let user_row = arsenal_store::query!(
         "SELECT totp_secret, totp_enabled, totp_backup_codes, username FROM users WHERE id = $1 AND is_active = true",
         claims.sub
     )
@@ -463,12 +463,13 @@ pub async fn verify_totp(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let locked_json: Option<String> =
-            sqlx::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1 FOR UPDATE")
-                .bind(claims.sub)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let locked_json: Option<String> = arsenal_store::query_scalar(
+            "SELECT totp_backup_codes FROM users WHERE id = $1 FOR UPDATE",
+        )
+        .bind(claims.sub)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         let backup_used = match locked_json
             .as_deref()
@@ -480,7 +481,7 @@ pub async fn verify_totp(
                     codes[idx] = String::new();
                     let updated_json = serde_json::to_string(&codes)
                         .map_err(|e| AppError::Internal(format!("JSON error: {}", e)))?;
-                    sqlx::query("UPDATE users SET totp_backup_codes = $2 WHERE id = $1")
+                    arsenal_store::query("UPDATE users SET totp_backup_codes = $2 WHERE id = $1")
                         .bind(claims.sub)
                         .bind(updated_json)
                         .execute(&mut *tx)
@@ -570,8 +571,8 @@ async fn issue_session_after_totp(
     crate::models::user::User,
     crate::services::auth_service::TokenPair,
 )> {
-    use crate::models::user::{AuthProvider, User};
-    let user = sqlx::query_as!(
+    use crate::models::user::User;
+    let user = arsenal_store::query_as!(
         User,
         r#"
         SELECT
@@ -593,7 +594,7 @@ async fn issue_session_after_totp(
     // Update last login. Throttled to at most once per 5 minutes per user:
     // last_login_at is display-only, and package managers re-auth per request,
     // so unconditional writes cause needless WAL churn (#2107).
-    sqlx::query!(
+    arsenal_store::query!(
         "UPDATE users SET last_login_at = NOW() \
          WHERE id = $1 \
            AND (last_login_at IS NULL OR last_login_at < NOW() - INTERVAL '5 minutes')",
@@ -649,7 +650,7 @@ async fn resolve_enrollment_ticket(
     ticket: &str,
 ) -> Result<crate::services::auth_service::Claims> {
     let claims = auth_service.validate_totp_enrollment_token(ticket)?;
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         "SELECT totp_enabled FROM users WHERE id = $1 AND is_active = true",
         claims.sub
     )
@@ -848,7 +849,7 @@ pub async fn disable_totp(
     Json(payload): Json<TotpDisableRequest>,
 ) -> Result<()> {
     // Verify password
-    let user = sqlx::query!(
+    let user = arsenal_store::query!(
         r#"SELECT password_hash, totp_secret, totp_enabled, username, is_admin, is_service_account,
                   auth_provider as "auth_provider: crate::models::user::AuthProvider"
            FROM users WHERE id = $1"#,
@@ -915,7 +916,7 @@ pub async fn disable_totp(
     // doesn't change here. To still invalidate other JWT sessions that were
     // issued under the TOTP-required policy, we set the in-memory watermark
     // explicitly via `invalidate_user_tokens_except_caller` below (#1370).
-    sqlx::query!(
+    arsenal_store::query!(
         "UPDATE users SET totp_secret = NULL, totp_enabled = false, totp_backup_codes = NULL, totp_verified_at = NULL WHERE id = $1",
         auth.user_id
     )
@@ -1329,7 +1330,7 @@ mod totp_token_invalidation_regression_tests {
         let secret = totp_rs::Secret::generate_secret();
         let secret_b32 = secret.to_encoded().to_string();
         let secret_bytes = secret.to_bytes().expect("secret bytes");
-        sqlx::query("UPDATE users SET totp_secret = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET totp_secret = $1 WHERE id = $2")
             .bind(&secret_b32)
             .bind(user_id)
             .execute(&pool)
@@ -1376,7 +1377,7 @@ mod totp_token_invalidation_regression_tests {
         .await;
 
         // Cleanup BEFORE assertions so DB stays clean even on failure.
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1411,7 +1412,7 @@ mod totp_token_invalidation_regression_tests {
         let secret = totp_rs::Secret::generate_secret();
         let secret_b32 = secret.to_encoded().to_string();
         let secret_bytes = secret.to_bytes().expect("secret bytes");
-        sqlx::query("UPDATE users SET totp_secret = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET totp_secret = $1 WHERE id = $2")
             .bind(&secret_b32)
             .bind(user_id)
             .execute(&pool)
@@ -1455,7 +1456,7 @@ mod totp_token_invalidation_regression_tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1497,7 +1498,7 @@ mod totp_token_invalidation_regression_tests {
         let secret = totp_rs::Secret::generate_secret();
         let secret_b32 = secret.to_encoded().to_string();
         let secret_bytes = secret.to_bytes().expect("secret bytes");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET totp_secret = $1, totp_enabled = true, password_hash = $2 \
              WHERE id = $3",
         )
@@ -1545,7 +1546,7 @@ mod totp_token_invalidation_regression_tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1581,7 +1582,7 @@ mod totp_token_invalidation_regression_tests {
         let secret = totp_rs::Secret::generate_secret();
         let secret_b32 = secret.to_encoded().to_string();
         let secret_bytes = secret.to_bytes().expect("secret bytes");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET totp_secret = $1, totp_enabled = true, password_hash = $2 \
              WHERE id = $3",
         )
@@ -1630,13 +1631,13 @@ mod totp_token_invalidation_regression_tests {
         // Read post-disable state BEFORE cleanup so the assertion can
         // exercise what `/auth/me` would observe.
         let totp_enabled_after: Option<bool> =
-            sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+            arsenal_store::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
                 .bind(user_id)
                 .fetch_one(&pool)
                 .await
                 .ok();
 
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -1687,7 +1688,7 @@ mod totp_verify_hardening_tests {
     /// for generating live codes, and a freshly minted single-use pending
     /// token signed with the same key the handler validates against.
     async fn setup_totp_user(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         backup_hashes: &[String],
     ) -> (User, SharedState, Vec<u8>, String, std::path::PathBuf) {
         let fx = tdh::create_totp_user(pool, backup_hashes).await;
@@ -1698,16 +1699,16 @@ mod totp_verify_hardening_tests {
         (fx.user, fx.state, fx.secret_bytes, pending, fx.storage_dir)
     }
 
-    async fn cleanup(pool: &sqlx::PgPool, user_id: Uuid, dir: &std::path::Path) {
-        let _ = sqlx::query("DELETE FROM totp_pending_jti WHERE user_id = $1")
+    async fn cleanup(pool: &arsenal_store::StorePool, user_id: Uuid, dir: &std::path::Path) {
+        let _ = arsenal_store::query("DELETE FROM totp_pending_jti WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+        let _ = arsenal_store::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -1749,12 +1750,13 @@ mod totp_verify_hardening_tests {
         )
         .await;
 
-        let jti_rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&pool)
-                .await
-                .expect("count jti");
+        let jti_rows: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count jti");
 
         cleanup(&pool, user_id, &dir).await;
 
@@ -1818,7 +1820,7 @@ mod totp_verify_hardening_tests {
         }
 
         let remaining: Option<String> =
-            sqlx::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1")
+            arsenal_store::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1")
                 .bind(user_id)
                 .fetch_one(&pool)
                 .await
@@ -1843,7 +1845,7 @@ mod totp_verify_hardening_tests {
 /// DB-backed tests for the auth-event audit trail added in #386 (#1617
 /// Phase 1): TOTP enable, disable and login-verify must each emit the right
 /// audit rows, while a failed 2FA verify emits `LOGIN_FAILED`. Each test
-/// no-ops when `DATABASE_URL` is unset (`tdh::try_pool`).
+/// no-ops when `INDENTIADB_URL` is unset (`tdh::try_pool`).
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod totp_audit_tests {
@@ -1902,7 +1904,7 @@ mod totp_audit_tests {
         let user_id = fx.user.id;
         let password = "Disable!2026pw";
         let hash = bcrypt::hash(password, 4).expect("hash password");
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET password_hash = $1 WHERE id = $2")
             .bind(&hash)
             .bind(user_id)
             .execute(&pool)
@@ -2000,7 +2002,7 @@ mod totp_audit_tests {
         let fx = tdh::create_totp_user(&pool, &[]).await;
         let user_id = fx.user.id;
         // Flip the DB row so the handler takes the "TOTP not enabled" branch.
-        sqlx::query("UPDATE users SET totp_enabled = false WHERE id = $1")
+        arsenal_store::query("UPDATE users SET totp_enabled = false WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2037,7 +2039,7 @@ mod totp_audit_tests {
 
     // -----------------------------------------------------------------------
     // #2805 — forced TOTP enrollment. These exercise the policy-driven flow
-    // end to end against Postgres; they no-op cleanly when DATABASE_URL is
+    // end to end against Graph; they no-op cleanly when INDENTIADB_URL is
     // unset, and CI provisions Postgres before `cargo test --lib`.
     // -----------------------------------------------------------------------
 
@@ -2045,12 +2047,12 @@ mod totp_audit_tests {
     /// enrollment ticket for them. Mirrors what `POST /auth/login` hands back
     /// under a `required_*` policy.
     async fn enrollment_fixture(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
     ) -> (uuid::Uuid, SharedState, String, std::path::PathBuf) {
         let fx = tdh::create_totp_user(pool, &[]).await;
         // Undo the fixture's enrollment: the point here is a user who has NOT
         // enrolled yet.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET totp_enabled = false, totp_secret = NULL, \
              totp_backup_codes = NULL WHERE id = $1",
         )
@@ -2107,7 +2109,7 @@ mod totp_audit_tests {
         .await;
 
         let enabled: Option<bool> =
-            sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+            arsenal_store::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
                 .bind(user_id)
                 .fetch_optional(&pool)
                 .await
@@ -2204,7 +2206,7 @@ mod totp_audit_tests {
             return;
         };
         let (user_id, state, ticket, storage_dir) = enrollment_fixture(&pool).await;
-        sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE users SET totp_enabled = true WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await
@@ -2258,7 +2260,7 @@ mod totp_audit_tests {
         };
         let fx = tdh::create_totp_user(&pool, &[]).await;
         let pwd_hash = bcrypt::hash("real-test-password", 4).expect("bcrypt hash");
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE users SET password_hash = $1 WHERE id = $2")
             .bind(&pwd_hash)
             .bind(fx.user.id)
             .execute(&pool)
@@ -2299,7 +2301,7 @@ mod totp_audit_tests {
         .await;
 
         let still_enabled: Option<bool> =
-            sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+            arsenal_store::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
                 .bind(fx.user.id)
                 .fetch_optional(&pool)
                 .await

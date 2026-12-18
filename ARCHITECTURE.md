@@ -1,15 +1,14 @@
 # Architecture
 
-This document describes how the Artifact Keeper backend is put together, for
+This document describes how the Arsenal backend is put together, for
 people who maintain it. It covers the request path, where code lives, the
 OpenAPI and SDK pipeline, the storage and database layers, the WASM plugin
 runtime, and the invariants that must not be broken. It is not an end-user
 guide; for deployment and format usage see the documentation site.
 
-The backend is a single Rust crate (`arsenal-backend`, binary
-`artifact-keeper`) built on Axum, SQLx, and Wasmtime. It serves an HTTP API on
-port 8080 and a gRPC API on port 9090, backed by PostgreSQL and a pluggable
-object store.
+The default Rust binary (`arsenal`) uses Axum and Wasmtime. It serves the
+HTTP API on port 8080 and the gRPC API on port 9090. IndentiaDB stores registry
+state and searchable metadata. A pluggable storage backend holds artifact bytes.
 
 ## Request flow
 
@@ -38,11 +37,13 @@ flowchart TD
     authfmt --> rl
     rl --> handler[Handler]
     handler --> service[Service layer]
-    service --> db[(PostgreSQL / SQLx)]
-    service --> store[Storage backend: FS / S3 / GCS / Azure]
+    service --> store[arsenal-store]
+    store --> db[(IndentiaDB)]
+    store --> view[In-memory query projection]
+    service --> bytes[Storage backend: FS / S3 / GCS / Azure]
     service --> wasm[WASM plugin runtime]
 
-    grpcclient[gRPC client] --> grpcauth[Auth interceptor: JWT] --> grpcsvc[SBOM / CVE / policy services] --> db
+    grpcclient[gRPC client] --> grpcauth[Auth interceptor: JWT] --> grpcsvc[SBOM / CVE / policy services] --> store
 ```
 
 The middleware is assembled in `api/routes.rs`. Because Axum applies layers from
@@ -53,7 +54,7 @@ outermost. The effective order a request sees is:
 |-------|-------|---------|
 | 1 | Backstop | Optional global concurrency load-shed and request timeout, returning 503 so clients back off. Disabled by sentinel config values. |
 | 2 | Correlation ID | Extracts or generates a request correlation ID and records it on the tracing span. |
-| 3 | NUL guard | Rejects a percent-encoded NUL anywhere in the decoded request path (#3622) or raw query string (#3673) with a 400, before routing — `\0` is rejected by Postgres at the wire protocol, so it must never reach a handler's first query. Percent-encoded carriers only: a JSON body (a stream) and a parameter carrying its own encoding (the base64 `?cursor=`) are out of this layer's reach: the cursor is refused in `handlers::repositories::decode_keyset_cursor`, and a body string only where its field opts in with `extractors::deserialize_nul_free_string` (#3713 tracks the remaining body carriers). |
+| 3 | NUL guard | Rejects a percent-encoded NUL anywhere in the decoded request path (#3622) or raw query string (#3673) with a 400, before routing. This keeps ambiguous identifiers out of the registry. Percent-encoded carriers only: a JSON body (a stream) and a parameter carrying its own encoding (the base64 `?cursor=`) are out of this layer's reach: the cursor is refused in `handlers::repositories::decode_keyset_cursor`, and a body string only where its field opts in with `extractors::deserialize_nul_free_string` (#3713 tracks the remaining body carriers). |
 | 4 | Demo guard | Blocks mutating verbs when `DEMO_MODE` is on. |
 | 5 | Setup guard | Blocks API mutations until the default admin password has been changed on first boot. |
 | 6 | Guest-access guard | When guest access is disabled, requires authentication for everything except a small allowlist (login, setup, health, OCI challenge). |
@@ -80,12 +81,12 @@ service-account tokens. The resolved principal lands in `AuthExtension`, whose
 `Default` fails closed (anonymous, non-admin, empty repo scope).
 
 gRPC has its own pipeline. `grpc/auth_interceptor.rs` validates JWT Bearer
-tokens on every RPC and consults the credential-change watermark in Postgres so a
+tokens on every RPC and consults the credential-change watermark in IndentiaDB so a
 password reset on one replica invalidates tokens cluster-wide. Server reflection
 is off unless `GRPC_REFLECTION_ENABLED` is set.
 
 Startup lives in `main.rs::run_server`. It installs the rustls crypto provider,
-loads config, connects the pool, runs migration repair and then migrations,
+loads config, connects to IndentiaDB, reconstructs the registry projection,
 provisions the first admin, bootstraps SSO from env vars, initializes storage,
 scanners, search, plugins, and background workers, and finally binds the HTTP and
 gRPC listeners. Shutdown is driven by a single `CancellationToken` shared by the
@@ -97,7 +98,7 @@ servers and every background task, triggered by Ctrl+C or SIGTERM.
 backend/src/
   main.rs              Startup, shutdown, background-worker wiring
   config.rs            Env-var configuration (Config::from_env)
-  db.rs                PgPool creation with idle-connection liveness probes
+  db.rs                Registry connection, readiness and retries
   error.rs             AppError and the crate-wide Result alias
   api/
     routes.rs          Router assembly and middleware layering
@@ -113,11 +114,9 @@ backend/src/
   grpc/                Tonic services, auth interceptor, generated protobuf
   models/              Domain types and DTOs
   wit/                 WIT contract for WASM plugins (format-plugin.wit)
-  migrations/          Numbered SQL migrations (append-only)
+backend/store/         IndentiaDB access, projection, import and query execution
+backend/store-derive/  Query result mapping
 ```
-
-The offline SQLx query cache is the single workspace-root `.sqlx/` directory,
-not a second copy under `backend/`. See [Database](#database).
 
 Where to add things:
 
@@ -199,40 +198,25 @@ in `storage/path_format.rs`:
 
 ## Database
 
-PostgreSQL is the system of record. Queries go through SQLx in offline mode
-(`SQLX_OFFLINE=true`): the macros type-check against the cached query metadata in
-`.sqlx/` at the workspace root rather than a live database, so unit tests and CI
-builds need no Postgres. That directory is the only offline cache — sqlx looks in
-`backend/.sqlx/` first and falls back to the workspace root, so a second copy
-under `backend/` would silently shadow it. When you add or change a
-`query!`/`query_as!` invocation, regenerate the cache with `cargo sqlx prepare`
-against a migrated database and commit the changed workspace-root `.sqlx/` files.
-A build that fails with a missing-query error is almost always a stale cache.
+The default server reads the current revision of its tenant's registry graph
+from IndentiaDB. Each replica reconstructs typed rows from the verified revision
+chain. Rust evaluates joins, filters and constraints on those rows. Transactions
+refresh the revision on entry and share unchanged rows across savepoints. A write succeeds only after a conditional SPARQL update publishes its
+changes against the expected head. A conflict requires a retry against the
+latest revision. The registry uses expiring leases for coordinated workers.
 
-Migrations live in `backend/migrations/` as numbered SQL files
-(`001_users.sql`, `002_roles.sql`, and so on) and are embedded with
-`sqlx::migrate!`. They run automatically at startup on a dedicated connection
-with raised statement and lock timeouts, unless `SKIP_MIGRATIONS=true`. That
-flag is also the supported **rollback** mechanism: an older binary refuses to
-start against a newer database because `sqlx` validates the applied ledger
-against the versions it embeds, and `SKIP_MIGRATIONS=true` takes a branch that
-never builds the `Migrator` at all. See
-[docs/operations/rollback.md](docs/operations/rollback.md) for the procedure,
-why it is safe, and the boundary condition where it stops holding. The
-discipline is strict:
+The projection schema, rules and import field types live in
+`backend/store/src/`. Existing revisions encode ordered fields, so a change to
+column order or types must preserve replay of existing data or introduce a
+versioned conversion. Validate queries with `node scripts/indentiadb/check-plans.cjs`
+and exercise changed paths against a real engine. Static checks do not verify
+bound values, concurrency or authorization behavior.
 
-- **Append only.** Never edit or renumber a migration that has shipped. SQLx
-  records a checksum per migration; changing an applied file makes the runner
-  refuse to start with a version mismatch. Fix forward with a new migration.
-- **Monotonic numbering.** New migrations take the next unused number. Out-of-
-  order numbers break the ordering the runner and the `.sqlx` cache assume.
-- **Backfills are additive.** Data backfills (for example the OCI ref and blob-ref
-  backfills) run in the background at startup and only ever add rows. Destructive
-  operations gate behind readiness checks so a half-finished backfill cannot lead
-  to deletion.
-
-`main.rs` runs a set of one-shot repair routines before the migration gate to
-reconcile ledgers from older releases; they no-op on healthy databases.
+Quick search uses the authorized catalog or the optional IndentiaDB search
+listener. The search index can be rebuilt from registry metadata. The
+[supply chain knowledge graph](README.md#software-supply-chain-knowledge-graph)
+uses explicitly published inventory. For deployment, offline import, recovery
+and end-to-end tests, see the [registry guide](docs/registry-store.md).
 
 ## WASM plugin runtime
 
@@ -285,10 +269,8 @@ a failing build rather than a runtime surprise, which is the point.
 - **`put_stream` has no default.** Do not give `StorageBackend::put_stream` a
   default body. Its absence is what forces every backend to choose real streaming
   or the explicit buffered fallback.
-- **Migration ordering and immutability.** Numbered, append-only, never edited
-  after shipping. See the database section.
-- **`.sqlx` cache is committed and current.** Offline builds depend on it.
-  Regenerate and commit it whenever queries change.
+- **Registry compatibility.** Preserve existing graph revisions and the import
+  contract. Exercise a cold replay and verify permissions after schema changes.
 - **Format wire-protocol compatibility.** Format handlers implement real
   package-manager protocols that external clients depend on. Changing response
   shapes, paths, or headers can break `pip`, `cargo`, `docker`, and the rest.

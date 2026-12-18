@@ -164,7 +164,7 @@ fn mapping_not_found(name: &str) -> AccessError {
     )
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -481,7 +481,7 @@ pub fn parse_exchange(body: &[u8]) -> AccessResult<ExchangeRequest> {
 // Rows and documents
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ProviderRow {
     pub id: Uuid,
     pub name: String,
@@ -505,7 +505,7 @@ pub fn provider_document(row: &ProviderRow) -> Value {
     Value::Object(doc)
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct MappingRow {
     pub id: Uuid,
     pub name: String,
@@ -545,7 +545,7 @@ macro_rules! mapping_select {
 }
 
 async fn find_provider(state: &SharedState, name: &str) -> AccessResult<Option<ProviderRow>> {
-    sqlx::query_as::<_, ProviderRow>(concat!(
+    arsenal_store::query_as::<_, ProviderRow>(concat!(
         provider_select!(),
         "WHERE p.name = $1 ORDER BY p.created_at LIMIT 1"
     ))
@@ -566,7 +566,7 @@ async fn find_mapping(
     provider_id: Uuid,
     name: &str,
 ) -> AccessResult<Option<MappingRow>> {
-    sqlx::query_as::<_, MappingRow>(concat!(
+    arsenal_store::query_as::<_, MappingRow>(concat!(
         mapping_select!(),
         "WHERE m.provider_id = $1 AND m.name = $2 ORDER BY m.created_at LIMIT 1"
     ))
@@ -592,7 +592,7 @@ async fn store_provider_doc(
     id: Uuid,
     doc: &Map<String, Value>,
 ) -> AccessResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_ax_oidc_providers (provider_id, doc) VALUES ($1, $2) \
          ON CONFLICT (provider_id) DO UPDATE SET doc = EXCLUDED.doc",
     )
@@ -609,7 +609,7 @@ async fn store_mapping_doc(
     id: Uuid,
     doc: &Map<String, Value>,
 ) -> AccessResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_ax_oidc_mappings (mapping_id, doc) VALUES ($1, $2) \
          ON CONFLICT (mapping_id) DO UPDATE SET doc = EXCLUDED.doc",
     )
@@ -626,7 +626,7 @@ async fn sidecar_mappings(
     state: &SharedState,
     provider_id: Uuid,
 ) -> AccessResult<Vec<(Uuid, Map<String, Value>)>> {
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+    let rows: Vec<(Uuid, Value)> = arsenal_store::query_as(
         "SELECT m.id, s.doc FROM ci_oidc_identity_mappings m \
          JOIN compat_ax_oidc_mappings s ON s.mapping_id = m.id WHERE m.provider_id = $1",
     )
@@ -666,10 +666,11 @@ pub(crate) async fn list_providers(
     State(state): State<SharedState>,
     CompatAdmin(_): CompatAdmin,
 ) -> AccessResult<Json<Value>> {
-    let rows = sqlx::query_as::<_, ProviderRow>(concat!(provider_select!(), "ORDER BY p.name"))
-        .fetch_all(&state.db)
-        .await
-        .map_err(db_err)?;
+    let rows =
+        arsenal_store::query_as::<_, ProviderRow>(concat!(provider_select!(), "ORDER BY p.name"))
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
     Ok(Json(Value::Array(
         rows.iter().map(provider_document).collect(),
     )))
@@ -840,7 +841,7 @@ async fn list_mappings(
         .project_key
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty());
-    let rows = sqlx::query_as::<_, MappingRow>(concat!(
+    let rows = arsenal_store::query_as::<_, MappingRow>(concat!(
         mapping_select!(),
         "WHERE m.provider_id = $1 AND ($2::text IS NULL OR s.doc->>'project_key' = $2) \
          ORDER BY m.priority, m.name"
@@ -870,7 +871,7 @@ async fn check_project(state: &SharedState, setting: &MappingSetting) -> AccessR
     let Some(key) = setting.extras.get("project_key").and_then(Value::as_str) else {
         return Ok(());
     };
-    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM projects WHERE key = $1")
+    let found: Option<i32> = arsenal_store::query_scalar("SELECT 1 FROM projects WHERE key = $1")
         .bind(key)
         .fetch_optional(&state.db)
         .await

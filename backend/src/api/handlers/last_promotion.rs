@@ -39,7 +39,7 @@ pub struct LastPromotion {
 }
 
 /// One `promotion_history` row: the latest `promoted` row per artifact.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub(crate) struct LastPromotionRow {
     pub artifact_id: Uuid,
     pub target_repo_id: Uuid,
@@ -94,14 +94,14 @@ pub(crate) fn latest_promotion(
 /// failed history query logs and yields an empty map instead of failing the
 /// listing.
 pub(crate) async fn fetch_last_promotions(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_ids: &[Uuid],
     auth: Option<&AuthExtension>,
 ) -> HashMap<Uuid, LastPromotion> {
     if artifact_ids.is_empty() {
         return HashMap::new();
     }
-    let rows: Vec<LastPromotionRow> = match sqlx::query_as(
+    let rows: Vec<LastPromotionRow> = match arsenal_store::query_as(
         r#"
         SELECT DISTINCT ON (ph.artifact_id)
                ph.artifact_id,
@@ -148,7 +148,7 @@ pub(crate) async fn fetch_last_promotions(
 /// redact rather than widen. Shared by the per-artifact `last_promotion`
 /// state and the promotion-history view (#4418).
 pub(crate) async fn readable_repo_ids(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repos: impl IntoIterator<Item = (Uuid, RepositoryVisibility)>,
     auth: Option<&AuthExtension>,
 ) -> HashSet<Uuid> {
@@ -245,8 +245,8 @@ mod tests {
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::extract::{Extension, Path, Query, State};
 
-    async fn insert_artifact(pool: &sqlx::PgPool, repo_id: Uuid, path: &str) -> Uuid {
-        sqlx::query_scalar(
+    async fn insert_artifact(pool: &arsenal_store::StorePool, repo_id: Uuid, path: &str) -> Uuid {
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, $2, '1.0', 1, repeat('a', 64), 'application/octet-stream', $3) \
@@ -261,14 +261,14 @@ mod tests {
     }
 
     async fn insert_history(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         artifact_id: Uuid,
         source: Uuid,
         target: Uuid,
         status: &str,
         at: DateTime<Utc>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO promotion_history \
              (artifact_id, source_repo_id, target_repo_id, status, created_at) \
              VALUES ($1, $2, $3, $4, $5)",
@@ -338,7 +338,7 @@ mod tests {
         .await;
 
         let manifest = insert_artifact(&pool, docker_id, "v2/lp-img/manifests/1.0").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
              VALUES ($1, 'lp-img', '1.0', $2, 'application/vnd.oci.image.manifest.v1+json')",
         )
@@ -379,7 +379,7 @@ mod tests {
         )
         .await;
 
-        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
             .bind(docker_id)
             .execute(&pool)
             .await;

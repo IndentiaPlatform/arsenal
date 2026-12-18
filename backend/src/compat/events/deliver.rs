@@ -28,9 +28,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use reqwest::{Method, Url};
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 
 use super::template::{self, Context};
 use crate::api::SharedState;
@@ -284,14 +284,14 @@ fn fallback_origin(own: Option<SocketAddr>) -> String {
 
 /// The draining loop and its HTTP clients.
 pub struct Worker {
-    db: PgPool,
+    db: StorePool,
     own: Option<SocketAddr>,
     outbound: reqwest::Client,
     local: reqwest::Client,
 }
 
 impl Worker {
-    pub fn new(db: PgPool, bind: &str) -> Self {
+    pub fn new(db: StorePool, bind: &str) -> Self {
         let local = http_client::plain_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -319,7 +319,7 @@ impl Worker {
 
     /// Claim due rows (of subscription `only`, when given), send them,
     /// record the outcome; returns the rows handled.
-    pub async fn drain_once(&self, only: Option<&str>) -> Result<usize, sqlx::Error> {
+    pub async fn drain_once(&self, only: Option<&str>) -> Result<usize, arsenal_store::Error> {
         let claimed = claim(&self.db, only).await?;
         let n = claimed.len();
         let results = futures::future::join_all(claimed.into_iter().map(|d| async move {
@@ -342,7 +342,7 @@ impl Worker {
     }
 
     async fn deliver_to(&self, d: &Delivery, delivered: &mut Vec<i32>) -> Outcome {
-        let sub: Option<(Value, bool)> = match sqlx::query_as(
+        let sub: Option<(Value, bool)> = match arsenal_store::query_as(
             "SELECT document, enabled FROM compat_event_subscriptions WHERE key = $1",
         )
         .bind(&d.subscription_key)
@@ -434,8 +434,8 @@ impl Worker {
 
 type SecretsByHandler = BTreeMap<i32, BTreeMap<String, String>>;
 
-async fn load_secrets(db: &PgPool, key: &str) -> Result<SecretsByHandler, String> {
-    let rows: Vec<(i32, String, Vec<u8>)> = sqlx::query_as(
+async fn load_secrets(db: &StorePool, key: &str) -> Result<SecretsByHandler, String> {
+    let rows: Vec<(i32, String, Vec<u8>)> = arsenal_store::query_as(
         "SELECT handler_index, name, secret_encrypted FROM compat_event_subscription_secrets \
           WHERE subscription_key = $1",
     )
@@ -453,7 +453,10 @@ async fn load_secrets(db: &PgPool, key: &str) -> Result<SecretsByHandler, String
 
 /// Lease up to [`BATCH`] due rows: `attempts` counts this send, and the row
 /// stays hidden for [`LEASE_SECS`] in case the worker dies mid-send.
-pub async fn claim(db: &PgPool, only: Option<&str>) -> Result<Vec<Delivery>, sqlx::Error> {
+pub async fn claim(
+    db: &StorePool,
+    only: Option<&str>,
+) -> Result<Vec<Delivery>, arsenal_store::Error> {
     type Row = (
         i64,
         String,
@@ -464,7 +467,7 @@ pub async fn claim(db: &PgPool, only: Option<&str>) -> Result<Vec<Delivery>, sql
         Option<String>,
         Vec<i32>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    let rows: Vec<Row> = arsenal_store::query_as(
         "UPDATE compat_event_deliveries d \
             SET attempts = d.attempts + 1, next_attempt_at = NOW() + make_interval(secs => $3) \
           WHERE d.id IN (SELECT id FROM compat_event_deliveries \
@@ -508,11 +511,11 @@ pub fn next_state(outcome: &Outcome, attempts: i32) -> (&'static str, i64) {
 }
 
 async fn record(
-    db: &PgPool,
+    db: &StorePool,
     d: &Delivery,
     outcome: &Outcome,
     delivered: &[i32],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let (status, delay) = next_state(outcome, d.attempts);
     let error = match outcome {
         Outcome::Delivered => None,
@@ -527,7 +530,7 @@ async fn record(
             Some(e.as_str())
         }
     };
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_event_deliveries \
             SET status = $2, last_error = $3, \
                 next_attempt_at = NOW() + make_interval(secs => $4), \
@@ -770,7 +773,7 @@ mod tests {
                 "payload": "{\"et\":\"{{ .event_type }}\",\"jpd\":\"{{ .jpd_origin }}\",\"raw\":\"{{ json .data }}\"}",
                 "http_headers": [{"name": "Authorization", "value": "Bearer {{.secrets.none}}"}],
             }]});
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_event_subscriptions (key, domain, event_types, enabled, document) \
                  VALUES ($1, 'artifact', ARRAY['deployed'], $2, $3)",
             )
@@ -780,7 +783,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_event_deliveries (subscription_key, domain, event_type, data, jpd_origin) \
                  VALUES ($1, 'artifact', 'deployed', $2, $3)",
             )
@@ -817,7 +820,7 @@ mod tests {
         let status = |key: String| {
             let db = db.clone();
             async move {
-                sqlx::query_as::<_, (String, i32, Option<String>)>(
+                arsenal_store::query_as::<_, (String, i32, Option<String>)>(
                     "SELECT status, attempts, last_error FROM compat_event_deliveries WHERE subscription_key = $1",
                 )
                 .bind(key)
@@ -833,7 +836,7 @@ mod tests {
 
         // Another origin than the handler's: no self-delivery.
         let dead = Worker::new(db.clone(), "127.0.0.1:1");
-        sqlx::query("UPDATE compat_event_deliveries SET jpd_origin = 'http://127.0.0.1:1' WHERE subscription_key = $1")
+        arsenal_store::query("UPDATE compat_event_deliveries SET jpd_origin = 'http://127.0.0.1:1' WHERE subscription_key = $1")
             .bind(&gone)
             .execute(&db)
             .await
@@ -848,7 +851,7 @@ mod tests {
 
         // The own listener does not answer: retried later, not lost.
         let retry = format!("dlvretry-{tag}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_event_subscriptions (key, domain, event_types, enabled, document) \
              VALUES ($1, 'artifact', ARRAY['deployed'], true, $2)",
         )
@@ -857,7 +860,7 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO compat_event_deliveries (subscription_key, domain, event_type, data, jpd_origin) \
              VALUES ($1, 'artifact', 'deployed', '{}', 'http://127.0.0.1:1')",
         )
@@ -872,7 +875,7 @@ mod tests {
         // Not due yet: the next attempt waits.
         assert_eq!(dead.drain_once(Some(&retry)).await.unwrap(), 0);
 
-        sqlx::query("DELETE FROM compat_event_subscriptions WHERE key = ANY($1)")
+        arsenal_store::query("DELETE FROM compat_event_subscriptions WHERE key = ANY($1)")
             .bind(vec![on, off, gone, retry])
             .execute(&db)
             .await

@@ -361,7 +361,7 @@ fn not_found() -> Response {
     NexusError::html(StatusCode::NOT_FOUND).into_response()
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -486,12 +486,12 @@ async fn upload(ctx: &Ctx<'_>, subdir: &str, pkg: &PackageFile, request: Request
     };
     let metadata = json!({"subdir": subdir, "index": index, "md5": md5});
     let saved = async {
-        sqlx::query("UPDATE artifacts SET checksum_md5 = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET checksum_md5 = $2 WHERE id = $1")
             .bind(id)
             .bind(&md5)
             .execute(&ctx.state.db)
             .await?;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'conda', $2) \
              ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
@@ -524,15 +524,19 @@ async fn delete(ctx: &Ctx<'_>, subdir: &str, pkg: &PackageFile) -> Response {
     empty(StatusCode::NO_CONTENT)
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     id: Uuid,
     size_bytes: i64,
     storage_key: String,
 }
 
-async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result<Option<Row>> {
-    sqlx::query_as(
+async fn row(
+    db: &arsenal_store::StorePool,
+    repository_id: Uuid,
+    path: &str,
+) -> arsenal_store::Result<Option<Row>> {
+    arsenal_store::query_as(
         "SELECT id, size_bytes, storage_key FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
@@ -542,7 +546,7 @@ async fn row(db: &sqlx::PgPool, repository_id: Uuid, path: &str) -> sqlx::Result
     .await
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct PackageRow {
     path: String,
     size_bytes: i64,
@@ -554,11 +558,11 @@ struct PackageRow {
 
 /// The live package rows of a hosted repository (of `subdir` only, if given).
 async fn package_rows(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     repository_id: Uuid,
     subdir: Option<&str>,
-) -> sqlx::Result<Vec<PackageRow>> {
-    sqlx::query_as(
+) -> arsenal_store::Result<Vec<PackageRow>> {
+    arsenal_store::query_as(
         "SELECT a.path, a.size_bytes, a.checksum_sha256, a.checksum_md5, a.created_at, am.metadata \
          FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false \

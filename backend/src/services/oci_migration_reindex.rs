@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use arsenal_store::{Row, StorePool};
 use uuid::Uuid;
 
 use crate::services::migration_worker::{classify_oci_source_artifact, OciRole};
@@ -159,7 +159,7 @@ pub struct RepairStats {
 /// Run the one-shot repair. Never errors at the function boundary — all
 /// per-candidate failures are logged and counted so server startup is
 /// never blocked by a single corrupt row.
-pub async fn run_repair(db: &PgPool, registry: Arc<StorageRegistry>) -> RepairStats {
+pub async fn run_repair(db: &StorePool, registry: Arc<StorageRegistry>) -> RepairStats {
     let candidates = match select_unregistered_manifests(db).await {
         Ok(v) => v,
         Err(e) => {
@@ -274,11 +274,13 @@ struct ReconcileOutcome {
 ///    nor a blob. These cannot be fixed here (the bytes were never
 ///    transferred); they are counted and their repositories returned for a
 ///    WARN so operators re-migrate.
-async fn reconcile_hollow_and_orphan_tags(db: &PgPool) -> sqlx::Result<ReconcileOutcome> {
+async fn reconcile_hollow_and_orphan_tags(
+    db: &StorePool,
+) -> arsenal_store::Result<ReconcileOutcome> {
     let mut outcome = ReconcileOutcome::default();
 
     // --- 1. Drop orphan tags (tombstoned backing artifact only). ---
-    let dropped = sqlx::query(
+    let dropped = arsenal_store::query(
         r#"
         DELETE FROM oci_tags ot
         USING repositories r
@@ -303,7 +305,7 @@ async fn reconcile_hollow_and_orphan_tags(db: &PgPool) -> sqlx::Result<Reconcile
     outcome.orphan_tags_reconciled = dropped.rows_affected() as usize;
 
     // --- 2. Flag hollow tags (referenced content incomplete). ---
-    let rows = sqlx::query(
+    let rows = arsenal_store::query(
         r#"
         SELECT DISTINCT r.key AS repo_key, ot.repository_id AS repository_id
         FROM oci_tags ot
@@ -380,8 +382,10 @@ struct RepairCandidate {
 /// the `/manifests/` arm matches the same way. `artifacts.checksum_sha256` is the digest of the
 /// stored bytes, so `'sha256:' || checksum_sha256` matches `manifest_digest`
 /// exactly once registration has happened — making re-runs a no-op.
-async fn select_unregistered_manifests(db: &PgPool) -> sqlx::Result<Vec<RepairCandidate>> {
-    let rows = sqlx::query(SELECT_UNREGISTERED_MANIFESTS_SQL)
+async fn select_unregistered_manifests(
+    db: &StorePool,
+) -> arsenal_store::Result<Vec<RepairCandidate>> {
+    let rows = arsenal_store::query(SELECT_UNREGISTERED_MANIFESTS_SQL)
         .fetch_all(db)
         .await?;
 
@@ -495,7 +499,7 @@ fn row_size_exceeds_cap(storage_key: &str, row_size_bytes: i64) -> bool {
 /// manifest was registered, `Ok(None)` when the path did not classify as
 /// a manifest (skipped), and `Err` for real failures.
 async fn process_candidate(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     candidate: &RepairCandidate,
 ) -> Result<Option<CandidateCounts>, String> {
@@ -634,7 +638,7 @@ async fn process_candidate(
 /// logged and skipped — the tag resolving beats MANIFEST_UNKNOWN and the gap
 /// is visible in the logs. Returns the number of blob rows written.
 async fn register_present_blobs(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     manifest_path: &str,
     body: &[u8],
@@ -644,7 +648,7 @@ async fn register_present_blobs(
         let Some(hex) = blob_ref.digest.strip_prefix("sha256:") else {
             continue;
         };
-        let blob_row: Option<(String, i64)> = sqlx::query_as(
+        let blob_row: Option<(String, i64)> = arsenal_store::query_as(
             "SELECT storage_key, size_bytes FROM artifacts \
              WHERE repository_id = $1 AND checksum_sha256 = $2 AND is_deleted = false \
              LIMIT 1",
@@ -657,7 +661,7 @@ async fn register_present_blobs(
 
         match blob_row {
             Some((blob_storage_key, blob_size)) => {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
                      VALUES ($1, $2, $3, $4) \
                      ON CONFLICT (repository_id, digest) DO UPDATE SET pending_delete_at = NULL",
@@ -693,7 +697,7 @@ async fn register_present_blobs(
 /// has no present artifacts row (never transferred), `Ok(Some(child_blobs))`
 /// otherwise.
 async fn register_child_manifest_from_artifacts(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     candidate: &RepairCandidate,
     image: &str,
@@ -702,7 +706,7 @@ async fn register_child_manifest_from_artifacts(
     let Some(hex) = child_digest.strip_prefix("sha256:") else {
         return Ok(None);
     };
-    let child_row: Option<(String, i64)> = sqlx::query_as(
+    let child_row: Option<(String, i64)> = arsenal_store::query_as(
         "SELECT storage_key, size_bytes FROM artifacts \
          WHERE repository_id = $1 AND checksum_sha256 = $2 AND is_deleted = false \
          LIMIT 1",
@@ -857,7 +861,7 @@ mod tests {
     }
 
     async fn insert_prefix_artifact(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         path: &str,
         checksum: &str,
@@ -871,7 +875,7 @@ mod tests {
             Some("https://source.example.test"),
         )
         .to_json();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, storage_key, content_type, origin) \
              VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7)",
         )
@@ -906,7 +910,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = Uuid::new_v4();
         let repo_key = format!("reidx2457-{}", &repo_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
         )
@@ -988,7 +992,7 @@ mod tests {
 
         // Tag resolves; manifest bytes at the digest-addressed key; blobs
         // registered reusing their existing CAS storage keys.
-        let tag: Option<(String,)> = sqlx::query_as(
+        let tag: Option<(String,)> = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags \
              WHERE repository_id = $1 AND name = 'hello' AND tag = 'latest'",
         )
@@ -1008,7 +1012,7 @@ mod tests {
             "manifest bytes copied to the digest-addressed key"
         );
         for hex in [&config_hex, &layer_hex] {
-            let blob: Option<(String,)> = sqlx::query_as(
+            let blob: Option<(String,)> = arsenal_store::query_as(
                 "SELECT storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
             )
             .bind(repo_id)
@@ -1028,14 +1032,14 @@ mod tests {
         // repo-scoped state rather than global stats: the shared test DB may
         // hold unrelated candidates from concurrently running tests.
         let tags_after_first: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
+            arsenal_store::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
                 .expect("count oci_tags after first run");
         let _ = run_repair(&pool, registry).await;
         let tags_after_second: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
+            arsenal_store::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
                 .bind(repo_id)
                 .fetch_one(&pool)
                 .await
@@ -1045,7 +1049,7 @@ mod tests {
             "re-run must not change this repo's registrations"
         );
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1072,7 +1076,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = Uuid::new_v4();
         let repo_key = format!("reidxidx-{}", &repo_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
         )
@@ -1143,7 +1147,7 @@ mod tests {
         let _ = run_repair(&pool, registry).await;
 
         // Parent index tag registered.
-        let parent: Option<(String,)> = sqlx::query_as(
+        let parent: Option<(String,)> = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags WHERE repository_id=$1 AND name='app' AND tag='latest'",
         )
         .bind(repo_id)
@@ -1153,7 +1157,7 @@ mod tests {
         assert_eq!(parent.expect("index tag").0, format!("sha256:{index_hex}"));
 
         // Child manifest resolves by digest + config blob registered.
-        let child_tag: Option<(String,)> = sqlx::query_as(
+        let child_tag: Option<(String,)> = arsenal_store::query_as(
             "SELECT manifest_digest FROM oci_tags WHERE repository_id=$1 AND manifest_digest=$2 LIMIT 1",
         )
         .bind(repo_id)
@@ -1162,7 +1166,7 @@ mod tests {
         .await
         .unwrap();
         assert!(child_tag.is_some(), "index child must resolve by digest");
-        let child_blob: Option<(String,)> = sqlx::query_as(
+        let child_blob: Option<(String,)> = arsenal_store::query_as(
             "SELECT storage_key FROM oci_blobs WHERE repository_id=$1 AND digest=$2",
         )
         .bind(repo_id)
@@ -1172,7 +1176,7 @@ mod tests {
         .unwrap();
         assert!(child_blob.is_some(), "child config blob must be registered");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1195,7 +1199,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = Uuid::new_v4();
         let repo_key = format!("reidxorph-{}", &repo_id.to_string()[..8]);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
              VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
         )
@@ -1228,7 +1232,7 @@ mod tests {
             10,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted=true WHERE repository_id=$1 AND checksum_sha256=$2",
         )
         .bind(repo_id)
@@ -1237,7 +1241,7 @@ mod tests {
         .await
         .unwrap();
         for (name, hex) in [("keep", &healthy_hex), ("gone", &orphan_hex)] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
                  VALUES ($1, $2, 'latest', $3, 'application/vnd.oci.image.manifest.v1+json')",
             )
@@ -1259,22 +1263,24 @@ mod tests {
             "orphan tag must be reconciled, stats: {stats:?}"
         );
 
-        let keep: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1 AND name='keep'")
-                .bind(repo_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let keep: (i64,) = arsenal_store::query_as(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1 AND name='keep'",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(keep.0, 1, "healthy migrated tag must be kept");
-        let gone: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1 AND name='gone'")
-                .bind(repo_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let gone: (i64,) = arsenal_store::query_as(
+            "SELECT COUNT(*) FROM oci_tags WHERE repository_id=$1 AND name='gone'",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(gone.0, 0, "orphan tag must be dropped");
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await
@@ -1387,7 +1393,7 @@ mod tests {
     /// A hosted docker repo backed by a temp dir, plus a registry that
     /// resolves it, for the #4450 delete-then-reindex tests.
     struct Rig4450 {
-        pool: PgPool,
+        pool: StorePool,
         repo_id: Uuid,
         repo_key: String,
         _tmp: tempfile::TempDir,
@@ -1396,11 +1402,11 @@ mod tests {
     }
 
     impl Rig4450 {
-        async fn setup(pool: PgPool, slug: &str) -> Self {
+        async fn setup(pool: StorePool, slug: &str) -> Self {
             let tmp = tempfile::tempdir().expect("tempdir");
             let repo_id = Uuid::new_v4();
             let repo_key = format!("{slug}-{}", &repo_id.to_string()[..8]);
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
                  VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
             )
@@ -1567,7 +1573,7 @@ mod tests {
         }
 
         async fn count(&self, sql: &'static str, digest: &str) -> i64 {
-            sqlx::query_scalar(sql)
+            arsenal_store::query_scalar(sql)
                 .bind(self.repo_id)
                 .bind(digest)
                 .fetch_one(&self.pool)
@@ -1584,7 +1590,7 @@ mod tests {
         }
 
         async fn tag(&self, image: &str, tag: &str) -> Option<String> {
-            sqlx::query_scalar(
+            arsenal_store::query_scalar(
                 "SELECT manifest_digest FROM oci_tags \
                  WHERE repository_id = $1 AND name = $2 AND tag = $3",
             )
@@ -1622,7 +1628,7 @@ mod tests {
         }
 
         async fn teardown(self) {
-            sqlx::query("DELETE FROM repositories WHERE id = $1")
+            arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(self.repo_id)
                 .execute(&self.pool)
                 .await
@@ -1836,7 +1842,7 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -1847,7 +1853,7 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
         // Make the timing unambiguous: the tag row predates the delete.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET updated_at = NOW() - INTERVAL '1 hour' \
              WHERE repository_id = $1 AND path = 'v2/app/manifests/v1'",
         )
@@ -1867,7 +1873,7 @@ mod tests {
 
         // The same tag row, rewritten after the delete (e.g. a migration that
         // imported the manifest again but failed to index it), is repaired.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET updated_at = NOW() + INTERVAL '1 hour' \
              WHERE repository_id = $1 AND path = 'v2/app/manifests/v1'",
         )
@@ -1942,13 +1948,13 @@ mod tests {
 
     /// Insert a raw `artifacts` row for the sweep-scope tests; returns its id.
     async fn insert_row_4450(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         path: &str,
         hex: &str,
         deleted_at: Option<&str>,
     ) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              storage_key, content_type, is_deleted, deleted_at) \
              VALUES ($1, $2, $2, 10, $3, 'oci-manifests/sha256:' || $3, \
@@ -1964,8 +1970,8 @@ mod tests {
         .expect("insert artifacts row")
     }
 
-    async fn row_state_4450(pool: &PgPool, id: Uuid) -> (bool, Option<String>) {
-        sqlx::query_as(
+    async fn row_state_4450(pool: &StorePool, id: Uuid) -> (bool, Option<String>) {
+        arsenal_store::query_as(
             "SELECT is_deleted, to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') \
              FROM artifacts WHERE id = $1",
         )
@@ -2120,12 +2126,12 @@ mod tests {
 
         // xb loses its index rows by some other route; xa's tombstone must not
         // keep the repair from restoring xb.
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND name = 'xb'")
+        arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1 AND name = 'xb'")
             .bind(rig.repo_id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET updated_at = NOW() - INTERVAL '1 hour' \
              WHERE repository_id = $1 AND path LIKE 'v2/xb/%' AND is_deleted = false",
         )
@@ -2141,7 +2147,7 @@ mod tests {
     }
 
     async fn live_v1_row(rig: &Rig4450, image: &str) -> bool {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 \
              AND path = $2 AND is_deleted = false)",
         )
@@ -2216,13 +2222,14 @@ mod tests {
         let hex = digest.strip_prefix("sha256:").unwrap();
 
         // The REST delete of `v2/app/manifests/<digest>`, step for step.
-        let digest_row: Uuid =
-            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(rig.repo_id)
-                .bind(format!("v2/app/manifests/{digest}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let digest_row: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(rig.repo_id)
+        .bind(format!("v2/app/manifests/{digest}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let mut tx = pool.begin().await.unwrap();
         let indexed = v2::resolve_indexed_manifest_digest(&mut *tx, rig.repo_id, "app", &digest)
             .await
@@ -2238,7 +2245,7 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
              WHERE id = $1 AND is_deleted = false",
         )
@@ -2259,12 +2266,12 @@ mod tests {
 
         // If v1 later lost its index row by another route, the marker keeps
         // the reindex from re-registering it.
-        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND tag = 'v1'")
+        arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1 AND tag = 'v1'")
             .bind(rig.repo_id)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET updated_at = NOW() - INTERVAL '1 hour' \
              WHERE repository_id = $1 AND path = 'v2/app/manifests/v1'",
         )

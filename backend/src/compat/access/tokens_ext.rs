@@ -18,8 +18,8 @@
 
 use std::collections::BTreeSet;
 
+use arsenal_store::StorePool;
 use serde_json::Value;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -126,14 +126,14 @@ pub fn missing_roles<'a>(wanted: &'a [String], held: &BTreeSet<String>) -> Vec<&
         .collect()
 }
 
-fn db_err(e: sqlx::Error) -> ArtifactoryError {
+fn db_err(e: arsenal_store::Error) -> ArtifactoryError {
     AppError::Database(e.to_string()).into()
 }
 
 /// The `(scopes, repository allow-list)` ceiling of `scope` for a token of
 /// `subject`, minted by `caller`.
 pub async fn ceiling(
-    db: &PgPool,
+    db: &StorePool,
     caller: &AuthExtension,
     subject: Uuid,
     scope: &ExtraScope,
@@ -152,12 +152,12 @@ pub async fn ceiling(
 }
 
 async fn project_roles_ceiling(
-    db: &PgPool,
+    db: &StorePool,
     subject: Uuid,
     project: &str,
     roles: &[String],
 ) -> Result<(Vec<String>, Vec<Uuid>), ArtifactoryError> {
-    let project_id: Uuid = sqlx::query_scalar("SELECT id FROM projects WHERE key = $1")
+    let project_id: Uuid = arsenal_store::query_scalar("SELECT id FROM projects WHERE key = $1")
         .bind(project)
         .fetch_optional(db)
         .await
@@ -165,7 +165,7 @@ async fn project_roles_ceiling(
         .ok_or_else(|| {
             ArtifactoryError::bad_request(format!("Project {project} does not exist"))
         })?;
-    let held: Vec<Vec<String>> = sqlx::query_scalar(
+    let held: Vec<Vec<String>> = arsenal_store::query_scalar(
         "SELECT m.roles FROM compat_ax_project_members m WHERE m.project_id = $1 \
            AND (m.user_id = $2 OR m.group_id IN \
                 (SELECT group_id FROM user_group_members WHERE user_id = $2))",
@@ -186,7 +186,7 @@ async fn project_roles_ceiling(
     // The project's own roles and the global ones (a project role never
     // shares a global role's name). A member role that no longer exists
     // grants nothing.
-    let defs: Vec<(Vec<String>, Vec<String>)> = sqlx::query_as(
+    let defs: Vec<(Vec<String>, Vec<String>)> = arsenal_store::query_as(
         "SELECT environments, actions FROM compat_ax_roles \
          WHERE name = ANY($2) AND (project_id = $1 OR project_id IS NULL)",
     )
@@ -195,7 +195,7 @@ async fn project_roles_ceiling(
     .fetch_all(db)
     .await
     .map_err(db_err)?;
-    let repos: Vec<(Uuid, Option<Value>)> = sqlx::query_as(
+    let repos: Vec<(Uuid, Option<Value>)> = arsenal_store::query_as(
         "SELECT r.id, c.config -> 'environments' FROM repositories r \
          LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
          WHERE r.project_id = $1 AND r.key NOT LIKE '~%'",

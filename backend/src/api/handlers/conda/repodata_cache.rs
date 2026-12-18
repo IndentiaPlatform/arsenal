@@ -27,11 +27,11 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::services::repo_metadata_revision_cache::{
@@ -391,7 +391,7 @@ fn render_failed(e: impl std::fmt::Display) -> Response {
 
 /// The documents of hosted `(repo_id, subdir)` at its current revision.
 pub(crate) async fn hosted_subdir_docs(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
 ) -> Result<Arc<SubdirDocs>, Response> {
@@ -473,7 +473,7 @@ pub(crate) async fn with_bz2(docs: Arc<SubdirDocs>) -> Result<Arc<SubdirDocs>, R
 /// with a revision's `repodata.json` ends at that document, or at the render
 /// of the revision recorded before it.
 async fn render_subdir_docs(
-    db: PgPool,
+    db: StorePool,
     repo_id: Uuid,
     subdir: String,
     revision: i64,
@@ -510,7 +510,7 @@ async fn render_subdir_docs(
 /// stored shard map, or `None` while the repository's backfill has not
 /// finished (the caller keeps the per-request walk).
 pub(crate) async fn hosted_shard_index(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
 ) -> Result<Option<Arc<Prepared>>, Response> {
@@ -542,7 +542,7 @@ pub(crate) async fn hosted_shard_index(
 /// while the backfill has not finished; `Ok(Some(None))` when no shard of the
 /// subdir has that address.
 pub(crate) async fn hosted_shard(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     address: &[u8],
@@ -570,7 +570,7 @@ pub(crate) async fn hosted_shard(
 /// listing ([`WalkedShards`]), kept under the revision and the policy epoch
 /// and rendered under the regeneration gate.
 async fn walked_shards(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     revision: i64,
@@ -595,7 +595,7 @@ async fn walked_shards(
 
 /// `channeldata.json` of hosted `repo_id` at its current revision.
 pub(crate) async fn hosted_channeldata(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
 ) -> Result<Arc<Prepared>, Response> {
     let db = db.clone();

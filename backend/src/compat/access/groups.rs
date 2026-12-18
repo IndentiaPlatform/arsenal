@@ -18,6 +18,7 @@
 //! auth middleware. `external_id` is accepted and not stored (the fork has
 //! no column for it).
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{OriginalUri, Path, Query, State},
@@ -27,7 +28,6 @@ use axum::{
     Extension, Json, Router,
 };
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::groups as native;
@@ -120,7 +120,7 @@ fn not_found(name: &str) -> AccessError {
     AccessError::new(StatusCode::NOT_FOUND, format!("Group not found: {name}"))
 }
 
-fn db_err(e: sqlx::Error) -> AccessError {
+fn db_err(e: arsenal_store::Error) -> AccessError {
     AppError::Database(e.to_string()).into()
 }
 
@@ -144,7 +144,7 @@ pub async fn list(
     OriginalUri(uri): OriginalUri,
     Query(paging): Query<PageQuery>,
 ) -> AccessResult<Json<Value>> {
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM groups")
+    let names: Vec<String> = arsenal_store::query_scalar("SELECT name FROM groups")
         .fetch_all(&state.db)
         .await
         .map_err(db_err)?;
@@ -256,7 +256,7 @@ pub fn member_change(body: &Map<String, Value>) -> AccessResult<(Vec<String>, Ve
 }
 
 async fn remove_members(state: &SharedState, group_id: Uuid, users: &[Uuid]) -> AccessResult<()> {
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM user_group_members m USING groups g \
          WHERE m.group_id = g.id AND g.id = $1 AND g.external_source IS NULL \
            AND m.user_id = ANY($2)",
@@ -304,8 +304,8 @@ pub async fn change_members(
 
 /// Whether `user_id` belongs to a group whose compat config grants
 /// `admin_privileges`.
-pub async fn in_admin_group(db: &PgPool, user_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+pub async fn in_admin_group(db: &StorePool, user_id: Uuid) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM user_group_members m \
          JOIN compat_group_config c ON c.group_id = m.group_id \
          WHERE m.user_id = $1 AND c.admin_privileges)",
@@ -329,7 +329,7 @@ pub fn promoted(mut ext: AuthExtension, via_admin_group: bool) -> AuthExtension 
 
 /// Fold group `admin_privileges` into a resolved compat principal
 /// (REQ-ACCESS-013). Fails closed: a lookup error leaves `ext` unchanged.
-pub async fn promote_group_admin(db: &PgPool, ext: AuthExtension) -> AuthExtension {
+pub async fn promote_group_admin(db: &StorePool, ext: AuthExtension) -> AuthExtension {
     if ext.is_admin || ext.is_service_account {
         return ext;
     }

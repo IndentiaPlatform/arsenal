@@ -30,7 +30,7 @@
 
 use std::collections::BTreeMap;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::models::repository::RepositoryFormat;
@@ -149,9 +149,9 @@ fn case_colliding(repos: &[RepoRef]) -> std::collections::HashSet<Uuid> {
 }
 
 /// Every repository with its Nexus format.
-async fn repo_refs(db: &PgPool) -> sqlx::Result<Vec<RepoRef>> {
+async fn repo_refs(db: &StorePool) -> arsenal_store::Result<Vec<RepoRef>> {
     let rows: Vec<(Uuid, String, RepositoryFormat)> =
-        sqlx::query_as("SELECT id, key, format FROM repositories ORDER BY key")
+        arsenal_store::query_as("SELECT id, key, format FROM repositories ORDER BY key")
             .fetch_all(db)
             .await?;
     Ok(rows
@@ -168,10 +168,10 @@ async fn repo_refs(db: &PgPool) -> sqlx::Result<Vec<RepoRef>> {
 /// holding at least one native role, plus the anonymous user (by its Nexus
 /// user id) while anonymous access is enabled.
 async fn subjects(
-    db: &PgPool,
+    db: &StorePool,
     anonymous_user: Option<&str>,
-) -> sqlx::Result<Vec<(Principal, Subject)>> {
-    let users: Vec<Uuid> = sqlx::query_scalar(
+) -> arsenal_store::Result<Vec<(Principal, Subject)>> {
+    let users: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT DISTINCT u.id FROM users u JOIN user_roles ur ON ur.user_id = u.id \
          WHERE u.is_active AND NOT u.is_admin ORDER BY u.id",
     )
@@ -199,27 +199,27 @@ async fn subjects(
 /// permission cache. `anonymous_user` is the Nexus anonymous user id while
 /// anonymous access is enabled, `None` otherwise.
 pub async fn sync(
-    db: &PgPool,
+    db: &StorePool,
     permissions: &PermissionService,
     catalog: &dyn SecurityCatalog,
     anonymous_user: Option<&str>,
-) -> sqlx::Result<()> {
+) -> arsenal_store::Result<()> {
     let subjects = subjects(db, anonymous_user).await?;
     let repos = repo_refs(db).await?;
     let desired = desired_grants(catalog, &subjects, &repos).await;
 
     let mut tx = db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('nexus_permission_grants'))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext('nexus_permission_grants'))")
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM permissions WHERE id IN (SELECT permission_id FROM nexus_permission_grants)",
     )
     .execute(&mut *tx)
     .await?;
     for ((principal, repo_id), actions) in &desired {
         let (ptype, pid) = principal.columns();
-        let id: Option<Uuid> = sqlx::query_scalar(
+        let id: Option<Uuid> = arsenal_store::query_scalar(
             "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
              VALUES ($1, $2, 'repository', $3, $4) \
              ON CONFLICT (principal_type, principal_id, target_type, target_id) DO NOTHING \
@@ -232,7 +232,7 @@ pub async fn sync(
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(id) = id {
-            sqlx::query("INSERT INTO nexus_permission_grants (permission_id) VALUES ($1)")
+            arsenal_store::query("INSERT INTO nexus_permission_grants (permission_id) VALUES ($1)")
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -461,27 +461,27 @@ mod tests {
             return;
         };
         let db = iso.pool.clone();
-        let user: Uuid = sqlx::query_scalar(
+        let user: Uuid = arsenal_store::query_scalar(
             "INSERT INTO users (username, email, auth_provider) \
              VALUES ('nx-proj', 'nx-proj@example.test', 'local') RETURNING id",
         )
         .fetch_one(&db)
         .await
         .unwrap();
-        let role: Uuid = sqlx::query_scalar(
+        let role: Uuid = arsenal_store::query_scalar(
             "INSERT INTO roles (name, description, permissions) \
              VALUES ('nx-proj-role', '', '{}') RETURNING id",
         )
         .fetch_one(&db)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+        arsenal_store::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
             .bind(user)
             .bind(role)
             .execute(&db)
             .await
             .unwrap();
-        let repo: Uuid = sqlx::query_scalar(
+        let repo: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ('nx-proj-raw', 'nx-proj-raw', 'generic', 'local', '/tmp/nx-proj-raw') \
              RETURNING id",
@@ -503,7 +503,7 @@ mod tests {
         };
         let svc = PermissionService::new(db.clone());
         let actions = || async {
-            sqlx::query_scalar::<_, Vec<String>>(
+            arsenal_store::query_scalar::<_, Vec<String>>(
                 "SELECT p.actions FROM permissions p \
                  JOIN nexus_permission_grants g ON g.permission_id = p.id \
                  WHERE p.principal_type = 'user' AND p.principal_id = $1 AND p.target_id = $2",
@@ -540,7 +540,7 @@ mod tests {
 
         sync(&db, &svc, &catalog(vec![]), None).await.unwrap();
         assert_eq!(actions().await, None);
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM nexus_permission_grants")
+        let left: i64 = arsenal_store::query_scalar("SELECT count(*) FROM nexus_permission_grants")
             .fetch_one(&db)
             .await
             .unwrap();

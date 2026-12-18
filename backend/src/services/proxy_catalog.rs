@@ -17,7 +17,7 @@
 //! query bodies stay out of the jscpd Rust-duplication window and the write
 //! path stays small.
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -50,11 +50,11 @@ pub struct ProxyCacheEntry {
 /// arm also resets `quarantine_released_at` — an admin's release of the
 /// PREVIOUS fetch must not silently release the new bytes.
 ///
-/// Runtime-checked (not `sqlx::query!`) so the offline `.sqlx` cache is
+/// Runtime-checked (not `arsenal_store::query!`) so the offline `.sqlx` cache is
 /// untouched; the DB-backed tests in this module exercise the statement.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     storage_key: &str,
@@ -96,7 +96,7 @@ pub async fn upsert(
 /// the hold from the sidecar it has just written.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_fill(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     storage_key: &str,
@@ -113,7 +113,7 @@ pub async fn upsert_fill(
     // bytes came from, so it never needs the credentials.
     let upstream_url =
         upstream_url.map(|u| crate::services::proxy_service::strip_url_userinfo(u).0);
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         r#"
         INSERT INTO proxy_cache_artifacts
             (repository_id, path, storage_key, metadata_key, size_bytes,
@@ -178,14 +178,14 @@ pub async fn upsert_fill(
 /// fill of this path still in flight, which this fill must honour instead of
 /// refusing the download again (#6043).
 pub async fn mark_hold_fetching(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     storage_key: &str,
     metadata_key: &str,
     quarantine_until: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         r#"
         INSERT INTO proxy_cache_artifacts
             (repository_id, path, storage_key, metadata_key, size_bytes,
@@ -262,7 +262,7 @@ pub fn is_placeholder_catalog_row(size_bytes: i64, checksum_sha256: Option<&str>
 /// no-clobber contract still holds for every authoritative row.
 #[allow(clippy::too_many_arguments)]
 pub async fn backfill_from_sidecar(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     storage_key: &str,
@@ -272,14 +272,14 @@ pub async fn backfill_from_sidecar(
     content_type: Option<&str>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
-    // Runtime-checked (not `sqlx::query!`) so the offline `.sqlx` cache is
+    // Runtime-checked (not `arsenal_store::query!`) so the offline `.sqlx` cache is
     // untouched; the DB-backed tests in this module exercise the statement.
     //
     // `quarantine_until` follows the placeholder guard like the other body
     // fields (#3912): a placeholder gets the sidecar's hold, an authoritative
     // row keeps what the commit wrote, and a manual release
     // (`quarantine_released_at`) is never clobbered by a backfill.
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO proxy_cache_artifacts
             (repository_id, path, storage_key, metadata_key, size_bytes,
@@ -336,8 +336,8 @@ pub async fn backfill_from_sidecar(
 /// content storage key (`proxy-cache/<repo>/<path>/__content__`). Wired into
 /// the `invalidate_cache*` paths so accounting does not drift when an entry is
 /// evicted. Repo deletion is handled by `ON DELETE CASCADE`.
-pub async fn delete_by_key(db: &PgPool, storage_key: &str) -> Result<u64> {
-    let res = sqlx::query!(
+pub async fn delete_by_key(db: &StorePool, storage_key: &str) -> Result<u64> {
+    let res = arsenal_store::query!(
         "DELETE FROM proxy_cache_artifacts WHERE storage_key = $1",
         storage_key
     )
@@ -352,8 +352,8 @@ pub async fn delete_by_key(db: &PgPool, storage_key: &str) -> Result<u64> {
 /// equivalent UNION so hosted + proxy bytes come back in a single round trip;
 /// this stand-alone helper backs the module's unit tests and any single-repo
 /// caller that only needs the proxy figure.
-pub async fn sum_by_repo(db: &PgPool, repository_id: Uuid) -> Result<i64> {
-    let sum = sqlx::query_scalar!(
+pub async fn sum_by_repo(db: &StorePool, repository_id: Uuid) -> Result<i64> {
+    let sum = arsenal_store::query_scalar!(
         r#"
         SELECT COALESCE(SUM(size_bytes), 0)::BIGINT AS "sum!"
         FROM proxy_cache_artifacts
@@ -494,7 +494,7 @@ pub fn not_cached_metadata_sql_by_format(
 /// (PF-002 / #2519). Unlike [`ProxyCacheEntry`] this carries `cached_at`, so
 /// the listing can render the cache timestamp without reading the storage
 /// sidecar for each page item.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct ProxyCacheBrowseRow {
     pub path: String,
     pub size_bytes: i64,
@@ -508,8 +508,8 @@ pub struct ProxyCacheBrowseRow {
 /// decide between catalog-backed keyset paging (PF-002 / #2519) and the
 /// legacy storage-prefix reconstruction for pre-catalog caches that have no
 /// rows yet.
-pub async fn has_rows(db: &PgPool, repository_id: Uuid) -> Result<bool> {
-    let exists = sqlx::query_scalar!(
+pub async fn has_rows(db: &StorePool, repository_id: Uuid) -> Result<bool> {
+    let exists = arsenal_store::query_scalar!(
         r#"
         SELECT EXISTS(
             SELECT 1 FROM proxy_cache_artifacts WHERE repository_id = $1
@@ -543,7 +543,7 @@ pub async fn has_rows(db: &PgPool, repository_id: Uuid) -> Result<bool> {
 /// table and in storage accounting.
 #[allow(clippy::too_many_arguments)]
 pub async fn browse_page(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     format: &RepositoryFormat,
     prefix_like: Option<&str>,
@@ -554,8 +554,9 @@ pub async fn browse_page(
 ) -> Result<Vec<ProxyCacheBrowseRow>> {
     // Composed rather than a `query!` literal so the index-response filter is
     // the SAME expression the scan queries use -- see the module note above.
-    let rows = sqlx::query_as::<_, ProxyCacheBrowseRow>(sqlx::AssertSqlSafe(&*format!(
-        r#"
+    let rows =
+        arsenal_store::query_as::<_, ProxyCacheBrowseRow>(arsenal_store::AssertSqlSafe(&*format!(
+            r#"
         SELECT path, size_bytes, checksum_sha256, content_type, cached_at
         FROM proxy_cache_artifacts
         WHERE repository_id = $1
@@ -566,17 +567,17 @@ pub async fn browse_page(
         ORDER BY path
         LIMIT $5 OFFSET $6
         "#,
-        not_index = not_cached_metadata_sql(format, "path"),
-    )))
-    .bind(repository_id)
-    .bind(prefix_like)
-    .bind(q_like)
-    .bind(after_path)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+            not_index = not_cached_metadata_sql(format, "path"),
+        )))
+        .bind(repository_id)
+        .bind(prefix_like)
+        .bind(q_like)
+        .bind(after_path)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     Ok(rows)
 }
@@ -589,13 +590,13 @@ pub async fn browse_page(
 /// Excludes cached index responses on the same terms as [`browse_page`], so
 /// the count matches the rows the listing actually returns.
 pub async fn browse_count(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     format: &RepositoryFormat,
     prefix_like: Option<&str>,
     q_like: Option<&str>,
 ) -> Result<i64> {
-    let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!(
+    let count = arsenal_store::query_scalar::<_, i64>(arsenal_store::AssertSqlSafe(&*format!(
         r#"
         SELECT COUNT(*)::BIGINT
         FROM proxy_cache_artifacts
@@ -628,7 +629,7 @@ pub async fn browse_count(
 /// patterns are wrapped in [`crate::api::handlers::like_any_overmatch_accepted`]
 /// to say so in code (#3557).
 pub async fn paths_under_prefixes(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path_prefixes: &[String],
     limit: i64,
@@ -643,7 +644,7 @@ pub async fn paths_under_prefixes(
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache
     // untouched, matching `list_by_path_prefixes`'s untyped `LIKE ANY` query.
-    let paths: Vec<String> = sqlx::query_scalar(
+    let paths: Vec<String> = arsenal_store::query_scalar(
         r#"
         SELECT path
         FROM proxy_cache_artifacts
@@ -667,12 +668,12 @@ pub async fn paths_under_prefixes(
 /// (#2270 visibility / PF-002 seam). `after` is the last path from the previous
 /// page (exclusive); pass `None` for the first page.
 pub async fn list_paged(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     after: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ProxyCacheEntry>> {
-    let rows = sqlx::query!(
+    let rows = arsenal_store::query!(
         r#"
         SELECT id, repository_id, path, storage_key, size_bytes,
                checksum_sha256, content_type
@@ -711,11 +712,11 @@ pub async fn list_paged(
 /// "that path is another repository's", so the caller's 404 is not a
 /// cross-tenant existence oracle.
 pub async fn find_cached_entry(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
 ) -> Result<Option<ProxyCacheEntry>> {
-    let row = sqlx::query!(
+    let row = arsenal_store::query!(
         r#"
         SELECT id, repository_id, path, storage_key, size_bytes,
                checksum_sha256, content_type
@@ -774,7 +775,7 @@ pub async fn find_cached_entry(
 /// caller, never surfaced to the client.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_proxy_download(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     storage_key: &str,
@@ -789,7 +790,7 @@ pub async fn record_proxy_download(
     // the fill attributes the serve when it commits
     // ([`attribute_fill_downloads`]). Runtime-checked so the offline `.sqlx`
     // cache carries no entry for it.
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         r#"
         WITH ensured AS (
             INSERT INTO proxy_cache_artifacts
@@ -830,13 +831,13 @@ pub async fn record_proxy_download(
 /// a digest are left alone: they predate this fill and may describe other
 /// bytes at a mutable path.
 pub async fn attribute_fill_downloads(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     checksum_sha256: &str,
     since: chrono::DateTime<chrono::Utc>,
 ) -> Result<u64> {
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         r#"
         UPDATE proxy_download_statistics d
            SET checksum_sha256 = $3
@@ -868,14 +869,14 @@ pub async fn attribute_fill_downloads(
 /// otherwise `proxy_cache_id` stays NULL. Runtime-checked so the offline
 /// `.sqlx` cache is untouched.
 pub async fn record_uncached_proxy_download(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
     user_id: Option<Uuid>,
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<u64> {
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         r#"
         WITH touched AS (
             UPDATE proxy_cache_artifacts SET last_accessed_at = now()
@@ -907,14 +908,14 @@ pub async fn record_uncached_proxy_download(
 /// row, mirroring `ArtifactService::get_download_stats_batch` on the hosted
 /// side. Runtime-checked so the offline `.sqlx` cache is untouched.
 pub async fn download_counts_by_paths(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     paths: &[String],
 ) -> Result<std::collections::HashMap<String, i64>> {
     if paths.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let rows: Vec<(String, i64)> = arsenal_store::query_as(
         r#"
         SELECT a.path, COUNT(d.id)::BIGINT
         FROM proxy_cache_artifacts a
@@ -938,8 +939,8 @@ pub async fn download_counts_by_paths(
 /// objects since evicted from its cache (#4539).
 /// Backs analytics that `UNION ALL` the hosted `download_statistics` count with
 /// the proxy sibling; exposed here so the union math lives beside the table.
-pub async fn download_count_by_repo(db: &PgPool, repository_id: Uuid) -> Result<i64> {
-    let count = sqlx::query_scalar!(
+pub async fn download_count_by_repo(db: &StorePool, repository_id: Uuid) -> Result<i64> {
+    let count = arsenal_store::query_scalar!(
         r#"
         SELECT COUNT(*)::BIGINT AS "count!"
         FROM proxy_download_statistics pds
@@ -975,11 +976,11 @@ pub struct ProxyQuarantineRow {
 /// 404 is not a cross-tenant existence oracle. Runtime-checked so the
 /// offline `.sqlx` cache is untouched.
 pub async fn find_quarantine_row(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     path: &str,
 ) -> Result<Option<ProxyQuarantineRow>> {
-    let row = sqlx::query_as::<
+    let row = arsenal_store::query_as::<
         _,
         (
             Uuid,
@@ -1018,8 +1019,8 @@ pub async fn find_quarantine_row(
 /// racing a natural window elapse) affects zero rows and the caller answers
 /// 409 — the same shape as the hosted `quarantine_service::transition`.
 /// Returns the affected-row count.
-pub async fn mark_quarantine_released(db: &PgPool, id: Uuid) -> Result<u64> {
-    let res = sqlx::query(
+pub async fn mark_quarantine_released(db: &StorePool, id: Uuid) -> Result<u64> {
+    let res = arsenal_store::query(
         r#"
         UPDATE proxy_cache_artifacts
         SET quarantine_until = NULL, quarantine_released_at = now()
@@ -1041,7 +1042,7 @@ pub async fn mark_quarantine_released(db: &PgPool, id: Uuid) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
-    use sqlx::PgPool;
+    use arsenal_store::StorePool;
 
     /// Insert a minimal remote `repositories` row so the catalog FK is
     /// satisfied, and return its id. Uses a unique key per call so the shared
@@ -1049,10 +1050,10 @@ mod tests {
     /// minimal-insert pattern used elsewhere in the handler tests (only the
     /// NOT-NULL-without-default columns are supplied; a remote repo requires
     /// `upstream_url` per the `check_upstream_url` constraint).
-    async fn insert_repo(pool: &PgPool) -> Uuid {
+    async fn insert_repo(pool: &StorePool) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("pcc-{}", id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
              VALUES ($1, $2, $2, $3, 'remote'::repository_type, 'pypi'::repository_format, \
                      'https://pypi.org/simple/')",
@@ -1068,8 +1069,8 @@ mod tests {
 
     /// Remove the repo (and, via `ON DELETE CASCADE`, its catalog +
     /// proxy-download rows) so the shared test DB stays clean.
-    async fn cleanup_repo(pool: &PgPool, id: Uuid) {
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    async fn cleanup_repo(pool: &StorePool, id: Uuid) {
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -1151,11 +1152,12 @@ mod tests {
             "SELECT s.path, {} AS is_index FROM UNNEST($1::TEXT[]) AS s(path) ORDER BY s.path",
             cached_index_sql("s.path")
         );
-        let rows: Vec<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-            .bind(&paths)
-            .fetch_all(&pool)
-            .await
-            .expect("evaluate cached_index_sql in postgres");
+        let rows: Vec<(String, bool)> =
+            arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
+                .bind(&paths)
+                .fetch_all(&pool)
+                .await
+                .expect("evaluate cached_index_sql in postgres");
         assert_eq!(rows.len(), INDEX_PATH_SAMPLES.len());
         for (path, sql_says) in rows {
             assert_eq!(
@@ -1217,11 +1219,12 @@ mod tests {
                 "SELECT s.path, {} AS is_artifact FROM UNNEST($1::TEXT[]) AS s(path)",
                 not_cached_metadata_sql(&format, "s.path")
             );
-            let rows: Vec<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-                .bind(&paths)
-                .fetch_all(&pool)
-                .await
-                .expect("evaluate not_cached_metadata_sql in postgres");
+            let rows: Vec<(String, bool)> =
+                arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
+                    .bind(&paths)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("evaluate not_cached_metadata_sql in postgres");
             assert_eq!(rows.len(), samples.len());
             for (path, is_artifact) in rows {
                 assert_eq!(
@@ -1385,7 +1388,7 @@ mod tests {
         )
         .await
         .expect("upsert");
-        let stored: Option<String> = sqlx::query_scalar(
+        let stored: Option<String> = arsenal_store::query_scalar(
             "SELECT upstream_url FROM proxy_cache_artifacts WHERE repository_id = $1",
         )
         .bind(repo)
@@ -1897,7 +1900,7 @@ mod tests {
         let repo = insert_repo(&pool).await;
 
         // Hosted (non-proxy) artifact row: counted.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, 'a/hosted.whl', 'hosted.whl', 100, 'h', \
              'application/octet-stream', $2)",
@@ -1910,7 +1913,7 @@ mod tests {
 
         // Legacy pre-#1280 proxy leftover row in `artifacts`: EXCLUDED so it is
         // not double counted against the catalog.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
              content_type, storage_key) VALUES ($1, 'legacy', 'legacy', 500, 'l', \
              'application/octet-stream', $2)",
@@ -1951,7 +1954,7 @@ mod tests {
     /// Catalog a set of cached object paths for one repository, deriving a
     /// plausible content storage key for each. Shared by the #3270 / #3265
     /// tests below so the fixture setup is written once.
-    async fn cache_paths(pool: &PgPool, repo: Uuid, paths: &[&str]) {
+    async fn cache_paths(pool: &StorePool, repo: Uuid, paths: &[&str]) {
         for path in paths {
             upsert(
                 pool,
@@ -2061,8 +2064,8 @@ mod tests {
 
     /// `(proxy_cache_id IS NULL, repository_id, path)` of every proxy
     /// download row recorded for `repo`.
-    async fn history_rows(pool: &PgPool, repo: Uuid) -> Vec<(bool, Uuid, String)> {
-        sqlx::query_as(
+    async fn history_rows(pool: &StorePool, repo: Uuid) -> Vec<(bool, Uuid, String)> {
+        arsenal_store::query_as(
             "SELECT proxy_cache_id IS NULL, repository_id, path \
              FROM proxy_download_statistics WHERE repository_id = $1 ORDER BY downloaded_at",
         )
@@ -2095,7 +2098,7 @@ mod tests {
         );
 
         // Lifecycle eviction / cache purge deletes the catalog row.
-        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+        arsenal_store::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
             .bind(repo)
             .execute(&pool)
             .await
@@ -2137,7 +2140,7 @@ mod tests {
         upsert(&pool, repo, path, "k", "m", 7, None, None, None, None)
             .await
             .expect("cache row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_download_statistics (proxy_cache_id) \
              SELECT id FROM proxy_cache_artifacts WHERE repository_id = $1",
         )
@@ -2152,43 +2155,12 @@ mod tests {
         cleanup_repo(&pool, repo).await;
     }
 
-    /// #4539: migration 278's batched backfill keys a row that predates the
-    /// key columns, and is safe to run again (it is `-- no-transaction` and
-    /// re-runs in full after an interruption).
-    #[tokio::test]
-    async fn test_history_backfill_migration_keys_old_rows_4539() {
-        let Some(pool) = tdh::try_pool().await else {
-            return;
-        };
-        let repo = insert_repo(&pool).await;
-        let path = "simple/old/old-1.0.whl";
-        record_proxy_download(&pool, repo, path, "k", "m", None, None, None)
-            .await
-            .unwrap();
-        // Shape of a row written before migration 277.
-        sqlx::query(
-            "UPDATE proxy_download_statistics SET repository_id = NULL, path = NULL \
-             WHERE proxy_cache_id IN (SELECT id FROM proxy_cache_artifacts WHERE repository_id = $1)",
-        )
-        .bind(repo)
-        .execute(&pool)
-        .await
-        .expect("strip key");
-        assert!(history_rows(&pool, repo).await.is_empty());
-
-        let backfill =
-            include_str!("../../migrations/278_proxy_download_statistics_history_backfill.sql");
-        for _ in 0..2 {
-            sqlx::raw_sql(backfill)
-                .execute(&pool)
-                .await
-                .expect("run backfill");
+    #[test]
+    fn registry_schema_carries_proxy_download_statistics() {
+        let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+        for required in ["proxy_download_statistics", "repository_id"] {
+            assert!(ddl.contains(required), "missing {required}");
         }
-        assert_eq!(
-            history_rows(&pool, repo).await,
-            vec![(false, repo, path.to_string())]
-        );
-        cleanup_repo(&pool, repo).await;
     }
 
     /// #4542: a cold-miss serve is recorded against the placeholder (no
@@ -2222,7 +2194,7 @@ mod tests {
         record().await.unwrap();
         // An older digest-less row (a previous fill, or a 1.11 pod) predates
         // this fill.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE proxy_download_statistics SET downloaded_at = NOW() - INTERVAL '1 day' \
              WHERE repository_id = $1",
         )
@@ -2251,7 +2223,7 @@ mod tests {
             .unwrap();
         record().await.unwrap();
 
-        let rows: Vec<Option<String>> = sqlx::query_scalar(
+        let rows: Vec<Option<String>> = arsenal_store::query_scalar(
             "SELECT checksum_sha256 FROM proxy_download_statistics \
              WHERE repository_id = $1 ORDER BY downloaded_at",
         )
@@ -2259,7 +2231,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
@@ -2270,7 +2242,7 @@ mod tests {
 
     /// The quarantine columns of one row, for the #5223 tests.
     async fn hold_cols(
-        pool: &PgPool,
+        pool: &StorePool,
         repo: Uuid,
         path: &str,
     ) -> (

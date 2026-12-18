@@ -10,9 +10,9 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -223,13 +223,13 @@ pub fn missing_text(m: &Missing, repo: &str, path: &str) -> String {
     format!("artifact at path {repo}/{path} {what}")
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
 /// Resolves `repo`/`path` to a live artifact of an indexed repository.
 pub async fn resolve(
-    db: &PgPool,
+    db: &StorePool,
     repo: &str,
     path: &str,
 ) -> Result<std::result::Result<Target, Missing>> {
@@ -237,7 +237,7 @@ pub async fn resolve(
     let mut keys = vec![repo];
     keys.extend(stored_key(repo));
     for key in keys {
-        let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
+        let row: Option<(Uuid, Uuid, bool)> = arsenal_store::query_as(
             "SELECT a.id, r.id, COALESCE((c.config->>'xrayIndex')::boolean, false) \
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
              LEFT JOIN compat_repo_config c ON c.repository_id = r.id \
@@ -269,8 +269,8 @@ pub async fn resolve(
 type RunRow = (Uuid, String, String, Option<DateTime<Utc>>, String, String);
 
 /// The latest run of each scanner for each of `artifact_ids`.
-pub async fn latest_runs(db: &PgPool, artifact_ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<Run>>> {
-    let rows: Vec<RunRow> = sqlx::query_as(
+pub async fn latest_runs(db: &StorePool, artifact_ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<Run>>> {
+    let rows: Vec<RunRow> = arsenal_store::query_as(
         "SELECT DISTINCT ON (s.artifact_id, s.scan_type) s.artifact_id, s.scan_type, \
              s.status, s.completed_at, r.format::text, a.path \
              FROM scan_results s JOIN artifacts a ON a.id = s.artifact_id \
@@ -299,9 +299,9 @@ pub async fn latest_runs(db: &PgPool, artifact_ids: &[Uuid]) -> Result<HashMap<U
 }
 
 /// Whether an active watch covers repository `key`.
-pub async fn watched(db: &PgPool, key: &str) -> Result<bool> {
+pub async fn watched(db: &StorePool, key: &str) -> Result<bool> {
     let all: Vec<Value> =
-        sqlx::query_scalar("SELECT resources FROM compat_xr_watches WHERE active = true")
+        arsenal_store::query_scalar("SELECT resources FROM compat_xr_watches WHERE active = true")
             .fetch_all(db)
             .await
             .map_err(db_err)?;
@@ -309,25 +309,26 @@ pub async fn watched(db: &PgPool, key: &str) -> Result<bool> {
 }
 
 /// When the worker last evaluated `artifact_id`.
-pub async fn evaluated_at(db: &PgPool, artifact_id: Uuid) -> Result<Option<DateTime<Utc>>> {
-    let at: Option<Option<DateTime<Utc>>> =
-        sqlx::query_scalar("SELECT evaluated_at FROM compat_xr_artifacts WHERE artifact_id = $1")
-            .bind(artifact_id)
-            .fetch_optional(db)
-            .await
-            .map_err(db_err)?;
+pub async fn evaluated_at(db: &StorePool, artifact_id: Uuid) -> Result<Option<DateTime<Utc>>> {
+    let at: Option<Option<DateTime<Utc>>> = arsenal_store::query_scalar(
+        "SELECT evaluated_at FROM compat_xr_artifacts WHERE artifact_id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+    .map_err(db_err)?;
     Ok(at.flatten())
 }
 
 /// Records that the scan of `artifact_id` finished at `scanned` and its
 /// watches were evaluated now.
 pub async fn mark_evaluated(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     repository_id: Uuid,
     scanned: Option<DateTime<Utc>>,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_artifacts (artifact_id, repository_id, scanned_at, evaluated_at) \
          SELECT $1, $2, $3, now() WHERE EXISTS (SELECT 1 FROM artifacts WHERE id = $1) \
          ON CONFLICT (artifact_id) DO UPDATE SET scanned_at = EXCLUDED.scanned_at, \
@@ -343,7 +344,7 @@ pub async fn mark_evaluated(
 }
 
 /// The `artifact/status` document of a resolved artifact.
-pub async fn status_of(db: &PgPool, target: &Target) -> Result<Value> {
+pub async fn status_of(db: &StorePool, target: &Target) -> Result<Value> {
     let runs = latest_runs(db, &[target.artifact_id])
         .await?
         .remove(&target.artifact_id)
@@ -355,12 +356,12 @@ pub async fn status_of(db: &PgPool, target: &Target) -> Result<Value> {
 
 /// The `stats/indexStatus` counters of repository `key` (`None`: no such
 /// repository).
-pub async fn index_status(db: &PgPool, key: &str) -> Result<Option<Value>> {
+pub async fn index_status(db: &StorePool, key: &str) -> Result<Option<Value>> {
     let mut repo: Option<Uuid> = None;
     let mut keys = vec![key];
     keys.extend(stored_key(key));
     for k in keys {
-        repo = sqlx::query_scalar("SELECT id FROM repositories WHERE key = $1")
+        repo = arsenal_store::query_scalar("SELECT id FROM repositories WHERE key = $1")
             .bind(k)
             .fetch_optional(db)
             .await
@@ -372,7 +373,7 @@ pub async fn index_status(db: &PgPool, key: &str) -> Result<Option<Value>> {
     let Some(repo) = repo else {
         return Ok(None);
     };
-    let ids: Vec<Uuid> = sqlx::query_scalar(
+    let ids: Vec<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
     )
     .bind(repo)

@@ -1,6 +1,6 @@
 # Secrets in files (`*_FILE`)
 
-Every credential the backend reads from the environment also accepts a
+Each setting in the table below also accepts a
 `<NAME>_FILE` variable holding the **path** to a file containing the value
 (#4142). The value then comes from a mounted secret file instead of the
 process environment, which anything that can read the Kubernetes pod spec,
@@ -11,17 +11,20 @@ JWT_SECRET=...              # value in the environment (the legacy form)
 JWT_SECRET_FILE=...         # path to a file holding the value
 ```
 
+Supply `INDENTIADB_TOKEN` directly through BWS at process startup. The registry
+client reads it from the environment.
+
 ## Supported settings
 
 | Area | Settings |
 |---|---|
-| Core startup | `DATABASE_URL`, `JWT_SECRET`, `PEER_API_KEY` |
+| Core startup | `INDENTIADB_URL`, `JWT_SECRET`, `PEER_API_KEY` |
 | Admin bootstrap | `ADMIN_PASSWORD` |
 | SSO / directories | `OIDC_CLIENT_SECRET`, `LDAP_BIND_PASSWORD`, `SSO_ENCRYPTION_KEY` |
 | Migration | `MIGRATION_ENCRYPTION_KEY` |
 | Webhooks | `AK_WEBHOOK_SECRET_KEY` |
 | SMTP notifications | `SMTP_PASSWORD` |
-| Search | `OPENSEARCH_PASSWORD` |
+| Search | `INDENTIADB_SEARCH_PASSWORD` |
 | Advisory feed | `GITHUB_TOKEN` |
 | S3-compatible storage | `S3_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `S3_PRESIGN_SECRET_ACCESS_KEY` |
 | Azure storage | `AZURE_STORAGE_ACCESS_KEY`, `AZURE_CLIENT_SECRET` |
@@ -45,7 +48,7 @@ keep their own path variables, `GCS_PRIVATE_KEY_PATH` and
    but never the contents. An operator who points at a broken mount gets a
    loud failure instead of a backend that quietly runs without the secret.
    Which failure depends on the setting:
-   - Startup configuration (`DATABASE_URL`, `JWT_SECRET`, `PEER_API_KEY`,
+   - Startup configuration (`INDENTIADB_URL`, `JWT_SECRET`, `PEER_API_KEY`,
      `ADMIN_PASSWORD`, storage credentials, …) — the backend refuses to
      start.
    - `MIGRATION_ENCRYPTION_KEY` — the migration API request fails; the

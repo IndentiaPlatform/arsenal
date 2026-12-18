@@ -311,7 +311,7 @@ async fn hosted_owned_names(
         return Ok(OwnedNames::default());
     }
     let keys: Vec<String> = names.iter().map(|n| OwnedNames::key(n)).collect();
-    let owned: Vec<String> = sqlx::query_scalar(
+    let owned: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT a.name FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id \
          WHERE a.repository_id = ANY($1) AND lower(a.name) = ANY($2) AND a.is_deleted = false \
            AND m.format = 'mcp'",
@@ -636,7 +636,7 @@ async fn rows_matching(
            AND ($4 OR COALESCE(m.metadata->'registry'->>'status', 'active') <> 'deleted')",
         mcp::ROW_COLUMNS
     );
-    let raw: Vec<mcp::RawRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let raw: Vec<mcp::RawRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(repo_id)
         .bind(&names)
         .bind(&versions)
@@ -1045,7 +1045,7 @@ mod tests {
         ) -> usize {
             let pool = &self.fx.pool;
             let (id, key, dir) = tdh::create_repo(pool, repo_type, "mcp").await;
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) \
                  VALUES ($1, 'mcp_package_policy', 'open')",
             )
@@ -1094,7 +1094,7 @@ mod tests {
             let name = doc["name"].as_str().unwrap();
             let version = doc["version"].as_str().unwrap();
             let (id, key, _) = &self.members[m];
-            let remote: bool = sqlx::query_scalar(
+            let remote: bool = arsenal_store::query_scalar(
                 "SELECT repo_type::text = 'remote' FROM repositories WHERE id = $1",
             )
             .bind(id)
@@ -1122,7 +1122,7 @@ mod tests {
             if remote {
                 self.set_type(*id, "remote").await;
                 // A Remote serves only names its curation approved.
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO curation_packages \
                        (staging_repo_id, remote_repo_id, format, package_name, version, \
                         upstream_path, status, evaluated_at) \
@@ -1140,12 +1140,14 @@ mod tests {
         }
 
         async fn set_type(&self, id: Uuid, repo_type: &str) {
-            sqlx::query("UPDATE repositories SET repo_type = $2::repository_type WHERE id = $1")
-                .bind(id)
-                .bind(repo_type)
-                .execute(&self.fx.pool)
-                .await
-                .unwrap();
+            arsenal_store::query(
+                "UPDATE repositories SET repo_type = $2::repository_type WHERE id = $1",
+            )
+            .bind(id)
+            .bind(repo_type)
+            .execute(&self.fx.pool)
+            .await
+            .unwrap();
         }
 
         async fn get(&self, tail: &str) -> (StatusCode, serde_json::Value) {
@@ -1156,7 +1158,7 @@ mod tests {
         }
 
         async fn hold(&self, artifact_id: Uuid) {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = 'quarantined', \
                  quarantine_source = 'admin', quarantine_until = NULL WHERE id = $1",
             )
@@ -1168,13 +1170,15 @@ mod tests {
 
         async fn teardown(self) {
             for (id, _, _) in &self.members {
-                let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
-                    .bind(id)
-                    .execute(&self.fx.pool)
-                    .await;
+                let _ = arsenal_store::query(
+                    "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1",
+                )
+                .bind(id)
+                .execute(&self.fx.pool)
+                .await;
             }
             for (id, _, dir) in &self.members {
-                let _ = sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+                let _ = arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
                     .bind(id)
                     .execute(&self.fx.pool)
                     .await;
@@ -1288,7 +1292,7 @@ mod tests {
         )
         .await;
         env.members.push((npm_id, npm_key.clone(), npm_dir));
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'mcp_package_repos', $2)",
         )
@@ -1306,7 +1310,7 @@ mod tests {
         }]);
         env.store_doc(l2, &pinned).await;
         // l1's version as `open` stored it before #5452: a package, no pin.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{server,packages}', $2) \
              WHERE artifact_id = $1",
         )
@@ -1495,7 +1499,7 @@ mod tests {
             .await;
         assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
 
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'mcp_server_deny', '[\"com.evil/*\"]')",
         )
@@ -1548,7 +1552,7 @@ mod tests {
             ],
             "before the deny"
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'mcp_server_deny', '[\"com.evil/*\"]')",
         )
@@ -1625,7 +1629,7 @@ mod tests {
         );
         // r1's gate cannot be evaluated: an age gate it cannot enforce
         // (MCP has no upstream publish time) fails closed.
-        sqlx::query("UPDATE repositories SET age_gate_enabled = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET age_gate_enabled = true WHERE id = $1")
             .bind(env.members[r1].0)
             .execute(&env.fx.pool)
             .await

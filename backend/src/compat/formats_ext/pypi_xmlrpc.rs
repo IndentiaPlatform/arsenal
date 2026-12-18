@@ -9,9 +9,9 @@
 //! dispatch calls [`search`], so `pypi.rs` carries only the parser's
 //! `<struct>` support (wave-core review minor).
 
+use arsenal_store::StorePool;
 use axum::http::{header, HeaderMap, Method};
 use axum::response::Response;
-use sqlx::PgPool;
 
 use crate::api::handlers::error_helpers::map_db_err;
 use crate::api::handlers::pypi::{normalize_pep503, XmlRpcFault, XmlRpcValue};
@@ -179,14 +179,14 @@ fn search_hits(
 /// `search`: the releases in `repo_ids` matching `spec` (legacy PyPI
 /// XML-RPC, which Artifactory answers on the simple endpoint).
 async fn pypi_search(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[uuid::Uuid],
     spec: &SearchSpec,
 ) -> Result<Vec<SearchHit>, Response> {
     if spec.fields.is_empty() {
         return Ok(Vec::new());
     }
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<String>)> = arsenal_store::query_as(
         "SELECT a.name, a.version, MAX(am.metadata -> 'pkg_info' ->> 'summary') \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
@@ -206,7 +206,7 @@ async fn pypi_search(
 /// The native XML-RPC dispatch's `search` arm: parse the parameters and
 /// answer from the releases in `repo_ids`, or the fault.
 pub(crate) async fn search(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[uuid::Uuid],
     params: &[XmlRpcValue],
 ) -> Result<Result<XmlRpcValue, XmlRpcFault>, Response> {

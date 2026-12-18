@@ -1,6 +1,6 @@
 //! Persistence of replication targets (`compat_af_replications`, migrations 901 and 907).
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -56,9 +56,9 @@ macro_rules! columns {
     };
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     match &e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => AppError::Conflict(
+        arsenal_store::Error::Database(d) if d.is_unique_violation() => AppError::Conflict(
             "A replication with this url or replicationKey already exists".into(),
         ),
         _ => AppError::Database(e.to_string()),
@@ -66,8 +66,8 @@ fn db_err(e: sqlx::Error) -> AppError {
 }
 
 /// The targets of one repository, oldest first.
-pub async fn list(db: &PgPool, repo_id: Uuid) -> Result<Vec<Target>> {
-    sqlx::query_as::<_, Target>(concat!(
+pub async fn list(db: &StorePool, repo_id: Uuid) -> Result<Vec<Target>> {
+    arsenal_store::query_as::<_, Target>(concat!(
         "SELECT ",
         columns!(""),
         " FROM compat_af_replications WHERE repository_id = $1 ORDER BY created_at, id"
@@ -79,18 +79,18 @@ pub async fn list(db: &PgPool, repo_id: Uuid) -> Result<Vec<Target>> {
 }
 
 /// A stored target with its repository key, class and declared upstream.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 pub struct Listed {
     pub repo_key: String,
     pub upstream: Option<String>,
     pub self_source: Option<String>,
-    #[sqlx(flatten)]
+    #[store(flatten)]
     pub target: Target,
 }
 
 /// Every target of the instance, by repository key.
-pub async fn list_all(db: &PgPool) -> Result<Vec<Listed>> {
-    sqlx::query_as::<_, Listed>(concat!(
+pub async fn list_all(db: &StorePool) -> Result<Vec<Listed>> {
+    arsenal_store::query_as::<_, Listed>(concat!(
         "SELECT r.key AS repo_key, \
                 COALESCE(cfg.config->>'url', r.upstream_url) AS upstream, \
                 cfg.config->'selfUpstream'->>'key' AS self_source, ",
@@ -106,9 +106,9 @@ pub async fn list_all(db: &PgPool) -> Result<Vec<Listed>> {
 }
 
 /// Replace every target of a repository by `targets` (one transaction).
-pub async fn replace(db: &PgPool, repo_id: Uuid, targets: &[Target]) -> Result<()> {
+pub async fn replace(db: &StorePool, repo_id: Uuid, targets: &[Target]) -> Result<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    sqlx::query("DELETE FROM compat_af_replications WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM compat_af_replications WHERE repository_id = $1")
         .bind(repo_id)
         .execute(&mut *tx)
         .await
@@ -120,10 +120,10 @@ pub async fn replace(db: &PgPool, repo_id: Uuid, targets: &[Target]) -> Result<(
 }
 
 /// Write the configuration fields of existing targets (run state untouched).
-pub async fn update(db: &PgPool, targets: &[Target]) -> Result<()> {
+pub async fn update(db: &StorePool, targets: &[Target]) -> Result<()> {
     let mut tx = db.begin().await.map_err(db_err)?;
     for t in targets {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE compat_af_replications SET url = $2, username = $3, password_enc = $4, \
                     enabled = $5, cron_exp = $6, sync_deletes = $7, sync_properties = $8, \
                     sync_statistics = $9, socket_timeout_millis = $10, replication_key = $11, \
@@ -156,8 +156,11 @@ pub async fn update(db: &PgPool, targets: &[Target]) -> Result<()> {
     tx.commit().await.map_err(db_err)
 }
 
-async fn insert(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, t: &Target) -> Result<()> {
-    sqlx::query(
+async fn insert(
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
+    t: &Target,
+) -> Result<()> {
+    arsenal_store::query(
         "INSERT INTO compat_af_replications (id, repository_id, url, username, password_enc, \
                 enabled, cron_exp, sync_deletes, sync_properties, sync_statistics, \
                 socket_timeout_millis, replication_key, enable_event_replication, path_prefix, \
@@ -194,30 +197,29 @@ async fn insert(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, t: &Target) -> R
 
 /// Delete the targets of a repository (only `url` when given); the number
 /// of rows removed.
-pub async fn delete(db: &PgPool, repo_id: Uuid, url: Option<&str>) -> Result<u64> {
+pub async fn delete(db: &StorePool, repo_id: Uuid, url: Option<&str>) -> Result<u64> {
     let r = match url {
-        Some(u) => sqlx::query(
+        Some(u) => arsenal_store::query(
             "DELETE FROM compat_af_replications WHERE repository_id = $1 \
                AND rtrim(url, '/') = rtrim($2, '/')",
         )
         .bind(repo_id)
         .bind(u),
-        None => {
-            sqlx::query("DELETE FROM compat_af_replications WHERE repository_id = $1").bind(repo_id)
-        }
+        None => arsenal_store::query("DELETE FROM compat_af_replications WHERE repository_id = $1")
+            .bind(repo_id),
     };
     Ok(r.execute(db).await.map_err(db_err)?.rows_affected())
 }
 
 /// Store the outcome of a run of target `id`.
 pub async fn record_run(
-    db: &PgPool,
+    db: &StorePool,
     id: Uuid,
     status: &str,
     completed: chrono::DateTime<chrono::Utc>,
     detail: &serde_json::Value,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_af_replications SET last_status = $2, last_completed = $3, \
                 target_status = $4 WHERE id = $1",
     )
@@ -234,7 +236,7 @@ pub async fn record_run(
 /// Set `enabled` of every push target whose URL is in `include` and not in
 /// `exclude`; the number of rows changed.
 pub async fn set_enabled(
-    db: &PgPool,
+    db: &StorePool,
     include: &[String],
     exclude: &[String],
     enabled: bool,
@@ -244,7 +246,7 @@ pub async fn set_enabled(
             .map(|u| u.trim_end_matches('/').to_string())
             .collect()
     };
-    let r = sqlx::query(
+    let r = arsenal_store::query(
         "UPDATE compat_af_replications SET enabled = $3, updated_at = now() \
           WHERE url IS NOT NULL AND rtrim(url, '/') = ANY($1) \
             AND NOT (rtrim(url, '/') = ANY($2))",
@@ -263,13 +265,13 @@ mod tests {
     use super::*;
     use crate::compat::replication::model::{render_status, NEVER_RUN};
 
-    async fn pool() -> Option<PgPool> {
+    async fn pool() -> Option<StorePool> {
         crate::testing::try_pool_with(2).await
     }
 
-    async fn repo(db: &PgPool) -> Uuid {
+    async fn repo(db: &StorePool) -> Uuid {
         let key = format!("repl-store-{}", Uuid::new_v4().simple());
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO repositories (key, name, format, repo_type, storage_path) \
              VALUES ($1, $1, 'generic', 'local', $1) RETURNING id",
         )
@@ -314,7 +316,7 @@ mod tests {
         assert_eq!(delete(&db, id, b.url.as_deref()).await.unwrap(), 1);
         assert_eq!(list(&db, id).await.unwrap().len(), 1);
         assert_eq!(delete(&db, id, None).await.unwrap(), 1);
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(&db)
             .await

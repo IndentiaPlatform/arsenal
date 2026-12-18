@@ -75,7 +75,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.id, again.id);
         assert_eq!(first.key, SUPPORT_BUNDLE_REPO);
-        let pkg: String = sqlx::query_scalar(
+        let pkg: String = arsenal_store::query_scalar(
             "SELECT package_type FROM compat_repo_config WHERE repository_id = $1",
         )
         .bind(first.id)

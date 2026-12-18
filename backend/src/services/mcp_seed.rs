@@ -23,8 +23,8 @@
 //!
 //! `GET .../mcp/seed/{job_id}` reads the job.
 
+use arsenal_store::StorePool;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -102,7 +102,7 @@ pub struct SeedJob {
     pub items: Vec<SeedItem>,
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -190,7 +190,7 @@ pub async fn start(
         })
         .collect();
     let total = items.len();
-    let job_id: Uuid = sqlx::query_scalar(
+    let job_id: Uuid = arsenal_store::query_scalar(
         "INSERT INTO mcp_remote_seed_jobs (repository_id, items, reason, created_by) \
          VALUES ($1, $2, $3, $4) RETURNING id",
     )
@@ -212,7 +212,7 @@ pub async fn start(
     tokio::spawn(async move {
         if let Err(e) = run(&state, &repo, job_id, items, reason, actor).await {
             tracing::warn!(job_id = %job_id, error = %e, "MCP seed job failed");
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE mcp_remote_seed_jobs SET status = 'failed', error = $2, \
                      finished_at = NOW() WHERE id = $1",
             )
@@ -225,8 +225,8 @@ pub async fn start(
     Ok(accepted)
 }
 
-async fn save_items(db: &PgPool, job_id: Uuid, items: &[SeedItem]) -> Result<()> {
-    sqlx::query("UPDATE mcp_remote_seed_jobs SET items = $2 WHERE id = $1")
+async fn save_items(db: &StorePool, job_id: Uuid, items: &[SeedItem]) -> Result<()> {
+    arsenal_store::query("UPDATE mcp_remote_seed_jobs SET items = $2 WHERE id = $1")
         .bind(job_id)
         .bind(serde_json::to_value(items).unwrap_or_default())
         .execute(db)
@@ -243,7 +243,7 @@ async fn run(
     reason: Option<String>,
     actor: Uuid,
 ) -> Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE mcp_remote_seed_jobs SET status = 'running', started_at = NOW() WHERE id = $1",
     )
     .bind(job_id)
@@ -270,7 +270,7 @@ async fn run(
         }
         save_items(&state.db, job_id, &items).await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE mcp_remote_seed_jobs SET status = 'completed', finished_at = NOW() WHERE id = $1",
     )
     .bind(job_id)
@@ -410,7 +410,7 @@ fn approved_pin(item: &catalog::CatalogItem, version: &str) -> bool {
 }
 
 /// Read a seed job of `repo`.
-pub async fn load(db: &PgPool, repo: &RepoInfo, job_id: Uuid) -> Result<SeedJob> {
+pub async fn load(db: &StorePool, repo: &RepoInfo, job_id: Uuid) -> Result<SeedJob> {
     type Row = (
         String,
         serde_json::Value,
@@ -419,7 +419,7 @@ pub async fn load(db: &PgPool, repo: &RepoInfo, job_id: Uuid) -> Result<SeedJob>
         Option<chrono::DateTime<chrono::Utc>>,
         Option<chrono::DateTime<chrono::Utc>>,
     );
-    let row: Option<Row> = sqlx::query_as(
+    let row: Option<Row> = arsenal_store::query_as(
         "SELECT status, items, error, created_at, started_at, finished_at \
            FROM mcp_remote_seed_jobs WHERE id = $1 AND repository_id = $2",
     )

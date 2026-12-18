@@ -33,8 +33,8 @@ use arsenal_backend::{
     },
     services::auth_service::Claims,
 };
+use arsenal_store::StorePool;
 use jsonwebtoken::{encode, EncodingKey, Header};
-use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request};
@@ -109,7 +109,7 @@ fn admin_request<T>(msg: T) -> Request<T> {
 /// have a principal to authorize. Registering the raw services without this
 /// interceptor (as this harness did before) makes every RPC fail closed with
 /// `Unauthenticated`.
-async fn start_test_server(pool: PgPool) -> Channel {
+async fn start_test_server(pool: StorePool) -> Channel {
     // Find an available port
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

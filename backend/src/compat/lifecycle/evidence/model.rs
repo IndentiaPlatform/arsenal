@@ -212,7 +212,7 @@ pub fn prepare_body(
 }
 
 /// One stored evidence entry, joined with the bundle version it belongs to.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct EvidenceRow {
     pub id: String,
     pub subject_repository_key: String,

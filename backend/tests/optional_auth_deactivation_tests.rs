@@ -30,10 +30,10 @@
 //! (silently anonymous), the exact failure the release-gate test
 //! captures.
 //!
-//! Requires PostgreSQL with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test optional_auth_deactivation_tests -- --ignored
 //! ```
 
@@ -41,10 +41,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::{middleware, routing::get, Router};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -63,11 +63,11 @@ fn test_config() -> Arc<Config> {
     Arc::new(Config::from_env().expect("Config::from_env"))
 }
 
-async fn insert_active_user(pool: &PgPool, suffix: &str) -> Uuid {
+async fn insert_active_user(pool: &StorePool, suffix: &str) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("ak1371-{}-{}", suffix, &id.to_string()[..8]);
     let email = format!("{}@test.local", username);
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, is_admin, is_active, auth_provider)
         VALUES ($1, $2, $3, NULL, false, true, 'local')
@@ -82,20 +82,20 @@ async fn insert_active_user(pool: &PgPool, suffix: &str) -> Uuid {
     id
 }
 
-async fn set_user_inactive(pool: &PgPool, user_id: Uuid) {
-    sqlx::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
+async fn set_user_inactive(pool: &StorePool, user_id: Uuid) {
+    arsenal_store::query("UPDATE users SET is_active = false, updated_at = NOW() WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
         .expect("deactivate user");
 }
 
-async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
-    let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+async fn cleanup_user(pool: &StorePool, user_id: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM api_tokens WHERE user_id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
@@ -162,11 +162,11 @@ async fn run_probe(app: Router, bearer: &str) -> (StatusCode, String) {
 #[tokio::test]
 #[ignore]
 async fn deactivated_users_api_token_is_rejected_on_optional_auth_route() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -239,11 +239,11 @@ async fn deactivated_users_api_token_is_rejected_on_optional_auth_route() {
 #[tokio::test]
 #[ignore]
 async fn absent_credential_still_passes_through_anonymously() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -281,11 +281,11 @@ async fn absent_credential_still_passes_through_anonymously() {
 #[tokio::test]
 #[ignore]
 async fn invalid_authorization_scheme_is_rejected_with_401() {
-    let url = match std::env::var("DATABASE_URL") {
+    let url = match std::env::var("INDENTIADB_URL") {
         Ok(v) => v,
         Err(_) => return,
     };
-    let pool = match PgPool::connect(&url).await {
+    let pool = match StorePool::connect(&url).await {
         Ok(p) => p,
         Err(_) => return,
     };

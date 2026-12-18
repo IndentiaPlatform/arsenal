@@ -94,13 +94,14 @@ pub async fn issue_encrypted_password(
     if let Some(message) = encrypted_password_refusal(user) {
         return Err(ArtifactoryError::forbidden(message));
     }
-    let (provider, password_hash): (String, Option<String>) =
-        sqlx::query_as("SELECT auth_provider::text, password_hash FROM users WHERE id = $1")
-            .bind(user.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(|| ArtifactoryError::not_found("User not found"))?;
+    let (provider, password_hash): (String, Option<String>) = arsenal_store::query_as(
+        "SELECT auth_provider::text, password_hash FROM users WHERE id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| ArtifactoryError::not_found("User not found"))?;
     let password_hash = match local_password_hash(&provider, password_hash) {
         Ok(hash) => hash,
         Err(message) => {
@@ -167,10 +168,10 @@ fn local_password_hash(provider: &str, hash: Option<String>) -> Result<String, &
 /// validation outlives the revocation; before commit the revocation could
 /// still roll back.
 pub async fn revoke_encrypted_passwords(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut arsenal_store::StoreConnection,
     user_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "UPDATE api_tokens SET revoked_at = NOW() \
          WHERE user_id = $1 AND name = $2 AND revoked_at IS NULL RETURNING id",
     )
@@ -232,7 +233,7 @@ pub fn derive_encrypted_password(secret: &str, user_id: Uuid, password_hash: &st
 /// and that it carries `value`: reuse it when its prefix matches, else
 /// revoke the stale ones (a changed password) and mint `value`.
 async fn ensure_token(state: &SharedState, user_id: Uuid, value: &str) -> Result<(), AppError> {
-    let live: Vec<(Uuid, String)> = sqlx::query_as(
+    let live: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT id, token_prefix FROM api_tokens \
          WHERE user_id = $1 AND name = $2 AND revoked_at IS NULL \
            AND (expires_at IS NULL OR expires_at > NOW())",

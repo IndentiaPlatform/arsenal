@@ -15,6 +15,7 @@
 //!
 //! `cancelRepositoryIndex/<repo>` lives in [`super::artifact_info`].
 
+use arsenal_store::StorePool;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -22,7 +23,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use serde_json::{Map, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::XrayError;
@@ -75,12 +75,14 @@ pub fn watch_name(body: &Map<String, Value>) -> Option<&str> {
         .filter(|n| !n.is_empty())
 }
 
-async fn watch_exists(db: &PgPool, name: &str) -> XResult<bool> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM compat_xr_watches WHERE name = $1)")
-        .bind(name)
-        .fetch_one(db)
-        .await
-        .map_err(db_error)
+async fn watch_exists(db: &StorePool, name: &str) -> XResult<bool> {
+    arsenal_store::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM compat_xr_watches WHERE name = $1)",
+    )
+    .bind(name)
+    .fetch_one(db)
+    .await
+    .map_err(db_error)
 }
 
 async fn apply(state: &SharedState, body: &Bytes) -> XResult<Response> {

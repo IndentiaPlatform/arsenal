@@ -82,8 +82,8 @@ fn body_object(body: &Bytes) -> Result<Map<String, Value>, XrayError> {
 
 /// Distinct blobs of live artifacts with a finding for `id` (issue id, key
 /// or alias such as a CVE).
-async fn blob_count(db: &sqlx::PgPool, id: &str) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
+async fn blob_count(db: &arsenal_store::StorePool, id: &str) -> arsenal_store::Result<i64> {
+    arsenal_store::query_scalar(
         "SELECT count(DISTINCT COALESCE(a.checksum_sha256::text, a.id::text)) \
          FROM compat_xr_findings f \
          JOIN compat_xr_issues i ON i.issue_id = f.issue_id \

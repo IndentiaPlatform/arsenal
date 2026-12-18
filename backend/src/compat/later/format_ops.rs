@@ -68,7 +68,7 @@ fn text_plain(status: StatusCode, body: String) -> Response {
 
 /// `(format, repo_type)` of the live repository `key`.
 async fn repo_kind(state: &SharedState, key: &str) -> Option<(String, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT format::text, repo_type::text FROM repositories \
          WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )

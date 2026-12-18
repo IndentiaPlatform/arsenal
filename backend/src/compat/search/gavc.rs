@@ -133,7 +133,7 @@ async fn matching(
     };
     let items = ctx.items(&repos_param(q), &filter, false).await?;
     let ids: Vec<Uuid> = items.iter().map(|i| i.repo_id).collect();
-    let maven: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+    let maven: std::collections::HashSet<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM repositories WHERE id = ANY($1) AND format::text = ANY($2)",
     )
     .bind(&ids)

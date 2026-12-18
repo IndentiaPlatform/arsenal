@@ -20,10 +20,10 @@
 //! 6. Private repo with valid auth runs the handler (no 401).
 //! 7. Public repo with no auth runs the handler (no 401).
 //!
-//! These tests require a PostgreSQL database with all migrations applied:
+//! These tests require an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test conan_error_paths_tests -- --ignored
 //! ```
 
@@ -32,11 +32,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::middleware;
 use axum::Router;
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -52,7 +52,7 @@ use arsenal_backend::services::auth_service::AuthService;
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -67,16 +67,16 @@ fn basic_auth_header(username: &str, password: &str) -> String {
     format!("Basic {}", encoded)
 }
 
-async fn connect_pool() -> PgPool {
-    PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+async fn connect_pool() -> StorePool {
+    StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap()
 }
 
-async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+async fn create_test_user(pool: &StorePool, username: &str, password: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash(password, 4).expect("bcrypt hash failed");
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
         VALUES ($1, $2, $3, $4, 'local', true, true)
@@ -95,13 +95,17 @@ async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid
 /// Insert a Conan repo. `is_public=false` produces a private repo so the
 /// visibility middleware requires auth. The repo key is UUID-suffixed to
 /// avoid collisions with concurrent tests.
-async fn create_conan_repo(pool: &PgPool, name: &str, is_public: bool) -> (Uuid, String, PathBuf) {
+async fn create_conan_repo(
+    pool: &StorePool,
+    name: &str,
+    is_public: bool,
+) -> (Uuid, String, PathBuf) {
     let id = Uuid::new_v4();
     let key = format!("conan-err-{}", &id.to_string()[..8]);
     let storage_path = std::env::temp_dir().join(format!("conan-err-{}", id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $3, $4, 'local', 'conan', $5)",
     )
@@ -117,29 +121,29 @@ async fn create_conan_repo(pool: &PgPool, name: &str, is_public: bool) -> (Uuid,
     (id, key, storage_path)
 }
 
-async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-    let _ = sqlx::query(
+async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+    let _ = arsenal_store::query(
         "DELETE FROM artifact_metadata WHERE artifact_id IN \
          (SELECT id FROM artifacts WHERE repository_id = $1)",
     )
     .bind(repo_id)
     .execute(pool)
     .await;
-    let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -217,7 +221,7 @@ async fn test_990_upload_to_nonexistent_repo_returns_404() {
     );
 
     let _ = std::fs::remove_dir_all(&storage_path);
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&pool)
         .await;
@@ -421,7 +425,7 @@ async fn test_1808_unknown_repo_no_auth_matches_private_401() {
     );
 
     let _ = std::fs::remove_dir_all(&storage_path);
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await;
@@ -454,7 +458,7 @@ async fn test_1046_private_repo_no_auth_returns_401() {
     );
 
     let _ = std::fs::remove_dir_all(&storage_path);
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await;
@@ -523,7 +527,7 @@ async fn test_1046_public_repo_no_auth_reaches_handler() {
     );
 
     let _ = std::fs::remove_dir_all(&storage_path);
-    let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+    let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(&pool)
         .await;

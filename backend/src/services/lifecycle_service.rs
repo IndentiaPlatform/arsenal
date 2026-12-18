@@ -60,9 +60,9 @@
 //! the `proxy_cache` submodule. Those entries are reported under
 //! `PolicyExecutionResult::proxy_cache`, separately from artifacts.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use std::str::FromStr;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
@@ -199,7 +199,7 @@ macro_rules! policy_filter_predicate {
 
 /// Bind a [`PolicyFilters`] to the four consecutive parameters a
 /// [`policy_filter_predicate!`] expansion expects. Works for both
-/// `sqlx::query` and `sqlx::query_as` builders.
+/// `arsenal_store::query` and `arsenal_store::query_as` builders.
 macro_rules! bind_policy_filters {
     ($query:expr, $filters:expr) => {
         $query
@@ -993,7 +993,7 @@ pub(crate) fn parse_i64_field(
 
 /// Pull a non-empty regex pattern string from `policy.config["pattern"]`.
 /// The pattern is a PostgreSQL regex, compiled by PostgreSQL when the policy
-/// is created or updated (`validate_regexes_in_postgres`, #4461) and again by
+/// is created or updated (`validate_registry_regexes`, #4461) and again by
 /// `name ~ $2` / `name !~ $2`, so the field is only required to be a string
 /// here.
 pub(crate) fn parse_pattern_field(
@@ -1235,7 +1235,7 @@ pub(crate) fn parse_match(
     let version_pattern = parse_match_string(map, "version_pattern")?;
     let name_pattern = parse_match_string(map, "name_pattern")?;
     // Not compiled here: the pattern is a PostgreSQL regex, compiled by
-    // PostgreSQL at create/update time (`validate_regexes_in_postgres`). The
+    // PostgreSQL at create/update time (`validate_registry_regexes`). The
     // Rust `regex` crate both accepts patterns PostgreSQL rejects and rejects
     // valid ones such as the `\y` word boundary (#4461).
     if let Some(pattern) = &version_pattern {
@@ -1369,7 +1369,7 @@ pub(crate) fn select_size_quota_evictions(
 }
 
 /// A reusable policy with explicit global opt-in or repository assignments.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, arsenal_store::FromRow, ToSchema)]
 pub struct LifecyclePolicy {
     pub id: Uuid,
     /// Deprecated singleton projection. NULL does not indicate global scope.
@@ -1457,21 +1457,21 @@ pub struct PolicyExecutionResult {
 }
 
 /// Aggregate count and bytes for policy matching queries.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct CountBytes {
     pub count: i64,
     pub bytes: i64,
 }
 
 /// Candidate artifact for size quota eviction.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct SizeCandidate {
     pub id: Uuid,
     pub size_bytes: i64,
 }
 
 /// Total usage for a repository.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct UsageTotal {
     pub total: i64,
 }
@@ -1498,7 +1498,7 @@ pub(crate) fn mcp_skip_note(skipped: usize) -> String {
 }
 
 pub struct LifecycleService {
-    db: PgPool,
+    db: StorePool,
     /// Owner of the proxy-cache store, for evicting Remote repositories'
     /// cached objects (#3734). See [`LifecycleService::with_proxy_service`].
     proxy_service: Option<std::sync::Arc<crate::services::proxy_service::ProxyService>>,
@@ -1511,7 +1511,7 @@ pub struct LifecycleService {
 }
 
 impl LifecycleService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self {
             db,
             proxy_service: None,
@@ -1654,7 +1654,7 @@ impl LifecycleService {
             result.proxy_cache.absorb(cache);
         }
         if !dry_run {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE lifecycle_policies SET last_run_at = NOW(), last_run_items_removed = $2 WHERE id = $1",
             )
             .bind(id)
@@ -1677,7 +1677,7 @@ impl LifecycleService {
         if formats.is_empty() || repositories.is_empty() {
             return Ok(repositories);
         }
-        let in_scope: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+        let in_scope: std::collections::HashSet<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM repositories WHERE id = ANY($1) AND format::TEXT = ANY($2)",
         )
         .bind(&repositories)
@@ -1704,14 +1704,15 @@ impl LifecycleService {
         if repositories.is_empty() {
             return Ok((repositories, 0));
         }
-        let mcp: std::collections::HashSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM repositories WHERE id = ANY($1) AND format = 'mcp'")
-                .bind(&repositories)
-                .fetch_all(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .into_iter()
-                .collect();
+        let mcp: std::collections::HashSet<Uuid> = arsenal_store::query_scalar(
+            "SELECT id FROM repositories WHERE id = ANY($1) AND format = 'mcp'",
+        )
+        .bind(&repositories)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .into_iter()
+        .collect();
         repositories.retain(|id| !mcp.contains(id));
         Ok((repositories, mcp.len()))
     }
@@ -1758,7 +1759,7 @@ impl LifecycleService {
         // The transaction's own timestamp: migration 261's trigger stamps
         // every row this transaction soft-deletes with exactly this
         // `deleted_at`, which is how step 3 finds them (#5676).
-        let deleted_at: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+        let deleted_at: DateTime<Utc> = arsenal_store::query_scalar("SELECT NOW()")
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1807,7 +1808,7 @@ impl LifecycleService {
     /// [`ArtifactService::retract_deleted_versions`]: crate::services::artifact_service::ArtifactService::retract_deleted_versions
     async fn retract_swept_versions(&self, repository_id: Uuid, deleted_at: DateTime<Utc>) {
         use crate::services::artifact_service::{ArtifactService, DeletedVersion};
-        let swept: Vec<DeletedVersion> = match sqlx::query_as(
+        let swept: Vec<DeletedVersion> = match arsenal_store::query_as(
             "SELECT DISTINCT name, path, version FROM artifacts \
              WHERE repository_id = $1 AND is_deleted = true AND deleted_at >= $2",
         )
@@ -1837,17 +1838,18 @@ impl LifecycleService {
         let Some(cache) = self.npm_packument_cache.as_ref() else {
             return;
         };
-        let swept: std::result::Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
-            "SELECT DISTINCT r.key, a.path FROM artifacts a \
+        let swept: std::result::Result<Vec<(String, String)>, arsenal_store::Error> =
+            arsenal_store::query_as(
+                "SELECT DISTINCT r.key, a.path FROM artifacts a \
              JOIN repositories r ON r.id = a.repository_id \
              WHERE a.repository_id = $1 AND r.format::text = ANY($3) \
                AND a.is_deleted = true AND a.deleted_at >= $2",
-        )
-        .bind(repository_id)
-        .bind(deleted_at)
-        .bind(crate::api::handlers::npm::NPM_FAMILY_FORMATS)
-        .fetch_all(&self.db)
-        .await;
+            )
+            .bind(repository_id)
+            .bind(deleted_at)
+            .bind(crate::api::handlers::npm::NPM_FAMILY_FORMATS)
+            .fetch_all(&self.db)
+            .await;
         let swept = match swept {
             Ok(rows) => rows,
             Err(e) => {
@@ -1879,11 +1881,11 @@ impl LifecycleService {
     }
 
     /// Dispatch to the per-type implementation against a single
-    /// `PgConnection`. Real runs pass `&mut *tx` (a transaction
+    /// `StoreConnection`. Real runs pass `&mut *tx` (a transaction
     /// re-borrowed as a connection) so the per-type soft-delete and the
     /// cascade share one transactional scope.
     async fn dispatch_execute(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -1920,10 +1922,10 @@ impl LifecycleService {
     /// filter): if a crash leaves orphan `oci_tags` rows between the two
     /// transactions, the next policy run's cascade sweep reclaims them.
     async fn cascade_oci_tags_cleanup_tx(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         scope: CascadeScope,
     ) -> Result<u64> {
-        let removed = sqlx::query(CASCADE_OCI_TAGS_SQL)
+        let removed = arsenal_store::query(CASCADE_OCI_TAGS_SQL)
             .bind(scope.repo_filter())
             .execute(&mut *conn)
             .await
@@ -2123,7 +2125,7 @@ impl LifecycleService {
     }
 
     async fn execute_max_age(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -2151,7 +2153,7 @@ impl LifecycleService {
     /// something matched) soft-delete with the twin statement under the
     /// identical binds.
     async fn count_then_soft_delete(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
         (select_sql, update_sql): (&'static str, &'static str),
@@ -2177,14 +2179,14 @@ impl LifecycleService {
             }};
         }
 
-        let matched = bind_retention!(sqlx::query_as::<_, CountBytes>(select_sql))
+        let matched = bind_retention!(arsenal_store::query_as::<_, CountBytes>(select_sql))
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         let mut removed = 0i64;
         if !dry_run && matched.count > 0 {
-            removed = bind_retention!(sqlx::query(update_sql))
+            removed = bind_retention!(arsenal_store::query(update_sql))
                 .execute(&mut *conn)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?
@@ -2201,7 +2203,7 @@ impl LifecycleService {
     }
 
     async fn execute_max_versions(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -2230,7 +2232,7 @@ impl LifecycleService {
         // stored by digest without an `oci_tags` row. The tag regex excludes
         // `/`, so an untagged synthetic name with a registry port, such as
         // `registry:5000/team/image`, cannot collapse to just `registry`.
-        let matched = sqlx::query_as::<_, CountBytes>(concat!(
+        let matched = arsenal_store::query_as::<_, CountBytes>(concat!(
             max_versions_ranked_cte!(),
             "SELECT COUNT(*) as count, COALESCE(SUM(size_bytes), 0)::BIGINT as bytes\n\
              FROM ranked\n\
@@ -2243,7 +2245,7 @@ impl LifecycleService {
 
         let mut removed = 0i64;
         if !dry_run && matched.count > 0 {
-            let update = sqlx::query(concat!(
+            let update = arsenal_store::query(concat!(
                 max_versions_ranked_cte!(),
                 "UPDATE artifacts SET is_deleted = true, updated_at = NOW()\n\
                  WHERE id IN (SELECT id FROM ranked WHERE rn > $2)\n"
@@ -2265,7 +2267,7 @@ impl LifecycleService {
     }
 
     async fn execute_no_downloads(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -2274,7 +2276,7 @@ impl LifecycleService {
         let repo_filter = policy.repository_id;
         let filters = parse_policy_filters(&policy.config)?;
 
-        let matched = sqlx::query_as::<_, CountBytes>(NO_DOWNLOADS_SELECT_SQL);
+        let matched = arsenal_store::query_as::<_, CountBytes>(NO_DOWNLOADS_SELECT_SQL);
         let matched = bind_policy_filters!(matched.bind(repo_filter).bind(days), filters)
             .fetch_one(&mut *conn)
             .await
@@ -2282,7 +2284,7 @@ impl LifecycleService {
 
         let mut removed = 0i64;
         if !dry_run && matched.count > 0 {
-            let update = sqlx::query(NO_DOWNLOADS_UPDATE_SQL);
+            let update = arsenal_store::query(NO_DOWNLOADS_UPDATE_SQL);
             let result = bind_policy_filters!(update.bind(repo_filter).bind(days), filters)
                 .execute(&mut *conn)
                 .await
@@ -2300,7 +2302,7 @@ impl LifecycleService {
     }
 
     async fn execute_tag_pattern_keep(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -2314,7 +2316,7 @@ impl LifecycleService {
     }
 
     async fn execute_tag_pattern_delete(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -2330,7 +2332,7 @@ impl LifecycleService {
     /// chosen by the caller (never user input), so interpolating it into the
     /// SQL text is safe; the pattern itself is always a bound parameter.
     async fn execute_tag_pattern(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
         pattern: &str,
@@ -2354,7 +2356,8 @@ impl LifecycleService {
             {select_exclusion}
             "#
         );
-        let matched = sqlx::query_as::<_, CountBytes>(sqlx::AssertSqlSafe(&*select_sql));
+        let matched =
+            arsenal_store::query_as::<_, CountBytes>(arsenal_store::AssertSqlSafe(&*select_sql));
         let matched = bind_policy_filters!(matched.bind(repo_filter).bind(pattern), filters)
             .fetch_one(&mut *conn)
             .await
@@ -2371,7 +2374,7 @@ impl LifecycleService {
                 {update_exclusion}
                 "#
             );
-            let update = sqlx::query(sqlx::AssertSqlSafe(&*update_sql));
+            let update = arsenal_store::query(arsenal_store::AssertSqlSafe(&*update_sql));
             let result = bind_policy_filters!(update.bind(repo_filter).bind(pattern), filters)
                 .execute(&mut *conn)
                 .await
@@ -2389,7 +2392,7 @@ impl LifecycleService {
     }
 
     async fn execute_size_quota(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
     ) -> Result<PolicyExecutionResult> {
@@ -2410,7 +2413,7 @@ impl LifecycleService {
         let filters = parse_policy_filters(&policy.config)?;
 
         // Get current usage
-        let usage = sqlx::query_as::<_, UsageTotal>(
+        let usage = arsenal_store::query_as::<_, UsageTotal>(
             r#"
             SELECT COALESCE(SUM(size_bytes), 0)::BIGINT as total
             FROM artifacts
@@ -2431,19 +2434,15 @@ impl LifecycleService {
         // Find least-recently-used artifacts to evict first (LRU).
         // Never-downloaded artifacts are evicted before downloaded ones,
         // then by least-recent download, then by creation time as tiebreaker.
-        let candidates = sqlx::query_as::<_, SizeCandidate>(concat!(
+        let candidates = arsenal_store::query_as::<_, SizeCandidate>(concat!(
             r#"
             SELECT a.id, a.size_bytes
             FROM artifacts a
-            LEFT JOIN LATERAL (
-                SELECT MAX(ds.downloaded_at) AS last_downloaded_at
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds ON true
             WHERE a.repository_id = $1 AND a.is_deleted = false
             "#,
             policy_filter_predicate!("a.", "$2", "$3", "$4", "$5", "$6"),
-            "ORDER BY ds.last_downloaded_at ASC NULLS FIRST, a.created_at ASC\n"
+            "ORDER BY (SELECT MAX(ds.downloaded_at) FROM download_statistics ds \
+             WHERE ds.artifact_id = a.id) ASC NULLS FIRST, a.created_at ASC, a.id ASC\n"
         ));
         let candidates = bind_policy_filters!(candidates.bind(repo_id), filters)
             .fetch_all(&mut *conn)
@@ -2462,7 +2461,7 @@ impl LifecycleService {
         let mut removed = 0i64;
 
         if !dry_run && !to_remove.is_empty() {
-            let result = sqlx::query(
+            let result = arsenal_store::query(
                 "UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)",
             )
             .bind(&to_remove)
@@ -2625,12 +2624,12 @@ pub use proxy_cache::ProxyCacheExecutionResult;
 pub use regexes::warn_invalid_lifecycle_regexes;
 #[cfg(test)]
 pub(crate) use regexes::{
-    compile_in_postgres, has_backspace_escape, invalid_regex_policies, postgres_regex_error,
+    compile_registry_regex, has_backspace_escape, invalid_regex_policies, map_regex_error,
     StoredRegexIssue, StoredRegexProblem, MAX_REGEX_BYTES,
 };
 pub(crate) use regexes::{
     live_run_refusal, policy_regexes, reject_backspace_escape, reject_static_regex_problems,
-    stored_regex_problems, validate_regexes_in_postgres, MAX_VERSION_PATTERNS,
+    stored_regex_problems, validate_registry_regexes, MAX_VERSION_PATTERNS,
 };
 
 #[cfg(ak_test_shard = "services-1")]
@@ -2641,13 +2640,13 @@ mod tests {
     use serde_json::json;
 
     // Helper: create a minimal LifecycleService for calling validate_policy_config.
-    // PgPool::connect_lazy requires a Tokio context, so these tests use #[tokio::test].
+    // StorePool::connect_lazy requires a Tokio context, so these tests use #[tokio::test].
     pub(super) fn make_service_for_validation() -> LifecycleService {
         // Fake-DB pool: any test that reaches the INSERT is asserting on the
         // Database error, so fail acquires in 1s, not sqlx's default 30s.
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = arsenal_store::driver::PoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_lazy("postgres://fake:fake@localhost/fake")
+            .connect_lazy("http://127.0.0.1:1")
             .expect("connect_lazy should not fail");
         LifecycleService::new(pool)
     }
@@ -2711,10 +2710,12 @@ mod tests {
         }
     }
 
-    pub(super) async fn insert_max_age_test_repository(conn: &mut sqlx::PgConnection) -> Uuid {
+    pub(super) async fn insert_max_age_test_repository(
+        conn: &mut arsenal_store::StoreConnection,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("max-age-test-{id}");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO repositories (id, key, name, storage_path, repo_type, format)
             VALUES ($1, $2, $2, $3, 'local', 'docker')
@@ -2730,7 +2731,7 @@ mod tests {
     }
 
     pub(super) async fn insert_max_age_test_artifact(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         repository_id: Uuid,
         path: &str,
         version: &str,
@@ -2738,7 +2739,7 @@ mod tests {
         days_ago: i32,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -2766,14 +2767,14 @@ mod tests {
     }
 
     async fn insert_max_age_test_tag(
-        conn: &mut sqlx::PgConnection,
+        conn: &mut arsenal_store::StoreConnection,
         repository_id: Uuid,
         image: &str,
         reference: &str,
         manifest_digest: &str,
         days_ago: i32,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_tags (
                 repository_id, name, tag, manifest_digest,
@@ -2915,15 +2916,15 @@ mod tests {
         assert_eq!(fallback_execution.artifacts_matched, 1);
         assert_eq!(fallback_execution.artifacts_removed, 1);
         assert_eq!(fallback_execution.bytes_freed, 123);
-        assert!(
-            sqlx::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
-                .bind(untagged_artifact_id)
-                .fetch_one(&mut *tx)
-                .await
-                .expect("failed to inspect untagged digest artifact")
-        );
+        assert!(arsenal_store::query_scalar::<_, bool>(
+            "SELECT is_deleted FROM artifacts WHERE id = $1"
+        )
+        .bind(untagged_artifact_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("failed to inspect untagged digest artifact"));
         for artifact_id in &retained_artifact_ids {
-            assert!(!sqlx::query_scalar::<_, bool>(
+            assert!(!arsenal_store::query_scalar::<_, bool>(
                 "SELECT is_deleted FROM artifacts WHERE id = $1"
             )
             .bind(artifact_id)
@@ -2932,7 +2933,7 @@ mod tests {
             .expect("failed to inspect retained OCI artifact"));
         }
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_tags SET updated_at = NOW() - INTERVAL '91 days' \
              WHERE repository_id = $1",
         )
@@ -2948,7 +2949,7 @@ mod tests {
         assert_eq!(executed.artifacts_removed, 4);
         assert_eq!(executed.bytes_freed, 492);
         for artifact_id in retained_artifact_ids {
-            assert!(sqlx::query_scalar::<_, bool>(
+            assert!(arsenal_store::query_scalar::<_, bool>(
                 "SELECT is_deleted FROM artifacts WHERE id = $1"
             )
             .bind(artifact_id)
@@ -2989,13 +2990,13 @@ mod tests {
         assert_eq!(executed.artifacts_matched, 1);
         assert_eq!(executed.artifacts_removed, 1);
         assert_eq!(executed.bytes_freed, 123);
-        assert!(
-            sqlx::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
-                .bind(artifact_id)
-                .fetch_one(&mut *tx)
-                .await
-                .expect("failed to inspect global artifact")
-        );
+        assert!(arsenal_store::query_scalar::<_, bool>(
+            "SELECT is_deleted FROM artifacts WHERE id = $1"
+        )
+        .bind(artifact_id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("failed to inspect global artifact"));
 
         tx.rollback().await.expect("failed to roll back test data");
     }
@@ -3131,7 +3132,7 @@ mod tests {
         let suffix = repository_id.simple();
         let repository_key = format!("lifecycle-podman-{suffix}");
         // podman, deliberately NOT docker.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'podman'::repository_format)",
         )
@@ -3155,7 +3156,7 @@ mod tests {
         for (name, version, age_days, tag_push_hours) in rows {
             let artifact_id = Uuid::new_v4();
             let image = name.split(':').next().unwrap().to_string();
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, path, name, version, size_bytes,
@@ -3178,7 +3179,7 @@ mod tests {
             .expect("insert oci manifest artifact");
 
             if let Some(hours) = tag_push_hours {
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, updated_at) \
                      VALUES ($1, $2, $3, $4, $5)",
                 )
@@ -3215,7 +3216,7 @@ mod tests {
             .await
             .expect("execute lifecycle policy");
 
-        let states: Vec<(String, bool)> = sqlx::query_as(
+        let states: Vec<(String, bool)> = arsenal_store::query_as(
             "SELECT name, is_deleted FROM artifacts \
              WHERE repository_id = $1 ORDER BY name",
         )
@@ -3261,7 +3262,7 @@ mod tests {
             "cosign attestation must not be pruned: {states:?}"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repository_id)
             .execute(&pool)
             .await;
@@ -3281,7 +3282,7 @@ mod tests {
         let repository_id = Uuid::new_v4();
         let suffix = repository_id.simple();
         let repository_key = format!("lifecycle-docker-tags-{suffix}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format)",
         )
@@ -3339,7 +3340,7 @@ mod tests {
         for (name, version, age_days) in artifacts {
             let artifact_id = Uuid::new_v4();
             let path = format!("v2/{name}/manifests/{version}");
-            sqlx::query(
+            arsenal_store::query(
                 r#"
                 INSERT INTO artifacts (
                     id, repository_id, path, name, version, size_bytes,
@@ -3386,7 +3387,7 @@ mod tests {
         assert_eq!(execution.artifacts_matched, 2);
         assert_eq!(execution.artifacts_removed, 2);
 
-        let states: Vec<(String, bool)> = sqlx::query_as(
+        let states: Vec<(String, bool)> = arsenal_store::query_as(
             "SELECT name, is_deleted FROM artifacts \
              WHERE repository_id = $1 ORDER BY name",
         )
@@ -3407,7 +3408,7 @@ mod tests {
         expected.sort_by(|left, right| left.0.cmp(&right.0));
         assert_eq!(states, expected);
 
-        sqlx::query("DELETE FROM repositories WHERE id = $1")
+        arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repository_id)
             .execute(&pool)
             .await
@@ -3420,12 +3421,12 @@ mod tests {
     /// Returns the repository id. Every row is named after the artifactId
     /// only, exactly as the Maven upload handler stores it.
     async fn seed_maven_releases_5771(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         releases: &[(&str, &str, &str, i64)],
     ) -> Uuid {
         let repository_id = Uuid::new_v4();
         let key = format!("lifecycle-maven-{}", repository_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'maven'::repository_format)",
         )
@@ -3443,7 +3444,7 @@ mod tests {
                 (2, format!("{artifact}-{version}-sources.jar")),
             ] {
                 let id = Uuid::new_v4();
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO artifacts (id, repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key, created_at) \
                      VALUES ($1, $2, $3, $4, $5, 100, $6, 'application/java-archive', $7, $8)",
@@ -3470,10 +3471,10 @@ mod tests {
     /// The live `(version directory, file count)` of every coordinate left in
     /// the repository, e.g. `com/example/alpha/core/2.1.0` -> 3.
     async fn live_maven_versions_5771(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
     ) -> Vec<(String, i64)> {
-        sqlx::query_as(
+        arsenal_store::query_as(
             "SELECT regexp_replace(path, '/[^/]+$', '') AS dir, COUNT(*) \
              FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
              GROUP BY 1 ORDER BY 1",
@@ -3533,7 +3534,7 @@ mod tests {
         .await;
         // A version-less Maven row (a group-level plugin `maven-metadata.xml`)
         // is not a version and must not be swept with them.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, created_at) \
              VALUES ($1, 'com/example/alpha/maven-metadata.xml', 'com.example.alpha', NULL, \
@@ -3559,7 +3560,7 @@ mod tests {
             .await
             .expect("execute lifecycle policy");
         let live = live_maven_versions_5771(&pool, repository_id).await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repository_id)
             .execute(&pool)
             .await;
@@ -3621,7 +3622,7 @@ mod tests {
         // Age every row past the 1-day window, so `min_keep` alone decides
         // what survives.
         let min_keep_repo = seed_maven_releases_5771(&pool, &releases).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET created_at = created_at - INTERVAL '10 days' \
              WHERE repository_id = $1",
         )
@@ -3643,7 +3644,7 @@ mod tests {
         let min_keep_live = live_maven_versions_5771(&pool, min_keep_repo).await;
 
         for repository_id in [max_versions_repo, min_keep_repo] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repository_id)
                 .execute(&pool)
                 .await;
@@ -3687,7 +3688,7 @@ mod tests {
         let suffix = mcp_id.simple();
         for (id, format) in [(mcp_id, "mcp"), (generic_id, "generic")] {
             let key = format!("lifecycle-{format}-{suffix}");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
                  VALUES ($1, $2, $2, $3, 'local', $4::text::repository_format)",
             )
@@ -3704,7 +3705,7 @@ mod tests {
             let pool = pool.clone();
             async move {
                 let id = Uuid::new_v4();
-                sqlx::query(
+                arsenal_store::query(
                     "INSERT INTO artifacts (id, repository_id, path, name, version, size_bytes, \
                      checksum_sha256, content_type, storage_key, created_at) \
                      VALUES ($1, $2, $3, $4, '1.0.0', 10, $5, 'application/json', $6, $7)",
@@ -3765,11 +3766,13 @@ mod tests {
         let deleted = |id: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
-                    .bind(id)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap()
+                arsenal_store::query_scalar::<_, bool>(
+                    "SELECT is_deleted FROM artifacts WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
             }
         };
         assert!(!deleted(server).await, "the MCP server.json row stays live");
@@ -3777,11 +3780,11 @@ mod tests {
 
         let _ = service.delete_policy(policy.id).await;
         for id in [mcp_id, generic_id] {
-            let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            let _ = arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -3805,7 +3808,7 @@ mod tests {
     /// Mirror of the OCI manifest PUT path's `artifacts` row for `image:tag`
     /// at `oci-manifests/<digest>`, pushed `age_days` ago.
     async fn insert_oci_manifest_artifact(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
         image: &str,
         reference: &str,
@@ -3814,7 +3817,7 @@ mod tests {
         is_deleted: bool,
     ) -> Uuid {
         let artifact_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -3842,14 +3845,14 @@ mod tests {
     /// Matching `oci_tags` row; `updated_at` is the tag's last push, which
     /// `max_age_days` prefers over the artifact row's `created_at`.
     async fn insert_oci_tag(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
         image: &str,
         tag: &str,
         digest: &str,
         age_days: i64,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_tags (
                 repository_id, name, tag, manifest_digest, manifest_content_type,
@@ -3871,13 +3874,13 @@ mod tests {
     /// An `oci_blobs` row older than blob GC's minimum age, pinned to
     /// `manifest_digest` through `manifest_blob_refs`.
     async fn insert_referenced_oci_blob(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repository_id: Uuid,
         manifest_digest: &str,
         blob_digest: &str,
         kind: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key, created_at)
             VALUES ($1, $2, 64, $3, NOW() - INTERVAL '2 days')
@@ -3889,7 +3892,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert oci blob");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
              VALUES ($1, $2, $3, $4)",
         )
@@ -3902,12 +3905,17 @@ mod tests {
         .expect("insert manifest_blob_refs row");
     }
 
-    async fn oci_tags_in_repo(pool: &sqlx::PgPool, repository_id: Uuid) -> Vec<(String, String)> {
-        sqlx::query_as("SELECT name, tag FROM oci_tags WHERE repository_id = $1 ORDER BY name, tag")
-            .bind(repository_id)
-            .fetch_all(pool)
-            .await
-            .expect("read oci_tags")
+    async fn oci_tags_in_repo(
+        pool: &arsenal_store::StorePool,
+        repository_id: Uuid,
+    ) -> Vec<(String, String)> {
+        arsenal_store::query_as(
+            "SELECT name, tag FROM oci_tags WHERE repository_id = $1 ORDER BY name, tag",
+        )
+        .bind(repository_id)
+        .fetch_all(pool)
+        .await
+        .expect("read oci_tags")
     }
 
     /// Storage keys the storage GC candidate scan reports for the repo —
@@ -3916,7 +3924,7 @@ mod tests {
         service: &crate::services::storage_gc_service::StorageGcService,
         repository_id: Uuid,
     ) -> Vec<String> {
-        use sqlx::Row;
+        use arsenal_store::Row;
         let mut keys: Vec<String> = service
             .select_orphans(Some(repository_id))
             .await
@@ -4009,7 +4017,7 @@ mod tests {
             .expect("execute lifecycle policy");
 
         let (artifact_deleted,): (bool,) =
-            sqlx::query_as("SELECT is_deleted FROM artifacts WHERE id = $1")
+            arsenal_store::query_as("SELECT is_deleted FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
                 .fetch_one(&pool)
                 .await
@@ -4024,7 +4032,7 @@ mod tests {
         // Blob GC apply-mode mark: prunes refs of dead manifests, then stamps
         // aged orphan blobs. No storage I/O, so no objects need to exist.
         gc.run_blob_gc_mark(false).await.expect("blob GC mark");
-        let (refs_left,): (i64,) = sqlx::query_as(
+        let (refs_left,): (i64,) = arsenal_store::query_as(
             "SELECT COUNT(*) FROM manifest_blob_refs \
              WHERE repository_id = $1 AND manifest_digest = $2",
         )
@@ -4033,7 +4041,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("count manifest_blob_refs");
-        let marked: Vec<(String, bool)> = sqlx::query_as(
+        let marked: Vec<(String, bool)> = arsenal_store::query_as(
             "SELECT digest, pending_delete_at IS NOT NULL FROM oci_blobs \
              WHERE repository_id = $1 ORDER BY digest",
         )
@@ -4156,7 +4164,7 @@ mod tests {
             .await;
         insert_oci_tag(&pool, repository_id, "multi", "v1", &index_digest, 0).await;
         for child in &children {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
                  VALUES ($1, $2, $3)",
             )
@@ -4220,7 +4228,7 @@ mod tests {
         let digest = oci_test_digest(repository_id, "2457");
         let hex = digest.trim_start_matches("sha256:").to_string();
         // Migrated row: generic CAS key, source-layout path, NULL version.
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, path, name, version, size_bytes,
@@ -4300,16 +4308,18 @@ mod tests {
                 false,
             )
             .await;
-            sqlx::query("UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .expect("tombstone artifact");
+            arsenal_store::query(
+                "UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("tombstone artifact");
             insert_oci_tag(&pool, repository_id, image, "latest", digest, 30).await;
         }
         // The re-push's tag upsert landed after the tombstone; its artifact
         // upsert has not committed yet.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE oci_tags SET updated_at = NOW() + INTERVAL '1 minute' \
              WHERE repository_id = $1 AND name = 'repushed'",
         )
@@ -4360,7 +4370,7 @@ mod tests {
         insert_oci_manifest_artifact(&pool, repository_id, "e", "v1", &index_digest, 0, false)
             .await;
         insert_oci_tag(&pool, repository_id, "e", "v1", &index_digest, 0).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
              VALUES ($1, $2, $3)",
         )
@@ -6327,12 +6337,12 @@ mod tests {
     /// Seed one repository with an enabled, due (never-run) policy and return
     /// `(service, repository_id, policy)`.
     async fn seed_due_policy(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         prefix: &str,
     ) -> (LifecycleService, Uuid, LifecyclePolicy) {
         let repository_id = Uuid::new_v4();
         let repository_key = format!("{prefix}-{}", repository_id.simple());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
              VALUES ($1, $2, $2, $3, 'local', 'generic'::repository_format)",
         )
@@ -6363,8 +6373,11 @@ mod tests {
         (service, repository_id, policy)
     }
 
-    async fn policy_last_run_at(pool: &sqlx::PgPool, id: Uuid) -> Option<DateTime<Utc>> {
-        sqlx::query_scalar("SELECT last_run_at FROM lifecycle_policies WHERE id = $1")
+    async fn policy_last_run_at(
+        pool: &arsenal_store::StorePool,
+        id: Uuid,
+    ) -> Option<DateTime<Utc>> {
+        arsenal_store::query_scalar("SELECT last_run_at FROM lifecycle_policies WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -6401,7 +6414,7 @@ mod tests {
             "the due policy must not have been run (last_run_at stamped) after lease loss"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repository_id)
             .execute(&pool)
             .await;
@@ -6435,7 +6448,7 @@ mod tests {
             "the executed policy must be stamped last_run_at"
         );
 
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repository_id)
             .execute(&pool)
             .await;
@@ -6455,7 +6468,9 @@ mod tests {
     /// `latest` (excluded by exact match), `v1.4.2` (excluded by pattern),
     /// and `sha-a1b2c3d` (the CI build image that SHOULD be swept).
     /// Returns `(repository_id, latest, release, build)`.
-    async fn seed_exclusion_fixture(conn: &mut sqlx::PgConnection) -> (Uuid, Uuid, Uuid, Uuid) {
+    async fn seed_exclusion_fixture(
+        conn: &mut arsenal_store::StoreConnection,
+    ) -> (Uuid, Uuid, Uuid, Uuid) {
         let repository_id = insert_max_age_test_repository(conn).await;
         let latest = insert_max_age_test_artifact(
             conn,
@@ -6487,8 +6502,8 @@ mod tests {
         (repository_id, latest, release, build)
     }
 
-    pub(super) async fn is_deleted(conn: &mut sqlx::PgConnection, id: Uuid) -> bool {
-        sqlx::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
+    pub(super) async fn is_deleted(conn: &mut arsenal_store::StoreConnection, id: Uuid) -> bool {
+        arsenal_store::query_scalar::<_, bool>("SELECT is_deleted FROM artifacts WHERE id = $1")
             .bind(id)
             .fetch_one(conn)
             .await
@@ -6689,7 +6704,7 @@ mod tests {
             365,
         )
         .await;
-        sqlx::query("UPDATE artifacts SET version = NULL WHERE id = $1")
+        arsenal_store::query("UPDATE artifacts SET version = NULL WHERE id = $1")
             .bind(unversioned)
             .execute(&mut *tx)
             .await

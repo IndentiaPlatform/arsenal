@@ -104,7 +104,7 @@ pub(super) async fn keep_only_rows_of_this_test(
         .put(path, Bytes::from(tar))
         .await
         .expect("rewrite archive");
-    sqlx::query("UPDATE backups SET size_bytes = $2, payload_checksum = $3 WHERE id = $1")
+    arsenal_store::query("UPDATE backups SET size_bytes = $2, payload_checksum = $3 WHERE id = $1")
         .bind(row.id)
         .bind(length)
         .bind(checksum)

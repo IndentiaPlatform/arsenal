@@ -675,7 +675,7 @@ async fn terraform_registry(
 
 /// Live artifacts and their bytes in `ids`.
 async fn artifact_totals(state: &SharedState, ids: &[uuid::Uuid]) -> UiResult<(i64, i64)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT count(*)::BIGINT, COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
          WHERE is_deleted = false AND repository_id = ANY($1)",
     )

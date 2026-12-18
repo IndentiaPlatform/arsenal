@@ -279,7 +279,7 @@ async fn npm_logout(
     else {
         return npm_ok(false);
     };
-    let owner: Option<Uuid> = sqlx::query_scalar(
+    let owner: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT user_id FROM compat_access_tokens WHERE token_id = $1 AND revoked_at IS NULL",
     )
     .bind(family)

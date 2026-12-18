@@ -11,7 +11,7 @@
 //! ```
 //!
 //! Note: These tests are marked with #[ignore] because they require
-//! a running HTTP server with PostgreSQL.
+//! a running HTTP server with IndentiaDB.
 
 #![allow(dead_code)]
 

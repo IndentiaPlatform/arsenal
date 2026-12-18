@@ -16,6 +16,7 @@
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -25,7 +26,6 @@ use axum::{
     Json, Router,
 };
 use base64::Engine;
-use sqlx::PgPool;
 use x509_cert::der::Decode;
 
 use crate::api::SharedState;
@@ -120,13 +120,13 @@ pub fn shared_client(
 }
 
 /// Re-read the table into the process cache.
-pub async fn refresh(db: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn refresh(db: &StorePool) -> Result<(), arsenal_store::Error> {
     let rows = load_rows(db).await?;
     set_loaded(rows.iter().filter_map(|(_, pem)| pem_to_der(pem)).collect());
     Ok(())
 }
 
-pub fn spawn_refresher(db: PgPool) {
+pub fn spawn_refresher(db: StorePool) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -185,17 +185,19 @@ fn not_found(id: &str) -> NexusError {
     )
 }
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
-async fn load_rows(db: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT fingerprint, pem FROM nexus_truststore ORDER BY created_at, fingerprint")
-        .fetch_all(db)
-        .await
+async fn load_rows(db: &StorePool) -> Result<Vec<(String, String)>, arsenal_store::Error> {
+    arsenal_store::query_as(
+        "SELECT fingerprint, pem FROM nexus_truststore ORDER BY created_at, fingerprint",
+    )
+    .fetch_all(db)
+    .await
 }
 
-async fn refresh_now(db: &PgPool) {
+async fn refresh_now(db: &StorePool) {
     if let Err(err) = refresh(db).await {
         tracing::warn!(error = %err, "nexus trust store not reloaded");
     }
@@ -212,7 +214,7 @@ async fn list(State(state): State<SharedState>) -> NexusResult<Response> {
 async fn add(State(state): State<SharedState>, body: Bytes) -> NexusResult<Response> {
     let text = String::from_utf8_lossy(&body).into_owned();
     let xo = object_of(&text).ok_or_else(|| invalid(&text))?;
-    let inserted = sqlx::query(
+    let inserted = arsenal_store::query(
         "INSERT INTO nexus_truststore (fingerprint, pem) VALUES ($1, $2) \
          ON CONFLICT (fingerprint) DO NOTHING",
     )
@@ -230,7 +232,7 @@ async fn add(State(state): State<SharedState>, body: Bytes) -> NexusResult<Respo
 }
 
 async fn remove(State(state): State<SharedState>, Path(id): Path<String>) -> NexusResult<Response> {
-    let deleted = sqlx::query("DELETE FROM nexus_truststore WHERE fingerprint = $1")
+    let deleted = arsenal_store::query("DELETE FROM nexus_truststore WHERE fingerprint = $1")
         .bind(&id)
         .execute(&state.db)
         .await

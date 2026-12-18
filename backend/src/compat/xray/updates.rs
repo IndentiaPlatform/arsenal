@@ -28,6 +28,7 @@
 
 use std::sync::OnceLock;
 
+use arsenal_store::StorePool;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -35,7 +36,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::error::XrayError;
@@ -115,15 +115,15 @@ pub fn unknown_updater_error(source: &str) -> Response {
     )
 }
 
-fn db_error(e: sqlx::Error) -> XrayError {
+fn db_error(e: arsenal_store::Error) -> XrayError {
     tracing::warn!(error = %e, "compat xray updates query failed");
     XrayError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 /// The last update: the last sync, else the newest OSV read, else
 /// [`started_at`].
-pub async fn last_updated(db: &PgPool) -> Result<DateTime<Utc>, XrayError> {
-    let at: Option<DateTime<Utc>> = sqlx::query_scalar(
+pub async fn last_updated(db: &StorePool) -> Result<DateTime<Utc>, XrayError> {
+    let at: Option<DateTime<Utc>> = arsenal_store::query_scalar(
         "SELECT COALESCE(
            (SELECT (value->>'last_updated')::timestamptz FROM compat_xr_settings WHERE name = $1),
            (SELECT max(osv_at) FROM compat_xr_issues))",
@@ -137,16 +137,16 @@ pub async fn last_updated(db: &PgPool) -> Result<DateTime<Utc>, XrayError> {
 
 /// Run a sync: re-queue stale OSV reads and record the run. Returns the time
 /// it ran.
-pub async fn sync(db: &PgPool) -> Result<DateTime<Utc>, XrayError> {
+pub async fn sync(db: &StorePool) -> Result<DateTime<Utc>, XrayError> {
     let mut tx = db.begin().await.map_err(db_error)?;
     // One sync at a time: a concurrent start waits and then finds the
     // queue already refreshed.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext($1))")
         .bind(SYNC_KEY)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-    let requeued = sqlx::query(
+    let requeued = arsenal_store::query(
         "UPDATE compat_xr_issues SET osv_at = NULL, osv_tries = 0 \
          WHERE provider <> 'Custom' AND osv_at < now() - $1::interval",
     )
@@ -156,7 +156,7 @@ pub async fn sync(db: &PgPool) -> Result<DateTime<Utc>, XrayError> {
     .map_err(db_error)?
     .rows_affected();
     let now = Utc::now();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO compat_xr_settings (name, value) VALUES ($1, $2)
          ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
     )

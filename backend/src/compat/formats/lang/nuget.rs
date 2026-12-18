@@ -548,7 +548,7 @@ async fn delete(
     id: &str,
     version: &str,
 ) -> Response {
-    let path: Option<String> = sqlx::query_scalar(
+    let path: Option<String> = arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = $1 AND LOWER(name) = $2 \
          AND (version = $3 OR version = $4) AND is_deleted = false \
          AND path LIKE '%.nupkg' ORDER BY created_at LIMIT 1",
@@ -592,7 +592,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         nuspec.version = normalize_version(&nuspec.version);
     }
     let id_lower = nuspec.id.to_lowercase();
-    let row: Option<(uuid::Uuid, i64, String)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, i64, String)> = arsenal_store::query_as(
         "UPDATE artifacts SET name = $3, version = $4 \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
          RETURNING id, size_bytes, btrim(checksum_sha256::text)",
@@ -608,7 +608,7 @@ async fn index_stored(state: &SharedState, repo: &FmtRepo, path: &str) -> Result
         return Err(format!("{path} is not stored"));
     };
     let metadata = native_nuget::build_nuget_push_metadata(&nuspec);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'nuget', $2) \
          ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
     )
@@ -645,7 +645,7 @@ pub async fn on_created(state: &SharedState, key: &str) {
         return;
     }
     let url: Option<Option<String>> =
-        sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
             .bind(repo.id)
             .fetch_optional(&state.db)
             .await
@@ -656,7 +656,7 @@ pub async fn on_created(state: &SharedState, key: &str) {
     else {
         return;
     };
-    if let Err(e) = sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+    if let Err(e) = arsenal_store::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
         .bind(repo.id)
         .bind(&upstream)
         .execute(&state.db)
@@ -690,7 +690,7 @@ impl FormatHooks for NugetHooks {
         repo: &FmtRepo,
         _scope: &str,
     ) -> Result<(), String> {
-        let paths: Vec<String> = sqlx::query_scalar(
+        let paths: Vec<String> = arsenal_store::query_scalar(
             "SELECT a.path FROM artifacts a \
              LEFT JOIN artifact_metadata m ON m.artifact_id = a.id \
              WHERE a.repository_id = $1 AND a.path LIKE '%.nupkg' AND a.is_deleted = false \
@@ -1050,7 +1050,7 @@ async fn stored_package(state: &SharedState, repo: &FmtRepo, name: &str) -> Opti
     } else {
         vec![repo.id]
     };
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "SELECT path FROM artifacts WHERE repository_id = ANY($1) AND is_deleted = false \
          AND LOWER(regexp_replace(path, '^.*/', '')) = LOWER($2) \
          ORDER BY (path = $2) DESC, created_at LIMIT 1",
@@ -1359,7 +1359,7 @@ async fn signatures(
         || ArtifactoryError::not_found("Repository signatures not found").into_response();
     let proxy = state.proxy_service.as_ref().ok_or_else(not_found)?;
     let upstream: Option<String> =
-        sqlx::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT upstream_url FROM repositories WHERE id = $1")
             .bind(repo.id)
             .fetch_optional(&state.db)
             .await

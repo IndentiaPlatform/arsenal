@@ -10,6 +10,8 @@
 //! native packument). A hosted package published before the root existed
 //! is read from the native packument.
 
+use arsenal_store::types::Json;
+use arsenal_store::StorePool;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -19,8 +21,6 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sha2::Digest as _;
-use sqlx::types::Json;
-use sqlx::PgPool;
 use tower::ServiceExt;
 
 use crate::api::SharedState;
@@ -58,7 +58,7 @@ fn package_missing(name: &str) -> Response {
     error(StatusCode::NOT_FOUND, &doc::package_not_found(name))
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(e: arsenal_store::Error) -> Response {
     NexusError::from(crate::error::AppError::Database(e.to_string())).into_response()
 }
 
@@ -147,8 +147,12 @@ fn root(r: RootRow) -> Root {
     }
 }
 
-async fn load(db: &PgPool, repository_id: uuid::Uuid, name: &str) -> sqlx::Result<Option<Root>> {
-    let row: Option<RootRow> = sqlx::query_as(
+async fn load(
+    db: &StorePool,
+    repository_id: uuid::Uuid,
+    name: &str,
+) -> arsenal_store::Result<Option<Root>> {
+    let row: Option<RootRow> = arsenal_store::query_as(
         "SELECT doc, rev, tarball_meta, modified_at FROM nexus_npm_packages \
          WHERE repository_id = $1 AND name = $2",
     )
@@ -159,8 +163,12 @@ async fn load(db: &PgPool, repository_id: uuid::Uuid, name: &str) -> sqlx::Resul
     Ok(row.map(root))
 }
 
-async fn load_by_key(db: &PgPool, repo: &str, name: &str) -> sqlx::Result<Option<Root>> {
-    let row: Option<RootRow> = sqlx::query_as(
+async fn load_by_key(
+    db: &StorePool,
+    repo: &str,
+    name: &str,
+) -> arsenal_store::Result<Option<Root>> {
+    let row: Option<RootRow> = arsenal_store::query_as(
         "SELECT p.doc, p.rev, p.tarball_meta, p.modified_at FROM nexus_npm_packages p \
          JOIN repositories r ON r.id = p.repository_id WHERE r.key = $1 AND p.name = $2",
     )
@@ -171,8 +179,8 @@ async fn load_by_key(db: &PgPool, repo: &str, name: &str) -> sqlx::Result<Option
     Ok(row.map(root))
 }
 
-async fn load_all(db: &PgPool, repository_id: uuid::Uuid) -> sqlx::Result<Vec<Root>> {
-    let rows: Vec<RootRow> = sqlx::query_as(
+async fn load_all(db: &StorePool, repository_id: uuid::Uuid) -> arsenal_store::Result<Vec<Root>> {
+    let rows: Vec<RootRow> = arsenal_store::query_as(
         "SELECT doc, rev, tarball_meta, modified_at FROM nexus_npm_packages \
          WHERE repository_id = $1 ORDER BY name",
     )
@@ -190,28 +198,29 @@ type Step = Result<Value, Response>;
 /// gets the current document (`None`: no root yet) and gives the new one.
 /// `meta` merges into the tarball metadata. The revision counts up.
 async fn update(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     name: &str,
     meta: Option<Value>,
     step: impl FnOnce(Option<&Value>) -> Step,
 ) -> Result<(), Response> {
     let mut tx = db.begin().await.map_err(db_error)?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1 || '/' || $2))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtext($1 || '/' || $2))")
         .bind(repository_id.to_string())
         .bind(name)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-    let current: Option<(Json<Value>,)> =
-        sqlx::query_as("SELECT doc FROM nexus_npm_packages WHERE repository_id = $1 AND name = $2")
-            .bind(repository_id)
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
+    let current: Option<(Json<Value>,)> = arsenal_store::query_as(
+        "SELECT doc FROM nexus_npm_packages WHERE repository_id = $1 AND name = $2",
+    )
+    .bind(repository_id)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?;
     let next = step(current.as_ref().map(|c| &c.0 .0))?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_npm_packages (repository_id, name, doc, rev, tarball_meta) \
          VALUES ($1, $2, $3, 1, COALESCE($4::jsonb, '{}'::jsonb)) \
          ON CONFLICT (repository_id, name) DO UPDATE SET doc = EXCLUDED.doc, \
@@ -269,7 +278,7 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn db(&self) -> &PgPool {
+    fn db(&self) -> &StorePool {
         &self.state.db
     }
 
@@ -472,12 +481,12 @@ fn digests_of(bytes: &[u8]) -> TarballDigests {
 /// Caches the digests of a just-published tarball for its native artifact,
 /// so its `ETag` is the sha1 Nexus serves from the first read on.
 async fn record_digests(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: uuid::Uuid,
     native_path: &str,
     d: &TarballDigests,
-) -> sqlx::Result<()> {
-    sqlx::query(
+) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO nexus_asset_extra \
            (artifact_id, digests_for, checksum_md5, checksum_sha1, checksum_sha512) \
          SELECT a.id, $3, $4, $5, $6 FROM artifacts a \
@@ -537,12 +546,13 @@ async fn delete_package(ctx: &Ctx<'_>, name: &str, request: Request) -> Response
         urlencoding::encode(&rev)
     );
     let native = ctx.call(&parts, Method::DELETE, &uri, Bytes::new()).await;
-    let removed =
-        sqlx::query("DELETE FROM nexus_npm_packages WHERE repository_id = $1 AND name = $2")
-            .bind(ctx.repo.repo.id)
-            .bind(name)
-            .execute(ctx.db())
-            .await;
+    let removed = arsenal_store::query(
+        "DELETE FROM nexus_npm_packages WHERE repository_id = $1 AND name = $2",
+    )
+    .bind(ctx.repo.repo.id)
+    .bind(name)
+    .execute(ctx.db())
+    .await;
     let had_root = match removed {
         Ok(r) => r.rows_affected() > 0,
         Err(e) => return db_error(e),

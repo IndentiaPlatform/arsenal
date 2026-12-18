@@ -260,8 +260,8 @@ fn strictness(policy: TotpPolicy) -> u8 {
 /// [`TotpPolicy::Disabled`] — the *safe* direction for availability, since a
 /// corrupt setting must not lock anyone out. The unrecognized case is logged so
 /// it is not silent.
-pub async fn stored_policy(db: &sqlx::PgPool) -> TotpPolicy {
-    let value: Option<serde_json::Value> = sqlx::query_scalar(
+pub async fn stored_policy(db: &arsenal_store::StorePool) -> TotpPolicy {
+    let value: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT value FROM system_settings WHERE key = $1",
     )
     .bind(TOTP_POLICY_SETTING_KEY)
@@ -292,7 +292,7 @@ pub async fn stored_policy(db: &sqlx::PgPool) -> TotpPolicy {
 /// break-glass (`TOTP_POLICY=disabled` + restart) for an operator who cannot
 /// complete the enrollment exchange with their client.
 pub async fn effective_policy(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     env_override: Option<TotpPolicy>,
 ) -> (TotpPolicy, TotpPolicySource) {
     match env_override {
@@ -303,11 +303,11 @@ pub async fn effective_policy(
 
 /// Persist a new policy value, recording the admin who changed it.
 pub async fn store_policy(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     policy: TotpPolicy,
     updated_by: uuid::Uuid,
 ) -> crate::error::Result<()> {
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO system_settings (key, value, description, updated_by)
         VALUES ($1, $2, $3, $4)
@@ -566,7 +566,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // DB-backed: the stored setting and the environment pin. These no-op
-    // cleanly when DATABASE_URL is unset; CI provisions Postgres before
+    // cleanly when INDENTIADB_URL is unset; CI provisions Postgres before
     // `cargo test --lib`.
     //
     // They serialize on one advisory lock because `system_settings` holds a
@@ -603,7 +603,7 @@ mod tests {
 
         // A corrupt/unknown stored value must fail OPEN (disabled): a bad
         // setting must never lock everyone out.
-        sqlx::query("UPDATE system_settings SET value = $2 WHERE key = $1")
+        arsenal_store::query("UPDATE system_settings SET value = $2 WHERE key = $1")
             .bind(TOTP_POLICY_SETTING_KEY)
             .bind(serde_json::Value::String("bogus".to_owned()))
             .execute(&pool)
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(stored_policy(&pool).await, TotpPolicy::Disabled);
 
         // A non-string JSON value likewise.
-        sqlx::query("UPDATE system_settings SET value = $2 WHERE key = $1")
+        arsenal_store::query("UPDATE system_settings SET value = $2 WHERE key = $1")
             .bind(TOTP_POLICY_SETTING_KEY)
             .bind(serde_json::json!(true))
             .execute(&pool)

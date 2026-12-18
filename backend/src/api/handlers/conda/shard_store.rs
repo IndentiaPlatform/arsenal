@@ -35,10 +35,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
+use arsenal_store::{Graph, Row, StorePool, Transaction};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -132,12 +132,12 @@ type StateRow = (i64, bool, bool, bool, DateTime<Utc>);
 /// Read the state of `(repo_id, subdir)`, or of the whole repository when
 /// `subdir` is `None` (the sum of its subdir revisions).
 async fn read_state(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: Option<&str>,
 ) -> Result<StateRow, Response> {
     let row = match subdir {
-        Some(subdir) => sqlx::query(
+        Some(subdir) => arsenal_store::query(
             "SELECT \
                COALESCE((SELECT revision FROM conda_subdir_revisions \
                           WHERE repository_id = $1 AND subdir = $2), 0) AS revision, \
@@ -151,7 +151,7 @@ async fn read_state(
         )
         .bind(repo_id)
         .bind(subdir),
-        None => sqlx::query(
+        None => arsenal_store::query(
             "SELECT \
                COALESCE((SELECT SUM(revision) FROM conda_subdir_revisions \
                           WHERE repository_id = $1), 0)::BIGINT AS revision, \
@@ -186,7 +186,7 @@ async fn read_state(
 /// gives the connection back, pauses and looks again. It answers 503 after
 /// [`READER_WAIT`] or [`MAX_READ_PASSES`] rebuilds of its own.
 async fn clean_state(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: Option<&str>,
 ) -> Result<(i64, bool, DateTime<Utc>), Response> {
@@ -237,7 +237,7 @@ async fn clean_state(
 
 /// Rebuild what is dirty in `(repo_id, subdir)` and return its state.
 pub(crate) async fn subdir_state(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
 ) -> Result<SubdirState, Response> {
@@ -250,7 +250,7 @@ pub(crate) async fn subdir_state(
 }
 
 /// Rebuild everything dirty in `repo_id` and return its state.
-pub(crate) async fn repo_state(db: &PgPool, repo_id: Uuid) -> Result<RepoState, Response> {
+pub(crate) async fn repo_state(db: &StorePool, repo_id: Uuid) -> Result<RepoState, Response> {
     let (revision, backfilled, now) = clean_state(db, repo_id, None).await?;
     Ok(RepoState {
         revision,
@@ -273,8 +273,8 @@ fn busy() -> Response {
 }
 
 /// Take the per-repository materialisation lock for the rest of `tx`.
-async fn lock_repo(tx: &mut Transaction<'_, Postgres>, repo_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+async fn lock_repo(tx: &mut Transaction<'_, Graph>, repo_id: Uuid) -> arsenal_store::Result<()> {
+    arsenal_store::query("SELECT registry_tx_lease($1, $2)")
         .bind(MATERIALISE_LOCK_CLASS)
         .bind(crate::services::cluster_lock::lease_object_id(
             &repo_id.to_string(),
@@ -285,8 +285,11 @@ async fn lock_repo(tx: &mut Transaction<'_, Postgres>, repo_id: Uuid) -> sqlx::R
 }
 
 /// [`lock_repo`] without waiting: `false` when another session holds it.
-async fn try_lock_repo(tx: &mut Transaction<'_, Postgres>, repo_id: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, $2)")
+async fn try_lock_repo(
+    tx: &mut Transaction<'_, Graph>,
+    repo_id: Uuid,
+) -> arsenal_store::Result<bool> {
+    arsenal_store::query_scalar("SELECT registry_try_tx_lease($1, $2)")
         .bind(MATERIALISE_LOCK_CLASS)
         .bind(crate::services::cluster_lock::lease_object_id(
             &repo_id.to_string(),
@@ -298,13 +301,17 @@ async fn try_lock_repo(tx: &mut Transaction<'_, Postgres>, repo_id: Uuid) -> sql
 /// Mark the rows whose hold lapsed since the last check, and record the next
 /// pending expiry. With `wait` false, `Ok(false)` when another session holds
 /// the repository's rebuild lock (nothing is done).
-async fn mark_lapsed_holds(db: &PgPool, repo_id: Uuid, wait: bool) -> sqlx::Result<bool> {
+async fn mark_lapsed_holds(
+    db: &StorePool,
+    repo_id: Uuid,
+    wait: bool,
+) -> arsenal_store::Result<bool> {
     let mut tx = db.begin().await?;
     if !take_lock(&mut tx, repo_id, wait).await? {
         tx.rollback().await?;
         return Ok(false);
     }
-    let since: Option<DateTime<Utc>> = sqlx::query_scalar(
+    let since: Option<DateTime<Utc>> = arsenal_store::query_scalar(
         "SELECT next_hold_expiry FROM conda_channel_state \
           WHERE repository_id = $1 AND next_hold_expiry <= NOW()",
     )
@@ -313,8 +320,8 @@ async fn mark_lapsed_holds(db: &PgPool, repo_id: Uuid, wait: bool) -> sqlx::Resu
     .await?
     .flatten();
     if let Some(since) = since {
-        sqlx::query(
-            "SELECT conda_mark_artifact_dirty(a.repository_id, a.id, a.path, a.name) \
+        arsenal_store::query(
+            "INSERT INTO registry_conda_mark(artifact_id) SELECT a.id \
                FROM artifacts a \
               WHERE a.repository_id = $1 AND a.is_deleted = false \
                 AND a.quarantine_status = 'quarantined' \
@@ -332,10 +339,10 @@ async fn mark_lapsed_holds(db: &PgPool, repo_id: Uuid, wait: bool) -> sqlx::Resu
 
 /// [`lock_repo`] when `wait`, else [`try_lock_repo`].
 async fn take_lock(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     repo_id: Uuid,
     wait: bool,
-) -> sqlx::Result<bool> {
+) -> arsenal_store::Result<bool> {
     if wait {
         lock_repo(tx, repo_id).await?;
         Ok(true)
@@ -346,10 +353,10 @@ async fn take_lock(
 
 /// Store the earliest pending hold expiry of `repo_id`.
 async fn refresh_next_hold_expiry(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     repo_id: Uuid,
-) -> sqlx::Result<()> {
-    sqlx::query(
+) -> arsenal_store::Result<()> {
+    arsenal_store::query(
         "INSERT INTO conda_channel_state (repository_id, backfill_done_at, next_hold_expiry) \
          VALUES ($1, NOW(), (SELECT MIN(a.quarantine_until) FROM artifacts a \
                               WHERE a.repository_id = $1 AND a.is_deleted = false \
@@ -373,10 +380,10 @@ type DirtyKey = (String, String, i64);
 /// Rebuild the dirty keys of `repo_id` (only those of `subdir` when given)
 /// until none is left. Returns the number of keys rebuilt.
 pub(crate) async fn materialise(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: Option<&str>,
-) -> sqlx::Result<usize> {
+) -> arsenal_store::Result<usize> {
     Ok(materialise_with(db, repo_id, subdir, true)
         .await?
         .unwrap_or_default())
@@ -386,11 +393,11 @@ pub(crate) async fn materialise(
 /// `Ok(None)` means another session held it before anything was rebuilt (a
 /// batch already rebuilt is kept and its count returned).
 async fn materialise_with(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: Option<&str>,
     wait: bool,
-) -> sqlx::Result<Option<usize>> {
+) -> arsenal_store::Result<Option<usize>> {
     let mut total = 0;
     let mut batches = 0;
     loop {
@@ -401,7 +408,7 @@ async fn materialise_with(
         }
         // Every mark of the first `MATERIALISE_BATCH_KEYS` keys: marks are
         // append-only (#4978), so a key can carry several.
-        let dirty: Vec<DirtyKey> = sqlx::query_as(
+        let dirty: Vec<DirtyKey> = arsenal_store::query_as(
             "SELECT d.subdir, d.package_name, d.mark FROM conda_shard_dirty d \
                JOIN (SELECT subdir, package_name FROM conda_shard_dirty \
                       WHERE repository_id = $1 AND ($2::TEXT IS NULL OR subdir = $2) \
@@ -431,11 +438,11 @@ async fn materialise_with(
 /// shards whose bytes changed, drop the marks seen, bump the touched
 /// subdirs' revisions, refresh the hold expiry and announce the change.
 async fn rebuild_keys(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     repo_id: Uuid,
     keys: &[DirtyKey],
-) -> sqlx::Result<()> {
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+) -> arsenal_store::Result<()> {
+    let now: DateTime<Utc> = arsenal_store::query_scalar("SELECT NOW()")
         .fetch_one(&mut **tx)
         .await?;
     let names: Vec<String> = keys
@@ -448,7 +455,7 @@ async fn rebuild_keys(
     let built = build_key_shards(&rows, keys, now);
 
     for (subdir, name) in built.removed {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM conda_shard_index \
               WHERE repository_id = $1 AND subdir = $2 AND package_name = $3",
         )
@@ -462,7 +469,7 @@ async fn rebuild_keys(
         let hash = shard.as_ref().map(|s| shard_address(s).to_vec());
         // Rewrites only a shard whose bytes changed (#4173: one upload
         // rewrites exactly one shard and one index row).
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO conda_shard_index \
                  (repository_id, subdir, package_name, shard_hash, shard, origin) \
              VALUES ($1, $2, $3, $4, $5, 'hosted') \
@@ -483,7 +490,7 @@ async fn rebuild_keys(
     let subdirs: Vec<&str> = keys.iter().map(|(s, _, _)| s.as_str()).collect();
     let key_names: Vec<&str> = keys.iter().map(|(_, n, _)| n.as_str()).collect();
     let marks: Vec<i64> = keys.iter().map(|(_, _, m)| *m).collect();
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM conda_shard_dirty d \
           USING UNNEST($2::TEXT[], $3::TEXT[], $4::BIGINT[]) AS seen(subdir, package_name, mark) \
           WHERE d.repository_id = $1 AND d.subdir = seen.subdir \
@@ -504,7 +511,7 @@ async fn rebuild_keys(
         .collect();
     // Always bump, even when no shard changed: `repodata.json`'s `removed`
     // array also moves with deletes of rows that were already withdrawn.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO conda_subdir_revisions (repository_id, subdir, revision) \
          SELECT $1, s, 1 FROM UNNEST($2::TEXT[]) AS s \
          ON CONFLICT (repository_id, subdir) DO UPDATE \
@@ -518,7 +525,7 @@ async fn rebuild_keys(
 
     let payload =
         crate::services::cache_invalidation::conda_repodata_invalidation_payload(repo_id, &touched);
-    sqlx::query("SELECT pg_notify($1, $2)")
+    arsenal_store::query("SELECT registry_event($1, $2)")
         .bind(crate::services::cache_invalidation::CONDA_REPODATA_INVALIDATION_CHANNEL)
         .bind(payload)
         .execute(&mut **tx)
@@ -537,10 +544,10 @@ async fn rebuild_keys(
 /// matches case-insensitively (the `LOWER(name)` index) or its metadata
 /// `name` is exactly one of `names` (the metadata GIN index, `@>`).
 async fn rows_for_names(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     repo_id: Uuid,
     names: &[String],
-) -> sqlx::Result<Vec<CondaArtifactRow>> {
+) -> arsenal_store::Result<Vec<CondaArtifactRow>> {
     let lowered: Vec<String> = names
         .iter()
         .map(|n| n.to_lowercase())
@@ -553,7 +560,7 @@ async fn rows_for_names(
         .into_iter()
         .map(|n| serde_json::json!({ "name": n }))
         .collect();
-    sqlx::query_as::<_, CondaArtifactRow>(
+    arsenal_store::query_as::<_, CondaArtifactRow>(
         "SELECT a.id, a.path, a.name, a.version, a.size_bytes, a.checksum_sha256, \
                 a.storage_key, am.metadata, a.quarantine_status, a.quarantine_until, \
                 a.created_at \
@@ -659,11 +666,11 @@ fn row_to_artifact(r: &CondaArtifactRow) -> CondaArtifact {
 
 /// The stored shard index of `(repo_id, subdir)`: package name to address.
 pub(crate) async fn stored_index(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, Response> {
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+    let rows: Vec<(String, Vec<u8>)> = arsenal_store::query_as(
         "SELECT package_name, shard_hash FROM conda_shard_index \
           WHERE repository_id = $1 AND subdir = $2 AND shard_hash IS NOT NULL",
     )
@@ -679,12 +686,12 @@ pub(crate) async fn stored_index(
 /// The bytes are checked against the address before they are returned
 /// (#4829): a stored row that does not hash to its address is never served.
 pub(crate) async fn stored_shard(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     address: &[u8],
 ) -> Result<Option<Vec<u8>>, Response> {
-    let shard: Option<Vec<u8>> = sqlx::query_scalar(
+    let shard: Option<Vec<u8>> = arsenal_store::query_scalar(
         "SELECT shard FROM conda_shard_index \
           WHERE repository_id = $1 AND subdir = $2 AND shard_hash = $3 LIMIT 1",
     )
@@ -713,21 +720,24 @@ pub(crate) async fn stored_shard(
 /// Backfill one batch of `repo_id`: `Ok(Some(true))` when the repository
 /// is done, `Ok(Some(false))` when more batches follow, `Ok(None)` when
 /// another session holds the repository's lock.
-pub(crate) async fn backfill_batch(db: &PgPool, repo_id: Uuid) -> sqlx::Result<Option<bool>> {
+pub(crate) async fn backfill_batch(
+    db: &StorePool,
+    repo_id: Uuid,
+) -> arsenal_store::Result<Option<bool>> {
     backfill_batch_sized(db, repo_id, BACKFILL_BATCH_NAMES).await
 }
 
 /// [`backfill_batch`] with `batch_names` names per batch.
 pub(crate) async fn backfill_batch_sized(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     batch_names: i64,
-) -> sqlx::Result<Option<bool>> {
+) -> arsenal_store::Result<Option<bool>> {
     let mut tx = db.begin().await?;
     if !try_lock_repo(&mut tx, repo_id).await? {
         return Ok(None);
     }
-    let cursor: Option<Option<String>> = sqlx::query_scalar(
+    let cursor: Option<Option<String>> = arsenal_store::query_scalar(
         "SELECT backfill_cursor FROM conda_channel_state \
           WHERE repository_id = $1 AND backfill_done_at IS NULL",
     )
@@ -738,7 +748,7 @@ pub(crate) async fn backfill_batch_sized(
         tx.commit().await?;
         return Ok(Some(true));
     };
-    let names: Vec<String> = sqlx::query_scalar(
+    let names: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT LOWER(name) AS n FROM artifacts \
           WHERE repository_id = $1 AND is_deleted = false AND LOWER(name) > $2 \
           ORDER BY n LIMIT $3",
@@ -752,7 +762,7 @@ pub(crate) async fn backfill_batch_sized(
         // Every subdir any row (deleted ones included) names gets a revision,
         // so for a backfilled repository revision 0 means "no row ever named
         // this subdir", the same as for one created after the migration.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO conda_subdir_revisions (repository_id, subdir, revision) \
              SELECT DISTINCT $1::UUID, s, 1 FROM ( \
                SELECT COALESCE( \
@@ -770,7 +780,7 @@ pub(crate) async fn backfill_batch_sized(
         .bind(repo_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE conda_channel_state SET backfill_done_at = NOW(), updated_at = NOW() \
               WHERE repository_id = $1",
         )
@@ -783,8 +793,8 @@ pub(crate) async fn backfill_batch_sized(
     };
     // Mark every key the batch's rows contribute to, exactly as the
     // triggers would, then rebuild those keys in the same transaction.
-    sqlx::query(
-        "SELECT conda_mark_artifact_dirty(a.repository_id, a.id, a.path, a.name) \
+    arsenal_store::query(
+        "INSERT INTO registry_conda_mark(artifact_id) SELECT a.id \
            FROM artifacts a \
           WHERE a.repository_id = $1 AND a.is_deleted = false AND LOWER(a.name) = ANY($2)",
     )
@@ -792,7 +802,7 @@ pub(crate) async fn backfill_batch_sized(
     .bind(&names)
     .execute(&mut *tx)
     .await?;
-    let dirty: Vec<DirtyKey> = sqlx::query_as(
+    let dirty: Vec<DirtyKey> = arsenal_store::query_as(
         "SELECT subdir, package_name, mark FROM conda_shard_dirty \
           WHERE repository_id = $1 AND LOWER(package_name) = ANY($2)",
     )
@@ -803,7 +813,7 @@ pub(crate) async fn backfill_batch_sized(
     if !dirty.is_empty() {
         rebuild_keys(&mut tx, repo_id, &dirty).await?;
     }
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE conda_channel_state SET backfill_cursor = $2, updated_at = NOW() \
           WHERE repository_id = $1",
     )
@@ -817,8 +827,8 @@ pub(crate) async fn backfill_batch_sized(
 
 /// Backfill every repository that still needs it, batch by batch. Returns the
 /// number of repositories left unfinished (locked elsewhere or failed).
-pub(crate) async fn backfill_pass(db: &PgPool) -> usize {
-    let pending: Vec<Uuid> = match sqlx::query_scalar(
+pub(crate) async fn backfill_pass(db: &StorePool) -> usize {
+    let pending: Vec<Uuid> = match arsenal_store::query_scalar(
         "SELECT repository_id FROM conda_channel_state WHERE backfill_done_at IS NULL",
     )
     .fetch_all(db)
@@ -857,7 +867,7 @@ pub(crate) async fn backfill_pass(db: &PgPool) -> usize {
 
 /// Run [`backfill_pass`] until nothing is left (#4173). Spawned once at
 /// startup; a repository another replica is backfilling is retried later.
-pub fn spawn_backfill(db: PgPool, shutdown: tokio_util::sync::CancellationToken) {
+pub fn spawn_backfill(db: StorePool, shutdown: tokio_util::sync::CancellationToken) {
     tokio::spawn(async move {
         loop {
             let left = tokio::select! {
@@ -885,7 +895,7 @@ pub(crate) struct MemberIndexes {
 }
 
 pub(crate) async fn member_indexes(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     subdir: &str,
 ) -> Result<MemberIndexes, Response> {
@@ -912,7 +922,7 @@ pub(crate) async fn member_indexes(
 /// The live rows of `names` in each of `repo_ids`, for merging a shard
 /// several hosted members publish.
 pub(crate) async fn member_rows_for_names(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
     names: &[String],
     now: DateTime<Utc>,
@@ -945,10 +955,10 @@ pub(crate) async fn member_rows_for_names(
 /// set under (#4978 item 1). One statement for all of them; a repository
 /// with dirty keys is rebuilt first ([`repo_state`]).
 pub(crate) async fn member_revisions(
-    db: &PgPool,
+    db: &StorePool,
     repo_ids: &[Uuid],
 ) -> Result<Vec<(Uuid, i64)>, Response> {
-    let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+    let rows: Vec<(Uuid, i64, bool)> = arsenal_store::query_as(
         "SELECT m.id, \
                 COALESCE((SELECT SUM(r.revision) FROM conda_subdir_revisions r \
                            WHERE r.repository_id = m.id), 0)::BIGINT, \

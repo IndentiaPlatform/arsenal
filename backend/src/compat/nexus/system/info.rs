@@ -269,7 +269,7 @@ mod tests {
     fn environment_lists_only_safe_variables() {
         let env = environment(|k| match k {
             "HOME" => Some("/home/n".into()),
-            "DATABASE_URL" | "JWT_SECRET" => Some("secret".into()),
+            "INDENTIADB_URL" | "JWT_SECRET" => Some("secret".into()),
             _ => None,
         });
         assert_eq!(env, json!({ "HOME": "/home/n" }));

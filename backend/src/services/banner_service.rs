@@ -6,9 +6,9 @@
 //! it is `enabled` and now() falls inside its optional `[starts_at, ends_at)`
 //! window, so a banner expires by itself -- no cleanup job.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -237,7 +237,7 @@ fn validate_link_url(raw: &str) -> std::result::Result<String, String> {
     Ok(normalised.to_string())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct BannerRow {
     id: Uuid,
     title: String,
@@ -308,13 +308,13 @@ macro_rules! bind_banner {
     };
 }
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
 /// Every banner, active or not (admin view).
-pub async fn list_all(db: &PgPool) -> Result<Vec<Banner>> {
-    let rows: Vec<BannerRow> = sqlx::query_as(concat!(
+pub async fn list_all(db: &StorePool) -> Result<Vec<Banner>> {
+    let rows: Vec<BannerRow> = arsenal_store::query_as(concat!(
         "SELECT ",
         banner_columns!(),
         " FROM system_banners",
@@ -328,11 +328,11 @@ pub async fn list_all(db: &PgPool) -> Result<Vec<Banner>> {
 
 /// Banners active at `now`, filtered to the requested surface.
 pub async fn list_active(
-    db: &PgPool,
+    db: &StorePool,
     now: DateTime<Utc>,
     target: Option<BannerTarget>,
 ) -> Result<Vec<Banner>> {
-    let rows: Vec<BannerRow> = sqlx::query_as(concat!(
+    let rows: Vec<BannerRow> = arsenal_store::query_as(concat!(
         "SELECT ",
         banner_columns!(),
         " FROM system_banners \
@@ -352,8 +352,8 @@ pub async fn list_active(
         .collect())
 }
 
-pub async fn get(db: &PgPool, id: Uuid) -> Result<Option<Banner>> {
-    let row: Option<BannerRow> = sqlx::query_as(concat!(
+pub async fn get(db: &StorePool, id: Uuid) -> Result<Option<Banner>> {
+    let row: Option<BannerRow> = arsenal_store::query_as(concat!(
         "SELECT ",
         banner_columns!(),
         " FROM system_banners WHERE id = $1"
@@ -365,8 +365,8 @@ pub async fn get(db: &PgPool, id: Uuid) -> Result<Option<Banner>> {
     Ok(row.map(Banner::from))
 }
 
-pub async fn create(db: &PgPool, b: &ValidBanner, actor: Uuid) -> Result<Banner> {
-    let query = sqlx::query_as(concat!(
+pub async fn create(db: &StorePool, b: &ValidBanner, actor: Uuid) -> Result<Banner> {
+    let query = arsenal_store::query_as(concat!(
         "INSERT INTO system_banners \
            (title, message, severity, target, link_url, starts_at, ends_at, enabled, \
             created_by, updated_by) \
@@ -382,8 +382,13 @@ pub async fn create(db: &PgPool, b: &ValidBanner, actor: Uuid) -> Result<Banner>
 }
 
 /// Replace every editable field of banner `id`. `None` when it does not exist.
-pub async fn update(db: &PgPool, id: Uuid, b: &ValidBanner, actor: Uuid) -> Result<Option<Banner>> {
-    let query = sqlx::query_as(concat!(
+pub async fn update(
+    db: &StorePool,
+    id: Uuid,
+    b: &ValidBanner,
+    actor: Uuid,
+) -> Result<Option<Banner>> {
+    let query = arsenal_store::query_as(concat!(
         "UPDATE system_banners SET \
            title = $1, message = $2, severity = $3, target = $4, link_url = $5, \
            starts_at = $6, ends_at = $7, enabled = $8, updated_by = $9, updated_at = NOW() \
@@ -400,8 +405,8 @@ pub async fn update(db: &PgPool, id: Uuid, b: &ValidBanner, actor: Uuid) -> Resu
 }
 
 /// Delete banner `id`; the deleted row, or `None` when it did not exist.
-pub async fn delete(db: &PgPool, id: Uuid) -> Result<Option<Banner>> {
-    let row: Option<BannerRow> = sqlx::query_as(concat!(
+pub async fn delete(db: &StorePool, id: Uuid) -> Result<Option<Banner>> {
+    let row: Option<BannerRow> = arsenal_store::query_as(concat!(
         "DELETE FROM system_banners WHERE id = $1 RETURNING ",
         banner_columns!()
     ))

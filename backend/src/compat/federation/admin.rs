@@ -184,7 +184,7 @@ async fn federation_members(
     state: &SharedState,
     key: &str,
 ) -> Result<Option<Vec<Member>>, ArtifactoryError> {
-    let config: Option<Value> = sqlx::query_scalar(
+    let config: Option<Value> = arsenal_store::query_scalar(
         "SELECT c.config FROM compat_repo_config c \
          JOIN repositories r ON r.id = c.repository_id WHERE r.key = $1",
     )
@@ -408,10 +408,10 @@ pub fn toggle_members(members: &[Member], q: &QueueRef, enabled: bool) -> Option
 
 /// Locked federated configs: every one, or only `key`'s.
 async fn lock_configs(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     key: Option<&str>,
 ) -> Result<Vec<(Uuid, String, Value)>, ArtifactoryError> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT c.repository_id, r.key, c.config FROM compat_repo_config c \
          JOIN repositories r ON r.id = c.repository_id \
          WHERE jsonb_typeof(c.config -> 'members') = 'array' \
@@ -425,11 +425,11 @@ async fn lock_configs(
 }
 
 async fn store_members(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     id: Uuid,
     members: &[Member],
 ) -> Result<(), ArtifactoryError> {
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_repo_config SET updated_at = now(), \
          config = jsonb_set(config, '{members}', $2) WHERE repository_id = $1",
     )

@@ -13,7 +13,7 @@
 //! These drive the production composition (conda router under
 //! `repo_visibility_middleware`) through the public API.
 //!
-//! DB-gated: run under `--run-ignored ignored-only` with `DATABASE_URL` and
+//! DB-gated: run under `--run-ignored ignored-only` with `INDENTIADB_URL` and
 //! `AK_TESTS_REQUIRE_DB=1`.
 
 #![allow(clippy::disallowed_methods)] // streaming-invariant: test file exempt — buffering response bodies in test assertions is not an artifact path (#1608)

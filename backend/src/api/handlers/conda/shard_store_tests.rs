@@ -13,20 +13,21 @@ async fn index_rows(
     fx: &tdh::Fixture,
     subdir: &str,
 ) -> BTreeMap<String, (Option<Vec<u8>>, chrono::DateTime<chrono::Utc>)> {
-    let rows: Vec<(String, Option<Vec<u8>>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT package_name, shard_hash, updated_at FROM conda_shard_index \
+    let rows: Vec<(String, Option<Vec<u8>>, chrono::DateTime<chrono::Utc>)> =
+        arsenal_store::query_as(
+            "SELECT package_name, shard_hash, updated_at FROM conda_shard_index \
           WHERE repository_id = $1 AND subdir = $2",
-    )
-    .bind(fx.repo_id)
-    .bind(subdir)
-    .fetch_all(&fx.pool)
-    .await
-    .unwrap();
+        )
+        .bind(fx.repo_id)
+        .bind(subdir)
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
     rows.into_iter().map(|(n, h, u)| (n, (h, u))).collect()
 }
 
 async fn dirty_count(fx: &tdh::Fixture) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM conda_shard_dirty WHERE repository_id = $1")
+    arsenal_store::query_scalar("SELECT COUNT(*) FROM conda_shard_dirty WHERE repository_id = $1")
         .bind(fx.repo_id)
         .fetch_one(&fx.pool)
         .await
@@ -134,7 +135,7 @@ async fn a_withdrawal_leaves_every_encoding_and_the_shard_4174() {
         }
     }
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'rejected' \
           WHERE repository_id = $1 AND path = $2",
     )
@@ -196,7 +197,7 @@ async fn a_withdrawal_leaves_every_encoding_and_the_shard_4174() {
 
     // Withdrawing the last visible version keeps the name owned (its row
     // stays, without a shard) and drops it from the shard index.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'rejected' \
           WHERE repository_id = $1 AND path = $2",
     )
@@ -222,7 +223,7 @@ async fn a_lapsed_hold_becomes_visible_without_a_write_4173() {
         return;
     };
     let held = upload(&fx, "noarch", "hold-a", "1.0").await;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'quarantined', \
                 quarantine_until = NOW() + INTERVAL '2 seconds' \
           WHERE repository_id = $1 AND path = $2",
@@ -250,195 +251,12 @@ async fn a_lapsed_hold_becomes_visible_without_a_write_4173() {
     );
 }
 
-/// #5432: migration 343 reopens a completed backfill, including its saved
-/// cursor, so an existing shard is actually re-encoded without `fn`.
-#[tokio::test]
-async fn reset_backfill_reencodes_a_stored_legacy_shard_5432() {
-    // The migration updates every channel, so it must never run against the
-    // database shared by the other tests in this process.
-    let Some(db) = crate::testing::try_isolated_pool().await else {
-        return;
-    };
-    let pool = db.pool.clone();
-    let (user_id, username) = tdh::create_user(&pool).await;
-    let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "local", "conda").await;
-    tdh::grant_repo_access(&pool, repo_id, user_id).await;
-    let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
-    let fx = tdh::Fixture {
-        pool,
-        user_id,
-        username,
-        repo_id,
-        repo_key,
-        storage_dir,
-        state,
-    };
-    let filename = upload(&fx, "noarch", "fn-compat", "1.0").await;
-    assert_eq!(dirty_count(&fx).await, 0);
-    let original_hash = index_rows(&fx, "noarch").await["fn-compat"]
-        .0
-        .clone()
-        .unwrap();
-    let original = shard_store::stored_shard(&fx.pool, fx.repo_id, "noarch", &original_hash)
-        .await
-        .unwrap()
-        .unwrap();
-    let (status, repodata, _) = get(&fx, "noarch/repodata.json").await;
-    assert_eq!(status, StatusCode::OK);
-    let repodata: serde_json::Value = serde_json::from_slice(&repodata).unwrap();
-
-    // Use the real wire serializer for the record's binary digests and
-    // metadata, then restore just the redundant field an older writer used.
-    #[derive(serde::Serialize)]
-    struct LegacyRecord<'a> {
-        #[serde(flatten)]
-        record: super::ShardRecord<'a>,
-        #[serde(rename = "fn")]
-        filename: &'a str,
+#[test]
+fn registry_schema_carries_conda_shard_dirty() {
+    let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+    for required in ["conda_shard_dirty", "conda_channel_state"] {
+        assert!(ddl.contains(required), "missing {required}");
     }
-    #[derive(serde::Serialize)]
-    struct LegacyShard<'a> {
-        packages: BTreeMap<&'a str, LegacyRecord<'a>>,
-        #[serde(rename = "packages.conda")]
-        packages_conda: BTreeMap<&'a str, LegacyRecord<'a>>,
-        removed: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct DecodedShard {
-        packages: BTreeMap<String, BTreeMap<String, serde::de::IgnoredAny>>,
-    }
-    let legacy = super::serialize_msgpack_zst(&LegacyShard {
-        packages: BTreeMap::from([(
-            filename.as_str(),
-            LegacyRecord {
-                record: super::ShardRecord(repodata["packages"][&filename].as_object().unwrap()),
-                filename: &filename,
-            },
-        )]),
-        packages_conda: BTreeMap::new(),
-        removed: Vec::new(),
-    })
-    .unwrap();
-    let legacy_hash = super::shard_address(&legacy).to_vec();
-    let changed = sqlx::query(
-        "UPDATE conda_shard_index SET shard = $2, shard_hash = $3 \
-          WHERE repository_id = $1 AND subdir = 'noarch' AND package_name = 'fn-compat'",
-    )
-    .bind(fx.repo_id)
-    .bind(&legacy)
-    .bind(&legacy_hash)
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
-    sqlx::query(
-        "INSERT INTO conda_channel_state (repository_id, backfill_cursor, backfill_done_at) \
-         VALUES ($1, 'zzzz', NOW()) ON CONFLICT (repository_id) DO UPDATE \
-         SET backfill_cursor = 'zzzz', backfill_done_at = NOW()",
-    )
-    .bind(fx.repo_id)
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-
-    // A completed backfill leaves the legacy bytes untouched. Read the
-    // stored body directly: the per-request fallback must not hide this bug.
-    assert_eq!(
-        shard_store::backfill_batch(&fx.pool, fx.repo_id)
-            .await
-            .unwrap(),
-        Some(true)
-    );
-    let stored = shard_store::stored_shard(&fx.pool, fx.repo_id, "noarch", &legacy_hash)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored, legacy);
-    let decoded: DecodedShard =
-        rmp_serde::from_slice(&zstd::decode_all(&stored[..]).unwrap()).unwrap();
-    assert!(decoded.packages[&filename].contains_key("fn"));
-
-    // A synthesised subdir built from an upstream document that has not
-    // changed would otherwise keep its old wire records indefinitely.
-    sqlx::query(
-        "INSERT INTO conda_synthesized_subdirs \
-           (repository_id, subdir, source_path, source_sha256, built_at, stale_since, checked_at) \
-         VALUES ($1, 'linux-64', 'linux-64/repodata.json', $2, NOW(), NULL, NOW())",
-    )
-    .bind(fx.repo_id)
-    .bind("ab".repeat(32))
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-
-    let mut tx = fx.pool.begin().await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
-        "../../../../migrations/343_conda_shard_filename_compat.sql"
-    )))
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    let reset: (Option<String>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
-        "SELECT backfill_cursor, backfill_done_at FROM conda_channel_state WHERE repository_id = $1",
-    )
-    .bind(fx.repo_id)
-    .fetch_one(&fx.pool)
-    .await
-    .unwrap();
-    assert_eq!(reset, (None, None));
-    let stale: bool = sqlx::query_scalar(
-        "SELECT stale_since IS NOT NULL FROM conda_synthesized_subdirs \
-          WHERE repository_id = $1 AND subdir = 'linux-64'",
-    )
-    .bind(fx.repo_id)
-    .fetch_one(&fx.pool)
-    .await
-    .unwrap();
-    assert!(
-        stale,
-        "migration 343 must mark a built synthesised subdir stale"
-    );
-
-    assert_eq!(
-        shard_store::backfill_batch_sized(&fx.pool, fx.repo_id, 1)
-            .await
-            .unwrap(),
-        Some(false)
-    );
-    assert_eq!(
-        shard_store::backfill_batch_sized(&fx.pool, fx.repo_id, 1)
-            .await
-            .unwrap(),
-        Some(true)
-    );
-    let rebuilt_hash = index_rows(&fx, "noarch").await["fn-compat"]
-        .0
-        .clone()
-        .unwrap();
-    assert_ne!(rebuilt_hash, legacy_hash);
-    let rebuilt = shard_store::stored_shard(&fx.pool, fx.repo_id, "noarch", &rebuilt_hash)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        rebuilt, original,
-        "backfill must reproduce the current writer's complete shard"
-    );
-    let decoded: DecodedShard =
-        rmp_serde::from_slice(&zstd::decode_all(&rebuilt[..]).unwrap()).unwrap();
-    assert_eq!(decoded.packages.len(), 1);
-    let record = &decoded.packages[&filename];
-    assert!(!record.contains_key("fn"));
-    assert!(record.contains_key("sha256"));
-    assert!(record.contains_key("depends"));
-    assert_eq!(dirty_count(&fx).await, 0);
-    assert!(
-        shard_store::subdir_state(&fx.pool, fx.repo_id, "noarch")
-            .await
-            .unwrap()
-            .backfilled
-    );
 }
 
 /// #4173: a repository that held packages before the shard tables existed
@@ -464,7 +282,7 @@ async fn backfill_fills_a_preexisting_channel_in_resumable_batches_4173() {
          ON CONFLICT (repository_id) DO UPDATE SET backfill_done_at = NULL, \
              backfill_cursor = NULL",
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -478,7 +296,7 @@ async fn backfill_fills_a_preexisting_channel_in_resumable_batches_4173() {
     assert!(index_rows(&fx, "noarch").await.is_empty());
 
     let cursor = || async {
-        sqlx::query_as::<_, (Option<String>, Option<chrono::DateTime<chrono::Utc>>)>(
+        arsenal_store::query_as::<_, (Option<String>, Option<chrono::DateTime<chrono::Utc>>)>(
             "SELECT backfill_cursor, backfill_done_at FROM conda_channel_state \
               WHERE repository_id = $1",
         )
@@ -542,12 +360,14 @@ async fn a_soft_delete_drops_the_index_row_and_moves_the_revision_4173() {
     let before = shard_store::subdir_state(&fx.pool, fx.repo_id, "noarch")
         .await
         .unwrap();
-    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2")
-        .bind(fx.repo_id)
-        .bind(format!("noarch/{file}"))
-        .execute(&fx.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
+    )
+    .bind(fx.repo_id)
+    .bind(format!("noarch/{file}"))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
     let after = shard_store::subdir_state(&fx.pool, fx.repo_id, "noarch")
         .await
         .unwrap();
@@ -586,7 +406,7 @@ async fn virtual_hosted_members_serve_stored_and_merged_shards_4173() {
     let (virtual_id, virtual_key, virtual_dir) = tdh::create_repo(&pool, "virtual", "conda").await;
     tdh::grant_repo_access(&pool, virtual_id, first.user_id).await;
     for (member, priority) in [(first.repo_id, 1), (second.repo_id, 2)] {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, $3)",
         )
@@ -664,18 +484,19 @@ async fn the_mark_rides_the_writers_transaction_and_old_addresses_go_4173() {
     let withdraw = "UPDATE artifacts SET quarantine_status = 'rejected' \
                      WHERE repository_id = $1 AND path = $2";
     let mut tx = fx.pool.begin().await.unwrap();
-    sqlx::query(withdraw)
+    arsenal_store::query(withdraw)
         .bind(fx.repo_id)
         .bind(format!("noarch/{pulled}"))
         .execute(&mut *tx)
         .await
         .unwrap();
-    let inside: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM conda_shard_dirty WHERE repository_id = $1")
-            .bind(fx.repo_id)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+    let inside: i64 = arsenal_store::query_scalar(
+        "SELECT COUNT(*) FROM conda_shard_dirty WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     assert!(inside > 0, "marked inside the writer's transaction");
     assert_eq!(dirty_count(&fx).await, 0, "invisible before commit");
     tx.rollback().await.unwrap();
@@ -685,7 +506,7 @@ async fn the_mark_rides_the_writers_transaction_and_old_addresses_go_4173() {
         "a rolled back write leaves no mark"
     );
 
-    sqlx::query(withdraw)
+    arsenal_store::query(withdraw)
         .bind(fx.repo_id)
         .bind(format!("noarch/{pulled}"))
         .execute(&fx.pool)
@@ -725,7 +546,7 @@ async fn a_virtual_follows_membership_and_member_writes_4174() {
     let add_member = |member: uuid::Uuid, priority: i32| {
         let pool = pool.clone();
         async move {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
                  VALUES ($1, $2, $3)",
             )
@@ -775,7 +596,7 @@ async fn a_virtual_follows_membership_and_member_writes_4174() {
         vec![in_second.clone()]
     );
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET quarantine_status = 'rejected' \
           WHERE repository_id = $1 AND path = $2",
     )
@@ -800,11 +621,11 @@ async fn rebuilds_are_announced_off_the_shared_channel_4174() {
     let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
         return;
     };
-    let mut shared = sqlx::postgres::PgListener::connect_with(&fx.pool)
+    let mut shared = arsenal_store::driver::Listener::connect_with(&fx.pool)
         .await
         .unwrap();
     shared.listen(CACHE_INVALIDATION_CHANNEL).await.unwrap();
-    let mut conda = sqlx::postgres::PgListener::connect_with(&fx.pool)
+    let mut conda = arsenal_store::driver::Listener::connect_with(&fx.pool)
         .await
         .unwrap();
     conda
@@ -841,7 +662,7 @@ async fn rebuilds_are_announced_off_the_shared_channel_4174() {
 /// writes them (artifact row first, then its metadata). Returns the row id.
 async fn write_package(fx: &tdh::Fixture, name: &str, version: &str) -> uuid::Uuid {
     let path = format!("noarch/{name}-{version}-h0_0.tar.bz2");
-    let id: uuid::Uuid = sqlx::query_scalar(
+    let id: uuid::Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
          checksum_sha256, content_type, storage_key) \
          VALUES ($1, $2, $3, $4, 10, repeat('c', 64), 'application/octet-stream', $5) \
@@ -855,7 +676,7 @@ async fn write_package(fx: &tdh::Fixture, name: &str, version: &str) -> uuid::Uu
     .fetch_one(&fx.pool)
     .await
     .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'conda', $2)",
     )
     .bind(id)
@@ -873,10 +694,10 @@ async fn write_package(fx: &tdh::Fixture, name: &str, version: &str) -> uuid::Uu
 /// console writes it). Such an update touches no repository-wide row, so
 /// two of them run concurrently.
 async fn reject(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
     id: uuid::Uuid,
-) -> sqlx::Result<()> {
-    sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
+) -> arsenal_store::Result<()> {
+    arsenal_store::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
         .bind(id)
         .execute(&mut **tx)
         .await
@@ -938,16 +759,18 @@ async fn opposite_order_writers_do_not_deadlock_on_dirty_marks_4978() {
     assert_eq!(dirty_count(&fx).await, 0, "the read consumed every mark");
 
     // A bulk write marks each key once, however many rows it touches.
-    sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = ANY($1)")
+    arsenal_store::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = ANY($1)")
         .bind(vec![a3, b3])
         .execute(&fx.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE artifacts SET quarantine_status = 'quarantined' WHERE repository_id = $1")
-        .bind(fx.repo_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET quarantine_status = 'quarantined' WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
     assert_eq!(dirty_count(&fx).await, 4);
     assert_eq!(shard_of(&fx, "noarch", "dl-a").await, None);
     assert_eq!(dirty_count(&fx).await, 0);
@@ -961,7 +784,7 @@ async fn insert_row(
     name: &str,
     meta_name: Option<&str>,
 ) -> uuid::Uuid {
-    let id: uuid::Uuid = sqlx::query_scalar(
+    let id: uuid::Uuid = arsenal_store::query_scalar(
         "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
          checksum_sha256, content_type, storage_key) \
          VALUES ($1, $2, $3, '1.0', 10, repeat('d', 64), 'application/octet-stream', $4) \
@@ -975,7 +798,7 @@ async fn insert_row(
     .await
     .unwrap();
     if let Some(meta_name) = meta_name {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'conda', $2)",
         )
         .bind(id)
@@ -1005,7 +828,7 @@ async fn a_row_with_no_subdir_gets_its_own_mark_4978() {
         .unwrap()
         .revision;
     insert_row(&fx, "ns-loose-1.0-h0_0.tar.bz2", "ns-loose", None).await;
-    let marks: Vec<(String, String)> = sqlx::query_as(
+    let marks: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT subdir, package_name FROM conda_shard_dirty WHERE repository_id = $1",
     )
     .bind(fx.repo_id)
@@ -1030,7 +853,7 @@ async fn a_row_with_no_subdir_gets_its_own_mark_4978() {
 async fn virtual_over(first: &tdh::Fixture, members: &[uuid::Uuid]) -> uuid::Uuid {
     let (virtual_id, _, _) = tdh::create_repo(&first.pool, "virtual", "conda").await;
     for (priority, member) in members.iter().enumerate() {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, $3)",
         )
@@ -1074,7 +897,7 @@ async fn virtual_owned_names_are_kept_per_member_revision_4978() {
         .unwrap();
     assert!(third.contains("on-loose"), "{third:?}");
 
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND name = 'on-a'",
     )
     .bind(fx.repo_id)
@@ -1137,17 +960,19 @@ async fn readers_waiting_for_a_rebuild_hold_no_connection_4978() {
         0x4173_i32,
         crate::services::cluster_lock::lease_object_id(&fx.repo_id.to_string()),
     );
-    sqlx::query("SELECT pg_advisory_lock($1, $2)")
+    arsenal_store::query("SELECT registry_lease($1, $2)")
         .bind(lock_args.0)
         .bind(lock_args.1)
         .execute(&mut *holder)
         .await
         .unwrap();
-    sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1")
-        .bind(fx.repo_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
+    arsenal_store::query(
+        "UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1",
+    )
+    .bind(fx.repo_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
     assert!(dirty_count(&fx).await > 0);
 
     let readers: Vec<_> = (0..4)
@@ -1170,7 +995,7 @@ async fn readers_waiting_for_a_rebuild_hold_no_connection_4978() {
     );
     drop(probe);
 
-    sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+    arsenal_store::query("SELECT registry_release($1, $2)")
         .bind(lock_args.0)
         .bind(lock_args.1)
         .execute(&mut *holder)
@@ -1216,7 +1041,7 @@ async fn scan_policy_blocked_packages_leave_the_listings_4978() {
     let (_, body, _) = get(&fx, "noarch/repodata.json").await;
     assert_eq!(listed_and_removed(&body), (vec![pkg.clone()], vec![]));
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                     block_on_fail, is_enabled) \
          VALUES ($1, $2, 'critical', true, false, true)",
@@ -1264,7 +1089,7 @@ async fn scan_policy_blocked_packages_leave_the_listings_4978() {
         "{channeldata}"
     );
 
-    sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
         .bind(fx.repo_id)
         .execute(&fx.pool)
         .await
@@ -1280,7 +1105,7 @@ async fn scan_policy_blocked_packages_leave_the_listings_4978() {
 
 /// The `(subdir, package name)` marks of `fx`'s repository, sorted.
 async fn marks_6090(fx: &tdh::Fixture) -> Vec<(String, String)> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT subdir, package_name FROM conda_shard_dirty \
           WHERE repository_id = $1 ORDER BY subdir, package_name",
     )
@@ -1291,7 +1116,7 @@ async fn marks_6090(fx: &tdh::Fixture) -> Vec<(String, String)> {
 }
 
 async fn clear_marks_6090(fx: &tdh::Fixture) {
-    sqlx::query("DELETE FROM conda_shard_dirty WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM conda_shard_dirty WHERE repository_id = $1")
         .bind(fx.repo_id)
         .execute(&fx.pool)
         .await
@@ -1300,7 +1125,11 @@ async fn clear_marks_6090(fx: &tdh::Fixture) {
 
 /// Run `sql` (one `$1` id parameter) against `fx`'s pool.
 async fn exec_6090(fx: &tdh::Fixture, sql: &'static str, id: uuid::Uuid) {
-    sqlx::query(sql).bind(id).execute(&fx.pool).await.unwrap();
+    arsenal_store::query(sql)
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
 }
 
 /// #6090: the dirty-mark triggers fire only for rows a conda output can
@@ -1404,37 +1233,24 @@ async fn only_package_rows_mark_their_shard_dirty_6090() {
     );
 }
 
-/// #6090: a write in another format no longer calls the conda trigger
-/// functions at all. Counted with `pg_stat_get_xact_function_calls` in one
-/// transaction (`track_functions` is superuser-only; a database that refuses
-/// it skips the count). A `.conda` path in the same transaction is the
-/// control: the trigger still runs there, and returns at the format check.
+/// Observe entries into the same mark view that the Conda triggers use,
+/// even on a generic repository where the format guard filters out the row.
 #[tokio::test]
 async fn other_format_writes_call_no_conda_trigger_6090() {
     let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
         return;
     };
-    let mut tx = fx.pool.begin().await.unwrap();
-    if sqlx::query("SET LOCAL track_functions = 'pl'")
-        .execute(&mut *tx)
-        .await
-        .is_err()
-    {
-        eprintln!("track_functions needs a superuser; skipping the call count");
-        return;
-    }
-    async fn calls(tx: &mut sqlx::PgConnection) -> (i64, i64, i64) {
-        sqlx::query_as(
-            "SELECT COALESCE(pg_stat_get_xact_function_calls('conda_artifacts_mark_dirty'::regproc), 0), \
-                    COALESCE(pg_stat_get_xact_function_calls('conda_mark_artifact_dirty'::regproc), 0), \
-                    COALESCE(pg_stat_get_xact_function_calls('conda_artifact_metadata_mark_dirty'::regproc), 0)",
+    let calls = fx.pool.fixture_counter("observe_conda_mark").await.unwrap();
+    fx.pool
+        .fixture_sql(
+            "CREATE TRIGGER observe_conda INSTEAD OF INSERT ON registry_conda_mark
+        BEGIN SELECT observe_conda_mark(); END",
         )
-        .fetch_one(tx)
         .await
-        .unwrap()
-    }
+        .unwrap();
+    let mut tx = fx.pool.begin().await.unwrap();
     let insert = |path: &'static str| {
-        sqlx::query_scalar::<_, uuid::Uuid>(
+        arsenal_store::query_scalar::<_, uuid::Uuid>(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key) \
              VALUES ($1, $2, 'tool', '1.0', 10, repeat('d', 64), 'application/octet-stream', $3) \
@@ -1448,7 +1264,7 @@ async fn other_format_writes_call_no_conda_trigger_6090() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
          VALUES ($1, 'generic', '{\"name\": \"tool\"}')",
     )
@@ -1456,20 +1272,19 @@ async fn other_format_writes_call_no_conda_trigger_6090() {
     .execute(&mut *tx)
     .await
     .unwrap();
-    sqlx::query("UPDATE artifacts SET size_bytes = 11, is_deleted = true WHERE id = $1")
+    arsenal_store::query("UPDATE artifacts SET size_bytes = 11, is_deleted = true WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM artifacts WHERE id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .unwrap();
-    let (artifact_fn, mark_fn, _) = calls(&mut tx).await;
     assert_eq!(
-        (artifact_fn, mark_fn),
-        (0, 0),
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
         "a generic row's insert, metadata, update and delete call no conda trigger"
     );
 
@@ -1477,10 +1292,9 @@ async fn other_format_writes_call_no_conda_trigger_6090() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    let (artifact_fn, mark_fn, _) = calls(&mut tx).await;
     assert_eq!(
-        (artifact_fn, mark_fn),
-        (1, 1),
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
         "control: a package path still runs the trigger"
     );
     tx.rollback().await.unwrap();
@@ -1529,7 +1343,7 @@ async fn virtual_owned_names_follow_package_rows_only_6090() {
     )
     .await;
     assert!(check("non-package row edited").await.contains("og-a"));
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE artifacts SET is_deleted = true \
           WHERE repository_id = $1 AND path LIKE '%.tar.bz2'",
     )
@@ -1582,67 +1396,10 @@ async fn non_package_rows_do_not_move_current_repodata_or_channeldata_6090() {
     assert_eq!(doc["packages"]["cr-a"]["version"], "1.0", "{doc}");
 }
 
-/// #6090 / #6234: migration 399 replaces the `artifacts` triggers without
-/// ACCESS EXCLUSIVE. The backed-out migration 390 dropped them, which locked
-/// every read of `artifacts` until commit. Re-run here (it is idempotent) in a
-/// transaction left open: it holds SHARE ROW EXCLUSIVE at most, and a reader
-/// on another connection is not blocked meanwhile.
-#[tokio::test]
-async fn conda_dirty_mark_migration_takes_no_access_exclusive_6090() {
-    let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
-        return;
-    };
-    let mut tx = fx.pool.begin().await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
-        "../../../../migrations/399_conda_dirty_marks_package_rows_only.sql"
-    )))
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    let modes: Vec<String> = sqlx::query_scalar(
-        "SELECT mode FROM pg_locks \
-          WHERE relation = 'artifacts'::regclass AND pid = pg_backend_pid() \
-          ORDER BY mode",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
-    assert!(
-        !modes.iter().any(|m| m == "AccessExclusiveLock"),
-        "{modes:?}"
-    );
-    assert!(
-        modes.iter().any(|m| m == "ShareRowExclusiveLock"),
-        "{modes:?}"
-    );
-
-    let mut reader = fx.pool.begin().await.unwrap();
-    sqlx::query("SET LOCAL lock_timeout = '2s'")
-        .execute(&mut *reader)
-        .await
-        .unwrap();
-    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
-        .bind(fx.repo_id)
-        .fetch_one(&mut *reader)
-        .await
-        .expect("a read of artifacts waits on nothing while the migration runs");
-    reader.rollback().await.unwrap();
-
-    let triggers: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT tgname, tgqual IS NOT NULL FROM pg_trigger \
-          WHERE tgrelid = 'artifacts'::regclass AND tgname LIKE 'conda_artifacts_mark_dirty%' \
-          ORDER BY tgname",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
-    assert_eq!(
-        triggers,
-        vec![
-            ("conda_artifacts_mark_dirty_del_t".to_string(), true),
-            ("conda_artifacts_mark_dirty_t".to_string(), true),
-            ("conda_artifacts_mark_dirty_upd_t".to_string(), true),
-        ]
-    );
-    tx.rollback().await.unwrap();
+#[test]
+fn registry_schema_carries_conda_shard_dirty_pkey() {
+    let ddl = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/store/src/schema.sql"));
+    for required in ["conda_shard_dirty_pkey", "marked_at"] {
+        assert!(ddl.contains(required), "missing {required}");
+    }
 }

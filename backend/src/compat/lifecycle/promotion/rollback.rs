@@ -12,6 +12,7 @@
 //! becomes the stage of its newest remaining completed promotion and it stays
 //! `RELEASED` only while a completed promotion into the release stage is left.
 
+use arsenal_store::{Graph, StorePool, Transaction};
 use axum::{
     extract::{Path, State},
     http::{StatusCode, Uri},
@@ -19,7 +20,6 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
@@ -31,7 +31,7 @@ use crate::compat::lifecycle::bundles::{model::decode_segment, query, read::Read
 use crate::compat::lifecycle::stages::RELEASE_STAGE;
 use crate::error::AppError;
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -71,7 +71,7 @@ pub fn rollback_body(v: &query::VersionRow, from: &str, to: Option<&str>) -> Val
 /// Remove promotion `promotion_id` of version `bundle_id`, its files and its
 /// record, and recompute the version's stage. Answers the new stage.
 async fn undo(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Graph>,
     bundle_id: Uuid,
     promotion_id: Uuid,
 ) -> Result<Option<String>, AppError> {
@@ -86,13 +86,13 @@ async fn undo(
         "DELETE FROM compat_lc_promoted_files WHERE promotion_id = $1",
         "DELETE FROM compat_lc_promotions WHERE id = $1",
     ] {
-        sqlx::query(sql)
+        arsenal_store::query(sql)
             .bind(promotion_id)
             .execute(&mut **tx)
             .await
             .map_err(db_err)?;
     }
-    let remaining: Vec<(String, String)> = sqlx::query_as(
+    let remaining: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT environment, status FROM compat_lc_promotions WHERE bundle_id = $1 \
          ORDER BY created_millis DESC",
     )
@@ -101,7 +101,7 @@ async fn undo(
     .await
     .map_err(db_err)?;
     let (stage, release_status) = after_undo(&remaining);
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_lc_bundles SET current_stage = $2, release_status = $3 WHERE id = $1",
     )
     .bind(bundle_id)
@@ -125,12 +125,12 @@ pub enum Target {
 /// Undo the promotion `target` of version `bundle_id` in one transaction
 /// (version row locked). `Ok(None)` when no such promotion exists.
 pub async fn undo_promotion(
-    db: &PgPool,
+    db: &StorePool,
     bundle_id: Uuid,
     target: &Target,
 ) -> Result<Option<Option<String>>, AppError> {
     let mut tx = db.begin().await.map_err(db_err)?;
-    let live: Option<Uuid> = sqlx::query_scalar(
+    let live: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM compat_lc_bundles WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(bundle_id)
@@ -144,7 +144,7 @@ pub async fn undo_promotion(
         Target::LatestInto(s) => (Some(s.as_str()), None),
         Target::Millis(m) => (None, Some(*m)),
     };
-    let id: Option<Uuid> = sqlx::query_scalar(
+    let id: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM compat_lc_promotions WHERE bundle_id = $1 \
          AND ($2::text IS NULL OR (lower(environment) = lower($2) AND status = 'COMPLETED')) \
          AND ($3::bigint IS NULL OR created_millis = $3) \

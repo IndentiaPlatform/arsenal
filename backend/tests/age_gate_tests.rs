@@ -1,7 +1,7 @@
 //! Integration tests for the age-based proxy quality gate.
 //!
-//! Requires PostgreSQL:
-//!   DATABASE_URL=postgresql://registry:registry@localhost:30432/artifact_registry \
+//! Requires an isolated IndentiaDB tenant:
+//!   node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!     cargo test --test age_gate_tests -- --ignored
 
 use arsenal_backend::models::repository::{RepositoryFormat, RepositoryType};
@@ -9,28 +9,28 @@ use arsenal_backend::services::age_gate_service::{
     AgeGateDecision, AgeGateRepoParams, AgeGateService, AUTO_APPROVE_REASON,
 };
 use arsenal_backend::services::event_bus::EventBus;
+use arsenal_store::{Row, StorePool};
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use uuid::Uuid;
 use wiremock::matchers::{method, path as wm_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-async fn connect_db() -> PgPool {
-    let url = std::env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set; see module docstring for setup");
-    PgPool::connect(&url)
+async fn connect_db() -> StorePool {
+    let url = std::env::var("INDENTIADB_URL")
+        .expect("INDENTIADB_URL must be set; see module docstring for setup");
+    StorePool::connect(&url)
         .await
         .expect("failed to connect to test database")
 }
 
-async fn create_remote_npm_repo(pool: &PgPool, suffix: &str, min_age_days: i32) -> Uuid {
+async fn create_remote_npm_repo(pool: &StorePool, suffix: &str, min_age_days: i32) -> Uuid {
     let id = Uuid::new_v4();
     // Include the random id so the unique `repositories.key` constraint does not
     // collide with rows left behind by a previous (uncleaned) test run, keeping
     // these `--ignored` integration tests repeatable.
     let key = format!("age-gate-npm-{suffix}-{id}");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, age_gate_enabled, age_gate_min_age_days)
          VALUES ($1, $2, $2, $3, 'remote', 'npm', 'https://registry.npmjs.org', true, $4)",
     )
@@ -57,11 +57,11 @@ fn npm_repo_params(id: Uuid, min_age_days: i32) -> AgeGateRepoParams {
     )
 }
 
-async fn create_reviewer(pool: &PgPool) -> Uuid {
+async fn create_reviewer(pool: &StorePool) -> Uuid {
     let id = Uuid::new_v4();
     let username = format!("age-gate-reviewer-{id}");
     let email = format!("{username}@test.local");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
          VALUES ($1, $2, $3, 'unused', 'local', true, true)",
     )
@@ -75,13 +75,13 @@ async fn create_reviewer(pool: &PgPool) -> Uuid {
 }
 
 async fn insert_pending_review(
-    pool: &PgPool,
+    pool: &StorePool,
     repo_id: Uuid,
     package: &str,
     version: &str,
     published_at: Option<DateTime<Utc>>,
 ) {
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, upstream_published_at, status)
          VALUES ($1, $2, $3, $4, 'pending')",
     )
@@ -94,8 +94,8 @@ async fn insert_pending_review(
     .expect("insert pending review");
 }
 
-async fn review_status(pool: &PgPool, repo_id: Uuid, package: &str, version: &str) -> String {
-    let status: String = sqlx::query_scalar(
+async fn review_status(pool: &StorePool, repo_id: Uuid, package: &str, version: &str) -> String {
+    let status: String = arsenal_store::query_scalar(
         "SELECT status FROM age_gate_reviews WHERE repository_id = $1 AND package_name = $2 AND package_version = $3",
     )
     .bind(repo_id)
@@ -117,7 +117,7 @@ fn young_packument(version: &str, published_at: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn young_version_is_blocked_and_queued() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -142,7 +142,7 @@ async fn young_version_is_blocked_and_queued() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn lazy_auto_approve_after_threshold() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -166,7 +166,7 @@ async fn lazy_auto_approve_after_threshold() {
         AgeGateDecision::Allow
     ));
 
-    let review = sqlx::query(
+    let review = arsenal_store::query(
         "SELECT status, review_reason FROM age_gate_reviews WHERE repository_id = $1 AND package_name = 'express' AND package_version = '4.18.2'",
     )
     .bind(repo_id)
@@ -180,7 +180,7 @@ async fn lazy_auto_approve_after_threshold() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn rejected_review_stays_blocked_after_threshold() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -213,7 +213,7 @@ async fn rejected_review_stays_blocked_after_threshold() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn per_repo_threshold_is_respected() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -242,7 +242,7 @@ async fn per_repo_threshold_is_respected() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn scheduler_sweep_auto_approves_only_aged_pending_reviews() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -291,7 +291,7 @@ async fn scheduler_sweep_auto_approves_only_aged_pending_reviews() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn metadata_filter_debounces_request_count() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -321,7 +321,7 @@ async fn metadata_filter_debounces_request_count() {
         "young version must still be withheld"
     );
 
-    let count: i32 = sqlx::query_scalar(
+    let count: i32 = arsenal_store::query_scalar(
         "SELECT request_count FROM age_gate_reviews WHERE repository_id = $1 AND package_name = 'debounce-pkg' AND package_version = '1.0.0'",
     )
     .bind(repo_id)
@@ -346,14 +346,14 @@ async fn metadata_filter_debounces_request_count() {
 // ===========================================================================
 
 async fn create_remote_pypi_repo(
-    pool: &PgPool,
+    pool: &StorePool,
     suffix: &str,
     upstream_url: &str,
     min_age_days: i32,
 ) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("age-gate-pypi-{suffix}-{id}");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, age_gate_enabled, age_gate_min_age_days)
          VALUES ($1, $2, $2, $3, 'remote', 'pypi', $4, true, $5)",
     )
@@ -399,7 +399,7 @@ fn pypi_simple_index_html(repo_key: &str, pkg: &str, versions: &[&str]) -> Strin
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn pypi_simple_index_withholds_young_version_via_real_anchors() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -462,7 +462,7 @@ async fn pypi_simple_index_withholds_young_version_via_real_anchors() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn approve_stamps_live_basis_identity() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -472,7 +472,7 @@ async fn approve_stamps_live_basis_identity() {
 
     insert_pending_review(&pool, repo_id, "testpkg", "1.0.0", None).await;
 
-    let review_id: Uuid = sqlx::query_scalar(
+    let review_id: Uuid = arsenal_store::query_scalar(
         "SELECT id FROM age_gate_reviews WHERE repository_id = $1 AND package_name = 'testpkg'",
     )
     .bind(repo_id)
@@ -497,7 +497,7 @@ async fn approve_stamps_live_basis_identity() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn concurrent_review_transition_has_one_winner() {
     let pool = connect_db().await;
     let svc = Arc::new(AgeGateService::new(
@@ -507,7 +507,7 @@ async fn concurrent_review_transition_has_one_winner() {
     let repo_id = create_remote_npm_repo(&pool, "approve-race", 7).await;
     let reviewer = create_reviewer(&pool).await;
     insert_pending_review(&pool, repo_id, "racepkg", "1.0.0", None).await;
-    let review_id: Uuid = sqlx::query_scalar(
+    let review_id: Uuid = arsenal_store::query_scalar(
         "SELECT id FROM age_gate_reviews
          WHERE repository_id = $1 AND package_name = 'racepkg'",
     )
@@ -573,7 +573,7 @@ fn pypi_simple_index_json(
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn pep691_json_index_withholds_young_version_using_document_upload_times() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -625,7 +625,7 @@ async fn pep691_json_index_withholds_young_version_using_document_upload_times()
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn pep691_json_index_falls_back_to_upstream_json_for_missing_upload_times() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));
@@ -679,7 +679,7 @@ async fn pep691_json_index_falls_back_to_upstream_json_for_missing_upload_times(
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL; run with --ignored"]
+#[ignore = "requires INDENTIADB_URL; run with --ignored"]
 async fn npm_packument_withholds_young_keeps_old_and_reconciles_tags() {
     let pool = connect_db().await;
     let bus = Arc::new(EventBus::new(16));

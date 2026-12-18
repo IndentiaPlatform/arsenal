@@ -149,7 +149,7 @@ or seed an instance on the low side and move its storage and database across.
 
 ## 2. Images
 
-The stack needs these images. Pull them while connected, or through a
+Provision an [IndentiaDB tenant](registry-store.md) inside the enclave before disconnecting. The stack needs these images. Pull them while connected, or through a
 registry you already have inside the enclave.
 
 | Service | Image in `docker-compose.yml` |
@@ -158,10 +158,8 @@ registry you already have inside the enclave.
 | `web` | `ghcr.io/artifact-keeper/artifact-keeper-web` |
 | `openscap` | `ghcr.io/indentiaplatform/arsenal-openscap` |
 | `trivy` | `ghcr.io/aquasecurity/trivy:0.76.0` |
-| `postgres` | `docker.io/library/postgres:18-alpine` |
-| `opensearch` | `docker.io/opensearchproject/opensearch:2.19.6` |
 | `caddy` | `docker.io/library/caddy:2-alpine` |
-| `pg-certs`, `scan-workspace-init`, `dtrack-init` | `docker.io/library/alpine:3.24` |
+| `scan-workspace-init`, `dtrack-init` | `docker.io/library/alpine:3.24` |
 | `scanner-adapter` (optional) | `ghcr.io/indentiaplatform/arsenal-scanner-adapter:1` |
 | `dependency-track-*` (`dtrack` profile) | `docker.io/dependencytrack/apiserver` and `frontend`, `4.14.3` |
 
@@ -185,15 +183,7 @@ backend:
 At minimum set `ARTIFACT_KEEPER_VERSION` (backend and openscap) and
 `ARTIFACT_KEEPER_WEB_VERSION` (web) in `.env`. They are released separately.
 
-**Init containers that reach out.** Two of the compose init containers install
-packages at run time with `apk add`:
-
-- `pg-certs` installs `openssl` the first time it runs, to generate the
-  Postgres TLS certificates. Its output persists in the `pg_certs` volume, so
-  it only needs the network on the first boot. Run that boot while connected,
-  or supply your own certificates.
-- `dtrack-init` installs `curl` and `jq` on every run. It only starts with the
-  `dtrack` profile.
+**Init containers that reach out.** The optional `dtrack-init` container installs `curl` and `jq` at runtime. Use an internal package source or prepare the image before disconnecting.
 
 **TLS.** Caddy requests a certificate over ACME when `SITE_ADDRESS` is a
 public domain. Offline, give Caddy certificates from your own CA or use its

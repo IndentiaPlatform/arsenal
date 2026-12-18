@@ -24,6 +24,7 @@
 //! fetched, checked against that `sha256`, and cached. Virtual repositories
 //! are not supported yet. Protocol reference: `docs/agent-plugins.md`.
 
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -33,7 +34,6 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
-use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
@@ -110,7 +110,7 @@ fn reject_if_virtual(repo: &RepoInfo) -> Result<(), Response> {
     Ok(())
 }
 
-async fn resolve_agentplugins_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_agentplugins_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     let repo =
         proxy_helpers::resolve_repo_by_key(db, repo_key, &[FORMAT_KEY], "an Agent Plugins").await?;
     reject_if_virtual(&repo)?;
@@ -157,7 +157,7 @@ const ARCHIVE_ROWS_SQL: &str = "SELECT a.id, a.name, a.version, a.size_bytes, a.
        AND ($2::text IS NULL OR a.path = $2) \
      ORDER BY a.name, a.version, a.created_at, a.id";
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct ArchiveRow {
     id: Uuid,
     name: String,
@@ -173,11 +173,11 @@ struct ArchiveRow {
 
 /// Native archive rows of a repository, or the one at `path`.
 async fn archive_rows(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     path: Option<&str>,
 ) -> Result<Vec<ArchiveRow>, Response> {
-    sqlx::query_as::<_, ArchiveRow>(ARCHIVE_ROWS_SQL)
+    arsenal_store::query_as::<_, ArchiveRow>(ARCHIVE_ROWS_SQL)
         .bind(repo_id)
         .bind(path)
         .fetch_all(db)
@@ -187,8 +187,8 @@ async fn archive_rows(
 
 /// Whether any enabled scan policy applies to the repository. A read error
 /// answers `true`, which only costs the per-row policy evaluation.
-async fn scan_policy_applies(db: &PgPool, repo_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
+async fn scan_policy_applies(db: &StorePool, repo_id: Uuid) -> bool {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM scan_policies sp WHERE sp.is_enabled = true \
            AND (sp.repository_id = $1 OR sp.repository_id IS NULL))",
     )
@@ -204,7 +204,7 @@ async fn scan_policy_applies(db: &PgPool, repo_id: Uuid) -> bool {
 /// handler AND the index builder call this one function, so an index never
 /// advertises a version its download refuses (#5251 review M1).
 async fn archive_gate(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     row: &ArchiveRow,
     policy_applies: bool,
@@ -226,7 +226,7 @@ async fn archive_gate(
 /// download the gate would allow. A refused version is left out before the
 /// documents pick each plugin's latest version, so the newest version that
 /// can actually be downloaded is the one advertised.
-async fn servable_versions(db: &PgPool, repo_id: Uuid) -> Result<Vec<IndexedVersion>, Response> {
+async fn servable_versions(db: &StorePool, repo_id: Uuid) -> Result<Vec<IndexedVersion>, Response> {
     let rows = archive_rows(db, repo_id, None).await?;
     let policy_applies = scan_policy_applies(db, repo_id).await;
     let mut out = Vec::with_capacity(rows.len());
@@ -253,14 +253,16 @@ async fn servable_versions(db: &PgPool, repo_id: Uuid) -> Result<Vec<IndexedVers
     Ok(out)
 }
 
-async fn repo_description(db: &PgPool, repo_id: Uuid) -> Option<String> {
-    sqlx::query_scalar::<_, Option<String>>("SELECT description FROM repositories WHERE id = $1")
-        .bind(repo_id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
-        .flatten()
+async fn repo_description(db: &StorePool, repo_id: Uuid) -> Option<String> {
+    arsenal_store::query_scalar::<_, Option<String>>(
+        "SELECT description FROM repositories WHERE id = $1",
+    )
+    .bind(repo_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
 }
 
 fn index_context(
@@ -752,7 +754,7 @@ mod remote {
 /// Delete a stored object no artifact row references (the leftover of a
 /// publish that did not commit). Best-effort.
 async fn discard_unreferenced_object(state: &SharedState, repo: &RepoInfo, storage_key: &str) {
-    let referenced: Option<bool> = sqlx::query_scalar(
+    let referenced: Option<bool> = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 AND storage_key = $2)",
     )
     .bind(repo.id)
@@ -875,7 +877,7 @@ async fn publish_plugin(
     // does not touch a trashed version; the trash entry is only purged once
     // the upload has validated (review L2).
     let already_published = || async {
-        let live: Option<Uuid> = sqlx::query_scalar(
+        let live: Option<Uuid> = arsenal_store::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 \
              AND is_deleted = false",
         )
@@ -994,7 +996,7 @@ async fn publish_plugin(
             },
         )
         .await?;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, $2, $3)",
         )
         .bind(id)
@@ -1217,7 +1219,7 @@ mod tests {
         )
         .await;
         let (again, again_body) = publish(&fx, "deploy-tools", "1.2.0", zip.clone()).await;
-        let meta: Option<Value> = sqlx::query_scalar(
+        let meta: Option<Value> = arsenal_store::query_scalar(
             "SELECT am.metadata FROM artifact_metadata am JOIN artifacts a ON a.id = am.artifact_id \
              WHERE a.repository_id = $1",
         )
@@ -1295,7 +1297,7 @@ mod tests {
         let (status, body) = publish(&fx, "counted", "1.0.0", zip_bytes).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
 
-        let artifact_id: Uuid = sqlx::query_scalar(
+        let artifact_id: Uuid = arsenal_store::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 AND checksum_sha256 = $2",
         )
         .bind(fx.repo_id)
@@ -1303,13 +1305,14 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("published artifact");
-        let package_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM packages WHERE repository_id = $1 AND name = $2")
-                .bind(fx.repo_id)
-                .bind("counted")
-                .fetch_one(&fx.pool)
-                .await
-                .expect("published package");
+        let package_id: Uuid = arsenal_store::query_scalar(
+            "SELECT id FROM packages WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(fx.repo_id)
+        .bind("counted")
+        .fetch_one(&fx.pool)
+        .await
+        .expect("published package");
 
         let app = tdh::router_with_auth(
             Router::new()
@@ -1458,7 +1461,7 @@ mod tests {
             observed.push((label, status, String::from_utf8_lossy(&body).into_owned()));
         }
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
                 .bind(fx.repo_id)
                 .fetch_one(&fx.pool)
                 .await
@@ -1552,11 +1555,13 @@ mod tests {
             "deploy-tools/2.0.0-rc.1/deploy-tools-2.0.0-rc.1.zip",
         )
         .await;
-        sqlx::query("UPDATE artifacts SET quarantine_status = 'quarantined' WHERE id = $1")
-            .bind(rc_id)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "UPDATE artifacts SET quarantine_status = 'quarantined' WHERE id = $1",
+        )
+        .bind(rc_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         let (_, held_doc) = get_json(app(), format!("/{key}/claude-marketplace.json")).await;
         let (held_dl, _) = tdh::send(
             app(),
@@ -1571,7 +1576,7 @@ mod tests {
         let (changed, _) = tdh::send(app(), req).await;
 
         // A soft delete drops the version from every document.
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND name = 'std-tools'")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND name = 'std-tools'")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -1670,17 +1675,19 @@ mod tests {
             .generate_api_token(fx.user_id, name, vec!["read:artifacts".into()], Some(30))
             .await
             .expect("mint token");
-        sqlx::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
+        arsenal_store::query("UPDATE api_tokens SET repository_restricted = true WHERE id = $1")
             .bind(id)
             .execute(&fx.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)")
-            .bind(id)
-            .bind(repo_id)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
+        arsenal_store::query(
+            "INSERT INTO api_token_repositories (token_id, repo_id) VALUES ($1, $2)",
+        )
+        .bind(id)
+        .bind(repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
         (token, id)
     }
 
@@ -1701,7 +1708,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
-        sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -1711,12 +1718,14 @@ mod tests {
         let (expired, expired_id) = repo_read_token(&fx, fx.repo_id, "ap-expired").await;
         let (revoked, revoked_id) = repo_read_token(&fx, fx.repo_id, "ap-revoked").await;
         let (elsewhere, _) = repo_read_token(&fx, other_id, "ap-elsewhere").await;
-        sqlx::query("UPDATE api_tokens SET expires_at = NOW() - INTERVAL '1 day' WHERE id = $1")
-            .bind(expired_id)
-            .execute(&fx.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+        arsenal_store::query(
+            "UPDATE api_tokens SET expires_at = NOW() - INTERVAL '1 day' WHERE id = $1",
+        )
+        .bind(expired_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        arsenal_store::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
             .bind(revoked_id)
             .execute(&fx.pool)
             .await
@@ -1800,7 +1809,7 @@ mod tests {
         };
         let (s1, _) = publish(&fx, "p", "1.0.0", claude_zip("p", "1.0.0")).await;
         // Treat 1.0.0 as scanned clean: the policy then lets it through.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, critical_count, high_count, medium_count, low_count, info_count, \
              completed_at) \
@@ -1811,7 +1820,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .expect("record a clean scan for 1.0.0");
-        let policy_id: Uuid = sqlx::query_scalar(
+        let policy_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
              block_on_fail, is_enabled) VALUES ($1, $2, 'critical', true, false, true) RETURNING id",
         )
@@ -1827,13 +1836,13 @@ mod tests {
         let (dl_old, _) = tdh::send(app(), tdh::get(format!("/{key}/p/1.0.0/p-1.0.0.zip"))).await;
         let (_, claude) = get_json(app(), format!("/{key}/claude-marketplace.json")).await;
         let (_, idx) = get_json(app(), format!("/{key}/p/index.json")).await;
-        sqlx::query("DELETE FROM scan_policies WHERE id = $1")
+        arsenal_store::query("DELETE FROM scan_policies WHERE id = $1")
             .bind(policy_id)
             .execute(&fx.pool)
             .await
             .unwrap();
         let (_, after) = get_json(app(), format!("/{key}/claude-marketplace.json")).await;
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -1888,7 +1897,7 @@ mod tests {
             fx.user_id,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'agentplugins', '{\"harnesses\":[\"claude\"]}')",
         )
@@ -1935,13 +1944,13 @@ mod tests {
         };
         let original = claude_zip("p", "1.0.0");
         let (s1, _) = publish(&fx, "p", "1.0.0", original.clone()).await;
-        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+        arsenal_store::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
             .unwrap();
         let (empty, _) = publish(&fx, "p", "1.0.0", Vec::new()).await;
-        let trashed: i64 = sqlx::query_scalar(
+        let trashed: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = true",
         )
         .bind(fx.repo_id)
@@ -2309,11 +2318,11 @@ mod tests {
             request("virtual", &virtual_key),
         )
         .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE key = ANY($1)")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE key = ANY($1)")
             .bind(vec![remote_key.clone(), virtual_key.clone()])
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(&pool)
             .await;
@@ -2376,9 +2385,9 @@ mod tests {
 
     /// A hosted Agent Plugins repository on the `s3` backend; every such
     /// repository shares the one in-memory bucket of a cloud test state.
-    async fn cloud_repo(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
+    async fn cloud_repo(pool: &StorePool) -> (Uuid, String, std::path::PathBuf) {
         let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "agentplugins").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
         )
         .bind(repo_id)
@@ -2417,7 +2426,7 @@ mod tests {
             downloads.push(tdh::send(app.clone(), tdh::get(uri(key))).await);
         }
         let key_of = |repo: Uuid| {
-            sqlx::query_scalar::<_, String>(
+            arsenal_store::query_scalar::<_, String>(
                 "SELECT storage_key FROM artifacts WHERE repository_id = $1",
             )
             .bind(repo)

@@ -381,7 +381,7 @@ mod tests {
             return;
         };
         let artifact_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -435,7 +435,7 @@ mod tests {
             return;
         };
         let until = chrono::Utc::now() + chrono::Duration::hours(2);
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO proxy_cache_artifacts (
                 repository_id, path, storage_key, metadata_key, size_bytes,
@@ -489,7 +489,7 @@ mod tests {
 
     /// Seed a hosted `artifacts` row with the given quarantine state.
     async fn seed_hosted(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         label: &str,
         status: &str,
@@ -497,7 +497,7 @@ mod tests {
         deleted: bool,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO artifacts (
                 id, repository_id, name, path, size_bytes, checksum_sha256,
@@ -526,14 +526,14 @@ mod tests {
 
     /// Seed a proxy-cache catalog row; returns its `path`.
     async fn seed_proxy(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         label: &str,
         until: chrono::DateTime<chrono::Utc>,
         released: bool,
     ) -> String {
         let path = format!("simple/{label}/{label}-1.0.whl");
-        sqlx::query(
+        arsenal_store::query(
             r#"
             INSERT INTO proxy_cache_artifacts (
                 repository_id, path, storage_key, metadata_key, size_bytes,
@@ -816,7 +816,7 @@ mod router_tests {
 mod policy_blocks_4510_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
-    use sqlx::PgPool;
+    use arsenal_store::StorePool;
 
     fn admin() -> AuthExtension {
         tdh::admin_auth(Uuid::new_v4(), "admin")
@@ -858,9 +858,9 @@ mod policy_blocks_4510_tests {
         .await
     }
 
-    async fn proxy_repo(pool: &PgPool, action: &str) -> (Uuid, String, std::path::PathBuf) {
+    async fn proxy_repo(pool: &StorePool, action: &str) -> (Uuid, String, std::path::PathBuf) {
         let (id, key, dir) = tdh::create_repo(pool, "remote", "npm").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                                        scan_on_proxy, block_on_policy_violation, \
                                        severity_threshold, proxy_scan_action) \
@@ -874,8 +874,8 @@ mod policy_blocks_4510_tests {
         (id, key, dir)
     }
 
-    async fn cache_row(pool: &PgPool, repo_id: Uuid, repo_key: &str, path: &str, digest: &str) {
-        sqlx::query(
+    async fn cache_row(pool: &StorePool, repo_id: Uuid, repo_key: &str, path: &str, digest: &str) {
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
                                                 size_bytes, checksum_sha256) \
              VALUES ($1, $2, $3, $4, 8, $5)",
@@ -890,8 +890,8 @@ mod policy_blocks_4510_tests {
         .expect("cache row");
     }
 
-    async fn verdict(pool: &PgPool, digest: &str, max_severity: &str) {
-        sqlx::query(
+    async fn verdict(pool: &StorePool, digest: &str, max_severity: &str) {
+        arsenal_store::query(
             "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict, findings_count, \
                                              critical_count, max_severity) \
              VALUES ($1, 'grype', 'vulnerable', 1, 1, $2)",
@@ -915,7 +915,7 @@ mod policy_blocks_4510_tests {
         let unscanned = seed_hosted(&fx, "pb/unscanned-1.0.bin").await;
         let also_unscanned = seed_hosted(&fx, "pb/unscanned-2.0.bin").await;
         let scanned = seed_hosted(&fx, "pb/scanned-1.0.bin").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW())",
@@ -926,7 +926,7 @@ mod policy_blocks_4510_tests {
         .await
         .expect("scan the third artifact");
         let without_policy = page(&fx.state, &fx.repo_key, None, 50).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
                                         block_on_fail, is_enabled) \
              VALUES ($1, $2, 'critical', true, false, true)",
@@ -940,11 +940,11 @@ mod policy_blocks_4510_tests {
         let first = page(&fx.state, &fx.repo_key, None, 1).await;
         let second = page(&fx.state, &fx.repo_key, first.next_cursor.clone(), 1).await;
         let third = page(&fx.state, &fx.repo_key, second.next_cursor.clone(), 1).await;
-        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_policies WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -1003,12 +1003,12 @@ mod policy_blocks_4510_tests {
         let state = tdh::build_state(pool.clone(), d1.to_string_lossy().as_ref());
         let blocked = page(&state, &blocking_key, None, 50).await;
         let recorded = page(&state, &recording_key, None, 50).await;
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await;
         for (id, dir) in [(blocking, d1), (recording, d2)] {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
                 .bind(id)
                 .execute(&pool)
                 .await;
@@ -1050,20 +1050,22 @@ mod policy_blocks_4510_tests {
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
         let first = page(&state, &key, None, 1).await;
         // The first entry drops out before the second page is read.
-        let _ =
-            sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2")
-                .bind(repo)
-                .bind(paths[0])
-                .execute(&pool)
-                .await;
+        let _ = arsenal_store::query(
+            "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(paths[0])
+        .execute(&pool)
+        .await;
         let second = page(&state, &key, first.next_cursor.clone(), 1).await;
         let third = page(&state, &key, second.next_cursor.clone(), 1).await;
         let fourth = page(&state, &key, third.next_cursor.clone(), 1).await;
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = ANY($1)")
-            .bind(&digests)
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ =
+            arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = ANY($1)")
+                .bind(&digests)
+                .execute(&pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
@@ -1096,7 +1098,7 @@ mod policy_blocks_4510_tests {
         let by_admin = seed_hosted(&fx, "hs/admin-1.0.bin").await;
         let by_policy = seed_hosted(&fx, "hs/policy-1.0.bin").await;
         for (id, source) in [(by_admin, "admin"), (by_policy, "scan_policy")] {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
                  quarantine_source = $2 WHERE id = $1",
             )

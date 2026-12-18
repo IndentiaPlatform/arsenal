@@ -20,34 +20,19 @@ services:
     ports:
       - "8180:8080"
 
-  postgres:
-    image: postgres:18-alpine
-    container_name: oidc-boot-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    ports:
-      - "5433:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
   backend:
     image: ak-test-oidc:local
     container_name: oidc-boot-backend
     depends_on:
-      postgres:
-        condition: service_healthy
       keycloak:
         condition: service_started
     user: root
     volumes:
       - backend_data:/data
     environment:
-      DATABASE_URL: postgres://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       JWT_SECRET: test-jwt-secret-for-oidc-bootstrap-testing
       STORAGE_PATH: /data/storage
       PLUGINS_ENABLED: "false"

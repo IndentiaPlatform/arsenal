@@ -1,12 +1,12 @@
 //! Security scanning and policy management handlers.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
@@ -710,11 +710,11 @@ impl ScanConfigResponse {
 }
 
 /// Batch-lookup artifact name/version and enrich scan results into responses.
-async fn enrich_scans(db: &PgPool, scans: Vec<ScanResult>) -> Result<Vec<ScanResponse>> {
+async fn enrich_scans(db: &StorePool, scans: Vec<ScanResult>) -> Result<Vec<ScanResponse>> {
     let artifact_ids: Vec<Uuid> = scans.iter().map(|s| s.artifact_id).collect();
     let artifact_info: std::collections::HashMap<Uuid, (String, Option<String>)> =
         if !artifact_ids.is_empty() {
-            sqlx::query!(
+            arsenal_store::query!(
                 r#"SELECT id, name, version FROM artifacts WHERE id = ANY($1)"#,
                 &artifact_ids,
             )
@@ -738,7 +738,7 @@ async fn enrich_scans(db: &PgPool, scans: Vec<ScanResult>) -> Result<Vec<ScanRes
     let same_artifact_reuse: std::collections::HashSet<Uuid> = if reused_ids.is_empty() {
         std::collections::HashSet::new()
     } else {
-        sqlx::query_scalar::<_, Uuid>(
+        arsenal_store::query_scalar::<_, Uuid>(
             "SELECT r.id FROM scan_results r \
              JOIN scan_results src ON src.id = r.source_scan_id \
              WHERE r.id = ANY($1) AND src.artifact_id = r.artifact_id",
@@ -1645,12 +1645,13 @@ async fn trigger_scan(
         // ("Scan failed for artifact ...: Artifact not found"). Resolve the
         // row first and return a clear 404 so the caller learns that scans
         // are only available for artifacts hosted in this registry.
-        let exists: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM artifacts WHERE id = $1 AND is_deleted = false")
-                .bind(artifact_id)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+        let exists: Option<Uuid> = arsenal_store::query_scalar(
+            "SELECT id FROM artifacts WHERE id = $1 AND is_deleted = false",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e: arsenal_store::Error| AppError::Database(e.to_string()))?;
         if exists.is_none() {
             return Err(AppError::NotFound(
                 crate::api::handlers::sbom::ON_DEMAND_SCAN_NOT_AVAILABLE_MSG.into(),
@@ -2286,7 +2287,7 @@ async fn ingest_external_findings(
     // Existence-hiding gate, then the repository the artifact belongs to. Both
     // reads run before anything is written.
     check_artifact_visibility(&Some(auth.clone()), body.artifact_id, &state.db, "write").await?;
-    let repository_id: Uuid = sqlx::query_scalar(
+    let repository_id: Uuid = arsenal_store::query_scalar(
         "SELECT repository_id FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
     .bind(body.artifact_id)
@@ -2737,9 +2738,9 @@ async fn get_repo_security(
 }
 
 /// A repository's `uncataloged_policy` (#4994).
-async fn read_uncataloged_policy(db: &PgPool, repository_id: Uuid) -> Result<UncatalogedPolicy> {
+async fn read_uncataloged_policy(db: &StorePool, repository_id: Uuid) -> Result<UncatalogedPolicy> {
     let value: Option<String> =
-        sqlx::query_scalar("SELECT uncataloged_policy FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT uncataloged_policy FROM repositories WHERE id = $1")
             .bind(repository_id)
             .fetch_optional(db)
             .await
@@ -2784,7 +2785,7 @@ async fn set_uncataloged_policy(
     let repo = RepositoryService::new(state.db.clone())
         .get_by_key(&key)
         .await?;
-    let previous: Option<String> = sqlx::query_scalar(
+    let previous: Option<String> = arsenal_store::query_scalar(
         "WITH old AS (SELECT uncataloged_policy FROM repositories WHERE id = $1) \
          UPDATE repositories SET uncataloged_policy = $2 WHERE id = $1 \
          RETURNING (SELECT uncataloged_policy FROM old)",
@@ -3259,7 +3260,7 @@ fn proxy_scan_select(format: &crate::models::repository::RepositoryFormat) -> St
     )
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct ProxyScanRow {
     path: String,
     checksum_sha256: Option<String>,
@@ -3288,7 +3289,7 @@ pub struct ProxyScansQuery {
 
 /// Per-state counts over **distinct digests**, not paths: one repository can
 /// cache the same digest at many paths, and the UI label must say so.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, ToSchema, arsenal_store::FromRow)]
 pub struct ProxyScanSummary {
     pub clean: i64,
     pub vulnerable: i64,
@@ -3464,11 +3465,11 @@ impl ProxyScanEntry {
 
 /// Per-state counts over distinct digests for one repository.
 async fn fetch_proxy_scan_summary(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     format: &crate::models::repository::RepositoryFormat,
 ) -> Result<ProxyScanSummary> {
-    sqlx::query_as::<_, ProxyScanSummary>(sqlx::AssertSqlSafe(&*format!(
+    arsenal_store::query_as::<_, ProxyScanSummary>(arsenal_store::AssertSqlSafe(&*format!(
         r#"
         SELECT
             COUNT(DISTINCT pca.checksum_sha256)
@@ -3500,12 +3501,12 @@ async fn fetch_proxy_scan_summary(
 /// One catalog path, scoped to `repo_id`. `None` is a 404 for both "no such
 /// path" and "that path is another repository's".
 async fn fetch_proxy_scan_path(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     format: &crate::models::repository::RepositoryFormat,
     path: &str,
 ) -> Result<Option<ProxyScanRow>> {
-    sqlx::query_as::<_, ProxyScanRow>(sqlx::AssertSqlSafe(&*format!(
+    arsenal_store::query_as::<_, ProxyScanRow>(arsenal_store::AssertSqlSafe(&*format!(
         "{} AND pca.path = $3",
         proxy_scan_select(format)
     )))
@@ -3519,13 +3520,13 @@ async fn fetch_proxy_scan_path(
 
 /// One page of catalog paths, newest cache entry first.
 async fn fetch_proxy_scan_page(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     format: &crate::models::repository::RepositoryFormat,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<ProxyScanRow>> {
-    sqlx::query_as::<_, ProxyScanRow>(sqlx::AssertSqlSafe(&*format!(
+    arsenal_store::query_as::<_, ProxyScanRow>(arsenal_store::AssertSqlSafe(&*format!(
         "{} AND pca.checksum_sha256 IS NOT NULL \
          ORDER BY pca.cached_at DESC, pca.path ASC LIMIT $3 OFFSET $4",
         proxy_scan_select(format)
@@ -3542,11 +3543,11 @@ async fn fetch_proxy_scan_page(
 /// Paths eligible for the paged list (NULL-checksum placeholders excluded, to
 /// match the rows the page actually returns).
 async fn count_proxy_scan_paths(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     format: &crate::models::repository::RepositoryFormat,
 ) -> Result<i64> {
-    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(&*format!(
+    arsenal_store::query_scalar::<_, i64>(arsenal_store::AssertSqlSafe(&*format!(
         "SELECT COUNT(*) FROM proxy_cache_artifacts \
          WHERE repository_id = $1 AND checksum_sha256 IS NOT NULL AND {not_index}",
         not_index = proxy_catalog::not_cached_metadata_sql(format, "path"),
@@ -5110,7 +5111,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => panic!(
-                "this CI regression requires Postgres; refusing to skip the \
+                "this CI regression requires Graph; refusing to skip the \
                  missing-storage rescan-slot assertion"
             ),
             None => return,
@@ -5351,7 +5352,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => panic!(
-                "this CI regression requires Postgres; refusing to skip the \
+                "this CI regression requires Graph; refusing to skip the \
                  throttled-rescan storage-read assertion"
             ),
             None => return,
@@ -5481,7 +5482,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => panic!(
-                "this CI regression requires Postgres; refusing to skip the \
+                "this CI regression requires Graph; refusing to skip the \
                  budget-vs-router-timeout reachability assertion"
             ),
             None => return,
@@ -5570,7 +5571,7 @@ mod tests {
             chrono::Utc::now(),
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE proxy_cache_artifacts SET content_type = $3, size_bytes = $4 \
              WHERE repository_id = $1 AND path = $2",
         )
@@ -5604,7 +5605,7 @@ mod tests {
     }
 
     /// The stored verdict token for `digest`.
-    async fn stored_verdict_3396(pool: &PgPool, digest: &str) -> String {
+    async fn stored_verdict_3396(pool: &StorePool, digest: &str) -> String {
         crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
             .lookup_verdict(digest, crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
             .await
@@ -5682,7 +5683,7 @@ mod tests {
     /// #5231: the verdict row for `digest`, polled for up to `within` while a
     /// scan with no request waiting on it finishes.
     async fn verdict_lands_5231(
-        pool: &PgPool,
+        pool: &StorePool,
         digest: &str,
         within: std::time::Duration,
     ) -> Option<String> {
@@ -5706,7 +5707,7 @@ mod tests {
     /// #5231: a state whose scanner behaves as `rescan`, the fixture repository,
     /// and bytes of their own, so the verdict row is this test's alone.
     async fn scan_state_5231(
-        pool: &PgPool,
+        pool: &StorePool,
         rescan: crate::services::scanner_service::test_helpers::MockCveRescan,
         mutate: impl FnOnce(&mut crate::config::Config),
     ) -> (
@@ -6406,7 +6407,7 @@ mod tests {
             scan_state_5231(&pool, MockCveRescan::Vulnerable, |_| {}).await;
 
         let mut blocker = pool.begin().await.expect("begin");
-        sqlx::query("LOCK TABLE proxy_scan_findings IN SHARE ROW EXCLUSIVE MODE")
+        arsenal_store::query("LOCK TABLE proxy_scan_findings IN SHARE ROW EXCLUSIVE MODE")
             .execute(&mut *blocker)
             .await
             .expect("lock");
@@ -6502,7 +6503,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -6575,7 +6576,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -6679,7 +6680,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -6820,7 +6821,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -6853,7 +6854,7 @@ mod tests {
                 Some(&pin),
             )
             .await;
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE proxy_scan_results SET max_severity = $2 WHERE checksum_sha256 = $1",
             )
             .bind(&digest)
@@ -6962,7 +6963,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -7054,7 +7055,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -7121,7 +7122,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -7191,7 +7192,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -7280,7 +7281,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -7367,7 +7368,7 @@ mod tests {
         let pool = match tdh::try_pool().await {
             Some(pool) => pool,
             None if std::env::var_os("CI").is_some() => {
-                panic!("this CI regression requires Postgres; refusing to skip it")
+                panic!("this CI regression requires Graph; refusing to skip it")
             }
             None => return,
         };
@@ -7430,7 +7431,7 @@ mod tests {
     /// every DB-backed case below performs. Factored out so the four tests
     /// carry only their own fixtures and assertions.
     struct ProxyScanFixture {
-        pool: PgPool,
+        pool: StorePool,
         user_id: Uuid,
         username: String,
         repo_id: Uuid,
@@ -7439,12 +7440,12 @@ mod tests {
     }
 
     impl ProxyScanFixture {
-        async fn new(pool: PgPool) -> Self {
+        async fn new(pool: StorePool) -> Self {
             Self::with_format(pool, "pypi").await
         }
 
         /// A fresh Remote repository of `format`, with a member user.
-        async fn with_format(pool: PgPool, format: &str) -> Self {
+        async fn with_format(pool: StorePool, format: &str) -> Self {
             use crate::api::handlers::test_db_helpers as tdh;
             let (user_id, username) = tdh::create_user(&pool).await;
             let (repo_id, key, dir) = tdh::create_repo(&pool, "remote", format).await;
@@ -7486,11 +7487,13 @@ mod tests {
         /// `proxy_scan_results` rows survive repository deletion (the FK is
         /// `ON DELETE SET NULL`), so digest-keyed fixtures are removed by hand.
         async fn cleanup(self, digests: &[String]) {
-            let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = ANY($1)")
-                .bind(digests)
-                .execute(&self.pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            let _ = arsenal_store::query(
+                "DELETE FROM proxy_scan_results WHERE checksum_sha256 = ANY($1)",
+            )
+            .bind(digests)
+            .execute(&self.pool)
+            .await;
+            let _ = arsenal_store::query("DELETE FROM scan_configs WHERE repository_id = $1")
                 .bind(self.repo_id)
                 .execute(&self.pool)
                 .await;
@@ -7502,13 +7505,13 @@ mod tests {
 
     /// Insert one `proxy_cache_artifacts` row for `repo_id`.
     async fn seed_cached_path(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         path: &str,
         checksum: Option<&str>,
         cached_at: chrono::DateTime<chrono::Utc>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts \
              (repository_id, path, storage_key, metadata_key, size_bytes, \
               checksum_sha256, cached_at) \
@@ -7531,7 +7534,7 @@ mod tests {
     /// Insert one digest-keyed verdict. `scan_type` is a parameter so the
     /// scan-type filter can be exercised with a second scanner's row.
     async fn seed_proxy_verdict(
-        pool: &PgPool,
+        pool: &StorePool,
         checksum: &str,
         scan_type: &str,
         verdict: &str,
@@ -7539,7 +7542,7 @@ mod tests {
         scanned_at: chrono::DateTime<chrono::Utc>,
     ) {
         let vulnerable = verdict == PROXY_STATE_VULNERABLE;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_scan_results \
              (checksum_sha256, scan_type, verdict, findings_count, critical_count, \
               max_severity, scanned_at) \
@@ -7559,7 +7562,7 @@ mod tests {
 
     /// Shorthand for seeding a grype verdict, the scan type this endpoint reads.
     async fn seed_grype_verdict(
-        pool: &PgPool,
+        pool: &StorePool,
         checksum: &str,
         verdict: &str,
         findings: i32,
@@ -7594,7 +7597,7 @@ mod tests {
             return;
         };
         let fx = ProxyScanFixture::new(pool).await;
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -7916,7 +7919,7 @@ mod tests {
             other => panic!("expected NotFound, got {:?}", other.map(|_| "ok")),
         }
 
-        let _ = sqlx::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
             .bind(&vuln)
             .execute(&pool)
             .await;
@@ -8308,7 +8311,7 @@ mod tests {
         tdh::grant_repo_admin(&pool, repo_id, user_id).await;
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
         let artifact_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                 content_type, storage_key) \
              VALUES ($1, $2, 'docs.tar.gz', 'docs/docs.tar.gz', 1, repeat('a', 64), \
@@ -8319,7 +8322,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("artifact");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
                 completed_at, scan_completeness, scan_completeness_reason) \
              VALUES ($1, $2, 'dependency', 'completed', NOW(), 'not_cataloged', 'no catalog')",
@@ -8347,12 +8350,13 @@ mod tests {
             matches!(denied, Err(AppError::Authorization(_))),
             "{denied:?}"
         );
-        let stored: String =
-            sqlx::query_scalar("SELECT uncataloged_policy FROM repositories WHERE id = $1")
-                .bind(repo_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let stored: String = arsenal_store::query_scalar(
+            "SELECT uncataloged_policy FROM repositories WHERE id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(stored, "fail", "the default, unchanged by a refused write");
 
         let admin = tdh::admin_auth(Uuid::new_v4(), "root");
@@ -8410,7 +8414,7 @@ mod tests {
         .await;
         assert!(matches!(bad, Err(AppError::Validation(_))), "{bad:?}");
 
-        let _ = sqlx::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM repo_security_scores WHERE repository_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -8502,7 +8506,7 @@ mod tests {
         let (user_id, username) = tdh::create_user(&pool).await;
         let (repo_id, key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
         let digest = format!("{:064x}", Uuid::new_v4().as_u128());
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy, \
                                        block_on_policy_violation, severity_threshold, \
                                        proxy_scan_action) \
@@ -8512,7 +8516,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("scan config");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
                                                 size_bytes, checksum_sha256) \
              VALUES ($1, 'evil/-/evil-1.0.0.tgz', 'k', 'm', 8, $2)",
@@ -8522,7 +8526,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("cache row");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict, findings_count, \
                                              high_count, medium_count, max_severity) \
              VALUES ($1, 'grype', 'vulnerable', 2, 1, 1, 'high')",
@@ -8532,7 +8536,7 @@ mod tests {
         .await
         .expect("verdict");
         for (cve, sev) in [("CVE-2026-0002", "medium"), ("CVE-2026-0001", "high")] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO proxy_scan_findings (checksum_sha256, scan_type, cve_id, severity) \
                  VALUES ($1, 'grype', $2, $3)",
             )
@@ -8573,11 +8577,11 @@ mod tests {
             .expect("dashboard")
             .0;
 
-        let _ = sqlx::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        let _ = arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&pool)
             .await;
@@ -8618,13 +8622,13 @@ mod tests {
     /// `(verdict, max_severity, findings_count, components_cataloged, pin, age_days)`.
     #[allow(clippy::type_complexity)]
     async fn seed_file_5232(
-        pool: &PgPool,
+        pool: &StorePool,
         repo_id: Uuid,
         path: &str,
         digest: &str,
         verdict: Option<(&str, Option<&str>, i32, Option<i32>, Option<&str>, i32)>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
                                                 size_bytes, checksum_sha256) \
              VALUES ($1, $2, $3, 'm', 8, $4)",
@@ -8639,7 +8643,7 @@ mod tests {
         let Some((verdict, severity, findings, cataloged, pin, age_days)) = verdict else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict, findings_count, \
                                              max_severity, components_cataloged, pin_identity, \
                                              scanned_at) \
@@ -8728,7 +8732,7 @@ mod tests {
             (enf, true, true, "fail_closed"),
             (mvn, true, true, "record_only"),
         ] {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                                            scan_on_proxy, block_on_policy_violation, \
                                            severity_threshold, proxy_scan_action) \
@@ -8892,7 +8896,7 @@ mod tests {
         let served_none = real_gate_5232(&state, a, &pending_probe).await;
 
         // Flip to enforcement: what the preview said is what is now refused.
-        sqlx::query("UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = ANY($1)")
+        arsenal_store::query("UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = ANY($1)")
             .bind([a, b].as_slice())
             .execute(&pool)
             .await
@@ -8915,10 +8919,11 @@ mod tests {
         let gate_low = real_gate_5232(&state, b, &low).await;
 
         for digest in files.iter().map(|f| &f.2).chain([&pending_probe]) {
-            let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
-                .bind(digest)
-                .execute(&pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+                    .bind(digest)
+                    .execute(&pool)
+                    .await;
         }
         for (repo, dir) in [
             (b, &b_dir),
@@ -9064,7 +9069,7 @@ mod tests {
             return;
         };
         let (repo, key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy, \
                                        block_on_policy_violation, severity_threshold, \
                                        proxy_scan_action) \
@@ -9115,10 +9120,11 @@ mod tests {
             .await
             .expect("counts");
         for digest in &digests {
-            let _ = sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
-                .bind(digest)
-                .execute(&pool)
-                .await;
+            let _ =
+                arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+                    .bind(digest)
+                    .execute(&pool)
+                    .await;
         }
         tdh::cleanup_member_repo(&pool, repo, &dir).await;
 
@@ -9356,7 +9362,7 @@ mod tests {
             ProxySeverityGate::BlockOnAny
         );
 
-        let rows = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+        let rows = arsenal_store::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
             "SELECT details->'previous_scan_config'->>'proxy_scan_action', \
                     details->'scan_config'->>'proxy_scan_action', \
                     details->>'scan_config_changed' \
@@ -9367,7 +9373,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .expect("read audit_log");
-        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+        let _ = arsenal_store::query("DELETE FROM audit_log WHERE resource_id = $1")
             .bind(repo_id)
             .execute(&pool)
             .await;
@@ -10237,7 +10243,7 @@ mod tests {
     // (the original bug) would still pass every other test in this crate.
     //
     // Constructing a SharedState with scanner_service: None would require a
-    // live Postgres pool (no #[sqlx::test] pattern is used in this file),
+    // live Postgres pool (no #[arsenal_store::test] pattern is used in this file),
     // so we use a source-grep test as the lightweight regression contract.
     //
     // The forbidden substrings are constructed at runtime via format!() so
@@ -10305,7 +10311,7 @@ mod tests {
     //
     // This test invokes the `trigger_scan` handler directly (not via the
     // router) so it covers the actual 403 branch under `cargo llvm-cov`.
-    // It runs against a real Postgres pool when `DATABASE_URL` is set and
+    // It runs against a real Postgres pool when `INDENTIADB_URL` is set and
     // no-ops cleanly otherwise, matching the `tdh::Fixture` pattern used
     // by sibling handler tests.
     //
@@ -10328,7 +10334,7 @@ mod tests {
         use std::sync::Arc;
 
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return; // no DATABASE_URL: skip cleanly
+            return; // no INDENTIADB_URL: skip cleanly
         };
 
         // Build a ScannerService so the handler gets past the 503 short-
@@ -10725,7 +10731,7 @@ mod tests {
         };
         let artifact_id = Uuid::new_v4();
         let path = format!("ack-5153/{artifact_id}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key) \
              VALUES ($1, $2, 'a', $3, 1, $4, 'application/octet-stream', $3)",
@@ -10737,7 +10743,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .expect("artifact");
-        let scan_id: Uuid = sqlx::query_scalar(
+        let scan_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
         )
@@ -10746,7 +10752,7 @@ mod tests {
         .fetch_one(&fx.pool)
         .await
         .expect("scan");
-        let finding_id: Uuid = sqlx::query_scalar(
+        let finding_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
                                         affected_component, affected_version) \
              VALUES ($1, $2, 'high', 't', 'CVE-2031-5153', 'lodash', '4') RETURNING id",
@@ -10758,7 +10764,7 @@ mod tests {
         .expect("finding");
 
         tdh::grant_repo_access(&fx.pool, fx.repo_id, fx.user_id).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO role_assignments (user_id, role_id) \
              SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
         )
@@ -10935,14 +10941,14 @@ mod tests {
         let digest = format!("{:064x}", Uuid::new_v4().as_u128());
         let mut artifacts = Vec::new();
         for repo in [prod, dev] {
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE repositories SET visibility = 'private', is_public = false WHERE id = $1",
             )
             .bind(repo)
             .execute(&pool)
             .await
             .expect("private");
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_policies (name, repository_id, max_severity, is_enabled) \
                  VALUES ($1, $2, 'high', true)",
             )
@@ -10953,7 +10959,7 @@ mod tests {
             .expect("policy");
             tdh::grant_repo_access(&pool, repo, admin_id).await;
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                         content_type, storage_key) \
                  VALUES ($1, $2, 'a', $3, 1, $4, 'application/octet-stream', $3)",
@@ -11009,7 +11015,7 @@ mod tests {
         svc.copy_scan_results(source.id, dev_artifact, dev, "dependency", &digest, None)
             .await
             .expect("copy");
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = 'scan_policy' \
              WHERE id = $1",
         )
@@ -11097,7 +11103,7 @@ mod tests {
         assert!(allowed(dev_artifact, dev).await, "dev is what was decided");
         assert!(!allowed(prod_artifact, prod).await, "prod was not");
         let (hold,): (Option<String>,) =
-            sqlx::query_as("SELECT quarantine_status FROM artifacts WHERE id = $1")
+            arsenal_store::query_as("SELECT quarantine_status FROM artifacts WHERE id = $1")
                 .bind(prod_artifact)
                 .fetch_one(&pool)
                 .await
@@ -11164,7 +11170,7 @@ mod tests {
         let pool = fx.pool.clone();
         let (created, _, _) = tdh::create_repo(&pool, "local", "generic").await;
         tdh::grant_repo_role(&pool, created, fx.user_id, "developer").await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET visibility = 'private', is_public = false WHERE id = $1",
         )
         .bind(fx.repo_id)
@@ -11173,7 +11179,7 @@ mod tests {
         .expect("private");
         let artifact = Uuid::new_v4();
         let path = format!("r5250/{artifact}");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
                                     content_type, storage_key) \
              VALUES ($1, $2, 'a', $3, 1, $4, 'application/octet-stream', $3)",
@@ -11185,7 +11191,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("artifact");
-        let scan: Uuid = sqlx::query_scalar(
+        let scan: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', NOW()) RETURNING id",
         )
@@ -11194,7 +11200,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("scan");
-        let finding: Uuid = sqlx::query_scalar(
+        let finding: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
                                         affected_component, affected_version) \
              VALUES ($1, $2, 'high', 't', 'CVE-2031-5250', 'lodash', '4') RETURNING id",
@@ -11749,15 +11755,15 @@ mod tests {
     // fix, leaking CVE/supply-chain data to any authenticated non-member.
     // Each now runs the canonical `check_artifact_visibility` / `require_visible`
     // gate. These DB-backed tests call the handlers directly (matching the
-    // `trigger_scan` sibling) and no-op when `DATABASE_URL` is unset.
+    // `trigger_scan` sibling) and no-op when `INDENTIADB_URL` is unset.
     // -----------------------------------------------------------------------
 
     /// Insert an `artifacts` row owned by `repo_id` and return its id.
     #[cfg(test)]
-    async fn seed_artifact_row(pool: &sqlx::PgPool, repo_id: Uuid) -> Uuid {
+    async fn seed_artifact_row(pool: &arsenal_store::StorePool, repo_id: Uuid) -> Uuid {
         let id = Uuid::new_v4();
         let path = format!("{}/{}", repo_id, id);
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (id, repository_id, name, path, version, size_bytes, \
              checksum_sha256, content_type, storage_key, is_deleted) \
              VALUES ($1, $2, $3, $4, '1.0.0', 1024, $5, 'application/octet-stream', $4, false)",
@@ -11777,12 +11783,12 @@ mod tests {
     /// `(repo_id, artifact_id)`. Returns `(scan_id, finding_id)`.
     #[cfg(test)]
     async fn seed_scan_with_finding(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         artifact_id: Uuid,
     ) -> (Uuid, Uuid) {
         let scan_id = Uuid::new_v4();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, $3, 'dependency', 'completed', 1, NOW(), NOW())",
@@ -11793,7 +11799,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("seed scan_result");
-        let finding_id: Uuid = sqlx::query_scalar(
+        let finding_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
              source, is_acknowledged) \
              VALUES ($1, $2, 'critical', 'seed finding', 'CVE-2024-9999', 'trivy', false) \
@@ -11808,23 +11814,23 @@ mod tests {
     }
 
     #[cfg(test)]
-    async fn teardown_scans(pool: &sqlx::PgPool, repo_id: Uuid) {
-        let _ = sqlx::query(
+    async fn teardown_scans(pool: &arsenal_store::StorePool, repo_id: Uuid) {
+        let _ = arsenal_store::query(
             "DELETE FROM scan_findings WHERE scan_result_id IN \
              (SELECT id FROM scan_results WHERE repository_id = $1)",
         )
         .bind(repo_id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+        let _ = arsenal_store::query("DELETE FROM scan_results WHERE repository_id = $1")
             .bind(repo_id)
             .execute(pool)
             .await;
     }
 
     #[cfg(test)]
-    async fn set_public(pool: &sqlx::PgPool, repo_id: Uuid, public: bool) {
-        sqlx::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
+    async fn set_public(pool: &arsenal_store::StorePool, repo_id: Uuid, public: bool) {
+        arsenal_store::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
             .bind(public)
             .bind(repo_id)
             .execute(pool)
@@ -12045,7 +12051,7 @@ mod tests {
         let mut reused = Vec::new();
         for artifact_id in [art, other] {
             let id = Uuid::new_v4();
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                  findings_count, started_at, completed_at, is_reused, source_scan_id) \
                  VALUES ($1, $2, $3, 'dependency', 'completed', 1, NOW(), NOW(), true, $4)",
@@ -12441,12 +12447,12 @@ mod tests {
     /// Seed one `scan_results` row of `scan_type` and return its id.
     #[cfg(test)]
     async fn seed_typed_scan(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         repo_id: Uuid,
         artifact_id: Uuid,
         scan_type: &str,
     ) -> Uuid {
-        sqlx::query_scalar(
+        arsenal_store::query_scalar(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, $3, 'completed', 0, NOW(), NOW()) RETURNING id",
@@ -12524,7 +12530,7 @@ mod tests {
         let art = seed_artifact_row(&fx.pool, fx.repo_id).await;
         // seed_scan_with_finding gives one `critical` / `trivy` / CVE-2024-9999.
         let (scan_id, _f) = seed_scan_with_finding(&fx.pool, fx.repo_id, art).await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
              source, is_acknowledged) \
              VALUES ($1, $2, 'low', 'quiet finding', 'CVE-2024-1111', 'grype', false)",
@@ -12688,10 +12694,11 @@ mod tests {
         let row = tdh::audit_row_eventually(&fx.pool, art, "EXTERNAL_FINDINGS_INGESTED").await;
 
         teardown_scans(&fx.pool, fx.repo_id).await;
-        let _ = sqlx::query("DELETE FROM repository_security_scores WHERE repository_id = $1")
-            .bind(fx.repo_id)
-            .execute(&fx.pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM repository_security_scores WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
         fx.teardown().await;
 
         let res = res.expect("admin ingest must succeed").0;
@@ -12900,7 +12907,7 @@ mod tests {
         )
         .await;
 
-        let rows: Vec<(String, String, i32, i32, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, i32, i32, Option<String>)> = arsenal_store::query_as(
             "SELECT scan_type, status, critical_count, low_count, scanner_version \
              FROM scan_results WHERE artifact_id = $1 ORDER BY created_at DESC",
         )
@@ -12908,7 +12915,7 @@ mod tests {
         .fetch_all(&fx.pool)
         .await
         .expect("read back scan_results");
-        let stored_findings: i64 = sqlx::query_scalar(
+        let stored_findings: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1 AND source = 'acme-scanner'",
         )
         .bind(art)
@@ -12917,10 +12924,11 @@ mod tests {
         .expect("count findings");
 
         teardown_scans(&fx.pool, fx.repo_id).await;
-        let _ = sqlx::query("DELETE FROM repository_security_scores WHERE repository_id = $1")
-            .bind(fx.repo_id)
-            .execute(&fx.pool)
-            .await;
+        let _ =
+            arsenal_store::query("DELETE FROM repository_security_scores WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
         fx.teardown().await;
 
         let first = first.expect("admin ingest must succeed").0;
@@ -13004,7 +13012,7 @@ mod tests {
             })),
         )
         .await;
-        let stored: Vec<(String, Option<String>)> = sqlx::query_as(
+        let stored: Vec<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT status, scanner_version FROM scan_results WHERE artifact_id = $1",
         )
         .bind(art)
@@ -13147,7 +13155,7 @@ mod tests {
         )
         .await;
         let rows: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
                 .bind(art)
                 .fetch_one(&fx.pool)
                 .await
@@ -13205,7 +13213,7 @@ mod tests {
             )
             .await;
         let after_failure: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM scan_results WHERE artifact_id = $1")
                 .bind(art)
                 .fetch_one(&fx.pool)
                 .await
@@ -13220,12 +13228,13 @@ mod tests {
                 &[finding("ok")],
             )
             .await;
-        let stored: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1")
-                .bind(art)
-                .fetch_one(&fx.pool)
-                .await
-                .expect("count findings");
+        let stored: i64 = arsenal_store::query_scalar(
+            "SELECT COUNT(*) FROM scan_findings WHERE artifact_id = $1",
+        )
+        .bind(art)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count findings");
 
         teardown_scans(&fx.pool, fx.repo_id).await;
         fx.teardown().await;

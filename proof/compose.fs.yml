@@ -1,33 +1,17 @@
 name: ak-fix2504-fs
 
 services:
-  postgres:
-    image: postgres:18-alpine
-    container_name: ak-2504fs-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    ports: ["127.0.0.1:30603:5432"]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    networks: [fsnet]
-
   backend:
     image: arsenal-backend:fix-2504
     container_name: ak-2504fs-backend
-    depends_on:
-      postgres:
-        condition: service_healthy
     # Throwaway e2e admin credential: ADMIN_PASSWORD / ADMIN_PASS, defined
     # ONCE in ../.env.test and nowhere else (#3490). NOT for deployment.
     env_file:
       - ../.env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set a disposable tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set the tenant token}"
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups
       PLUGINS_DIR: /data/plugins

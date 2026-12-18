@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::State,
@@ -29,7 +30,6 @@ use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult, ValidationEntry};
@@ -222,9 +222,9 @@ fn validate(input: EmailInput, stored: &EmailConfig) -> NexusResult<EmailConfig>
 }
 
 /// The stored configuration (the install default when none was stored).
-pub async fn load(db: &PgPool) -> Result<EmailConfig, sqlx::Error> {
+pub async fn load(db: &StorePool) -> Result<EmailConfig, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(SETTINGS_KEY)
             .fetch_optional(db)
             .await?;
@@ -235,16 +235,19 @@ pub async fn load(db: &PgPool) -> Result<EmailConfig, sqlx::Error> {
     Ok(config)
 }
 
-async fn save(db: &PgPool, config: &EmailConfig) -> Result<(), sqlx::Error> {
+async fn save(db: &StorePool, config: &EmailConfig) -> Result<(), arsenal_store::Error> {
     store(db, config).await
 }
 
 /// Write `config`, its password sealed.
-pub(crate) async fn store(db: &PgPool, config: &EmailConfig) -> Result<(), sqlx::Error> {
+pub(crate) async fn store(
+    db: &StorePool,
+    config: &EmailConfig,
+) -> Result<(), arsenal_store::Error> {
     let mut config = config.clone();
     config.password = crate::compat::nexus::sealed::seal_opt(config.password);
     let config = &config;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -255,7 +258,7 @@ pub(crate) async fn store(db: &PgPool, config: &EmailConfig) -> Result<(), sqlx:
     Ok(())
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 

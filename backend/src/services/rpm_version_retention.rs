@@ -45,7 +45,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -95,7 +95,7 @@ pub fn keep_from_env() -> Option<u32> {
 }
 
 /// One `repository_versions` row as retention sees it.
-#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, arsenal_store::FromRow)]
 pub(crate) struct VersionRow {
     pub id: Uuid,
     pub version_number: i64,
@@ -216,20 +216,18 @@ struct PrunedRows {
 
 /// Delete the prunable rows of one repository and return what their objects
 /// are, plus the surviving version numbers for the stray sweep.
-async fn prune_rows(db: &PgPool, repo_id: Uuid, keep: u32) -> Result<PrunedRows, AppError> {
+async fn prune_rows(db: &StorePool, repo_id: Uuid, keep: u32) -> Result<PrunedRows, AppError> {
     let mut tx = db.begin().await?;
     // Pinned like create_version's transaction: every statement after the
     // lock wait must see versions committed while it waited.
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await?;
+    // The transaction already pins an IndentiaDB revision.
     // Serialize with create_version (same key it locks under, #4307) and with
     // publish, which locks the repository row before marking a version.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 0))")
         .bind(create_version_lock_key(repo_id))
         .execute(&mut *tx)
         .await?;
-    let active: Option<Option<Uuid>> = sqlx::query_scalar(
+    let active: Option<Option<Uuid>> = arsenal_store::query_scalar(
         "SELECT active_publication_id FROM repositories WHERE id = $1 FOR NO KEY UPDATE",
     )
     .bind(repo_id)
@@ -239,7 +237,7 @@ async fn prune_rows(db: &PgPool, repo_id: Uuid, keep: u32) -> Result<PrunedRows,
         return Ok(PrunedRows::default());
     };
 
-    let versions: Vec<VersionRow> = sqlx::query_as(
+    let versions: Vec<VersionRow> = arsenal_store::query_as(
         "SELECT id, version_number, published_at IS NOT NULL AS published \
          FROM repository_versions WHERE repository_id = $1",
     )
@@ -255,7 +253,7 @@ async fn prune_rows(db: &PgPool, repo_id: Uuid, keep: u32) -> Result<PrunedRows,
         });
     }
 
-    let members: Vec<(Uuid, String)> = sqlx::query_as(
+    let members: Vec<(Uuid, String)> = arsenal_store::query_as(
         "SELECT rvp.version_id, rvp.frozen_filename FROM repository_version_packages rvp \
          JOIN repository_versions rv ON rv.id = rvp.version_id \
          WHERE rvp.version_id = ANY($1) AND rv.published_at IS NOT NULL",
@@ -270,7 +268,7 @@ async fn prune_rows(db: &PgPool, repo_id: Uuid, keep: u32) -> Result<PrunedRows,
 
     // The active-publication guard is repeated in SQL: the delete must never
     // remove the version the no-`@N` routes serve, whatever the selection did.
-    let deleted: Vec<(Uuid, i64, Option<String>)> = sqlx::query_as(
+    let deleted: Vec<(Uuid, i64, Option<String>)> = arsenal_store::query_as(
         "DELETE FROM repository_versions rv \
          WHERE rv.repository_id = $1 AND rv.id = ANY($2) \
            AND NOT EXISTS (SELECT 1 FROM repositories r WHERE r.active_publication_id = rv.id) \
@@ -315,7 +313,7 @@ async fn delete_object(storage: &dyn StorageBackend, key: &str, report: &mut Ret
 /// Prune one repository's versions down to `keep` (plus the active one) and
 /// delete the pruned versions' objects, accumulating into `report`.
 pub async fn prune_repository(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn StorageBackend,
     repo_id: Uuid,
     keep: u32,
@@ -363,7 +361,7 @@ pub async fn prune_repository(
 /// cancelled. A failure in one repository is logged and does not stop the
 /// others.
 pub async fn run_retention_pass(
-    db: &PgPool,
+    db: &StorePool,
     registry: &StorageRegistry,
     keep: u32,
     only_repo: Option<Uuid>,
@@ -373,7 +371,7 @@ pub async fn run_retention_pass(
     if keep == 0 {
         return Ok(report);
     }
-    let repos: Vec<(Uuid, String, String)> = sqlx::query_as(
+    let repos: Vec<(Uuid, String, String)> = arsenal_store::query_as(
         "SELECT r.id, r.storage_backend, r.storage_path FROM repositories r \
          WHERE EXISTS (SELECT 1 FROM repository_versions rv WHERE rv.repository_id = r.id) \
            AND ($1::uuid IS NULL OR r.id = $1) \
@@ -545,7 +543,7 @@ mod tests {
     // -- DB-backed: the retention contract end to end --------------------------
 
     async fn seed_version(
-        pool: &PgPool,
+        pool: &StorePool,
         repo: Uuid,
         remote: Uuid,
         storage: &dyn StorageBackend,
@@ -553,7 +551,7 @@ mod tests {
         published: bool,
     ) -> Uuid {
         let prefix = publication_prefix(repo, n);
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repository_versions \
              (repository_id, version_number, package_count, published_at, storage_prefix) \
              VALUES ($1, $2, 1, CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN $4 END) \
@@ -566,7 +564,7 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed version");
-        let package: Uuid = sqlx::query_scalar(
+        let package: Uuid = arsenal_store::query_scalar(
             "INSERT INTO curation_packages \
              (staging_repo_id, remote_repo_id, format, package_name, version, release, \
               architecture, checksum_sha256, upstream_path, status) \
@@ -580,7 +578,7 @@ mod tests {
         .await
         .expect("seed package");
         let filename = format!("pkg{n}-1.0-1.x86_64.rpm");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_version_packages \
              (version_id, curation_package_id, frozen_checksum_sha256, frozen_upstream_path, \
               frozen_filename) VALUES ($1, $2, 'abc', 'p.rpm', $3)",
@@ -602,8 +600,8 @@ mod tests {
         id
     }
 
-    async fn version_numbers(pool: &PgPool, repo: Uuid) -> Vec<i64> {
-        sqlx::query_scalar(
+    async fn version_numbers(pool: &StorePool, repo: Uuid) -> Vec<i64> {
+        arsenal_store::query_scalar(
             "SELECT version_number FROM repository_versions WHERE repository_id = $1 \
              ORDER BY version_number",
         )
@@ -642,7 +640,7 @@ mod tests {
             // Versions 4 and 6 were cut but never published.
             ids.push(seed_version(&pool, repo, remote, &storage, n, n != 4 && n != 6).await);
         }
-        sqlx::query("UPDATE repositories SET active_publication_id = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET active_publication_id = $2 WHERE id = $1")
             .bind(repo)
             .bind(ids[1])
             .execute(&pool)
@@ -679,7 +677,7 @@ mod tests {
         assert!(object_exists(&storage, repo, 2).await);
         assert!(object_exists(&storage, repo, 3).await);
         assert!(object_exists(&storage, repo, 5).await);
-        let members: i64 = sqlx::query_scalar(
+        let members: i64 = arsenal_store::query_scalar(
             "SELECT COUNT(*) FROM repository_version_packages WHERE version_id = ANY($1)",
         )
         .bind(vec![ids[0], ids[3]])

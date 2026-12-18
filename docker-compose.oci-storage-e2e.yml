@@ -1,6 +1,6 @@
 # OCI push/pull E2E against an object-storage backend (#1529).
 #
-# Postgres, MinIO and one backend whose storage backend is chosen at `up` time:
+
 #   STORAGE_BACKEND=s3          (default) every repository is stored in MinIO
 #   STORAGE_BACKEND=filesystem  the same suite on local disk, for comparison
 #
@@ -20,20 +20,6 @@
 # NOT for deployment.
 
 services:
-  postgres:
-    image: postgres:18-alpine
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    tmpfs:
-      - /var/lib/postgresql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
-      interval: 2s
-      timeout: 5s
-      retries: 15
-
   minio:
     # ci-mirror copy: Docker Hub no longer hosts minio/minio (#3949).
     image: minio/minio:RELEASE.2025-09-07T16-13-09Z
@@ -68,8 +54,6 @@ services:
       context: .
       dockerfile: docker/Dockerfile.backend
     depends_on:
-      postgres:
-        condition: service_healthy
       minio-init:
         condition: service_completed_successfully
     # ADMIN_PASSWORD, the throwaway e2e admin credential defined ONCE in
@@ -77,7 +61,9 @@ services:
     env_file:
       - .env.test
     environment:
-      DATABASE_URL: postgresql://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
       STORAGE_PATH: /data/storage
       BACKUP_PATH: /data/backups

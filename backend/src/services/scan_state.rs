@@ -84,10 +84,10 @@ pub(crate) const ANY_LATEST_UNCATALOGED_SQL: &str = r#"
 
 /// Run [`ANY_LATEST_UNCATALOGED_SQL`] for one artifact.
 pub(crate) async fn any_latest_uncataloged(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     artifact_id: uuid::Uuid,
 ) -> crate::error::Result<bool> {
-    sqlx::query_scalar(ANY_LATEST_UNCATALOGED_SQL)
+    arsenal_store::query_scalar(ANY_LATEST_UNCATALOGED_SQL)
         .bind(artifact_id)
         .fetch_one(db)
         .await
@@ -119,7 +119,7 @@ pub(crate) fn any_scanner_failed(latest_per_scan_type: &[ScanStateRow]) -> bool 
 /// whether an artifact is "scanned" for gating: its status and whether the row
 /// is a "not applicable" marker (a `failed` row whose `error_message` says the
 /// scanner does not apply to this format).
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub(crate) struct ScanStateRow {
     pub(crate) status: String,
     pub(crate) error_message: Option<String>,

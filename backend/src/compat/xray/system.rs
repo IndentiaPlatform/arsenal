@@ -98,7 +98,7 @@ pub fn license_details_doc() -> Value {
 }
 
 async fn db_ok(state: &SharedState) -> bool {
-    sqlx::query_scalar::<_, i32>("SELECT 1")
+    arsenal_store::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.db)
         .await
         .is_ok()

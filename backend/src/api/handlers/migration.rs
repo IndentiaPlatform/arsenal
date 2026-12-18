@@ -6,6 +6,7 @@
 //! - Progress streaming (SSE)
 //! - Assessment and reporting
 
+use arsenal_store::FromRow;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
@@ -15,7 +16,6 @@ use axum::{
 };
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -519,9 +519,9 @@ async fn load_connection_owned(
     auth: &AuthExtension,
     id: Uuid,
 ) -> Result<SourceConnectionRow> {
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
+    let connection: SourceConnectionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(
+        &*format!("SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"),
+    ))
     .bind(id)
     .fetch_optional(&state.db)
     .await?
@@ -543,7 +543,7 @@ async fn load_job_owned(
     auth: &AuthExtension,
     id: Uuid,
 ) -> Result<MigrationJobRow> {
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "SELECT {MIGRATION_JOB_COLUMNS} FROM migration_jobs WHERE id = $1"
     )))
     .bind(id)
@@ -657,7 +657,7 @@ fn spawn_migration_worker(
         } else if let Err(e) = outcome {
             let phase = if resume { "resume" } else { "worker" };
             tracing::error!(job_id = %job_id, error = %e, "Migration {phase} failed");
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2 \
                  WHERE id = $1 AND claim_token = $3"
             )
@@ -689,7 +689,7 @@ async fn list_connections(
     Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<ListResponse<ConnectionResponse>>> {
     // Check if table exists
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'source_connections')",
     )
     .fetch_one(&state.db)
@@ -704,14 +704,15 @@ async fn list_connections(
     }
 
     // Non-admins see only the connections they created; admins see all.
-    let connections: Vec<SourceConnectionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections \
+    let connections: Vec<SourceConnectionRow> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+            "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections \
          WHERE ($1 OR created_by = $2) ORDER BY created_at DESC"
-    )))
-    .bind(auth.is_admin)
-    .bind(auth.user_id)
-    .fetch_all(&state.db)
-    .await?;
+        )))
+        .bind(auth.is_admin)
+        .bind(auth.user_id)
+        .fetch_all(&state.db)
+        .await?;
 
     let items: Vec<ConnectionResponse> = connections.into_iter().map(Into::into).collect();
 
@@ -761,7 +762,7 @@ async fn create_connection(
     // Stamp `created_by` with the calling user so ownership is recorded and the
     // owner-scoped reads/writes below can match. Without this the column stayed
     // NULL and any owner filter would be useless.
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let connection: SourceConnectionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING {SOURCE_CONNECTION_COLUMNS}"
     )))
@@ -838,12 +839,12 @@ async fn delete_connection(
     // second DELETE correctly returns 404 instead of repeating the 500.
     let mut tx = state.db.begin().await?;
 
-    sqlx::query("DELETE FROM migration_jobs WHERE source_connection_id = $1")
+    arsenal_store::query("DELETE FROM migration_jobs WHERE source_connection_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
 
-    let result = sqlx::query("DELETE FROM source_connections WHERE id = $1")
+    let result = arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -941,10 +942,11 @@ async fn test_connection(
 
     // Update verified_at if successful
     if result.success {
-        let _ = sqlx::query("UPDATE source_connections SET verified_at = NOW() WHERE id = $1")
-            .bind(id)
-            .execute(&state.db)
-            .await;
+        let _ =
+            arsenal_store::query("UPDATE source_connections SET verified_at = NOW() WHERE id = $1")
+                .bind(id)
+                .execute(&state.db)
+                .await;
     }
 
     Ok(Json(result))
@@ -1116,7 +1118,7 @@ async fn list_migrations(
     Query(query): Query<ListMigrationsQuery>,
 ) -> Result<Json<ListResponse<MigrationJobResponse>>> {
     // Check if table exists
-    let table_exists: bool = sqlx::query_scalar(
+    let table_exists: bool = arsenal_store::query_scalar(
         "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'migration_jobs')",
     )
     .fetch_one(&state.db)
@@ -1168,30 +1170,31 @@ async fn list_migrations(
 /// `pagination.total` — and the `total_pages` derived from it — still reported
 /// every job the caller could see. One `($n IS NULL OR col = $n)` predicate in
 /// both statements keeps them consistent, and the listing and its count share
-/// the single ownership predicate from #4778. Runtime `sqlx::query_as`, so the
+/// the single ownership predicate from #4778. Runtime `arsenal_store::query_as`, so the
 /// `.sqlx/` cache is unchanged.
 async fn fetch_migration_jobs(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     is_admin: bool,
     user_id: Uuid,
     status: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<MigrationJobRow>, i64)> {
-    let jobs: Vec<MigrationJobRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {MIGRATION_JOB_COLUMNS} FROM migration_jobs \
+    let jobs: Vec<MigrationJobRow> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
+            "SELECT {MIGRATION_JOB_COLUMNS} FROM migration_jobs \
          WHERE ($1 OR created_by = $2) AND ($3::text IS NULL OR status = $3) \
          ORDER BY created_at DESC LIMIT $4 OFFSET $5"
-    )))
-    .bind(is_admin)
-    .bind(user_id)
-    .bind(status)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(db)
-    .await?;
+        )))
+        .bind(is_admin)
+        .bind(user_id)
+        .bind(status)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db)
+        .await?;
 
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM migration_jobs \
          WHERE ($1 OR created_by = $2) AND ($3::text IS NULL OR status = $3)",
     )
@@ -1220,10 +1223,10 @@ const VALID_JOB_TYPES: [&str; 3] = ["full", "incremental", "assessment"];
 /// A foreign-key violation means the supplied `source_connection_id` does not
 /// reference an existing connection; this is a client error and must surface as
 /// [`AppError::NotFound`] (HTTP 404) rather than an opaque
-/// [`AppError::Sqlx`] (HTTP 500 DATABASE_ERROR). All other database errors fall
-/// through to the default `sqlx::Error -> AppError` conversion (HTTP 500).
-fn map_create_migration_error(err: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(db_err) = &err {
+/// [`AppError::Store`] (HTTP 500 DATABASE_ERROR). All other database errors fall
+/// through to the default `arsenal_store::Error -> AppError` conversion (HTTP 500).
+fn map_create_migration_error(err: arsenal_store::Error) -> AppError {
+    if let arsenal_store::Error::Database(db_err) = &err {
         if db_err.code().as_deref() == Some(PG_FOREIGN_KEY_VIOLATION)
             && db_err.constraint() == Some(MIGRATION_JOB_CONNECTION_FK)
         {
@@ -1280,7 +1283,7 @@ async fn create_migration(
     // the write path stops looking like a server fault (mirrors the federation
     // assign-repo fix in #1954). `created_by` is stamped with the caller so the
     // owner-scoped reads/writes below can match (previously left NULL).
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "INSERT INTO migration_jobs (source_connection_id, job_type, config, created_by) \
          VALUES ($1, $2, $3, $4) RETURNING {MIGRATION_JOB_COLUMNS}"
     )))
@@ -1344,13 +1347,14 @@ async fn delete_migration(
     // Fold ownership into the DELETE so it stays a single atomic statement:
     // a non-owner (non-admin) deletes zero rows and gets the same 404 as a
     // missing job.
-    let result =
-        sqlx::query("DELETE FROM migration_jobs WHERE id = $1 AND ($2 OR created_by = $3)")
-            .bind(id)
-            .bind(auth.is_admin)
-            .bind(auth.user_id)
-            .execute(&state.db)
-            .await?;
+    let result = arsenal_store::query(
+        "DELETE FROM migration_jobs WHERE id = $1 AND ($2 OR created_by = $3)",
+    )
+    .bind(id)
+    .bind(auth.is_admin)
+    .bind(auth.user_id)
+    .execute(&state.db)
+    .await?;
 
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("Migration job not found".into()));
@@ -1386,7 +1390,7 @@ async fn start_migration(
     load_job_owned(&state, &auth, id).await?;
 
     let claim_token = Uuid::new_v4();
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "UPDATE migration_jobs SET status = 'running', started_at = NOW(), {CLAIM_JOB_SET} \
          WHERE id = $1 AND status IN ('pending', 'ready') RETURNING {MIGRATION_JOB_COLUMNS}"
     )))
@@ -1401,9 +1405,9 @@ async fn start_migration(
     })?;
 
     // Fetch connection to create Artifactory client
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
+    let connection: SourceConnectionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(
+        &*format!("SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"),
+    ))
     .bind(job.source_connection_id)
     .fetch_optional(&state.db)
     .await?
@@ -1442,7 +1446,7 @@ async fn pause_migration(
 ) -> Result<Json<MigrationJobResponse>> {
     load_job_owned(&state, &auth, id).await?;
 
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "UPDATE migration_jobs SET status = 'paused' \
          WHERE id = $1 AND status = 'running' RETURNING {MIGRATION_JOB_COLUMNS}"
     )))
@@ -1480,7 +1484,7 @@ async fn resume_migration(
     load_job_owned(&state, &auth, id).await?;
 
     let claim_token = Uuid::new_v4();
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "UPDATE migration_jobs SET status = 'running', {CLAIM_JOB_SET}, \
          error_summary = NULLIF(error_summary, $5) \
          WHERE id = $1 AND status = 'paused' RETURNING {MIGRATION_JOB_COLUMNS}"
@@ -1497,9 +1501,9 @@ async fn resume_migration(
     })?;
 
     // Fetch connection and spawn worker (same as start)
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
+    let connection: SourceConnectionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(
+        &*format!("SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"),
+    ))
     .bind(job.source_connection_id)
     .fetch_optional(&state.db)
     .await?
@@ -1538,7 +1542,7 @@ async fn cancel_migration(
 ) -> Result<Json<MigrationJobResponse>> {
     load_job_owned(&state, &auth, id).await?;
 
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "UPDATE migration_jobs SET status = 'cancelled', finished_at = NOW() \
          WHERE id = $1 AND status IN ('pending', 'ready', 'running', 'paused', 'assessing') \
          RETURNING {MIGRATION_JOB_COLUMNS}"
@@ -1599,7 +1603,7 @@ async fn stream_migration_progress(
 
         loop {
             // Fetch current progress
-            let result: Option<(String, i32, i32, i32, i32, i64, i64)> = sqlx::query_as(
+            let result: Option<(String, i32, i32, i32, i32, i64, i64)> = arsenal_store::query_as(
                 r#"
                 SELECT status, total_items, completed_items, failed_items, skipped_items,
                        total_bytes, transferred_bytes
@@ -1721,14 +1725,14 @@ async fn list_migration_items(
 /// stable: items that never started share `started_at IS NULL`, and without
 /// it rows could repeat or go missing across pages.
 async fn fetch_migration_items(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     job_id: Uuid,
     status: Option<&str>,
     item_type: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<MigrationItemRow>, i64)> {
-    let items: Vec<MigrationItemRow> = sqlx::query_as(
+    let items: Vec<MigrationItemRow> = arsenal_store::query_as(
         r#"
         SELECT id, job_id, item_type, source_path, target_path, status, size_bytes,
                checksum_source, checksum_target, metadata, error_message, retry_count,
@@ -1749,7 +1753,7 @@ async fn fetch_migration_items(
     .fetch_all(db)
     .await?;
 
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = arsenal_store::query_scalar(
         r#"
         SELECT COUNT(*)
         FROM migration_items
@@ -1769,10 +1773,10 @@ async fn fetch_migration_items(
 
 /// Fetch the persisted report row for a job, if one exists.
 async fn fetch_migration_report(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     job_id: Uuid,
 ) -> Result<Option<MigrationReportRow>> {
-    Ok(sqlx::query_as(
+    Ok(arsenal_store::query_as(
         r#"
         SELECT id, job_id, generated_at, summary, warnings, errors, recommendations
         FROM migration_reports
@@ -1872,7 +1876,7 @@ async fn run_assessment(
 ) -> Result<(StatusCode, Json<MigrationJobResponse>)> {
     load_job_owned(&state, &auth, id).await?;
 
-    let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+    let job: MigrationJobRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*format!(
         "UPDATE migration_jobs SET status = 'assessing', job_type = 'assessment' \
          WHERE id = $1 AND status = 'pending' RETURNING {MIGRATION_JOB_COLUMNS}"
     )))
@@ -1884,9 +1888,9 @@ async fn run_assessment(
     })?;
 
     // Fetch source connection to create client
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
+    let connection: SourceConnectionRow = arsenal_store::query_as(arsenal_store::AssertSqlSafe(
+        &*format!("SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"),
+    ))
     .bind(job.source_connection_id)
     .fetch_optional(&state.db)
     .await?
@@ -1914,7 +1918,7 @@ async fn run_assessment(
             }
         };
         if let Some(msg) = err {
-            let _ = sqlx::query(
+            let _ = arsenal_store::query(
                 "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2 WHERE id = $1"
             )
             .bind(job_id)
@@ -2607,59 +2611,13 @@ mod tests {
     // (mirrors the federation assign-repo fix in #1954).
     // -----------------------------------------------------------------------
 
-    use sqlx::error::{DatabaseError, ErrorKind};
-    use std::borrow::Cow;
-    use std::error::Error as StdError;
-    use std::fmt;
-
-    /// Minimal in-memory `DatabaseError` for unit-testing the error mapper
-    /// without a Postgres connection.
-    #[derive(Debug)]
-    struct MockDbError {
-        message: String,
-        code: Option<String>,
-        constraint: Option<String>,
-    }
-
-    impl fmt::Display for MockDbError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str(&self.message)
-        }
-    }
-
-    impl StdError for MockDbError {}
-
-    impl DatabaseError for MockDbError {
-        fn message(&self) -> &str {
-            &self.message
-        }
-        fn code(&self) -> Option<Cow<'_, str>> {
-            self.code.as_deref().map(Cow::Borrowed)
-        }
-        fn constraint(&self) -> Option<&str> {
-            self.constraint.as_deref()
-        }
-        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
-            self
-        }
-        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
-            self
-        }
-        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
-            self
-        }
-        fn kind(&self) -> ErrorKind {
-            ErrorKind::ForeignKeyViolation
-        }
-    }
-
     #[test]
     fn test_map_create_migration_error_fk_violation_returns_not_found() {
-        let err = sqlx::Error::Database(Box::new(MockDbError {
+        let err = arsenal_store::Error::Database(Box::new(arsenal_store::error::Fault {
             message: "insert or update on table \"migration_jobs\" violates foreign key \
                       constraint \"migration_jobs_source_connection_id_fkey\""
                 .to_string(),
-            code: Some(PG_FOREIGN_KEY_VIOLATION.to_string()),
+            state: PG_FOREIGN_KEY_VIOLATION,
             constraint: Some(MIGRATION_JOB_CONNECTION_FK.to_string()),
         }));
         let mapped = map_create_migration_error(err);
@@ -2676,24 +2634,24 @@ mod tests {
     fn test_map_create_migration_error_other_fk_constraint_stays_database() {
         // An FK violation on some *other* constraint must not be masked as a
         // connection-not-found 404; it should remain a 500 DATABASE_ERROR.
-        let err = sqlx::Error::Database(Box::new(MockDbError {
+        let err = arsenal_store::Error::Database(Box::new(arsenal_store::error::Fault {
             message: "violates foreign key constraint \"migration_jobs_created_by_fkey\""
                 .to_string(),
-            code: Some(PG_FOREIGN_KEY_VIOLATION.to_string()),
+            state: PG_FOREIGN_KEY_VIOLATION,
             constraint: Some("migration_jobs_created_by_fkey".to_string()),
         }));
         let mapped = map_create_migration_error(err);
         assert!(
-            matches!(mapped, AppError::Sqlx(_)),
+            matches!(mapped, AppError::Store(_)),
             "unrelated FK constraint should stay a DB error, got {mapped:?}"
         );
     }
 
     #[test]
     fn test_map_create_migration_error_non_db_error_stays_database() {
-        let mapped = map_create_migration_error(sqlx::Error::PoolClosed);
+        let mapped = map_create_migration_error(arsenal_store::Error::PoolClosed);
         assert!(
-            matches!(mapped, AppError::Sqlx(_)),
+            matches!(mapped, AppError::Store(_)),
             "non-database sqlx errors should stay DB errors, got {mapped:?}"
         );
     }
@@ -2710,7 +2668,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // DB-backed tests: valid create persists; unknown connection id -> 404.
     //
-    // These run only when DATABASE_URL is set (a migrated throwaway Postgres);
+    // These run only when INDENTIADB_URL is set (a migrated throwaway Graph);
     // they skip otherwise so offline `cargo test` does not fail, and fail loud
     // under AK_TESTS_REQUIRE_DB when the database is missing or unreachable
     // (`tdh::try_pool`, #4801).
@@ -2719,12 +2677,12 @@ mod tests {
     #[tokio::test]
     async fn test_create_migration_job_persists_with_valid_connection() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
 
         // Seed a source connection to reference.
-        let conn_id: Uuid = sqlx::query_scalar(
+        let conn_id: Uuid = arsenal_store::query_scalar(
             r#"
             INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type)
             VALUES ($1, $2, 'basic_auth', $3, 'nexus')
@@ -2740,7 +2698,7 @@ mod tests {
 
         // Insert a job exactly as the handler does and verify it persists.
         let config_json = serde_json::json!({});
-        let job: MigrationJobRow = sqlx::query_as(
+        let job: MigrationJobRow = arsenal_store::query_as(
             r#"
             INSERT INTO migration_jobs (source_connection_id, job_type, config)
             VALUES ($1, $2, $3)
@@ -2762,20 +2720,21 @@ mod tests {
         assert_eq!(job.status, "pending");
 
         // Confirm the row is actually in the table.
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM migration_jobs WHERE id = $1)")
-                .bind(job.id)
-                .fetch_one(&pool)
-                .await
-                .expect("existence check");
+        let exists: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM migration_jobs WHERE id = $1)",
+        )
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await
+        .expect("existence check");
         assert!(exists, "job row must be persisted");
 
         // Cleanup.
-        let _ = sqlx::query("DELETE FROM migration_jobs WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM migration_jobs WHERE id = $1")
             .bind(job.id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM source_connections WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM source_connections WHERE id = $1")
             .bind(conn_id)
             .execute(&pool)
             .await;
@@ -2784,14 +2743,15 @@ mod tests {
     #[tokio::test]
     async fn test_create_migration_job_unknown_connection_maps_to_not_found() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
 
         let missing = Uuid::new_v4();
         let config_json = serde_json::json!({});
-        let result: std::result::Result<MigrationJobRow, sqlx::Error> = sqlx::query_as(
-            r#"
+        let result: std::result::Result<MigrationJobRow, arsenal_store::Error> =
+            arsenal_store::query_as(
+                r#"
             INSERT INTO migration_jobs (source_connection_id, job_type, config)
             VALUES ($1, $2, $3)
             RETURNING id, source_connection_id, status, job_type, config, total_items,
@@ -2799,12 +2759,12 @@ mod tests {
                       transferred_bytes, started_at, finished_at, created_at, created_by,
                       error_summary
             "#,
-        )
-        .bind(missing)
-        .bind("full")
-        .bind(&config_json)
-        .fetch_one(&pool)
-        .await;
+            )
+            .bind(missing)
+            .bind("full")
+            .bind(&config_json)
+            .fetch_one(&pool)
+            .await;
 
         let err = result.expect_err("unknown connection id must fail the FK");
         match map_create_migration_error(err) {
@@ -2861,7 +2821,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // DB-backed BOLA tests for the migration subsystem.
     //
-    // These run only when DATABASE_URL points at a migrated throwaway Postgres
+    // These run only when INDENTIADB_URL points at a migrated throwaway Postgres
     // (the harness provisions one on :5513); they skip cleanly otherwise so
     // offline `cargo test` does not fail. They exercise the real handlers
     // through an axum Router with the bare `Extension<AuthExtension>` injected
@@ -2881,8 +2841,8 @@ mod tests {
     }
 
     /// Seed a source connection owned by `owner` and return its id.
-    async fn seed_connection(pool: &sqlx::PgPool, owner: Uuid) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_connection(pool: &arsenal_store::StorePool, owner: Uuid) -> Uuid {
+        arsenal_store::query_scalar(
             r#"
             INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by)
             VALUES ($1, 'http://src.local', 'basic_auth', $2, 'nexus', $3)
@@ -2898,8 +2858,8 @@ mod tests {
     }
 
     /// Seed a migration job owned by `owner` against `conn` and return its id.
-    async fn seed_job(pool: &sqlx::PgPool, conn: Uuid, owner: Uuid) -> Uuid {
-        sqlx::query_scalar(
+    async fn seed_job(pool: &arsenal_store::StorePool, conn: Uuid, owner: Uuid) -> Uuid {
+        arsenal_store::query_scalar(
             r#"
             INSERT INTO migration_jobs (source_connection_id, job_type, config, created_by)
             VALUES ($1, 'full', '{}'::jsonb, $2)
@@ -2914,8 +2874,8 @@ mod tests {
     }
 
     /// Move a seeded job to `status` (the `INSERT` above seeds `'pending'`).
-    async fn set_job_status(pool: &sqlx::PgPool, job: Uuid, status: &str) {
-        sqlx::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
+    async fn set_job_status(pool: &arsenal_store::StorePool, job: Uuid, status: &str) {
+        arsenal_store::query("UPDATE migration_jobs SET status = $1 WHERE id = $2")
             .bind(status)
             .bind(job)
             .execute(pool)
@@ -2923,21 +2883,21 @@ mod tests {
             .expect("set job status");
     }
 
-    async fn cleanup_user(pool: &sqlx::PgPool, user_id: Uuid) {
+    async fn cleanup_user(pool: &arsenal_store::StorePool, user_id: Uuid) {
         // migration_jobs/source_connections created_by FK + jobs reference
         // connections; delete jobs first, then connections, then the user.
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM migration_jobs WHERE created_by = $1 OR source_connection_id IN \
              (SELECT id FROM source_connections WHERE created_by = $1)",
         )
         .bind(user_id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM source_connections WHERE created_by = $1")
+        let _ = arsenal_store::query("DELETE FROM source_connections WHERE created_by = $1")
             .bind(user_id)
             .execute(pool)
             .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -2946,7 +2906,7 @@ mod tests {
     #[tokio::test]
     async fn test_cross_user_get_connection_returns_404() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (victor, victor_name) = tdh::create_user(&pool).await;
@@ -2975,7 +2935,7 @@ mod tests {
     #[tokio::test]
     async fn test_cross_user_delete_connection_returns_404() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (victor, _) = tdh::create_user(&pool).await;
@@ -2993,12 +2953,13 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         // Victor's connection must still exist (not cascade-deleted).
-        let still: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM source_connections WHERE id = $1)")
-                .bind(victor_conn)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let still: bool = arsenal_store::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM source_connections WHERE id = $1)",
+        )
+        .bind(victor_conn)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(still, "cross-user delete must not remove the row");
 
         cleanup_user(&pool, victor).await;
@@ -3008,7 +2969,7 @@ mod tests {
     #[tokio::test]
     async fn test_cross_user_get_and_start_job_returns_404() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (glen, _) = tdh::create_user(&pool).await;
@@ -3047,11 +3008,12 @@ mod tests {
         );
 
         // Glen's job must remain in its original 'pending' state.
-        let status: String = sqlx::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
-            .bind(glen_job)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let status: String =
+            arsenal_store::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
+                .bind(glen_job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(status, "pending", "cross-user start must not run the job");
 
         cleanup_user(&pool, glen).await;
@@ -3061,7 +3023,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_isolates_per_user() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (victor, _) = tdh::create_user(&pool).await;
@@ -3121,7 +3083,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_migrations_status_filter_applies_to_total_4800() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3207,7 +3169,7 @@ mod tests {
     #[tokio::test]
     async fn test_self_create_then_access_stamps_owner() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3238,7 +3200,7 @@ mod tests {
 
         // created_by must be stamped to marco.
         let owner: Option<Uuid> =
-            sqlx::query_scalar("SELECT created_by FROM source_connections WHERE id = $1")
+            arsenal_store::query_scalar("SELECT created_by FROM source_connections WHERE id = $1")
                 .bind(conn_id)
                 .fetch_one(&pool)
                 .await
@@ -3281,7 +3243,7 @@ mod tests {
     #[tokio::test]
     async fn test_admin_sees_and_gets_across_users() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (victor, _) = tdh::create_user(&pool).await;
@@ -3326,8 +3288,8 @@ mod tests {
 
     /// Mark a seeded job terminal so the report endpoint can synthesise a
     /// report for it (mirrors what the worker does on successful completion).
-    async fn mark_job_completed(pool: &sqlx::PgPool, job: Uuid) {
-        sqlx::query(
+    async fn mark_job_completed(pool: &arsenal_store::StorePool, job: Uuid) {
+        arsenal_store::query(
             "UPDATE migration_jobs SET status = 'completed', \
              started_at = NOW() - INTERVAL '1 minute', finished_at = NOW() WHERE id = $1",
         )
@@ -3337,8 +3299,8 @@ mod tests {
         .expect("mark job completed");
     }
 
-    async fn report_row_count(pool: &sqlx::PgPool, job: Uuid) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM migration_reports WHERE job_id = $1")
+    async fn report_row_count(pool: &arsenal_store::StorePool, job: Uuid) -> i64 {
+        arsenal_store::query_scalar("SELECT COUNT(*) FROM migration_reports WHERE job_id = $1")
             .bind(job)
             .fetch_one(pool)
             .await
@@ -3346,8 +3308,14 @@ mod tests {
     }
 
     /// Seed one migration item for `job`.
-    async fn seed_item(pool: &sqlx::PgPool, job: Uuid, item_type: &str, path: &str, status: &str) {
-        sqlx::query(
+    async fn seed_item(
+        pool: &arsenal_store::StorePool,
+        job: Uuid,
+        item_type: &str,
+        path: &str,
+        status: &str,
+    ) {
+        arsenal_store::query(
             "INSERT INTO migration_items (job_id, item_type, source_path, status) \
              VALUES ($1, $2, $3, $4)",
         )
@@ -3387,7 +3355,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_items_applies_status_and_item_type_filters_4778() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3472,17 +3440,17 @@ mod tests {
     async fn test_report_counts_failed_items_omitted_by_cap_4778() {
         use crate::services::migration_service::REPORT_FAILED_ITEMS_CAP;
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
         let conn = seed_connection(&pool, marco).await;
         let job = seed_job(&pool, conn, marco).await;
         let extra = 3;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO migration_items (job_id, item_type, source_path, status, error_message) \
              SELECT $1, 'artifact', 'f/' || g, 'failed', 'boom' \
-             FROM generate_series(1, $2::int) g",
+             FROM (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= $2 UNION ALL SELECT g + 1 FROM nums WHERE g < $2) SELECT g FROM nums) AS g",
         )
         .bind(job)
         .bind((REPORT_FAILED_ITEMS_CAP + extra) as i32)
@@ -3513,7 +3481,7 @@ mod tests {
     #[tokio::test]
     async fn test_completed_job_report_synthesized_and_idempotent() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3569,7 +3537,7 @@ mod tests {
     #[tokio::test]
     async fn test_non_terminal_job_report_is_404() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3601,7 +3569,7 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_then_report_available() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3642,7 +3610,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_source_repositories_bad_config_returns_4xx() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3729,7 +3697,7 @@ mod tests {
     #[tokio::test]
     async fn test_create_nexus_connection_trims_url_and_refuses_api_token_5479() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3769,11 +3737,11 @@ mod tests {
     }
 
     async fn test_seeded_connection(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         owner: (Uuid, &str),
         row: SourceConnectionRow,
     ) -> serde_json::Value {
-        let id: Uuid = sqlx::query_scalar(
+        let id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by) \
              VALUES ($1, $2, $3, $4, 'nexus', $5) RETURNING id",
         )
@@ -3807,7 +3775,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (marco, marco_name) = tdh::create_user(&pool).await;
@@ -3872,14 +3840,14 @@ mod tests {
     /// expires `expires_in_secs` from now (negative: already lapsed). The
     /// connection decrypts, so `/resume` can build a client for it.
     async fn seed_claimed_running_job(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         owner: Uuid,
         claimed_by: &str,
         expires_in_secs: f64,
     ) -> Uuid {
         let key = migration_encryption_key().unwrap();
         let creds = serde_json::json!({"username": "u", "password": "p"}).to_string();
-        let conn: Uuid = sqlx::query_scalar(
+        let conn: Uuid = arsenal_store::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by) \
              VALUES ($1, 'http://127.0.0.1:9', 'basic_auth', $2, 'nexus', $3) RETURNING id",
         )
@@ -3890,7 +3858,7 @@ mod tests {
         .await
         .expect("seed connection");
         let job = seed_job(pool, conn, owner).await;
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE migration_jobs SET status = 'running', claimed_by = $2, \
              claim_token = gen_random_uuid(), \
              claim_expires_at = NOW() + make_interval(secs => $3) WHERE id = $1",
@@ -3904,8 +3872,11 @@ mod tests {
         job
     }
 
-    async fn job_status_and_summary(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<String>) {
-        sqlx::query_as("SELECT status, error_summary FROM migration_jobs WHERE id = $1")
+    async fn job_status_and_summary(
+        pool: &arsenal_store::StorePool,
+        job: Uuid,
+    ) -> (String, Option<String>) {
+        arsenal_store::query_as("SELECT status, error_summary FROM migration_jobs WHERE id = $1")
             .bind(job)
             .fetch_one(pool)
             .await
@@ -3923,7 +3894,7 @@ mod tests {
     #[tokio::test]
     async fn test_janitor_pauses_job_whose_worker_was_lost_and_resume_takes_it_6253() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (owner, owner_name) = tdh::create_user(&pool).await;
@@ -3945,7 +3916,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "a paused job must resume");
 
         let (claimed_by, has_token, summary): (Option<String>, bool, Option<String>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT claimed_by, claim_token IS NOT NULL, error_summary \
                  FROM migration_jobs WHERE id = $1",
             )
@@ -3967,7 +3938,7 @@ mod tests {
     #[tokio::test]
     async fn test_janitor_leaves_job_with_live_worker_running_6253() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (owner, owner_name) = tdh::create_user(&pool).await;
@@ -3997,7 +3968,7 @@ mod tests {
     #[tokio::test]
     async fn test_shutdown_pauses_only_the_jobs_of_this_replica_6253() {
         let Some(pool) = tdh::try_pool().await else {
-            eprintln!("skipping: DATABASE_URL not set");
+            eprintln!("skipping: INDENTIADB_URL not set");
             return;
         };
         let (owner, _) = tdh::create_user(&pool).await;

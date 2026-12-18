@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -27,7 +28,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::authz::{
@@ -389,14 +389,14 @@ pub fn generated_names(format: &str, repo: &str) -> Vec<String> {
 
 // ------------------------------------------------------------------ storage
 
-fn db_err(err: sqlx::Error) -> NexusError {
+fn db_err(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(arsenal_store::FromRow)]
 struct Row {
     name: String,
-    #[sqlx(rename = "type")]
+    #[store(rename = "type")]
     kind: String,
     description: String,
     read_only: bool,
@@ -430,8 +430,11 @@ const ROW_BY_NAME: &str =
     "SELECT name, type, description, read_only, attrs FROM nexus_privileges WHERE name = $1";
 
 /// A stored privilege.
-pub async fn stored(db: &PgPool, name: &str) -> Result<Option<ApiPrivilege>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, Row>(ROW_BY_NAME)
+pub async fn stored(
+    db: &StorePool,
+    name: &str,
+) -> Result<Option<ApiPrivilege>, arsenal_store::Error> {
+    Ok(arsenal_store::query_as::<_, Row>(ROW_BY_NAME)
         .bind(name)
         .fetch_optional(db)
         .await?
@@ -439,8 +442,10 @@ pub async fn stored(db: &PgPool, name: &str) -> Result<Option<ApiPrivilege>, sql
 }
 
 /// The Nexus format of every live repository, by name.
-async fn repository_formats(db: &PgPool) -> Result<BTreeMap<String, String>, sqlx::Error> {
-    let rows: Vec<(String, RepositoryFormat, Option<String>)> = sqlx::query_as(
+async fn repository_formats(
+    db: &StorePool,
+) -> Result<BTreeMap<String, String>, arsenal_store::Error> {
+    let rows: Vec<(String, RepositoryFormat, Option<String>)> = arsenal_store::query_as(
         "SELECT r.key, r.format, c.nexus_format FROM repositories r \
          LEFT JOIN nexus_repo_config c ON c.repository_id = r.id \
          WHERE NOT starts_with(r.key, $1)",
@@ -458,8 +463,11 @@ async fn repository_formats(db: &PgPool) -> Result<BTreeMap<String, String>, sql
 }
 
 /// The Nexus format of the live repository `name`.
-async fn repository_format(db: &PgPool, name: &str) -> Result<Option<String>, sqlx::Error> {
-    let row: Option<(RepositoryFormat, Option<String>)> = sqlx::query_as(
+async fn repository_format(
+    db: &StorePool,
+    name: &str,
+) -> Result<Option<String>, arsenal_store::Error> {
+    let row: Option<(RepositoryFormat, Option<String>)> = arsenal_store::query_as(
         "SELECT r.format, c.nexus_format FROM repositories r \
          LEFT JOIN nexus_repo_config c ON c.repository_id = r.id \
          WHERE r.key = $1 AND NOT starts_with(r.key, $2)",
@@ -481,7 +489,10 @@ fn format_matches(wanted: &str, actual: &str) -> bool {
 
 /// The privilege named `name`: stored, built-in, or generated for a live
 /// repository.
-pub async fn lookup(db: &PgPool, name: &str) -> Result<Option<ApiPrivilege>, sqlx::Error> {
+pub async fn lookup(
+    db: &StorePool,
+    name: &str,
+) -> Result<Option<ApiPrivilege>, arsenal_store::Error> {
     if let Some(p) = stored(db, name).await? {
         return Ok(Some(p));
     }
@@ -501,7 +512,7 @@ pub async fn lookup(db: &PgPool, name: &str) -> Result<Option<ApiPrivilege>, sql
 }
 
 /// Every privilege, by name.
-pub async fn list(db: &PgPool) -> Result<Vec<ApiPrivilege>, sqlx::Error> {
+pub async fn list(db: &StorePool) -> Result<Vec<ApiPrivilege>, arsenal_store::Error> {
     let mut out: BTreeMap<String, ApiPrivilege> = BTreeMap::new();
     for name in builtin_names() {
         if let Some(p) = builtin(&name) {
@@ -515,7 +526,9 @@ pub async fn list(db: &PgPool) -> Result<Vec<ApiPrivilege>, sqlx::Error> {
             }
         }
     }
-    let rows = sqlx::query_as::<_, Row>(ROW_SELECT).fetch_all(db).await?;
+    let rows = arsenal_store::query_as::<_, Row>(ROW_SELECT)
+        .fetch_all(db)
+        .await?;
     for r in rows {
         let p = r.into_api();
         out.insert(p.name.clone(), p);
@@ -674,7 +687,7 @@ impl PrivilegeRequest {
         }
     }
 
-    async fn validate(&self, db: &PgPool, kind: Kind) -> NexusResult<ApiPrivilege> {
+    async fn validate(&self, db: &StorePool, kind: Kind) -> NexusResult<ApiPrivilege> {
         self.check_shape(kind)?;
         let repository = self.repository.as_deref().unwrap_or("*");
         let lookups = Lookups {
@@ -729,7 +742,7 @@ async fn create_privilege(
             p.name
         )));
     }
-    let inserted = sqlx::query(
+    let inserted = arsenal_store::query(
         "INSERT INTO nexus_privileges (name, type, description, attrs) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (name) DO NOTHING",
     )
@@ -774,7 +787,7 @@ async fn update_privilege(
         ));
     }
     let p = body.validate(&state.db, kind).await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_privileges SET description = $2, attrs = $3, updated_at = NOW() \
          WHERE name = $1",
     )
@@ -800,13 +813,13 @@ async fn delete_privilege(
         return Err(internal(&name));
     }
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query("DELETE FROM nexus_privileges WHERE name = $1")
+    arsenal_store::query("DELETE FROM nexus_privileges WHERE name = $1")
         .bind(&name)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
     // Roles lose it, like Nexus's security configuration cleaner.
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE nexus_role_config SET privileges = array_remove(privileges, $1), \
              updated_at = NOW() WHERE $1 = ANY(privileges)",
     )

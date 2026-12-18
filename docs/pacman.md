@@ -63,16 +63,10 @@ A repository whose rendered `.files` is larger than the whole 256 MiB budget
 is never kept, so each `.files` request renders it again; a new entry may also
 be refused admission while the cache is full of more frequently used ones.
 
-Upgrading from a build of `main` that predates migration 276: a replica still
-running the older code during a rolling upgrade writes file lists into
-`artifact_metadata` after the migration has moved the rest, and those packages
-show an empty file list until they are moved. Once every replica runs the new
-code, re-run the migration file by hand; it is idempotent and only touches
-pacman rows that still carry a list:
-
-```bash
-psql "$DATABASE_URL" -f backend/migrations/276_pacman_file_lists.sql
-```
+Before an [offline import](registry-store.md#offline-import), finish upgrading
+the source release and check that all Pacman file lists are in
+`pacman_file_lists`. Freeze writers before exporting. Compare a known package
+entry in the rendered `.files` after the import and again after restart.
 
 ## Publishing
 

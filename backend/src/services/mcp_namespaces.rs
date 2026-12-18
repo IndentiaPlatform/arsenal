@@ -30,8 +30,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use arsenal_store::StorePool;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -339,13 +339,13 @@ pub fn session_claims_of(claims: &serde_json::Value) -> serde_json::Value {
 /// (`mcp_ci_sessions`), until the token expires. Best-effort: a failure is
 /// logged and leaves the token without interpolated grants (fail closed).
 pub async fn record_ci_session(
-    db: &PgPool,
+    db: &StorePool,
     access_token: &str,
     user_id: Uuid,
     claims: &serde_json::Value,
     expires_in: u64,
 ) {
-    let res = sqlx::query(
+    let res = arsenal_store::query(
         "WITH gone AS (DELETE FROM mcp_ci_sessions WHERE expires_at < NOW()) \
          INSERT INTO mcp_ci_sessions (token_sha256, user_id, claims, expires_at) \
          VALUES ($1, $2, $3, NOW() + make_interval(secs => $4)) \
@@ -365,11 +365,11 @@ pub async fn record_ci_session(
 /// The claims recorded for `bearer` (presented by `user_id`), if the token
 /// came from a CI exchange and has not expired.
 pub async fn session_claims(
-    db: &PgPool,
+    db: &StorePool,
     user_id: Uuid,
     bearer: &str,
 ) -> Result<HashMap<String, String>> {
-    let claims: Option<serde_json::Value> = sqlx::query_scalar(
+    let claims: Option<serde_json::Value> = arsenal_store::query_scalar(
         "SELECT claims FROM mcp_ci_sessions WHERE token_sha256 = $1 AND user_id = $2 \
          AND expires_at > NOW()",
     )
@@ -397,7 +397,7 @@ pub fn bearer_of(headers: &axum::http::HeaderMap) -> Option<&str> {
 // The write gate
 // ---------------------------------------------------------------------------
 
-async fn applicable_rules(db: &PgPool, user_id: Uuid, repo_id: Uuid) -> Result<Vec<RuleGrant>> {
+async fn applicable_rules(db: &StorePool, user_id: Uuid, repo_id: Uuid) -> Result<Vec<RuleGrant>> {
     let query = format!(
         "SELECT p.actions, p.conditions FROM permissions p \
          WHERE ((p.principal_type IN ('user', 'service_account') AND p.principal_id = $1) \
@@ -410,13 +410,14 @@ async fn applicable_rules(db: &PgPool, user_id: Uuid, repo_id: Uuid) -> Result<V
         crate::services::permission_service::cidr_condition_sql("p", "$3::text")
     );
     let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
-    let rows: Vec<(Vec<String>, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
-        .bind(user_id)
-        .bind(repo_id)
-        .bind(client_ip.map(|ip| ip.to_string()))
-        .fetch_all(db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let rows: Vec<(Vec<String>, serde_json::Value)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(query))
+            .bind(user_id)
+            .bind(repo_id)
+            .bind(client_ip.map(|ip| ip.to_string()))
+            .fetch_all(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(rows
         .into_iter()
         .map(|(actions, conditions)| RuleGrant {
@@ -430,8 +431,12 @@ async fn applicable_rules(db: &PgPool, user_id: Uuid, repo_id: Uuid) -> Result<V
         .collect())
 }
 
-async fn role_permissions(db: &PgPool, user_id: Uuid, repo_id: Uuid) -> Result<Vec<Vec<String>>> {
-    sqlx::query_scalar(
+async fn role_permissions(
+    db: &StorePool,
+    user_id: Uuid,
+    repo_id: Uuid,
+) -> Result<Vec<Vec<String>>> {
+    arsenal_store::query_scalar(
         "SELECT r.permissions FROM role_assignments ra JOIN roles r ON r.id = ra.role_id \
          WHERE ra.user_id = $1 AND (ra.repository_id = $2 OR ra.repository_id IS NULL)",
     )
@@ -442,8 +447,8 @@ async fn role_permissions(db: &PgPool, user_id: Uuid, repo_id: Uuid) -> Result<V
     .map_err(|e| AppError::Database(e.to_string()))
 }
 
-async fn requires_grant(db: &PgPool, repo_id: Uuid) -> Result<bool> {
-    let v: Option<String> = sqlx::query_scalar(
+async fn requires_grant(db: &StorePool, repo_id: Uuid) -> Result<bool> {
+    let v: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
     )
     .bind(repo_id)
@@ -459,7 +464,7 @@ async fn requires_grant(db: &PgPool, repo_id: Uuid) -> Result<bool> {
 /// `repo_id`? `bearer` is the presented token (for CI claims). Every MCP
 /// write handler calls this once the server name is known.
 pub async fn authorize_write(
-    db: &PgPool,
+    db: &StorePool,
     auth: &crate::api::middleware::auth::AuthExtension,
     repo_id: Uuid,
     name: &str,
@@ -490,7 +495,7 @@ pub async fn authorize_write(
 /// that changed a rule's `mcp_namespaces`. `before`/`after` are the rule
 /// snapshots the permission handler audits (`None` on create/delete).
 pub async fn audit_grant_change(
-    db: &PgPool,
+    db: &StorePool,
     auth: &crate::api::middleware::auth::AuthExtension,
     rule_id: Uuid,
     before: Option<&serde_json::Value>,
@@ -766,7 +771,7 @@ mod tests {
         let rule =
             tdh::grant_permission(&pool, "user", user, "repository", repo, &["read", "write"])
                 .await;
-        sqlx::query("UPDATE permissions SET conditions = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE permissions SET conditions = $2 WHERE id = $1")
             .bind(rule)
             .bind(
                 serde_json::json!({"mcp_namespaces": ["io.github.{repository_owner}/*"],
@@ -826,7 +831,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_config (repository_id, key, value) \
              VALUES ($1, 'mcp_require_namespace_grant', 'true')",
         )
@@ -863,19 +868,19 @@ mod tests {
             "DELETE FROM permissions WHERE target_id = $1",
             "DELETE FROM repository_config WHERE repository_id = $1",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(sql))
+            arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
                 .bind(repo)
                 .execute(&pool)
                 .await
                 .unwrap();
         }
-        sqlx::query("DELETE FROM mcp_ci_sessions WHERE user_id = $1")
+        arsenal_store::query("DELETE FROM mcp_ci_sessions WHERE user_id = $1")
             .bind(user)
             .execute(&pool)
             .await
             .unwrap();
         tdh::cleanup_member_repo(&pool, repo, &dir).await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user)
             .execute(&pool)
             .await;
@@ -903,7 +908,7 @@ mod tests {
             &["read", "write", "delete", "admin"],
         )
         .await;
-        sqlx::query("UPDATE permissions SET conditions = $2 WHERE id = $1")
+        arsenal_store::query("UPDATE permissions SET conditions = $2 WHERE id = $1")
             .bind(rule)
             .bind(serde_json::json!({"mcp_namespaces": ["com.acme/*"]}))
             .execute(&pool)
@@ -960,12 +965,12 @@ mod tests {
             .check_repository_action(user, repo, "write", false)
             .await
             .unwrap());
-        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+        let _ = arsenal_store::query("DELETE FROM permissions WHERE target_id = $1")
             .bind(repo)
             .execute(&pool)
             .await;
         tdh::cleanup_member_repo(&pool, repo, &dir).await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user)
             .execute(&pool)
             .await;

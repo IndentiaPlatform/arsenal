@@ -15,6 +15,7 @@
 //!   directory: sub-directories link relatively (`<name>/`), files link the
 //!   absolute content URL and show their last-modified date and size.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Request, State},
     http::{header, HeaderValue, StatusCode},
@@ -23,7 +24,6 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::escape_like_literal;
@@ -56,7 +56,7 @@ pub fn routes() -> Router<SharedState> {
 }
 
 /// One direct child of a directory.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, arsenal_store::FromRow)]
 pub struct Entry {
     pub segment: String,
     pub folder: bool,
@@ -139,13 +139,17 @@ pub fn render(repo_url: &str, dir: &str, entries: &[Entry]) -> String {
 }
 
 /// The direct children of `dir` in `repository_id`, by name.
-async fn entries(db: &PgPool, repository_id: Uuid, dir: &str) -> sqlx::Result<Vec<Entry>> {
+async fn entries(
+    db: &StorePool,
+    repository_id: Uuid,
+    dir: &str,
+) -> arsenal_store::Result<Vec<Entry>> {
     let base = if dir.is_empty() {
         String::new()
     } else {
         format!("{dir}/")
     };
-    sqlx::query_as::<_, Entry>(
+    arsenal_store::query_as::<_, Entry>(
         r#"
         WITH t AS (
             SELECT substr(ltrim(path, '/'), $2) AS rest, size_bytes, updated_at

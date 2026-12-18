@@ -67,7 +67,7 @@ pub async fn is_build_repo(state: &SharedState, key: &str) -> bool {
     if key == DEFAULT_BUILD_REPO {
         return true;
     }
-    sqlx::query_scalar::<_, bool>(
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM compat_repo_config c \
          JOIN repositories r ON r.id = c.repository_id \
          WHERE r.key = $1 AND lower(c.package_type) = $2)",

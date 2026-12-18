@@ -50,29 +50,11 @@ services:
     # Note: Healthcheck disabled - script handles wait via external curl
     # Keycloak image doesn't have curl/wget installed
 
-  # PostgreSQL for Artifact Keeper
-  postgres:
-    image: postgres:18-alpine
-    container_name: sso-test-db
-    environment:
-      POSTGRES_USER: registry
-      POSTGRES_PASSWORD: registry
-      POSTGRES_DB: artifact_registry
-    ports:
-      - "5433:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U registry"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
   # Artifact Keeper backend (uses local build or pulled image)
   backend:
     image: ghcr.io/indentiaplatform/arsenal-backend:latest
     container_name: sso-test-backend
     depends_on:
-      postgres:
-        condition: service_healthy
       openldap:
         condition: service_healthy
       keycloak:
@@ -85,7 +67,9 @@ services:
     env_file:
       - ../../.env.test
     environment:
-      DATABASE_URL: postgres://registry:registry@postgres:5432/artifact_registry
+      INDENTIADB_URL: "${INDENTIADB_URL:?Set INDENTIADB_URL for the Arsenal tenant}"
+      ARSENAL_TENANT: "${ARSENAL_TENANT:?Set ARSENAL_TENANT for the Arsenal tenant}"
+      INDENTIADB_TOKEN: "${INDENTIADB_TOKEN:?Set INDENTIADB_TOKEN for the Arsenal tenant}"
       JWT_SECRET: test-jwt-secret-for-sso-e2e-testing-only
       STORAGE_PATH: /data/storage
       PLUGINS_ENABLED: "false"

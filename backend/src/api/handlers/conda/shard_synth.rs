@@ -35,13 +35,13 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arsenal_store::{Row, StorePool};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::repodata_cache::{self, Prepared, Revision};
@@ -537,11 +537,11 @@ struct SubdirRow {
 }
 
 async fn subdir_row(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
 ) -> Result<Option<SubdirRow>, Response> {
-    let row = sqlx::query(
+    let row = arsenal_store::query(
         "SELECT source_path, source_sha256, built_at IS NOT NULL AS built, \
                 stale_since IS NOT NULL AS stale \
            FROM conda_synthesized_subdirs WHERE repository_id = $1 AND subdir = $2",
@@ -568,7 +568,7 @@ async fn subdir_row(
 /// document `compressed` (`source` encoding, `transfer_encoding` as cached)
 /// identified by `from`. A no-op when another rebuild already stored them.
 pub(crate) async fn rebuild(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     subdir: &str,
     compressed: Bytes,
@@ -577,14 +577,14 @@ pub(crate) async fn rebuild(
     from: &Source,
 ) -> Result<(), Response> {
     let mut tx = db.begin().await.map_err(internal)?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2 || '/' || $3))")
+    arsenal_store::query("SELECT registry_tx_lease($1, hashtext($2 || '/' || $3))")
         .bind(SYNTH_LOCK_CLASS)
         .bind(repo_id.to_string())
         .bind(subdir)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let current: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+    let current: Option<(Option<String>, Option<String>, bool)> = arsenal_store::query_as(
         "SELECT source_path, source_sha256, built_at IS NOT NULL AND stale_since IS NULL \
            FROM conda_synthesized_subdirs WHERE repository_id = $1 AND subdir = $2",
     )
@@ -620,7 +620,7 @@ pub(crate) async fn rebuild(
             let batch_names: Vec<&str> = chunk.iter().map(|(n, _, _)| n.as_str()).collect();
             let batch_shards: Vec<&[u8]> = chunk.iter().map(|(_, s, _)| s.as_slice()).collect();
             let batch_hashes: Vec<&[u8]> = chunk.iter().map(|(_, _, h)| h.as_slice()).collect();
-            written += sqlx::query(
+            written += arsenal_store::query(
                 "INSERT INTO conda_shard_index \
                    (repository_id, subdir, package_name, shard_hash, shard, origin, updated_at) \
                  SELECT $1, $2, n, h, s, 'synthesized', NOW() \
@@ -643,7 +643,7 @@ pub(crate) async fn rebuild(
         names.extend(shards.into_iter().map(|(n, _, _)| n));
     }
     drop(partitions);
-    let removed = sqlx::query(
+    let removed = arsenal_store::query(
         "DELETE FROM conda_shard_index \
           WHERE repository_id = $1 AND subdir = $2 AND origin = 'synthesized' \
             AND NOT (package_name = ANY($3))",
@@ -655,7 +655,7 @@ pub(crate) async fn rebuild(
     .await
     .map_err(internal)?
     .rows_affected();
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO conda_synthesized_subdirs \
            (repository_id, subdir, source_path, source_sha256, built_at, stale_since, checked_at) \
          VALUES ($1, $2, $3, $4, NOW(), NULL, NOW()) \
@@ -670,7 +670,7 @@ pub(crate) async fn rebuild(
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO conda_subdir_revisions (repository_id, subdir, revision) VALUES ($1, $2, 1) \
          ON CONFLICT (repository_id, subdir) DO UPDATE \
            SET revision = conda_subdir_revisions.revision + 1, updated_at = NOW()",
@@ -772,7 +772,7 @@ async fn fetch_source(
 /// built from. `Ok(None)`: the upstream publishes no `repodata.json` for the
 /// subdir at all. See the module documentation.
 pub(crate) async fn ensure(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &crate::services::proxy_service::ProxyService,
     repo_id: Uuid,
     repo_key: &str,
@@ -807,7 +807,7 @@ pub(crate) async fn ensure(
     {
         if *source == fetched.from {
             // A refresh that found the same upstream document: a no-op.
-            sqlx::query(
+            arsenal_store::query(
                 "UPDATE conda_synthesized_subdirs SET checked_at = NOW() \
                   WHERE repository_id = $1 AND subdir = $2",
             )
@@ -821,7 +821,7 @@ pub(crate) async fn ensure(
     }
     // The upstream index changed (or was never built): the stored shards are
     // stale until the rebuild below stores the new set.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO conda_synthesized_subdirs (repository_id, subdir, stale_since, checked_at) \
          VALUES ($1, $2, NOW(), NOW()) \
          ON CONFLICT (repository_id, subdir) DO UPDATE \
@@ -868,7 +868,7 @@ pub(crate) async fn ensure(
 /// stored map and kept under the subdir revision, or `None` when the
 /// upstream publishes no `repodata.json` for it.
 pub(crate) async fn synthesized_index(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &crate::services::proxy_service::ProxyService,
     repo_id: Uuid,
     repo_key: &str,
@@ -881,7 +881,7 @@ pub(crate) async fn synthesized_index(
     {
         return Ok(None);
     }
-    let revision: i64 = sqlx::query_scalar(
+    let revision: i64 = arsenal_store::query_scalar(
         "SELECT COALESCE((SELECT revision FROM conda_subdir_revisions \
                            WHERE repository_id = $1 AND subdir = $2), 0)",
     )
@@ -904,7 +904,7 @@ pub(crate) async fn synthesized_index(
 /// with the cached upstream document they were built from (the merge's
 /// validator), or `None` when the upstream publishes no `repodata.json`.
 pub(crate) async fn member_shards(
-    db: &PgPool,
+    db: &StorePool,
     proxy: &crate::services::proxy_service::ProxyService,
     repo_id: Uuid,
     repo_key: &str,

@@ -22,8 +22,8 @@
 //!      `storage_prefix`. Serving `@N` then reads these frozen blobs, so a later
 //!      signing-key rotation never retroactively invalidates a published `@N`.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::rpm::{
@@ -32,7 +32,7 @@ use crate::api::handlers::rpm::{
 };
 use crate::error::AppError;
 use crate::formats::rpm::{generate_repomd, RepoMdChecksum, RepoMdData, RepoMdLocation};
-use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, PgAdvisoryLock};
+use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, RegistryLock};
 use crate::services::curation_sync::RpmPackageMetadata;
 use crate::services::signing_service::SigningService;
 use crate::storage::StorageBackend;
@@ -64,7 +64,7 @@ pub struct PublishSummary {
 }
 
 /// One member of a snapshot, loaded for publication.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 struct MemberPackage {
     /// The STRUCTURED, validated primary.xml metadata (JSONB). `NULL`/absent
     /// means the row predates structured capture (or was dropped fail-closed at
@@ -110,7 +110,7 @@ pub(crate) fn create_version_lock_key(repo_id: Uuid) -> String {
 /// `(repository_id, version_number)` — the constraint backstop. `create_version`
 /// commits atomically, so a retry never double-inserts.
 fn is_retryable_snapshot_conflict(err: &AppError) -> bool {
-    let AppError::Sqlx(sqlx::Error::Database(db_err)) = err else {
+    let AppError::Store(arsenal_store::Error::Database(db_err)) = err else {
         return false;
     };
     matches!(db_err.code().as_deref(), Some("40001" | "40P01" | "23505"))
@@ -125,7 +125,7 @@ fn is_retryable_snapshot_conflict(err: &AppError) -> bool {
 /// Transient serialization conflicts are retried (see
 /// [`CREATE_VERSION_MAX_ATTEMPTS`]); every other error propagates unchanged.
 pub async fn create_version(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     actor: Uuid,
 ) -> Result<VersionSummary, AppError> {
@@ -156,7 +156,7 @@ pub async fn create_version(
 
 /// One snapshot attempt. See [`create_version`] for the retry contract.
 async fn create_version_once(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     actor: Uuid,
 ) -> Result<VersionSummary, AppError> {
@@ -176,23 +176,22 @@ async fn create_version_once(
     let mut tx = db.begin().await?;
     // Explicit, so a server whose `default_transaction_isolation` is raised
     // cannot silently reintroduce the stale-snapshot conflict.
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    // The transaction already pins an IndentiaDB revision.
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 0))")
         .bind(create_version_lock_key(repo_id))
         .execute(&mut *tx)
         .await?;
 
-    let approved: Vec<(Uuid, Option<serde_json::Value>, String, String, String)> = sqlx::query_as(
-        r#"SELECT id, primary_metadata, package_name, version, upstream_path
+    let approved: Vec<(Uuid, Option<serde_json::Value>, String, String, String)> =
+        arsenal_store::query_as(
+            r#"SELECT id, primary_metadata, package_name, version, upstream_path
            FROM curation_packages
            WHERE staging_repo_id = $1 AND status = 'approved'
            ORDER BY package_name ASC, version ASC"#,
-    )
-    .bind(repo_id)
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(repo_id)
+        .fetch_all(&mut *tx)
+        .await?;
 
     if approved.is_empty() {
         return Err(AppError::Validation(
@@ -257,7 +256,7 @@ async fn create_version_once(
     // Allocate version N = MAX + 1 and insert in one statement. The advisory
     // lock above guarantees no other create for this repository is between
     // its MAX read and its commit while this statement runs.
-    let (version_id, version_number): (Uuid, i64) = sqlx::query_as(
+    let (version_id, version_number): (Uuid, i64) = arsenal_store::query_as(
         r#"INSERT INTO repository_versions
                (repository_id, version_number, created_by, package_count)
            SELECT $1, COALESCE(MAX(version_number), 0) + 1, $2, $3
@@ -272,7 +271,7 @@ async fn create_version_once(
     .await?;
 
     for (curation_package_id, checksum, upstream_path, filename) in &frozen {
-        sqlx::query(
+        arsenal_store::query(
             r#"INSERT INTO repository_version_packages
                    (version_id, curation_package_id, frozen_checksum_sha256,
                     frozen_upstream_path, frozen_filename)
@@ -301,7 +300,7 @@ async fn create_version_once(
 /// `active_publication_id`. Rejects re-publishing an already-published version
 /// (its `@N` metadata is immutable) and a version with no members.
 pub async fn publish(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn StorageBackend,
     signing: &SigningService,
     repo_id: Uuid,
@@ -319,7 +318,7 @@ pub async fn publish(
 
     // Resolve the version and guard immutability. Scope to repo_id so a version
     // number is only ever resolvable within its own repository.
-    let row: Option<(Uuid, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let row: Option<(Uuid, Option<DateTime<Utc>>)> = arsenal_store::query_as(
         r#"SELECT id, published_at
            FROM repository_versions
            WHERE repository_id = $1 AND version_number = $2"#,
@@ -336,7 +335,7 @@ pub async fn publish(
         )));
     }
 
-    let members: Vec<MemberPackage> = sqlx::query_as(
+    let members: Vec<MemberPackage> = arsenal_store::query_as(
         r#"SELECT cp.primary_metadata, cp.package_name, cp.version,
                   rvp.frozen_checksum_sha256, rvp.frozen_filename
            FROM repository_version_packages rvp
@@ -523,7 +522,7 @@ const RPM_PUBLISH_LOCK_CLASS: i32 = 0x4421;
 
 /// Take the per-version publish lock (#4421): a session advisory lock on
 /// `(RPM_PUBLISH_LOCK_CLASS, hash(repo_id, version_number))`, held on a
-/// DETACHED connection ([`PgAdvisoryLock`]). Detached means it is not an idle
+/// DETACHED connection ([`RegistryLock`]). Detached means it is not an idle
 /// open transaction (so `idle_in_transaction_session_timeout` cannot kill it
 /// mid-publish) and it does not hold a pooled connection while the publish
 /// itself runs its queries on `db`; the lock is released when the lease is
@@ -532,14 +531,14 @@ const RPM_PUBLISH_LOCK_CLASS: i32 = 0x4421;
 /// rewriting the winner's immutable repodata. A 32-bit hash collision between
 /// two versions can only cause a spurious 409, never a missed one.
 ///
-/// [`PgAdvisoryLock`]: crate::services::cluster_lock::PgAdvisoryLock
+/// [`RegistryLock`]: crate::services::cluster_lock::RegistryLock
 async fn acquire_publish_lock(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     version_number: i64,
 ) -> Result<ClusterLease, AppError> {
     let object = lease_object_id(&publish_lock_key(repo_id, version_number));
-    PgAdvisoryLock::new(db.clone())
+    RegistryLock::new(db.clone())
         .try_acquire(RPM_PUBLISH_LOCK_CLASS, object)
         .await?
         .ok_or_else(|| publish_in_progress(version_number))
@@ -573,7 +572,7 @@ fn publish_in_progress(version_number: i64) -> AppError {
 /// an unreachable prefix behind or point `active_publication_id` at a deleted
 /// version.
 async fn mark_published(
-    db: &PgPool,
+    db: &StorePool,
     storage: &dyn StorageBackend,
     repo_id: Uuid,
     version_id: Uuid,
@@ -583,11 +582,11 @@ async fn mark_published(
     let repomd_key = format!("{storage_prefix}/repodata/repomd.xml");
     let asc_key = format!("{storage_prefix}/repodata/repomd.xml.asc");
     let mut tx = db.begin().await?;
-    sqlx::query("SELECT 1 FROM repositories WHERE id = $1 FOR NO KEY UPDATE")
+    arsenal_store::query("SELECT 1 FROM repositories WHERE id = $1 FOR NO KEY UPDATE")
         .bind(repo_id)
         .execute(&mut *tx)
         .await?;
-    let marked = sqlx::query(
+    let marked = arsenal_store::query(
         r#"UPDATE repository_versions
            SET published_at = now(), repomd_storage_key = $2,
                storage_prefix = $3, signature_storage_key = $4
@@ -602,7 +601,7 @@ async fn mark_published(
     .rows_affected();
     if marked == 0 {
         let still_exists: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM repository_versions WHERE id = $1")
+            arsenal_store::query_scalar("SELECT 1 FROM repository_versions WHERE id = $1")
                 .bind(version_id)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -620,7 +619,7 @@ async fn mark_published(
              retention, while it was being published)"
         )));
     }
-    sqlx::query("UPDATE repositories SET active_publication_id = $2 WHERE id = $1")
+    arsenal_store::query("UPDATE repositories SET active_publication_id = $2 WHERE id = $1")
         .bind(repo_id)
         .bind(version_id)
         .execute(&mut *tx)
@@ -1082,7 +1081,7 @@ mod tests {
         assert_eq!(&rd.other_gz[..2], &[0x1f, 0x8b]);
     }
 
-    // -- create_version DB paths (skip silently when DATABASE_URL is unset) ----
+    // -- create_version DB paths (skip silently when INDENTIADB_URL is unset) ----
 
     /// A realistic structured metadata JSON for `name`, matching what the
     /// A-hardened sync captures.
@@ -1091,13 +1090,13 @@ mod tests {
     }
 
     async fn seed_approved_pkg(
-        pool: &PgPool,
+        pool: &StorePool,
         staging: Uuid,
         remote: Uuid,
         name: &str,
         primary_metadata: Option<serde_json::Value>,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO curation_packages \
              (staging_repo_id, remote_repo_id, format, package_name, version, release, \
               architecture, checksum_sha256, upstream_path, status, primary_metadata) \
@@ -1179,7 +1178,7 @@ mod tests {
 
         let v = create_version(&pool, staging, actor).await.expect("v1");
 
-        let (ck, up, fname): (String, String, String) = sqlx::query_as(
+        let (ck, up, fname): (String, String, String) = arsenal_store::query_as(
             "SELECT frozen_checksum_sha256, frozen_upstream_path, frozen_filename \
              FROM repository_version_packages WHERE version_id = $1",
         )
@@ -1195,7 +1194,7 @@ mod tests {
 
         // Simulate the routine re-sync upserting the SAME live row with new
         // bytes/identity (curation_service uses ON CONFLICT DO UPDATE).
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE curation_packages SET checksum_sha256 = $2, upstream_path = $3 \
              WHERE staging_repo_id = $1",
         )
@@ -1206,7 +1205,7 @@ mod tests {
         .await
         .expect("simulate re-sync");
 
-        let (ck2, up2, fname2): (String, String, String) = sqlx::query_as(
+        let (ck2, up2, fname2): (String, String, String) = arsenal_store::query_as(
             "SELECT frozen_checksum_sha256, frozen_upstream_path, frozen_filename \
              FROM repository_version_packages WHERE version_id = $1",
         )
@@ -1270,7 +1269,7 @@ mod tests {
         // snapshot but BEFORE the publish.
         let mut drifted = meta("bash", &"d".repeat(64));
         drifted.version = "1.0".to_string();
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE curation_packages SET primary_metadata = $2 WHERE staging_repo_id = $1",
         )
         .bind(staging)
@@ -1281,7 +1280,7 @@ mod tests {
 
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
         let backend: String =
-            sqlx::query_scalar("SELECT storage_backend FROM repositories WHERE id = $1")
+            arsenal_store::query_scalar("SELECT storage_backend FROM repositories WHERE id = $1")
                 .bind(staging)
                 .fetch_one(&pool)
                 .await
@@ -1324,7 +1323,7 @@ mod tests {
         let (actor, _n) = tdh::create_user(&pool).await;
         let storage = crate::storage::filesystem::FilesystemStorage::new(dir.to_str().unwrap());
         // A real version, pruned after its publish started writing blobs.
-        let version_id: Uuid = sqlx::query_scalar(
+        let version_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repository_versions (repository_id, version_number) \
              VALUES ($1, 7) RETURNING id",
         )
@@ -1339,7 +1338,7 @@ mod tests {
                 .unwrap();
         }
 
-        sqlx::query("DELETE FROM repository_versions WHERE id = $1")
+        arsenal_store::query("DELETE FROM repository_versions WHERE id = $1")
             .bind(version_id)
             .execute(&pool)
             .await
@@ -1352,12 +1351,13 @@ mod tests {
         for name in PUBLICATION_REPODATA_FILES {
             assert!(!storage.exists(&format!("{prefix}/{name}")).await.unwrap());
         }
-        let active: Option<Uuid> =
-            sqlx::query_scalar("SELECT active_publication_id FROM repositories WHERE id = $1")
-                .bind(repo)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let active: Option<Uuid> = arsenal_store::query_scalar(
+            "SELECT active_publication_id FROM repositories WHERE id = $1",
+        )
+        .bind(repo)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(active, None);
         tdh::cleanup(&pool, repo, actor).await;
     }
@@ -1374,7 +1374,7 @@ mod tests {
     }
 
     impl PublishFixture {
-        async fn new(pool: &PgPool, key_name: &str) -> Self {
+        async fn new(pool: &StorePool, key_name: &str) -> Self {
             use crate::api::handlers::test_db_helpers as tdh;
             use crate::services::signing_service::CreateKeyRequest;
             let (staging, _sk, dir) = tdh::create_repo(pool, "staging", "rpm").await;
@@ -1408,12 +1408,13 @@ mod tests {
                 .expect("set signing config");
             let created = create_version(pool, staging, actor).await.expect("version");
             let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
-            let backend: String =
-                sqlx::query_scalar("SELECT storage_backend FROM repositories WHERE id = $1")
-                    .bind(staging)
-                    .fetch_one(pool)
-                    .await
-                    .expect("repo storage backend");
+            let backend: String = arsenal_store::query_scalar(
+                "SELECT storage_backend FROM repositories WHERE id = $1",
+            )
+            .bind(staging)
+            .fetch_one(pool)
+            .await
+            .expect("repo storage backend");
             let storage = state
                 .storage_for_repo(&crate::storage::StorageLocation {
                     backend,
@@ -1443,7 +1444,7 @@ mod tests {
         let (repo, _k, dir) = tdh::create_repo(&pool, "staging", "rpm").await;
         let (actor, _n) = tdh::create_user(&pool).await;
         let storage = crate::storage::filesystem::FilesystemStorage::new(dir.to_str().unwrap());
-        let version_id: Uuid = sqlx::query_scalar(
+        let version_id: Uuid = arsenal_store::query_scalar(
             "INSERT INTO repository_versions (repository_id, version_number) \
              VALUES ($1, 3) RETURNING id",
         )
@@ -1459,7 +1460,7 @@ mod tests {
         }
         let db = &pool;
         let published_at = || async move {
-            sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            arsenal_store::query_scalar::<_, Option<DateTime<Utc>>>(
                 "SELECT published_at FROM repository_versions WHERE id = $1",
             )
             .bind(version_id)
@@ -1526,12 +1527,13 @@ mod tests {
                 "the refused publisher must not write {name}"
             );
         }
-        let published: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT published_at FROM repository_versions WHERE id = $1")
-                .bind(created.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let published: Option<DateTime<Utc>> = arsenal_store::query_scalar(
+            "SELECT published_at FROM repository_versions WHERE id = $1",
+        )
+        .bind(created.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(published, None);
 
         first.release().await;
@@ -1585,8 +1587,8 @@ mod tests {
             AppError::Validation("no approved packages to freeze".to_string()),
             AppError::NotFound("Repository version not found".to_string()),
             AppError::Conflict("already published".to_string()),
-            AppError::Sqlx(sqlx::Error::PoolTimedOut),
-            AppError::Sqlx(sqlx::Error::RowNotFound),
+            AppError::Store(arsenal_store::Error::PoolTimedOut),
+            AppError::Store(arsenal_store::Error::RowNotFound),
         ] {
             assert!(
                 !is_retryable_snapshot_conflict(&err),
@@ -1715,12 +1717,12 @@ mod tests {
         .await;
 
         let mut holder = pool.begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 0))")
             .bind(create_version_lock_key(staging))
             .execute(&mut *holder)
             .await
             .unwrap();
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO repository_versions
                  (repository_id, version_number, created_by, package_count)
              VALUES ($1, 1, $2, 1)",
@@ -1819,7 +1821,7 @@ mod tests {
 
         // The version is marked published and is the repo's active publication.
         let (published, active): (Option<chrono::DateTime<chrono::Utc>>, Option<Uuid>) =
-            sqlx::query_as(
+            arsenal_store::query_as(
                 "SELECT rv.published_at, r.active_publication_id \
                  FROM repository_versions rv JOIN repositories r ON r.id = rv.repository_id \
                  WHERE rv.id = $1",
@@ -1894,7 +1896,7 @@ mod tests {
             .expect("version");
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
         let backend: String =
-            sqlx::query_scalar("SELECT storage_backend FROM repositories WHERE id = $1")
+            arsenal_store::query_scalar("SELECT storage_backend FROM repositories WHERE id = $1")
                 .bind(staging)
                 .fetch_one(&pool)
                 .await

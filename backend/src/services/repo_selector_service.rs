@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 
+use arsenal_store::StorePool;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -59,14 +59,14 @@ pub struct MatchedRepo {
 }
 
 // Internal row types for sqlx queries.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct RepoRow {
     id: Uuid,
     key: String,
     format: String,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 struct LabelRow {
     repository_id: Uuid,
     label_key: String,
@@ -75,11 +75,11 @@ struct LabelRow {
 
 /// Service for resolving repository selectors to concrete repository lists.
 pub struct RepoSelectorService {
-    db: PgPool,
+    db: StorePool,
 }
 
 impl RepoSelectorService {
-    pub fn new(db: PgPool) -> Self {
+    pub fn new(db: StorePool) -> Self {
         Self { db }
     }
 
@@ -151,7 +151,7 @@ impl RepoSelectorService {
     async fn resolve_rows(&self, selector: &RepoSelector) -> Result<Vec<RepoRow>> {
         // If explicit repo IDs are given, use them directly
         if !selector.match_repos.is_empty() {
-            let repos: Vec<RepoRow> = sqlx::query_as(
+            let repos: Vec<RepoRow> = arsenal_store::query_as(
                 r#"
                 SELECT id, key, format::TEXT
                 FROM repositories
@@ -167,7 +167,7 @@ impl RepoSelectorService {
 
         // Start with all repositories
         let mut all_repos: Vec<RepoRow> =
-            sqlx::query_as("SELECT id, key, format::TEXT FROM repositories ORDER BY key")
+            arsenal_store::query_as("SELECT id, key, format::TEXT FROM repositories ORDER BY key")
                 .fetch_all(&self.db)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
@@ -212,11 +212,12 @@ impl RepoSelectorService {
             return Ok(vec![]);
         }
 
-        let all_labels: Vec<LabelRow> =
-            sqlx::query_as("SELECT repository_id, label_key, label_value FROM repository_labels")
-                .fetch_all(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let all_labels: Vec<LabelRow> = arsenal_store::query_as(
+            "SELECT repository_id, label_key, label_value FROM repository_labels",
+        )
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Group labels by repository
         let mut repo_labels: HashMap<Uuid, Vec<(&str, &str)>> = HashMap::new();
@@ -307,11 +308,11 @@ pub fn inherited_token_selector(ids: &[Uuid]) -> serde_json::Value {
 /// the token row exists and before its plaintext is returned, so a failed
 /// write leaves an unrestricted row nobody holds the secret for.
 pub async fn store_token_selector(
-    db: &PgPool,
+    db: &StorePool,
     token_id: Uuid,
     selector: &serde_json::Value,
 ) -> Result<()> {
-    sqlx::query("UPDATE api_tokens SET repo_selector = $1 WHERE id = $2")
+    arsenal_store::query("UPDATE api_tokens SET repo_selector = $1 WHERE id = $2")
         .bind(selector)
         .bind(token_id)
         .execute(db)
@@ -458,7 +459,7 @@ mod tests {
                 .generate_api_token(f.user_id, &name, vec!["read:artifacts".to_string()], None)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE api_tokens SET repo_selector = $1, repository_restricted = $2 WHERE user_id = $3 AND name = $4")
+            arsenal_store::query("UPDATE api_tokens SET repo_selector = $1, repository_restricted = $2 WHERE user_id = $3 AND name = $4")
                 .bind(&selector).bind(restricted).bind(f.user_id).bind(&name).execute(&f.pool).await.unwrap();
             let actual = auth.validate_api_token(&token.0).await.unwrap();
             let diagnostic = svc

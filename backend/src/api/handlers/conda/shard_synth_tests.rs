@@ -395,7 +395,7 @@ async fn remote_without_upstream_shards_serves_synthesised_ones_4178() {
         let records = shard.packages.len() + shard.conda_packages.len();
         assert_eq!(records, if name == "syn-a" { 2 } else { 1 });
     }
-    let origins: Vec<String> = sqlx::query_scalar(
+    let origins: Vec<String> = arsenal_store::query_scalar(
         "SELECT DISTINCT origin FROM conda_shard_index WHERE repository_id = $1",
     )
     .bind(repo_id)
@@ -411,7 +411,7 @@ async fn remote_without_upstream_shards_serves_synthesised_ones_4178() {
 
     // A stored row whose bytes no longer hash to its address is refused (#4829).
     let hash = &index.shards["syn-a"];
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE conda_shard_index SET shard = $3 \
           WHERE repository_id = $1 AND subdir = 'noarch' AND package_name = $2",
     )
@@ -449,7 +449,7 @@ async fn a_changed_upstream_index_is_resynthesised_on_refresh_4178() {
     let (state, _cache) = state_with_proxy_cache(&pool);
     let (repo_id, repo_key, _dir) = insert_public_remote_conda_repo(&pool, &server.uri()).await;
     // Every request revalidates the cached upstream document.
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'cache_ttl_secs', '0')",
     )
     .bind(repo_id)
@@ -466,7 +466,7 @@ async fn a_changed_upstream_index_is_resynthesised_on_refresh_4178() {
         }
     };
     let state_row = || async {
-        sqlx::query_as::<
+        arsenal_store::query_as::<
             _,
             (
                 chrono::DateTime<chrono::Utc>,
@@ -508,7 +508,7 @@ async fn a_changed_upstream_index_is_resynthesised_on_refresh_4178() {
     );
     let (rebuilt, stale) = state_row().await;
     assert!(rebuilt > built && stale.is_none());
-    let rows: i64 = sqlx::query_scalar(
+    let rows: i64 = arsenal_store::query_scalar(
         "SELECT COUNT(*) FROM conda_shard_index WHERE repository_id = $1 AND subdir = 'noarch'",
     )
     .bind(repo_id)

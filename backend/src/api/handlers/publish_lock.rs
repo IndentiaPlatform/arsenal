@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgConnection, PgPool};
+use arsenal_store::{StoreConnection, StorePool};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -26,18 +26,18 @@ use uuid::Uuid;
 /// names only serialises two unrelated publishes; it never lets two holders
 /// of one name overlap.
 pub(crate) async fn lock_publish_key(
-    conn: &mut PgConnection,
+    conn: &mut StoreConnection,
     namespace: &str,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let scope = if crate::storage::registry::backend_is_repo_isolated(storage_backend) {
         repository_id.to_string()
     } else {
         String::new()
     };
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+    arsenal_store::query("SELECT registry_tx_lease(hashtextextended($1, 0))")
         .bind(format!(
             "{namespace}\u{1f}{storage_backend}\u{1f}{scope}\u{1f}{storage_key}"
         ))
@@ -52,12 +52,12 @@ pub(crate) async fn lock_publish_key(
 /// different object, so only this repository's rows count there. On a shared
 /// namespace any live row naming the key shares the object.
 pub(crate) async fn object_still_published(
-    conn: &mut PgConnection,
+    conn: &mut StoreConnection,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
+) -> Result<bool, arsenal_store::Error> {
+    arsenal_store::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM artifacts \
          WHERE storage_key = $1 AND is_deleted = false \
            AND (repository_id = $2 OR NOT $3))",
@@ -80,7 +80,7 @@ pub(crate) async fn object_still_published(
 /// failure that triggered this, so an error before the delete keeps the
 /// object (fail closed) and is only logged.
 pub(crate) async fn discard_unreferenced_publish_object(
-    db: &PgPool,
+    db: &StorePool,
     storage: &Arc<dyn crate::storage::StorageBackend>,
     namespace: &str,
     repository_id: Uuid,

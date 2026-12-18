@@ -116,7 +116,7 @@ fn warning_tier_db_value(tier: u32) -> Option<i32> {
 // ---------------------------------------------------------------------------
 
 /// Row returned by the user query in `send_expiry_notifications`.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, arsenal_store::FromRow)]
 pub struct ExpiringUser {
     pub id: uuid::Uuid,
     pub username: String,
@@ -151,7 +151,7 @@ const RENEW_NOTIFICATION_CLAIM_SQL: &str = r#"
 /// Extend a live SMTP claim. `Ok(false)` means the claim was lost (expired
 /// and reclaimed by another replica) and this worker no longer owns the row.
 pub(crate) async fn renew_notification_claim(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     claim: &NotificationClaim,
     claim_ttl_secs: f64,
 ) -> crate::error::Result<bool> {
@@ -172,7 +172,7 @@ pub(crate) async fn renew_notification_claim(
 /// send the same notification again. The heartbeat keeps the claim alive for
 /// a live worker; the TTL remains the failover boundary for a dead one.
 fn spawn_notification_claim_renewal(
-    db: sqlx::PgPool,
+    db: arsenal_store::StorePool,
     claim: &NotificationClaim,
     claim_ttl_secs: f64,
 ) -> crate::services::cluster_work::RenewalGuard {
@@ -198,14 +198,14 @@ fn spawn_notification_claim_renewal(
 /// at claim time, so a stale candidate list cannot email a user whose account
 /// or password changed before the side effect.
 pub(crate) async fn claim_notification(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     user_id: uuid::Uuid,
     warning_days: i32,
     password_changed_at: DateTime<Utc>,
     claimed_by: &str,
     claim_ttl_secs: f64,
-) -> Result<Option<NotificationClaim>, sqlx::Error> {
-    let row: Option<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+) -> Result<Option<NotificationClaim>, arsenal_store::Error> {
+    let row: Option<(uuid::Uuid, uuid::Uuid)> = arsenal_store::query_as(
         r#"
         INSERT INTO password_expiry_notifications
             (user_id, warning_days, password_changed_at, status,
@@ -243,8 +243,11 @@ pub(crate) async fn claim_notification(
 }
 
 /// Token-guarded terminal sent transition.
-pub(crate) async fn mark_notification_sent(db: &sqlx::PgPool, claim: &NotificationClaim) -> bool {
-    let result = sqlx::query(
+pub(crate) async fn mark_notification_sent(
+    db: &arsenal_store::StorePool,
+    claim: &NotificationClaim,
+) -> bool {
+    let result = arsenal_store::query(
         r#"
         UPDATE password_expiry_notifications
         SET status = 'sent',
@@ -268,12 +271,12 @@ pub(crate) async fn mark_notification_sent(db: &sqlx::PgPool, claim: &Notificati
 
 /// Token-guarded failed transition with a retry-not-before delay.
 pub(crate) async fn mark_notification_failed(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     claim: &NotificationClaim,
     error: &str,
     retry_delay_secs: f64,
 ) -> bool {
-    let result = sqlx::query(
+    let result = arsenal_store::query(
         r#"
         UPDATE password_expiry_notifications
         SET status = 'failed',
@@ -300,7 +303,7 @@ pub(crate) async fn mark_notification_failed(
 /// within the warning window, checks the `password_expiry_notifications` table
 /// for duplicates, sends an email, and records the notification.
 pub async fn send_expiry_notifications(
-    db: &sqlx::PgPool,
+    db: &arsenal_store::StorePool,
     smtp: &crate::services::smtp_service::SmtpService,
     expiry_days: u32,
     warning_tiers: &[u32],
@@ -334,7 +337,7 @@ pub async fn send_expiry_notifications(
         let warning_cutoff = now - Duration::days((expiry_days - effective_tier) as i64);
         let expiry_cutoff = now - Duration::days(expiry_days as i64);
 
-        let users: Vec<ExpiringUser> = sqlx::query_as::<_, ExpiringUser>(
+        let users: Vec<ExpiringUser> = arsenal_store::query_as::<_, ExpiringUser>(
             r#"
             SELECT u.id, u.username, u.email, u.password_changed_at
             FROM users u
@@ -773,13 +776,15 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Notification claims (Tier-2: no-op without DATABASE_URL)
+    // Notification claims (Tier-2: no-op without INDENTIADB_URL)
     // -------------------------------------------------------------------
 
-    async fn create_claim_test_user(pool: &sqlx::PgPool) -> (uuid::Uuid, chrono::DateTime<Utc>) {
+    async fn create_claim_test_user(
+        pool: &arsenal_store::StorePool,
+    ) -> (uuid::Uuid, chrono::DateTime<Utc>) {
         use crate::api::handlers::test_db_helpers as tdh;
         let (user_id, _) = tdh::create_user(pool).await;
-        let changed_at = sqlx::query_scalar(
+        let changed_at = arsenal_store::query_scalar(
             "UPDATE users SET password_changed_at = NOW() - INTERVAL '10 days' \
              WHERE id = $1 RETURNING password_changed_at",
         )
@@ -790,12 +795,13 @@ mod tests {
         (user_id, changed_at)
     }
 
-    async fn cleanup_claim_test_user(pool: &sqlx::PgPool, user_id: uuid::Uuid) {
-        let _ = sqlx::query("DELETE FROM password_expiry_notifications WHERE user_id = $1")
-            .bind(user_id)
-            .execute(pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+    async fn cleanup_claim_test_user(pool: &arsenal_store::StorePool, user_id: uuid::Uuid) {
+        let _ =
+            arsenal_store::query("DELETE FROM password_expiry_notifications WHERE user_id = $1")
+                .bind(user_id)
+                .execute(pool)
+                .await;
+        let _ = arsenal_store::query("DELETE FROM users WHERE id = $1")
             .bind(user_id)
             .execute(pool)
             .await;
@@ -868,7 +874,7 @@ mod tests {
             "a failed attempt must observe retry backoff"
         );
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE password_expiry_notifications \
              SET claim_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
         )
@@ -895,7 +901,7 @@ mod tests {
         };
         let (user_id, stale_changed_at) = create_claim_test_user(&pool).await;
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE users SET password_changed_at = NOW(), is_active = false WHERE id = $1",
         )
         .bind(user_id)
@@ -929,7 +935,7 @@ mod tests {
             .expect("claim query")
             .expect("claim");
 
-        let before: chrono::DateTime<Utc> = sqlx::query_scalar(
+        let before: chrono::DateTime<Utc> = arsenal_store::query_scalar(
             "SELECT claim_expires_at FROM password_expiry_notifications WHERE id = $1",
         )
         .bind(claim.id)
@@ -943,7 +949,7 @@ mod tests {
                 .expect("renew query"),
             "a held claim must be renewable"
         );
-        let after: chrono::DateTime<Utc> = sqlx::query_scalar(
+        let after: chrono::DateTime<Utc> = arsenal_store::query_scalar(
             "SELECT claim_expires_at FROM password_expiry_notifications WHERE id = $1",
         )
         .bind(claim.id)

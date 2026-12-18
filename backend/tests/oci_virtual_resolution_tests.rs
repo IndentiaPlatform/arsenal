@@ -16,10 +16,10 @@
 //!    NOT match, the resolver must refuse to serve and continue past
 //!    the misbehaving upstream.
 //!
-//! Requires a PostgreSQL database with all migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test oci_virtual_resolution_tests -- --ignored
 //! ```
 
@@ -30,7 +30,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sqlx::PgPool;
+use arsenal_store::StorePool;
 use uuid::Uuid;
 use wiremock::matchers::{method, path as wm_path};
 use wiremock::{Mock, ResponseTemplate};
@@ -50,7 +50,7 @@ use arsenal_backend::services::storage_service::{FilesystemBackend, StorageServi
 
 fn test_config(storage_path: &str) -> Config {
     Config {
-        database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap_or_default(),
         storage_path: storage_path.into(),
         jwt_secret: "test-secret-at-least-32-bytes-long-for-testing".into(),
         setup_password_hint: None,
@@ -58,19 +58,19 @@ fn test_config(storage_path: &str) -> Config {
     }
 }
 
-async fn connect_pool() -> PgPool {
-    PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+async fn connect_pool() -> StorePool {
+    StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap()
 }
 
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     build_state_with_config(pool, storage_path, test_config(storage_path))
 }
 
 /// [`build_state`] with a caller-supplied [`Config`], so a test can drive the
 /// resolvers with non-default negative-cache bounds (#1424).
-fn build_state_with_config(pool: PgPool, storage_path: &str, config: Config) -> SharedState {
+fn build_state_with_config(pool: StorePool, storage_path: &str, config: Config) -> SharedState {
     let storage: Arc<dyn arsenal_backend::storage::StorageBackend> =
         Arc::new(arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path));
     let registry = Arc::new(arsenal_backend::storage::StorageRegistry::new(
@@ -96,11 +96,11 @@ fn build_state_with_config(pool: PgPool, storage_path: &str, config: Config) -> 
 
 /// Insert a remote OCI repo whose upstream points at the given wiremock
 /// URL. Keys are UUID-suffixed to keep parallel tests collision-free.
-async fn create_remote_repo(pool: &PgPool, label: &str, upstream_url: &str) -> (Uuid, String) {
+async fn create_remote_repo(pool: &StorePool, label: &str, upstream_url: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("oci-{}-{}", label, &id.to_string()[..8]);
     let storage_path = format!("/tmp/oci-virtres-{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url, is_public)
          VALUES ($1, $2, $2, $3, 'remote', 'docker'::repository_format, $4, true)",
     )
@@ -114,11 +114,11 @@ async fn create_remote_repo(pool: &PgPool, label: &str, upstream_url: &str) -> (
     (id, key)
 }
 
-async fn create_virtual_repo(pool: &PgPool, label: &str) -> (Uuid, String) {
+async fn create_virtual_repo(pool: &StorePool, label: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let key = format!("oci-virt-{}-{}", label, &id.to_string()[..8]);
     let storage_path = format!("/tmp/oci-virtres-virt-{}", id);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public)
          VALUES ($1, $2, $2, $3, 'virtual', 'docker'::repository_format, true)",
     )
@@ -131,8 +131,8 @@ async fn create_virtual_repo(pool: &PgPool, label: &str) -> (Uuid, String) {
     (id, key)
 }
 
-async fn add_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
-    sqlx::query(
+async fn add_member(pool: &StorePool, virtual_id: Uuid, member_id: Uuid, priority: i32) {
+    arsenal_store::query(
         "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority)
          VALUES ($1, $2, $3)",
     )
@@ -144,15 +144,15 @@ async fn add_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid, priority: 
     .expect("insert virtual member");
 }
 
-async fn cleanup(pool: &PgPool, ids: &[Uuid]) {
+async fn cleanup(pool: &StorePool, ids: &[Uuid]) {
     for id in ids {
-        let _ = sqlx::query(
+        let _ = arsenal_store::query(
             "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1 OR member_repo_id = $1",
         )
         .bind(id)
         .execute(pool)
         .await;
-        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+        let _ = arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await;
@@ -171,7 +171,7 @@ fn sha256_hex(data: &[u8]) -> String {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_blob_walks_to_third_member_when_first_two_404() {
     virtual_negative_cache_clear();
     let pool = connect_pool().await;
@@ -248,7 +248,7 @@ async fn resolve_virtual_blob_walks_to_third_member_when_first_two_404() {
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_blob_returns_none_when_no_member_has_it_and_negative_caches() {
     virtual_negative_cache_clear();
     let pool = connect_pool().await;
@@ -309,7 +309,7 @@ async fn resolve_virtual_blob_returns_none_when_no_member_has_it_and_negative_ca
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_manifest_rejects_digest_ref_mismatch_and_falls_through() {
     virtual_negative_cache_clear();
     let pool = connect_pool().await;
@@ -387,7 +387,7 @@ async fn resolve_virtual_manifest_rejects_digest_ref_mismatch_and_falls_through(
 // ===========================================================================
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_manifest_returns_none_when_every_member_tampers() {
     virtual_negative_cache_clear();
     let pool = connect_pool().await;
@@ -441,10 +441,10 @@ async fn resolve_virtual_manifest_returns_none_when_every_member_tampers() {
 
 /// Insert a Local (non-remote) OCI repo, so a "publish" between two probes
 /// involves no upstream and no proxy cache.
-async fn create_local_repo(pool: &PgPool, label: &str, storage_path: &str) -> Uuid {
+async fn create_local_repo(pool: &StorePool, label: &str, storage_path: &str) -> Uuid {
     let id = Uuid::new_v4();
     let key = format!("oci-local-{}-{}", label, &id.to_string()[..8]);
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public)
          VALUES ($1, $2, $2, $3, 'local', 'docker'::repository_format, true)",
     )
@@ -458,8 +458,8 @@ async fn create_local_repo(pool: &PgPool, label: &str, storage_path: &str) -> Uu
 }
 
 /// Record a blob against a member, the way a push to a Local repo does.
-async fn publish_blob(pool: &PgPool, repo_id: Uuid, digest: &str, size_bytes: i64) {
-    sqlx::query(
+async fn publish_blob(pool: &StorePool, repo_id: Uuid, digest: &str, size_bytes: i64) {
+    arsenal_store::query(
         "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key)
          VALUES ($1, $2, $3, $4)",
     )
@@ -520,7 +520,7 @@ async fn published_blob_visible_on_second_probe(config_tweak: fn(&mut Config)) -
 /// members and find the just-published blob. Restoring the `5_000` literal
 /// makes the second probe a cache hit and this fails.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_blob_honors_configured_zero_ttl() {
     assert!(
         published_blob_visible_on_second_probe(|c| c.oci_virtual_negative_cache_ttl_ms = 0).await,
@@ -533,7 +533,7 @@ async fn resolve_virtual_blob_honors_configured_zero_ttl() {
 /// cap set to 0 the first probe records nothing, so the second probe re-walks.
 /// Restoring the `4096` literal makes the first probe insert and this fails.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_blob_honors_configured_zero_max_entries() {
     assert!(
         published_blob_visible_on_second_probe(|c| c.oci_virtual_negative_cache_max_entries = 0)
@@ -547,7 +547,7 @@ async fn resolve_virtual_blob_honors_configured_zero_max_entries() {
 /// published tag lives on a Local member, so no revalidation (#3725) is in
 /// play and the only thing that can hide it is the negative cache.
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+#[ignore = "requires an isolated IndentiaDB tenant"]
 async fn resolve_virtual_manifest_honors_configured_zero_max_entries() {
     virtual_negative_cache_clear();
     let pool = connect_pool().await;
@@ -594,7 +594,7 @@ async fn resolve_virtual_manifest_honors_configured_zero_max_entries() {
         .put(&storage_key, bytes::Bytes::from(body.clone()))
         .await
         .expect("write manifest object");
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type)
          VALUES ($1, 'wiring', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
     )

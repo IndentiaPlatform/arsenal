@@ -19,7 +19,7 @@
 //!
 //! * exactly the events the global `EnvFilter` lets through for stdout — the
 //!   layer sits behind that filter, like every other layer;
-//! * everything except `sqlx::query` events
+//! * everything except `arsenal_store::query` events
 //!   ([`db_spans::exported_to_otel`]): those carry SQL text, which stays
 //!   stdout-only (#4455). Slow statements still appear as `CLIENT` spans via
 //!   [`db_spans::DbQuerySpanLayer`];
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn sql_and_transport_events_are_not_exported() {
         let records = exported_records(|| {
-            tracing::info!(target: "sqlx::query", summary = "SELECT 1", "query");
+            tracing::info!(target: "arsenal_store::query", summary = "SELECT 1", "query");
             tracing::info!(target: "h2::codec", "frame");
             tracing::info!(target: "hyper_util::client", "connecting");
             tracing::info!(target: "opentelemetry_sdk", "export failed");

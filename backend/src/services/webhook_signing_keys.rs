@@ -40,12 +40,12 @@
 //! `UPDATE webhook_signing_keys SET retired_at = NOW() WHERE retired_at IS NULL;`
 //! a new key is created on next use, and receivers pick it up from the JWKS.
 
+use arsenal_store::StorePool;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -78,7 +78,7 @@ pub enum SigningKeyError {
     VanishedAfterInsert,
 
     #[error("webhook signing key query failed: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] arsenal_store::Error),
 }
 
 /// Sort a crypto failure into "no usable AES key configured" versus "the
@@ -264,8 +264,8 @@ fn key_from_decrypted_seed(seed: &[u8]) -> Result<InstanceSigningKey, SigningKey
     Ok(InstanceSigningKey::from_seed(&seed))
 }
 
-async fn load_active_encrypted(db: &PgPool) -> Result<Option<Vec<u8>>, sqlx::Error> {
-    sqlx::query_scalar(
+async fn load_active_encrypted(db: &StorePool) -> Result<Option<Vec<u8>>, arsenal_store::Error> {
+    arsenal_store::query_scalar(
         "SELECT private_key_encrypted FROM webhook_signing_keys \
          WHERE retired_at IS NULL ORDER BY created_at DESC LIMIT 1",
     )
@@ -287,7 +287,7 @@ fn decrypt_stored_key(ciphertext: &[u8]) -> Result<InstanceSigningKey, SigningKe
 /// Creation needs `AK_WEBHOOK_SECRET_KEY` (to encrypt the private key at
 /// rest). Concurrent creators race on the one-active-key unique index; the
 /// loser's insert is a no-op and it re-reads the winner's row.
-pub async fn ensure_instance_key(db: &PgPool) -> Result<InstanceSigningKey, SigningKeyError> {
+pub async fn ensure_instance_key(db: &StorePool) -> Result<InstanceSigningKey, SigningKeyError> {
     if let Some(ct) = load_active_encrypted(db).await? {
         return decrypt_stored_key(&ct);
     }
@@ -295,7 +295,7 @@ pub async fn ensure_instance_key(db: &PgPool) -> Result<InstanceSigningKey, Sign
     let fresh = InstanceSigningKey::generate();
     let encrypted = webhook_secret_crypto::encrypt_bytes(fresh.signing_key.as_bytes())
         .map_err(classify_crypto_error)?;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO webhook_signing_keys (kid, public_key, private_key_encrypted) \
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
@@ -330,8 +330,8 @@ fn first_unavailable_warning() -> bool {
 /// still gets it. When that is impossible (no `AK_WEBHOOK_SECRET_KEY`) the
 /// document is empty rather than an error: asymmetric signing is simply not
 /// available yet.
-pub async fn load_jwks(db: &PgPool) -> Result<JwksDocument, sqlx::Error> {
-    let has_active: bool = sqlx::query_scalar(
+pub async fn load_jwks(db: &StorePool) -> Result<JwksDocument, arsenal_store::Error> {
+    let has_active: bool = arsenal_store::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM webhook_signing_keys WHERE retired_at IS NULL)",
     )
     .fetch_one(db)
@@ -348,7 +348,7 @@ pub async fn load_jwks(db: &PgPool) -> Result<JwksDocument, sqlx::Error> {
             }
         }
     }
-    let public_keys: Vec<Vec<u8>> = sqlx::query_scalar(
+    let public_keys: Vec<Vec<u8>> = arsenal_store::query_scalar(
         "SELECT public_key FROM webhook_signing_keys \
          WHERE retired_at IS NULL OR retired_at > NOW() \
          ORDER BY created_at DESC",

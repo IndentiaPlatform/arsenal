@@ -17,6 +17,7 @@
 //! Artifactory repository document keeps `projectKey` in the compat row; the
 //! attach routes keep both in step. Every route is admin-only.
 
+use arsenal_store::StorePool;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -25,7 +26,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::SharedState;
@@ -41,7 +41,7 @@ type AccessResult<T> = Result<T, AccessError>;
 /// The repository-document field naming the project.
 pub const PROJECT_KEY_FIELD: &str = "projectKey";
 
-fn db_err(e: sqlx::Error) -> AppError {
+fn db_err(e: arsenal_store::Error) -> AppError {
     AppError::Database(e.to_string())
 }
 
@@ -71,7 +71,7 @@ pub fn body_project_key(body: &Map<String, Value>) -> Result<Option<&str>, Strin
 /// Before a repository create: the project its `projectKey` names, checked
 /// to exist (`400` otherwise, nothing created yet).
 pub async fn project_of_body(
-    db: &PgPool,
+    db: &StorePool,
     body: &Map<String, Value>,
 ) -> Result<Option<Uuid>, ArtifactoryError> {
     let Some(key) = body_project_key(body).map_err(ArtifactoryError::bad_request)? else {
@@ -84,8 +84,8 @@ pub async fn project_of_body(
 }
 
 /// The id of project `key`, if any.
-async fn project_id(db: &PgPool, key: &str) -> Result<Option<Uuid>, AppError> {
-    sqlx::query_scalar("SELECT id FROM projects WHERE key = $1")
+async fn project_id(db: &StorePool, key: &str) -> Result<Option<Uuid>, AppError> {
+    arsenal_store::query_scalar("SELECT id FROM projects WHERE key = $1")
         .bind(key)
         .fetch_optional(db)
         .await
@@ -113,18 +113,20 @@ async fn set_project(
     project: Option<Uuid>,
 ) -> Result<(), AppError> {
     let before: Option<Uuid> =
-        sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
             .bind(repo_id)
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?
             .flatten();
-    sqlx::query("UPDATE repositories SET project_id = $2, updated_at = now() WHERE id = $1")
-        .bind(repo_id)
-        .bind(project)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
+    arsenal_store::query(
+        "UPDATE repositories SET project_id = $2, updated_at = now() WHERE id = $1",
+    )
+    .bind(repo_id)
+    .bind(project)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
     crate::api::invalidate_repo_key(&state.repo_cache, &state.repo_miss_cache, repo_key).await;
     state.permission_service.invalidate_cache();
     // Per-repository member grants (roles narrower than the project's
@@ -146,8 +148,12 @@ pub async fn resync(
 }
 
 /// Keep the compat row's `projectKey` in step with the assignment.
-async fn set_document_key(db: &PgPool, repo_id: Uuid, key: Option<&str>) -> Result<(), AppError> {
-    sqlx::query(
+async fn set_document_key(
+    db: &StorePool,
+    repo_id: Uuid,
+    key: Option<&str>,
+) -> Result<(), AppError> {
+    arsenal_store::query(
         "UPDATE compat_repo_config SET updated_at = now(), config = CASE \
            WHEN $2::text IS NULL THEN config - 'projectKey' \
            ELSE jsonb_set(config, '{projectKey}', to_jsonb($2::text)) END \
@@ -171,8 +177,8 @@ pub struct ProjectRepo {
 }
 
 /// The repository `key` (hidden `~...` rows never match), or `404`.
-async fn existing_repo(db: &PgPool, key: &str) -> AccessResult<ProjectRepo> {
-    let row: Option<(Uuid, String, Option<String>, Option<Value>)> = sqlx::query_as(
+async fn existing_repo(db: &StorePool, key: &str) -> AccessResult<ProjectRepo> {
+    let row: Option<(Uuid, String, Option<String>, Option<Value>)> = arsenal_store::query_as(
         "SELECT r.id, r.key, p.key, c.config -> 'environments' \
          FROM repositories r \
          LEFT JOIN projects p ON p.id = r.project_id \
@@ -207,8 +213,8 @@ pub fn environment_names(value: Option<&Value>) -> Vec<String> {
 
 /// The shares of one repository: `(target project key or None for "all",
 /// read_only)`, the per-project ones sorted by key.
-async fn shares_of(db: &PgPool, repo_id: Uuid) -> AccessResult<Vec<(Option<String>, bool)>> {
-    let rows: Vec<(Option<String>, bool)> = sqlx::query_as(
+async fn shares_of(db: &StorePool, repo_id: Uuid) -> AccessResult<Vec<(Option<String>, bool)>> {
+    let rows: Vec<(Option<String>, bool)> = arsenal_store::query_as(
         "SELECT p.key, s.read_only FROM compat_ax_repo_shares s \
          LEFT JOIN projects p ON p.id = s.target_project_id \
          WHERE s.repository_id = $1 ORDER BY p.key NULLS FIRST",
@@ -326,9 +332,13 @@ pub async fn attach_to(state: &SharedState, key: &str, project: &str) -> AccessR
 
 /// Replace the `environments` of repository `key`'s compat row (task 3.7).
 /// The repository must exist (`404`).
-pub async fn set_environments(db: &PgPool, key: &str, environments: &[String]) -> AccessResult<()> {
+pub async fn set_environments(
+    db: &StorePool,
+    key: &str,
+    environments: &[String],
+) -> AccessResult<()> {
     let repo = existing_repo(db, key).await?;
-    sqlx::query(
+    arsenal_store::query(
         "UPDATE compat_repo_config SET updated_at = now(), \
            config = jsonb_set(config, '{environments}', to_jsonb($2::text[])) \
          WHERE repository_id = $1",
@@ -342,8 +352,8 @@ pub async fn set_environments(db: &PgPool, key: &str, environments: &[String]) -
 }
 
 /// The keys of the (visible) repositories a project holds.
-pub async fn repositories_of(db: &PgPool, project_id: Uuid) -> AccessResult<Vec<String>> {
-    let keys: Vec<String> = sqlx::query_scalar(
+pub async fn repositories_of(db: &StorePool, project_id: Uuid) -> AccessResult<Vec<String>> {
+    let keys: Vec<String> = arsenal_store::query_scalar(
         "SELECT key FROM repositories WHERE project_id = $1 AND key NOT LIKE '~%' ORDER BY key",
     )
     .bind(project_id)
@@ -375,7 +385,7 @@ pub async fn detach(
 
 async fn detach_key(state: &SharedState, key: &str) -> AccessResult<()> {
     let repo = existing_repo(&state.db, key).await?;
-    sqlx::query("DELETE FROM compat_ax_repo_shares WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM compat_ax_repo_shares WHERE repository_id = $1")
         .bind(repo.id)
         .execute(&state.db)
         .await
@@ -440,7 +450,7 @@ async fn share(
          ON CONFLICT (repository_id) WHERE target_project_id IS NULL \
          DO UPDATE SET read_only = EXCLUDED.read_only"
     };
-    sqlx::query(sql)
+    arsenal_store::query(sql)
         .bind(repo.id)
         .bind(target_id)
         .bind(read_only)
@@ -457,7 +467,7 @@ async fn unshare(state: &SharedState, key: &str, target: Option<&str>) -> Access
         Some(t) => Some(existing_project(&state.db, t).await?.id),
         None => None,
     };
-    sqlx::query(
+    arsenal_store::query(
         "DELETE FROM compat_ax_repo_shares WHERE repository_id = $1 \
            AND target_project_id IS NOT DISTINCT FROM $2",
     )
@@ -520,7 +530,7 @@ pub async fn connectable(
             "Project '{project}' does not exist"
         )));
     }
-    let keys: Vec<String> = sqlx::query_scalar(
+    let keys: Vec<String> = arsenal_store::query_scalar(
         "SELECT key FROM repositories WHERE project_id IS NULL AND key NOT LIKE '~%' ORDER BY key",
     )
     .fetch_all(&state.db)
@@ -533,14 +543,14 @@ pub async fn connectable(
 /// `?project=<k>`, only the repositories `<k>` holds or that are shared with
 /// it (directly or with all projects). An unknown project lists nothing.
 pub async fn filter_by_project(
-    db: &PgPool,
+    db: &StorePool,
     views: Vec<RepoView>,
     project: Option<&str>,
 ) -> Result<Vec<RepoView>, AppError> {
     let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(views);
     };
-    let shared: Vec<String> = sqlx::query_scalar(
+    let shared: Vec<String> = arsenal_store::query_scalar(
         "SELECT r.key FROM compat_ax_repo_shares s JOIN repositories r ON r.id = s.repository_id \
          WHERE s.target_project_id IS NULL \
             OR s.target_project_id = (SELECT id FROM projects WHERE key = $1)",

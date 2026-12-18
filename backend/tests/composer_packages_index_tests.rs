@@ -13,10 +13,10 @@
 //! protocol, then queries the same `list_packages` handler the WebUI uses and
 //! asserts the package is listed.
 //!
-//! Requires a PostgreSQL database with migrations applied:
+//! Requires an isolated IndentiaDB tenant:
 //!
 //! ```sh
-//! DATABASE_URL="postgresql://registry:registry@localhost:30432/artifact_registry" \
+//! node scripts/indentiadb/registry-e2e.mjs --with-engine \
 //!   cargo test --test composer_packages_index_tests -- --ignored
 //! ```
 
@@ -24,9 +24,9 @@
 use std::io::Write;
 use std::sync::Arc;
 
+use arsenal_store::{Row, StorePool};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -47,7 +47,7 @@ fn test_config(storage_path: &str) -> Config {
         scan_worker_concurrency: None,
         scan_worker_trivy_adapter_url: None,
         scan_rescan_max_per_day: 0,
-        database_url: std::env::var("DATABASE_URL").unwrap(),
+        database_url: std::env::var("INDENTIADB_URL").unwrap(),
         bind_address: "127.0.0.1:0".into(),
         log_level: "error".into(),
         storage_backend: "filesystem".into(),
@@ -78,11 +78,11 @@ fn test_config(storage_path: &str) -> Config {
         scan_token_ttl_seconds: 300,
         openscap_url: None,
         openscap_profile: "standard".into(),
-        opensearch_url: None,
-        opensearch_username: None,
-        opensearch_password: None,
-        opensearch_allow_invalid_certs: false,
-        opensearch_index_prefix: String::new(),
+        indentiadb_search_url: None,
+        indentiadb_search_username: None,
+        indentiadb_search_password: None,
+        indentiadb_search_allow_invalid_certs: false,
+        indentiadb_search_index_prefix: String::new(),
         scan_workspace_path: "/tmp/scan".into(),
         demo_mode: false,
         guest_access_enabled: true,
@@ -134,11 +134,7 @@ fn test_config(storage_path: &str) -> Config {
         grpc_bind_ip: arsenal_backend::config::DEFAULT_LISTENER_BIND_IP,
         metrics_bind_ip: arsenal_backend::config::DEFAULT_LISTENER_BIND_IP,
         database_max_connections: 20,
-        database_min_connections: 5,
         database_acquire_timeout_secs: 30,
-        database_idle_timeout_secs: 600,
-        database_max_lifetime_secs: 1800,
-        database_tcp_keepalives: true,
         auth_max_concurrency: 8,
         global_max_concurrency: 512,
         global_request_timeout_secs: 120,
@@ -231,10 +227,10 @@ fn basic_auth_header(username: &str, password: &str) -> String {
 }
 
 /// Create a test user with bcrypt-hashed password.
-async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid {
+async fn create_test_user(pool: &StorePool, username: &str, password: &str) -> Uuid {
     let id = Uuid::new_v4();
     let hash = bcrypt::hash(password, 4).expect("bcrypt hash failed"); // cost=4 for speed in tests
-    sqlx::query(
+    arsenal_store::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, is_active)
         VALUES ($1, $2, $3, $4, 'local', true, true)
@@ -251,13 +247,13 @@ async fn create_test_user(pool: &PgPool, username: &str, password: &str) -> Uuid
 }
 
 /// Create a public hosted Composer repository. Returns (repo_id, repo_key, storage_path).
-async fn create_composer_repo(pool: &PgPool) -> (Uuid, String, std::path::PathBuf) {
+async fn create_composer_repo(pool: &StorePool) -> (Uuid, String, std::path::PathBuf) {
     let id = Uuid::new_v4();
     let key = format!("composer-test-{}", id);
     let storage_path = std::env::temp_dir().join(format!("composer-test-{}", id));
     std::fs::create_dir_all(&storage_path).expect("create storage dir");
 
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
          VALUES ($1, $2, $3, $4, 'local', 'composer', true)",
     )
@@ -297,33 +293,33 @@ fn build_composer_zip(name: &str, version: &str, description: &str) -> Vec<u8> {
 }
 
 /// Clean up all test data.
-async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
-    sqlx::query("DELETE FROM package_versions WHERE package_id IN (SELECT id FROM packages WHERE repository_id = $1)")
+async fn cleanup(pool: &StorePool, repo_id: Uuid, user_id: Uuid) {
+    arsenal_store::query("DELETE FROM package_versions WHERE package_id IN (SELECT id FROM packages WHERE repository_id = $1)")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM packages WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM packages WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)")
+    arsenal_store::query("DELETE FROM artifact_metadata WHERE artifact_id IN (SELECT id FROM artifacts WHERE repository_id = $1)")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+    arsenal_store::query("DELETE FROM artifacts WHERE repository_id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM repositories WHERE id = $1")
+    arsenal_store::query("DELETE FROM repositories WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
         .ok();
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    arsenal_store::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await
@@ -331,7 +327,7 @@ async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
 }
 
 /// Build a SharedState for the composer / packages routers.
-fn build_state(pool: PgPool, storage_path: &str) -> SharedState {
+fn build_state(pool: StorePool, storage_path: &str) -> SharedState {
     let storage: std::sync::Arc<dyn arsenal_backend::storage::StorageBackend> = std::sync::Arc::new(
         arsenal_backend::storage::filesystem::FilesystemStorage::new(storage_path),
     );
@@ -366,7 +362,7 @@ fn auth_service(state: &SharedState, storage_path: &str) -> Arc<AuthService> {
 #[tokio::test]
 #[ignore]
 async fn test_composer_upload_appears_in_packages_list() {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
+    let pool = StorePool::connect(&std::env::var("INDENTIADB_URL").unwrap())
         .await
         .unwrap();
     let username = format!("composer-u1-{}", &Uuid::new_v4().to_string()[..8]);
@@ -412,7 +408,7 @@ async fn test_composer_upload_appears_in_packages_list() {
     );
 
     // The artifact row must exist (pre-fix behaviour was already correct here).
-    let artifact_count: i64 = sqlx::query_scalar(
+    let artifact_count: i64 = arsenal_store::query_scalar(
         "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false",
     )
     .bind(repo_id)
@@ -470,7 +466,7 @@ async fn test_composer_upload_appears_in_packages_list() {
     assert_eq!(item["description"].as_str().unwrap(), pkg_description);
 
     // The `packages` table row backing the WebUI must exist directly too.
-    let pkg_row = sqlx::query(
+    let pkg_row = arsenal_store::query(
         "SELECT name, version, description FROM packages WHERE repository_id = $1 AND name = $2 AND version = $3",
     )
     .bind(repo_id)

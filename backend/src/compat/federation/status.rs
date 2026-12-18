@@ -214,7 +214,7 @@ pub fn federation_of(key: String, config: &Value) -> Option<Federation> {
 }
 
 async fn load(state: &SharedState, key: Option<&str>) -> Result<Vec<Federation>, ArtifactoryError> {
-    let rows: Vec<(String, Value)> = sqlx::query_as(
+    let rows: Vec<(String, Value)> = arsenal_store::query_as(
         "SELECT r.key, c.config FROM compat_repo_config c \
          JOIN repositories r ON r.id = c.repository_id \
          WHERE jsonb_typeof(c.config -> 'members') = 'array' \

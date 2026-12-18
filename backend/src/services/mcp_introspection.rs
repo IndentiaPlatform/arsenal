@@ -27,9 +27,9 @@
 //! (`IdempotentDbOnly`): the partial unique index allows one open job per
 //! target, so concurrent replicas cannot double-queue.
 
+use arsenal_store::StorePool;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::formats::mcp::{PackagePin, StoredVersion};
@@ -407,7 +407,7 @@ pub fn validated_observed_at(
 // Persistence
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, arsenal_store::FromRow)]
 pub struct JobRow {
     pub id: Uuid,
     pub repository_id: Uuid,
@@ -461,7 +461,7 @@ impl JobRow {
     }
 }
 
-fn db_err(e: sqlx::Error) -> crate::error::AppError {
+fn db_err(e: arsenal_store::Error) -> crate::error::AppError {
     crate::error::AppError::Database(e.to_string())
 }
 
@@ -482,9 +482,9 @@ impl Modes {
     }
 }
 
-pub async fn modes(db: &PgPool, repo_id: Uuid) -> crate::error::Result<Modes> {
+pub async fn modes(db: &StorePool, repo_id: Uuid) -> crate::error::Result<Modes> {
     let repo_type: String =
-        sqlx::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
+        arsenal_store::query_scalar("SELECT repo_type::text FROM repositories WHERE id = $1")
             .bind(repo_id)
             .fetch_one(db)
             .await
@@ -498,14 +498,14 @@ pub async fn modes(db: &PgPool, repo_id: Uuid) -> crate::error::Result<Modes> {
 }
 
 async fn insert_job(
-    db: &PgPool,
+    db: &StorePool,
     repo_id: Uuid,
     artifact_id: Uuid,
     kind: JobKind,
     target_key: &str,
     requested_by: Option<Uuid>,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
+) -> arsenal_store::Result<Option<Uuid>> {
+    arsenal_store::query_scalar(
         "INSERT INTO mcp_introspection_jobs (repository_id, artifact_id, kind, target_key, \
            requested_by) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (artifact_id, kind, target_key) WHERE status IN ('pending', 'claimed') \
@@ -523,7 +523,7 @@ async fn insert_job(
 /// Queue every job the repository's settings allow for one server version.
 /// Idempotent: a target with an open job is skipped. Returns the new job ids.
 pub async fn enqueue_for_artifact(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     requested_by: Option<Uuid>,
 ) -> crate::error::Result<Vec<Uuid>> {
@@ -611,7 +611,7 @@ fn repo_authorized(j: &str, n: u8) -> String {
 /// ([`claim_matches`], [`lock_claim`]). `worker_id` is the worker's
 /// self-chosen label (`workerId`), recorded for display only.
 pub async fn claim(
-    db: &PgPool,
+    db: &StorePool,
     kinds: &[JobKind],
     worker_id: &str,
     worker_user: Uuid,
@@ -642,7 +642,7 @@ pub async fn claim(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let job: Option<JobRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let job: Option<JobRow> = arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(&kinds)
         .bind(caps_truncate(worker_id, 128))
         .bind(LEASE_SECS as f64)
@@ -659,9 +659,9 @@ fn caps_truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-pub async fn get_job(db: &PgPool, id: Uuid) -> crate::error::Result<Option<JobRow>> {
+pub async fn get_job(db: &StorePool, id: Uuid) -> crate::error::Result<Option<JobRow>> {
     let sql = format!("SELECT {JOB_COLUMNS} FROM mcp_introspection_jobs WHERE id = $1");
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(db)
         .await
@@ -669,7 +669,7 @@ pub async fn get_job(db: &PgPool, id: Uuid) -> crate::error::Result<Option<JobRo
 }
 
 pub async fn list_jobs(
-    db: &PgPool,
+    db: &StorePool,
     artifact_id: Uuid,
     limit: i64,
 ) -> crate::error::Result<Vec<JobRow>> {
@@ -677,7 +677,7 @@ pub async fn list_jobs(
         "SELECT {JOB_COLUMNS} FROM mcp_introspection_jobs WHERE artifact_id = $1 \
          ORDER BY created_at DESC LIMIT $2"
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(artifact_id)
         .bind(limit)
         .fetch_all(db)
@@ -721,14 +721,14 @@ mod subtle_eq {
 /// End a claim: `status` is `completed`, `failed`, `cancelled` or (a retry)
 /// `pending` with `not_before`. Only the current claim can be ended.
 async fn finish(
-    db: impl sqlx::PgExecutor<'_>,
+    db: impl arsenal_store::GraphExecutor<'_>,
     job: &JobRow,
     status: &str,
     not_before: Option<DateTime<Utc>>,
     snapshot_id: Option<Uuid>,
     error: Option<&str>,
 ) -> crate::error::Result<bool> {
-    let done = sqlx::query(
+    let done = arsenal_store::query(
         "UPDATE mcp_introspection_jobs SET status = $3, \
            not_before = COALESCE($4, not_before), snapshot_id = COALESCE($5, snapshot_id), \
            last_error = $6, claim_token_hash = NULL, lease_expires_at = NULL, \
@@ -769,11 +769,11 @@ pub fn release_delay_secs(releases: i32) -> i64 {
 /// cycle a job forever. Only the current claim is released. Returns the
 /// job's status after the release, `None` when the claim was not current.
 pub async fn release(
-    db: &PgPool,
+    db: &StorePool,
     job: &JobRow,
     reason: &str,
 ) -> crate::error::Result<Option<String>> {
-    sqlx::query_scalar(
+    arsenal_store::query_scalar(
         "UPDATE mcp_introspection_jobs SET gate_releases = gate_releases + 1, \
            attempts = CASE WHEN gate_releases < $4 THEN GREATEST(attempts - 1, 0) \
                            ELSE attempts END, \
@@ -796,7 +796,7 @@ pub async fn release(
 }
 
 /// Cancel a claimed job that cannot run (target gone, version held).
-pub async fn cancel(db: &PgPool, job: &JobRow, reason: &str) -> crate::error::Result<bool> {
+pub async fn cancel(db: &StorePool, job: &JobRow, reason: &str) -> crate::error::Result<bool> {
     finish(db, job, "cancelled", None, None, Some(reason)).await
 }
 
@@ -869,7 +869,7 @@ pub fn gated_completions(max_connections: u32) -> usize {
 }
 
 /// The completion cap of a pool of `db`'s size ([`gated_completions`]).
-fn completion_gate(db: &PgPool) -> std::sync::Arc<tokio::sync::Semaphore> {
+fn completion_gate(db: &StorePool) -> std::sync::Arc<tokio::sync::Semaphore> {
     static GATES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<tokio::sync::Semaphore>>>,
     > = std::sync::OnceLock::new();
@@ -894,7 +894,7 @@ enum Revalidated {
 }
 
 /// A claim [`lock_claim`] found current and held by the completing worker.
-#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, arsenal_store::FromRow)]
 struct LockedClaim {
     /// Whether the worker's scope authorizes the job's repository.
     authorized: bool,
@@ -910,7 +910,7 @@ struct LockedClaim {
 /// completion and the reaper (which locks the same row) have exactly one
 /// outcome.
 async fn lock_claim(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     job: &JobRow,
     worker_user: Uuid,
     scope: &AccessScope,
@@ -922,7 +922,7 @@ async fn lock_claim(
            AND j.lease_expires_at > clock_timestamp() FOR UPDATE OF j",
         repo_authorized("j", 3)
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    arsenal_store::query_as(arsenal_store::AssertSqlSafe(sql))
         .bind(job.id)
         .bind(&job.claim_token_hash)
         .bind(scope.as_allowed_repo_ids())
@@ -939,10 +939,10 @@ async fn lock_claim(
 /// for the completion to commit (#5463). Taken before the job row, in the
 /// order a cascading delete of the version locks the two.
 async fn lock_version(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     artifact_id: Uuid,
 ) -> crate::error::Result<Option<(Option<String>, Option<DateTime<Utc>>)>> {
-    sqlx::query_as(
+    arsenal_store::query_as(
         "SELECT quarantine_status, quarantine_until FROM artifacts \
          WHERE id = $1 AND is_deleted = false FOR SHARE",
     )
@@ -967,7 +967,7 @@ async fn lock_version(
 ///
 /// [`held_backing_package`]: crate::services::mcp_packages::held_backing_package
 async fn revalidate<G, F>(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut arsenal_store::StoreConnection,
     job: &JobRow,
     hold: Option<(Option<String>, Option<DateTime<Utc>>)>,
     gate: G,
@@ -1050,7 +1050,7 @@ where
 ///   ([`validated_observed_at`], #5464). The snapshot becomes the current
 ///   view only when it is the freshest of its source.
 pub async fn complete<G, F>(
-    db: &PgPool,
+    db: &StorePool,
     job: &JobRow,
     result: &WorkerResult,
     parsed: ParsedResult,
@@ -1199,8 +1199,8 @@ where
 }
 
 /// Return expired claims to the queue (or fail them after `max_attempts`).
-pub async fn reap_expired(db: &PgPool) -> crate::error::Result<u64> {
-    let r = sqlx::query(
+pub async fn reap_expired(db: &StorePool) -> crate::error::Result<u64> {
+    let r = arsenal_store::query(
         "UPDATE mcp_introspection_jobs SET \
            status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END, \
            completed_at = CASE WHEN attempts >= max_attempts THEN NOW() END, \
@@ -1218,8 +1218,8 @@ pub async fn reap_expired(db: &PgPool) -> crate::error::Result<u64> {
 /// the latest version of each server and versions published within
 /// [`REPROBE_RECENT_DAYS`] (#5386). The version filter is in the query, so an
 /// old version never takes a slot of the batch.
-pub async fn requeue_due_probes(db: &PgPool) -> crate::error::Result<usize> {
-    let due: Vec<(Uuid, String, DateTime<Utc>, Option<i64>)> = sqlx::query_as(
+pub async fn requeue_due_probes(db: &StorePool) -> crate::error::Result<usize> {
+    let due: Vec<(Uuid, String, DateTime<Utc>, Option<i64>)> = arsenal_store::query_as(
         "SELECT DISTINCT ON (j.artifact_id, j.target_key) j.artifact_id, j.target_key, \
                 j.completed_at, s.ttl_ms \
          FROM mcp_introspection_jobs j \
@@ -1282,7 +1282,7 @@ pub async fn requeue_due_probes(db: &PgPool) -> crate::error::Result<usize> {
 }
 
 /// One scheduler pass (`IdempotentDbOnly`).
-pub async fn scheduler_tick(db: &PgPool) {
+pub async fn scheduler_tick(db: &StorePool) {
     match reap_expired(db).await {
         Ok(n) if n > 0 => tracing::info!(reaped = n, "MCP introspection claims expired"),
         Ok(_) => {}

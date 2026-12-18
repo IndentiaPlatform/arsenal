@@ -16,6 +16,7 @@
 //!
 //! Privileges come from `authz::ENDPOINTS` (`nexus:settings:read|update`).
 
+use arsenal_store::StorePool;
 use axum::{
     body::Bytes,
     extract::State,
@@ -25,7 +26,6 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
 use crate::api::SharedState;
 use crate::compat::nexus::error::{NexusError, NexusResult};
@@ -243,9 +243,9 @@ fn validate(input: HttpInput, stored: &HttpSettings) -> NexusResult<HttpSettings
 }
 
 /// The stored settings (the defaults when none were stored).
-pub async fn load(db: &PgPool) -> Result<HttpSettings, sqlx::Error> {
+pub async fn load(db: &StorePool) -> Result<HttpSettings, arsenal_store::Error> {
     let row: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
+        arsenal_store::query_scalar("SELECT value FROM nexus_settings WHERE key = $1")
             .bind(SETTINGS_KEY)
             .fetch_optional(db)
             .await?;
@@ -258,18 +258,21 @@ pub async fn load(db: &PgPool) -> Result<HttpSettings, sqlx::Error> {
     Ok(settings)
 }
 
-async fn save(db: &PgPool, settings: &HttpSettings) -> Result<(), sqlx::Error> {
+async fn save(db: &StorePool, settings: &HttpSettings) -> Result<(), arsenal_store::Error> {
     store(db, settings).await
 }
 
 /// Write `settings`, the proxy passwords sealed.
-pub(crate) async fn store(db: &PgPool, settings: &HttpSettings) -> Result<(), sqlx::Error> {
+pub(crate) async fn store(
+    db: &StorePool,
+    settings: &HttpSettings,
+) -> Result<(), arsenal_store::Error> {
     let mut settings = settings.clone();
     for p in [&mut settings.http_proxy, &mut settings.https_proxy] {
         p.auth_info.password = crate::compat::nexus::sealed::seal(&p.auth_info.password);
     }
     let settings = &settings;
-    sqlx::query(
+    arsenal_store::query(
         "INSERT INTO nexus_settings (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
     )
@@ -280,7 +283,7 @@ pub(crate) async fn store(db: &PgPool, settings: &HttpSettings) -> Result<(), sq
     Ok(())
 }
 
-fn db_error(err: sqlx::Error) -> NexusError {
+fn db_error(err: arsenal_store::Error) -> NexusError {
     NexusError::server_text(err.to_string())
 }
 
@@ -348,7 +351,7 @@ pub fn instance_proxy(settings: &HttpSettings) -> Option<EgressProxyConfig> {
 
 /// A repository on `inherit` goes through the instance proxy when one is
 /// enabled; every other configuration is returned unchanged.
-pub async fn apply_instance_proxy(db: &PgPool, config: EgressProxyConfig) -> EgressProxyConfig {
+pub async fn apply_instance_proxy(db: &StorePool, config: EgressProxyConfig) -> EgressProxyConfig {
     if config.mode != EgressProxyMode::Inherit {
         return config;
     }

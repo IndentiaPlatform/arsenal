@@ -150,14 +150,14 @@ pub async fn apply_origin_absence(
     repo_id: Uuid,
     rclass: &str,
     block: Option<&Value>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let Some(block) = block.filter(|_| rclass == "remote") else {
         return Ok(());
     };
     use crate::services::upstream_not_found_policy::OnUpstreamNotFound;
     match absence_policy(block) {
         Some(value) => {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
                  ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
             )
@@ -168,7 +168,7 @@ pub async fn apply_origin_absence(
             .await?;
         }
         None => {
-            sqlx::query(
+            arsenal_store::query(
                 "DELETE FROM repository_config WHERE repository_id = $1 AND key = $2 \
                  AND value = 'keep'",
             )
@@ -200,7 +200,7 @@ async fn smart_of(state: &SharedState, repo: &FmtRepo) -> Option<Smart> {
     }
     let url = match repo.config.get("url").and_then(Value::as_str) {
         Some(u) => u.to_string(),
-        None => sqlx::query_scalar::<_, Option<String>>(
+        None => arsenal_store::query_scalar::<_, Option<String>>(
             "SELECT upstream_url FROM repositories WHERE id = $1",
         )
         .bind(repo.id)
@@ -307,7 +307,7 @@ fn check_due(repo: Uuid, path: &str, period: Duration) -> bool {
 }
 
 async fn retrieval_period(state: &SharedState, repo: &FmtRepo) -> Duration {
-    let native: Option<String> = sqlx::query_scalar(
+    let native: Option<String> = arsenal_store::query_scalar(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'cache_ttl_secs'",
     )
     .bind(repo.id)
@@ -466,11 +466,11 @@ async fn replace_props(
     path: &str,
     props: Option<&[(String, Vec<String>)]>,
     all: bool,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), arsenal_store::Error> {
     let props = props.unwrap_or_default();
     let mut tx = state.db.begin().await?;
     if all {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2 AND key <> $3",
         )
         .bind(repo_id)
@@ -480,7 +480,7 @@ async fn replace_props(
         .await?;
     }
     for (k, values) in props {
-        sqlx::query(
+        arsenal_store::query(
             "DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2 AND key = $3",
         )
         .bind(repo_id)
@@ -489,7 +489,7 @@ async fn replace_props(
         .execute(&mut *tx)
         .await?;
         for v in values {
-            sqlx::query(
+            arsenal_store::query(
                 "INSERT INTO compat_properties (repository_id, path, key, value) \
                  VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             )
@@ -509,14 +509,16 @@ async fn delete_key(
     repo_id: Uuid,
     path: &str,
     key: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2 AND key = $3")
-        .bind(repo_id)
-        .bind(path)
-        .bind(key)
-        .execute(&state.db)
-        .await
-        .map(|_| ())
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
+        "DELETE FROM compat_properties WHERE repository_id = $1 AND path = $2 AND key = $3",
+    )
+    .bind(repo_id)
+    .bind(path)
+    .bind(key)
+    .execute(&state.db)
+    .await
+    .map(|_| ())
 }
 
 // --------------------------------------------------------- statistics ----
@@ -526,8 +528,8 @@ async fn count_download(
     repo_id: Uuid,
     path: &str,
     at_ms: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<(), arsenal_store::Error> {
+    arsenal_store::query(
         "INSERT INTO compat_download_stats (repository_id, path, download_count, last_downloaded) \
          VALUES ($1, $2, 1, $3) ON CONFLICT (repository_id, path) DO UPDATE SET \
            download_count = compat_download_stats.download_count + 1, \
@@ -630,12 +632,13 @@ async fn flush(state: &SharedState) {
     let batches: Pending =
         std::mem::take(&mut *pending().lock().unwrap_or_else(|e| e.into_inner()));
     for (repo_id, batch) in batches {
-        let key: Option<String> = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
-            .bind(repo_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+        let key: Option<String> =
+            arsenal_store::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(repo_id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
         let Some(repo) = (match key {
             Some(k) => hooks::repo(state, &k).await,
             None => None,
@@ -689,7 +692,7 @@ pub async fn receive_statistics(
     };
     let rest = rest.trim_matches('/');
     let (key, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-    let repo_id: Option<Uuid> = sqlx::query_scalar(
+    let repo_id: Option<Uuid> = arsenal_store::query_scalar(
         "SELECT id FROM repositories WHERE key = $1 AND key NOT LIKE '~deleting~%'",
     )
     .bind(key)
@@ -721,7 +724,7 @@ pub async fn receive_statistics(
         if count <= 0 {
             continue;
         }
-        let r = sqlx::query(
+        let r = arsenal_store::query(
             "INSERT INTO compat_download_stats (repository_id, path, remote_download_count, \
                  remote_last_downloaded, remote_last_downloaded_by) VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (repository_id, path) DO UPDATE SET \
@@ -766,7 +769,7 @@ pub fn entry_path(entry: &Value, prefix: &str) -> Option<String> {
 /// storage URI).
 pub async fn stats(state: &SharedState, repo_id: Uuid, path: &str, uri: &str) -> Value {
     type Row = (i64, i64, Option<String>, i64, i64, Option<String>);
-    let row: Option<Row> = sqlx::query_as(
+    let row: Option<Row> = arsenal_store::query_as(
         "SELECT download_count, last_downloaded, last_downloaded_by, remote_download_count, \
                 remote_last_downloaded, remote_last_downloaded_by \
          FROM compat_download_stats WHERE repository_id = $1 AND path = $2",

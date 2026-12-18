@@ -14,6 +14,7 @@
 //! surface.
 
 use crate::api::handlers::upload_body::UploadBody;
+use arsenal_store::StorePool;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -25,7 +26,6 @@ use axum::Router;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::borrow::Cow;
 use tracing::{info, warn};
 
@@ -94,7 +94,7 @@ pub fn router() -> Router<SharedState> {
 // Repository resolution
 // ---------------------------------------------------------------------------
 
-async fn resolve_vscode_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
+async fn resolve_vscode_repo(db: &StorePool, repo_key: &str) -> Result<RepoInfo, Response> {
     proxy_helpers::resolve_repo_by_key(db, repo_key, &["vscode"], "a VS Code").await
 }
 
@@ -500,7 +500,7 @@ fn non_public_gallery_forbidden(repo: &RepoInfo, visibility: RepositoryVisibilit
 /// the check here stops the six routes from drifting apart. The routes that
 /// deliver bytes are narrower — see [`unsupported_gallery_repo_type`]'s callers.
 #[allow(clippy::result_large_err)]
-async fn gallery_gate(db: &PgPool, repo: &RepoInfo) -> Result<(), Response> {
+async fn gallery_gate(db: &StorePool, repo: &RepoInfo) -> Result<(), Response> {
     if repo.repo_type != RepositoryType::Remote
         && repo.repo_type != RepositoryType::Local
         && repo.repo_type != RepositoryType::Virtual
@@ -511,7 +511,7 @@ async fn gallery_gate(db: &PgPool, repo: &RepoInfo) -> Result<(), Response> {
     // `is_public` mirror produced — `internal` is refused here exactly as
     // `private` is. Reading `visibility` rather than the boolean is what lets
     // the refusal say which state the repository is actually in.
-    let visibility = sqlx::query_scalar::<_, RepositoryVisibility>(
+    let visibility = arsenal_store::query_scalar::<_, RepositoryVisibility>(
         "SELECT visibility FROM repositories WHERE id = $1",
     )
     .bind(repo.id)
@@ -527,7 +527,7 @@ async fn gallery_gate(db: &PgPool, repo: &RepoInfo) -> Result<(), Response> {
 
 /// The gate plus the Open VSX upstream a Remote repository proxies.
 #[allow(clippy::result_large_err)]
-async fn gallery_upstream<'a>(db: &PgPool, repo: &'a RepoInfo) -> Result<&'a str, Response> {
+async fn gallery_upstream<'a>(db: &StorePool, repo: &'a RepoInfo) -> Result<&'a str, Response> {
     gallery_gate(db, repo).await?;
     if repo.repo_type != RepositoryType::Remote {
         return Err(unsupported_gallery_repo_type(repo));
@@ -3460,13 +3460,13 @@ macro_rules! hosted_gallery_listed {
 /// in full; only the named page's versions are then read. The search text is
 /// matched against each extension's newest listed version, as a client sees it.
 async fn hosted_gallery_search(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     query: &HostedGalleryQuery,
 ) -> Result<(Vec<HostedExtension>, i64), Response> {
     let offset =
         (query.page_number.saturating_sub(1) as i64).saturating_mul(query.page_size as i64);
-    let (total, page) = sqlx::query_as::<_, (i64, Vec<String>)>(concat!(
+    let (total, page) = arsenal_store::query_as::<_, (i64, Vec<String>)>(concat!(
         r#"
         WITH newest AS (
             SELECT DISTINCT ON (LOWER(a.name)) LOWER(a.name) AS extension_id, am.metadata
@@ -3504,14 +3504,14 @@ async fn hosted_gallery_search(
 /// The listed versions of the named extensions (casefolded ids), at most
 /// [`HOSTED_GALLERY_VERSIONS_PER_EXTENSION`] each.
 async fn hosted_gallery_extensions(
-    db: &PgPool,
+    db: &StorePool,
     repo: &RepoInfo,
     extension_ids: &[String],
 ) -> Result<Vec<HostedExtension>, Response> {
     if extension_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, HostedGalleryRow>(concat!(
+    let rows = arsenal_store::query_as::<_, HostedGalleryRow>(concat!(
         r#"
         SELECT name, version, created_at, metadata
         FROM (
@@ -3823,7 +3823,7 @@ async fn query_extensions(
 ) -> Result<Response, Response> {
     let repo = resolve_vscode_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts = arsenal_store::query!(
         r#"
         SELECT DISTINCT ON (LOWER(a.name)) a.name, a.version, am.metadata as "metadata?"
         FROM artifacts a
@@ -4132,7 +4132,7 @@ async fn download_vsix(
 
     let extension_id = build_extension_id(&publisher, &name);
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT id, storage_key, size_bytes
         FROM artifacts
@@ -4403,7 +4403,7 @@ async fn publish_extension(
     let artifact_path = build_vscode_artifact_path(&publisher, &ext_name, &ext_version);
 
     // Check for duplicate
-    let existing = sqlx::query_scalar!(
+    let existing = arsenal_store::query_scalar!(
         "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
         repo.id,
         artifact_path
@@ -4458,7 +4458,7 @@ async fn publish_extension(
         size_bytes,
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
+    let artifact_id = arsenal_store::query_scalar!(
         r#"
         INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
@@ -4492,7 +4492,7 @@ async fn publish_extension(
     )
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         r#"
         INSERT INTO artifact_metadata (artifact_id, format, metadata)
         VALUES ($1, 'vscode', $2)
@@ -4504,7 +4504,7 @@ async fn publish_extension(
     .execute(&state.db)
     .await;
 
-    let _ = sqlx::query!(
+    let _ = arsenal_store::query!(
         "UPDATE repositories SET updated_at = NOW() WHERE id = $1",
         repo.id,
     )
@@ -4571,7 +4571,7 @@ async fn latest_version(
 
     let extension_id = build_extension_id(&publisher, &name);
 
-    let artifact = sqlx::query!(
+    let artifact = arsenal_store::query!(
         r#"
         SELECT a.name, a.version, a.size_bytes, a.checksum_sha256,
                am.metadata as "metadata?"
@@ -5013,7 +5013,7 @@ mod tests {
     ) -> (SharedState, tempfile::TempDir) {
         use crate::api::handlers::test_db_helpers as tdh;
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories
              SET upstream_url = $1, is_public = true, age_gate_enabled = true,
                  age_gate_mode = $2, age_gate_min_age_days = $3
@@ -5045,7 +5045,7 @@ mod tests {
     ) -> (SharedState, tempfile::TempDir) {
         use crate::api::handlers::test_db_helpers as tdh;
 
-        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = true WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -5215,7 +5215,7 @@ mod tests {
         );
         // Age only Linux's observation. Windows must remain withheld even
         // though it shares publisher, extension, and version text.
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE age_gate_version_observations
              SET first_seen_at = NOW() - INTERVAL '31 days'
              WHERE repository_id = $1 AND package_name = 'redhat.vscode-yaml'
@@ -5481,7 +5481,7 @@ mod tests {
             "display assets stay on the streaming path"
         );
 
-        sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&fx.pool)
             .await
@@ -5609,7 +5609,7 @@ mod tests {
         let Some(fx) = tdh::Fixture::setup("remote", "vscode").await else {
             return;
         };
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories
              SET upstream_url = 'https://open-vsx.example/vscode/gallery',
                  is_public = true, age_gate_enabled = true, age_gate_mode = 'upstream_publish_time'
@@ -6536,7 +6536,7 @@ mod tests {
         let Some(fx) = tdh::Fixture::setup("remote", "vscode").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET is_public = false WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -6608,7 +6608,7 @@ mod tests {
         let Some(fx) = tdh::Fixture::setup("remote", "vscode").await else {
             return;
         };
-        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+        arsenal_store::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await
@@ -7832,7 +7832,7 @@ mod tests {
 
     /// Seed a vulnerable verdict for `bytes` (#4099 legacy-route tests).
     async fn seed_vulnerable_verdict(
-        pool: &sqlx::PgPool,
+        pool: &arsenal_store::StorePool,
         bytes: &[u8],
         repo_id: uuid::Uuid,
     ) -> String {
@@ -7856,8 +7856,8 @@ mod tests {
         digest
     }
 
-    async fn drop_verdict(pool: &sqlx::PgPool, digest: &str) {
-        sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+    async fn drop_verdict(pool: &arsenal_store::StorePool, digest: &str) {
+        arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(digest)
             .execute(pool)
             .await
@@ -8093,7 +8093,7 @@ mod tests {
         fx: &crate::api::handlers::test_db_helpers::Fixture,
         pattern: &str,
     ) {
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET curation_enabled = true, \
              curation_default_action = 'allow' WHERE id = $1",
         )
@@ -8101,7 +8101,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .expect("enable curation");
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
              architecture, action, priority, reason, created_by) \
              VALUES ($1, $2, '*', '*', 'block', 100, 'gallery curation test', $3)",
@@ -8115,7 +8115,7 @@ mod tests {
     }
 
     async fn drop_curation_rules(fx: &crate::api::handlers::test_db_helpers::Fixture) {
-        let _ = sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+        let _ = arsenal_store::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
             .bind(fx.repo_id)
             .execute(&fx.pool)
             .await;
@@ -8250,7 +8250,7 @@ mod tests {
         assert_eq!(open_status, StatusCode::OK);
         assert_eq!(&open_body[..], vsix);
 
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE repositories SET age_gate_enabled = true, \
              age_gate_mode = 'upstream_publish_time', age_gate_min_age_days = 30 WHERE id = $1",
         )
@@ -8489,7 +8489,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        sqlx::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
+        arsenal_store::query("DELETE FROM proxy_scan_results WHERE checksum_sha256 = $1")
             .bind(&digest)
             .execute(&fx.pool)
             .await
@@ -9516,7 +9516,7 @@ mod virtual_gallery_db_tests {
             fx.user_id,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata)
              VALUES ($1, 'vscode', $2)",
         )
@@ -9542,7 +9542,7 @@ mod virtual_gallery_db_tests {
     ) -> (String, crate::api::SharedState, tempfile::TempDir) {
         let (member_id, member_key, _) = tdh::create_repo(&fx.pool, "remote", "vscode").await;
         tdh::publish_repo(&fx.pool, member_id).await;
-        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+        arsenal_store::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind(gallery_root)
             .bind(member_id)
             .execute(&fx.pool)
@@ -9837,7 +9837,7 @@ mod hosted_gallery_db_tests {
             fx.user_id,
         )
         .await;
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifact_metadata (artifact_id, format, metadata)
              VALUES ($1, 'vscode', $2)",
         )
@@ -9918,14 +9918,14 @@ mod hosted_gallery_db_tests {
         tdh::publish_repo(&fx.pool, fx.repo_id).await;
         let newest = seed_extension(&fx, "acme", "big", "9.9.9").await;
         // 2,000 older versions of the same extension, straight into the table.
-        sqlx::query(
+        arsenal_store::query(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
                  checksum_sha256, content_type, storage_key, uploaded_by, created_at, origin)
              SELECT a.repository_id, 'acme/big/acme.big-0.0.' || g || '.vsix',
                  a.name, '0.0.' || g, a.size_bytes, a.checksum_sha256, a.content_type,
                  'vscode/acme/big/acme.big-0.0.' || g || '.vsix', a.uploaded_by,
                  a.created_at - make_interval(mins => g), a.origin
-             FROM artifacts a, generate_series(1, 2000) g
+             FROM artifacts a, (WITH RECURSIVE nums(g) AS (SELECT 1 WHERE 1 <= 2000 UNION ALL SELECT g + 1 FROM nums WHERE g < 2000) SELECT g FROM nums) AS g
              WHERE a.id = $1",
         )
         .bind(newest)
@@ -9987,7 +9987,7 @@ mod hosted_gallery_db_tests {
         let set = |id: uuid::Uuid, status: Option<&'static str>, until: Option<&'static str>| {
             let pool = fx.pool.clone();
             async move {
-                sqlx::query(
+                arsenal_store::query(
                     "UPDATE artifacts SET quarantine_status = $2,
                          quarantine_until = NOW() + $3::interval
                      WHERE id = $1",
@@ -10000,7 +10000,7 @@ mod hosted_gallery_db_tests {
                 .expect("set quarantine state");
             }
         };
-        sqlx::query(
+        arsenal_store::query(
             "UPDATE artifacts SET created_at = created_at - interval '1 day' WHERE id = $1",
         )
         .bind(older)
@@ -10416,7 +10416,7 @@ mod vsix_manifest_publish_tests {
             let (status, body) = tdh::send(fx.router_with_auth(super::router()), request).await;
             refused.push((hostile, status, String::from_utf8_lossy(&body).into_owned()));
         }
-        let stored = sqlx::query_scalar::<_, i64>(
+        let stored = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)
@@ -10503,7 +10503,7 @@ mod vsix_manifest_publish_tests {
             String::from_utf8_lossy(&body)
         );
 
-        let metadata = sqlx::query_scalar::<_, serde_json::Value>(
+        let metadata = arsenal_store::query_scalar::<_, serde_json::Value>(
             "SELECT am.metadata FROM artifact_metadata am
              JOIN artifacts a ON a.id = am.artifact_id
              WHERE a.repository_id = $1 AND a.is_deleted = false",
@@ -10570,7 +10570,7 @@ mod vsix_manifest_publish_tests {
             .body(axum::body::Body::from("not-a-zip"))
             .unwrap();
         let (status, body) = tdh::send(fx.router_with_auth(super::router()), request).await;
-        let metadata = sqlx::query_scalar::<_, serde_json::Value>(
+        let metadata = arsenal_store::query_scalar::<_, serde_json::Value>(
             "SELECT am.metadata FROM artifact_metadata am
              JOIN artifacts a ON a.id = am.artifact_id
              WHERE a.repository_id = $1 AND a.is_deleted = false",
@@ -10631,7 +10631,7 @@ mod vsix_manifest_publish_tests {
             .body(axum::body::Body::from(cursor.into_inner()))
             .unwrap();
         let (status, body) = tdh::send(fx.router_with_auth(super::router()), request).await;
-        let stored = sqlx::query_scalar::<_, i64>(
+        let stored = arsenal_store::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
         )
         .bind(fx.repo_id)

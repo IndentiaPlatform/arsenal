@@ -41,10 +41,10 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arsenal_store::StorePool;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
-use sqlx::PgPool;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -196,7 +196,7 @@ fn declared_size(layers: &[ImageLayer]) -> u64 {
 
 /// Extracts a stored image's root filesystem into `<workspace>/rootfs`.
 pub(crate) struct OciRootfsExtractor<'a> {
-    pub db: Option<&'a PgPool>,
+    pub db: Option<&'a StorePool>,
     pub storage: Option<&'a dyn StorageBackend>,
     pub repository_id: Uuid,
 }
@@ -244,12 +244,12 @@ async fn resolve_image_manifest(
 
 /// Map each layer digest to its storage key in this repository.
 async fn layer_storage_keys(
-    db: &PgPool,
+    db: &StorePool,
     repository_id: Uuid,
     layers: &[ImageLayer],
 ) -> Result<HashMap<String, String>> {
     let digests: Vec<String> = layers.iter().map(|l| l.digest.clone()).collect();
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = arsenal_store::query_as(
         "SELECT digest, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = ANY($2)",
     )
     .bind(repository_id)
