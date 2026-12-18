@@ -58,6 +58,8 @@ const mounts: Record<string, string> = {
   sbom: "/api/v1/sbom",
   curation: "/api/v1/curation",
 };
+/** Axum path parameters (`{id}`, `{*rest}`; `:id`, `*rest` before axum 0.8) as `:p`. */
+const template = (path: string) => path.replace(/\{\*?\w+\}|[:*]\w+/g, ":p");
 async function registeredRoutes() {
   const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as {
     readFileSync: (path: string, encoding: string) => string;
@@ -69,11 +71,11 @@ async function registeredRoutes() {
     for (const [, part, chain] of text.matchAll(
       /\.route\(\s*"([^"]+)",\s*((?:(?:get|put|post|patch|delete)\(\w+\)\.?)+)/g,
     )) {
-      const path = (prefix + part).replace(/\/$/, "").replace(/:\w+/g, ":p");
+      const path = template((prefix + part).replace(/\/$/, ""));
       for (const [, method] of chain.matchAll(/(\w+)\(/g)) {
         routes.add(method.toUpperCase() + " " + path);
         // Reports dispatch an operation or report kind in the first segment.
-        if (file === "compat/xray/reports" && part.includes(":seg")) {
+        if (file === "compat/xray/reports" && /[:{]seg\b/.test(part)) {
           for (const op of ["export", "abort", "vulnerabilities", "licenses", "operationalRisks", "violations"]) {
             if (
               (path.endsWith("/:p/:p") &&
@@ -92,7 +94,7 @@ async function registeredRoutes() {
       /\.route\(\s*"([^"]+)",\s*((?:(?:get|put|post|patch|delete)\([\w:]+\)\s*\.?)+)/g,
     )) {
       for (const [, method] of chain.matchAll(/(\w+)\(/g))
-        routes.add(method.toUpperCase() + " " + path.replace(/[:*]\w+/g, ":p"));
+        routes.add(method.toUpperCase() + " " + template(path));
     }
     if (source.includes('"/api/v1/me",') && source.includes("get(|Extension(user)")) routes.add("GET /api/v1/me");
   }
