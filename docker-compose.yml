@@ -13,7 +13,8 @@
 #
 #   docker compose exec backend head -n1 /data/storage/admin.password
 #
-# Sign in as `admin` with that password and choose a new one.
+# Sign in as `admin` with that password and choose a new one. For Modelhub,
+# set ARSENAL_RUNTIME=indentiadb and provision a native administrator.
 #
 # IndentiaDB runs from the public TRIAL image. A trial build stops working on
 # the expiry date baked into it (the container logs it at start). It is meant
@@ -175,6 +176,8 @@ services:
     # endpoint Arsenal accepts. Caddy reaches this service as backend:8080.
     network_mode: "service:indentiadb"
     depends_on:
+      backend-bridge:
+        condition: service_started
       indentiadb:
         condition: service_healthy
       secrets-init:
@@ -193,6 +196,13 @@ services:
     # dependency above (service_completed_successfully) already guarantees the
     # key file exists before the backend starts, so no in-shell wait is needed.
     environment:
+      # Select the native IndentiaDB-backed runtime for Modelhub endpoints.
+      # The blob root shares the persistent artifact volume.
+      ARSENAL_RUNTIME: ${ARSENAL_RUNTIME:-full}
+      ARSENAL_BLOB_ROOT: ${ARSENAL_BLOB_ROOT:-/data/storage/modelhub}
+      ARSENAL_MODEL_SOURCES: ${ARSENAL_MODEL_SOURCES:-[]}
+      # Only the native API reads this port. The bridge exposes it on 8080.
+      ARSENAL_PORT: "8082"
       INDENTIADB_URL: ${INDENTIADB_URL:-http://127.0.0.1:7001}
       ARSENAL_TENANT: ${ARSENAL_TENANT:-arsenal}
       # Not needed for the bundled trial over loopback; required for any other
@@ -337,11 +347,31 @@ services:
       - shared_config:/shared:ro
       - arsenal_secrets:/run/arsenal:ro
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/livez"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 30s
       timeout: 10s
       start_period: 10s
       retries: 3
+    restart: unless-stopped
+
+  # In native mode forward port 8080 to the API's loopback listener.
+  # In full mode the API listens on 8080 itself and the bridge stays idle.
+  backend-bridge:
+    image: alpine/socat@sha256:74a779f66fde2edfc94d0a310bf6d5605ebe24e2ef49997a8a78b69494be764d
+    container_name: arsenal-backend-bridge
+    network_mode: "service:indentiadb"
+    depends_on:
+      indentiadb:
+        condition: service_healthy
+    environment:
+      ARSENAL_RUNTIME: ${ARSENAL_RUNTIME:-full}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ "$$ARSENAL_RUNTIME" = indentiadb ]; then
+          exec socat TCP4-LISTEN:8080,reuseaddr,fork TCP4:127.0.0.1:8082
+        fi
+        exec sleep infinity
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------

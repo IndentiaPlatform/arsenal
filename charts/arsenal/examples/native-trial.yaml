@@ -1,0 +1,14 @@
+runtime: indentiadb
+database:
+  embedded:
+    enabled: true
+    passwordSecret:
+      name: arsenal-trial-database
+    persistence:
+      size: 1Gi
+accountBootstrap:
+  enabled: true
+  accountKeySecret:
+    name: arsenal-admin
+persistence:
+  size: 1Gi

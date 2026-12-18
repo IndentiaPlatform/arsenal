@@ -53,6 +53,9 @@ describe the workflows available on each backend.
 
 ## Run Arsenal on IndentiaDB
 
+For Kubernetes, see the [Arsenal Helm chart](charts/arsenal/README.md) for
+both runtime profiles and the local trial setup.
+
 The default `arsenal` binary uses **IndentiaDB** for accounts, groups, roles,
 permissions, package metadata, search, scan queues and other background jobs.
 This is the full API with protocol handlers, SSO and replication. Artifact

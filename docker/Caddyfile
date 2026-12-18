@@ -2,6 +2,8 @@
 	auto_https disable_redirects
 }
 
+# Keep the normal Compose upstream as the default. Kubernetes runs Caddy and
+# the API in one Pod, where this can be set to 127.0.0.1:8080.
 (backend_routes) {
 	# Identity headers are only ever set by a trusted gateway in front of a
 	# stack deployment; never accept them from a client here.
@@ -13,69 +15,69 @@
 	request_header -X-Auth-Request-User
 	request_header -X-Authz-Roles
 	# API and health endpoints
-	reverse_proxy /api/* backend:8080
+	reverse_proxy /api/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
 	# Artifactory, Access, Xray and related REST surfaces the web UI calls
 	# (web/src/api/prefixes.ts).
-	reverse_proxy /artifactory/* backend:8080
-	reverse_proxy /access/* backend:8080
-	reverse_proxy /lifecycle/* backend:8080
-	reverse_proxy /event/* backend:8080
-	reverse_proxy /evidence/* backend:8080
-	reverse_proxy /onemodel/* backend:8080
-	reverse_proxy /router/* backend:8080
-	reverse_proxy /xray/* backend:8080
-	reverse_proxy /.well-known/terraform.json backend:8080
-	reverse_proxy /health backend:8080
-	reverse_proxy /livez backend:8080
-	reverse_proxy /readyz backend:8080
-	reverse_proxy /metrics backend:8080
-	reverse_proxy /swagger-ui* backend:8080
+	reverse_proxy /artifactory/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /access/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /lifecycle/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /event/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /evidence/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /onemodel/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /router/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /xray/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /.well-known/terraform.json {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /health {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /livez {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /readyz {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /metrics {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /swagger-ui* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
 	# OCI / Docker registry
-	reverse_proxy /v2 backend:8080
-	reverse_proxy /v2/* backend:8080
+	reverse_proxy /v2 {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /v2/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
 	# Native package format handlers. Keep this list in
 	# step with `format_routes` in backend/src/api/routes.rs: a prefix that is
 	# missing here falls through to the web UI and gets its index.html (#4482,
 	# #1772). scripts/ci/check-caddy-format-routes.sh enforces it.
-	reverse_proxy /general/* backend:8080
-	reverse_proxy /maven/* backend:8080
-	reverse_proxy /npm/* backend:8080
-	reverse_proxy /pypi/* backend:8080
-	reverse_proxy /nuget/* backend:8080
-	reverse_proxy /cargo/* backend:8080
-	reverse_proxy /gems/* backend:8080
-	reverse_proxy /go/* backend:8080
-	reverse_proxy /helm/* backend:8080
-	reverse_proxy /debian/* backend:8080
-	reverse_proxy /rpm/* backend:8080
-	reverse_proxy /alpine/* backend:8080
-	reverse_proxy /pacman/* backend:8080
-	reverse_proxy /composer/* backend:8080
-	reverse_proxy /conan/* backend:8080
-	reverse_proxy /conda/* backend:8080
+	reverse_proxy /general/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /maven/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /npm/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /pypi/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /nuget/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /cargo/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /gems/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /go/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /helm/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /debian/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /rpm/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /alpine/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /pacman/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /composer/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /conan/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /conda/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
 	# rattler's token-in-URL layout for conda: /t/<token>/conda/<repo>/... (#4555)
-	reverse_proxy /t/* backend:8080
-	reverse_proxy /swift/* backend:8080
-	reverse_proxy /terraform/* backend:8080
-	reverse_proxy /cocoapods/* backend:8080
-	reverse_proxy /hex/* backend:8080
-	reverse_proxy /pub/* backend:8080
-	reverse_proxy /lfs/* backend:8080
-	reverse_proxy /ivy/* backend:8080
-	reverse_proxy /chef/* backend:8080
-	reverse_proxy /puppet/* backend:8080
-	reverse_proxy /ansible/* backend:8080
-	reverse_proxy /cran/* backend:8080
-	reverse_proxy /bazel/* backend:8080
-	reverse_proxy /huggingface/* backend:8080
-	reverse_proxy /mcp/* backend:8080
-	reverse_proxy /jetbrains/* backend:8080
-	reverse_proxy /agentplugins/* backend:8080
-	reverse_proxy /vscode/* backend:8080
-	reverse_proxy /proto/* backend:8080
-	reverse_proxy /incus/* backend:8080
-	reverse_proxy /lxc/* backend:8080
-	reverse_proxy /ext/* backend:8080
+	reverse_proxy /t/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /swift/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /terraform/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /cocoapods/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /hex/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /pub/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /lfs/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /ivy/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /chef/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /puppet/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /ansible/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /cran/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /bazel/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /huggingface/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /mcp/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /jetbrains/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /agentplugins/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /vscode/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /proto/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /incus/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /lxc/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
+	reverse_proxy /ext/* {$ARSENAL_BACKEND_UPSTREAM:backend:8080}
 }
 
 # The web UI is a static single-page app in /srv. `route` keeps the order
@@ -93,11 +95,20 @@
 	}
 }
 
-{$SITE_ADDRESS:localhost} {
-	bind 0.0.0.0
-	import web_ui
+(compose_sites) {
+	{$SITE_ADDRESS:localhost} {
+		bind 0.0.0.0
+		import web_ui
+	}
+	:80 {
+		import web_ui
+	}
 }
 
-:80 {
-	import web_ui
+(kubernetes_site) {
+	:8081 {
+		import web_ui
+	}
 }
+
+import {$ARSENAL_CADDY_SITES:compose_sites}

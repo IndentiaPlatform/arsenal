@@ -1,0 +1,123 @@
+runtime: full
+
+replicaCount: 1
+nameOverride: ""
+fullnameOverride: ""
+
+images:
+  backend:
+    repository: ghcr.io/indentiaplatform/arsenal-backend
+    tag: latest
+    pullPolicy: Always
+  web:
+    repository: ghcr.io/indentiaplatform/arsenal-web
+    tag: latest
+    pullPolicy: Always
+  worker:
+    repository: ghcr.io/indentiaplatform/arsenal-registry-worker
+    tag: latest
+    pullPolicy: Always
+
+database:
+  url: ""
+  tenant: arsenal
+  tokenSecret:
+    name: ""
+    key: INDENTIADB_TOKEN
+  embedded:
+    enabled: false
+    image: ghcr.io/indentiaplatform/indentiadb-trial:latest
+    pullPolicy: IfNotPresent
+    user: root
+    passwordSecret:
+      name: ""
+      key: SURREAL_PASS
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+    persistence:
+      enabled: true
+      existingClaim: ""
+      storageClassName: ""
+      size: 20Gi
+      accessModes:
+        - ReadWriteOnce
+
+arsenal:
+  externalUrl: ""
+
+backend:
+  storageBackend: filesystem
+  jwtSecret:
+    name: ""
+    key: JWT_SECRET
+  extraEnv: {}
+  secretEnv: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+web:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+worker:
+  enabled: true
+  extraEnv: {}
+  secretEnv: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+native:
+  # Set this to the verified catalog revision when importing a legacy catalog.
+  catalog: ""
+
+accountBootstrap:
+  enabled: false
+  username: admin
+  accountKeySecret:
+    name: ""
+    key: ARSENAL_ACCOUNT_KEY
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClassName: ""
+  size: 20Gi
+  accessModes:
+    - ReadWriteOnce
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: arsenal.example.org
+  tls:
+    enabled: true
+    secretName: arsenal-tls
+
+podAnnotations: {}
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+affinity: {}

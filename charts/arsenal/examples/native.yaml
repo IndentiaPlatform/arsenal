@@ -1,0 +1,14 @@
+runtime: indentiadb
+database:
+  url: https://indentiadb.example.org:7001
+  tokenSecret:
+    name: arsenal-database
+accountBootstrap:
+  enabled: true
+  accountKeySecret:
+    name: arsenal-admin
+ingress:
+  enabled: true
+  host: arsenal.example.org
+  tls:
+    secretName: arsenal-tls

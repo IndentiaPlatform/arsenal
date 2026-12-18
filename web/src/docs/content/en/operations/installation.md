@@ -91,4 +91,4 @@ Serve the web client and proxy the API paths on one HTTPS origin, and set `AK_EX
 | Container image `ghcr.io/indentiaplatform/arsenal-backend` | Contains the combined `arsenal` binary. Set `ARSENAL_RUNTIME=indentiadb`. Because the native service binds to loopback, the reverse proxy must share the container's network namespace, for example as a sidecar in the same pod. The image has no Node.js, so run the worker and CLI elsewhere. |
 | Node.js-only API | `node registry/cli.mjs serve` from the smaller `sh registry/package.sh` bundle. Bearer authentication only, for installations without the Rust binary. |
 
-The repository contains no Kubernetes or OKD manifests and no Compose file for the IndentiaDB runtime. The Compose files and the files under `deploy/mcp-introspector` and `deploy/gate-sso` belong to the legacy compatibility backend.
+Use the [Arsenal Helm chart](https://github.com/IndentiaPlatform/arsenal/tree/main/charts/arsenal) to run the native or full runtime on Kubernetes. For local evaluation with Docker Compose, set `ARSENAL_RUNTIME=indentiadb` and provision the first native administrator with the CLI.

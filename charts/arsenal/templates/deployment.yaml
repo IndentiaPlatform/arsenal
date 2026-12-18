@@ -1,0 +1,295 @@
+{{- $name := include "arsenal.fullname" . -}}
+{{- $native := eq .Values.runtime "indentiadb" -}}
+{{- $externalUrl := include "arsenal.externalUrl" . -}}
+{{- if .Release.IsUpgrade }}
+{{- with lookup "apps/v1" "Deployment" .Release.Namespace $name }}
+{{- $installedRuntime := index (default dict .metadata.annotations) "arsenal.indentia.ai/runtime" }}
+{{- if and $installedRuntime (ne $installedRuntime $.Values.runtime) }}
+{{- fail "Changing the runtime of an existing Arsenal release requires a separate installation and data migration" }}
+{{- end }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "arsenal.labels" . | nindent 4 }}
+  annotations:
+    arsenal.indentia.ai/runtime: {{ .Values.runtime | quote }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "arsenal.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "arsenal.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        fsGroup: 1001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or .Values.database.embedded.enabled .Values.accountBootstrap.enabled }}
+      initContainers:
+        {{- if .Values.database.embedded.enabled }}
+        - name: indentiadb
+          image: {{ .Values.database.embedded.image | quote }}
+          imagePullPolicy: {{ .Values.database.embedded.pullPolicy }}
+          restartPolicy: Always
+          ports:
+            - name: database
+              containerPort: 7001
+              protocol: TCP
+          env:
+            - name: SURREAL_USER
+              value: {{ .Values.database.embedded.user | quote }}
+            - name: SURREAL_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "database.embedded.passwordSecret.name is required when the trial database is enabled" .Values.database.embedded.passwordSecret.name | quote }}
+                  key: {{ .Values.database.embedded.passwordSecret.key | quote }}
+          volumeMounts:
+            - name: database-data
+              mountPath: /data
+          startupProbe:
+            httpGet:
+              path: /health
+              port: database
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: database
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: database
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.database.embedded.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- end }}
+        {{- if .Values.accountBootstrap.enabled }}
+        - name: account-bootstrap
+          image: {{ include "arsenal.workerImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.worker.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - >-
+              if node registry/cli.mjs account show "$ARSENAL_ADMIN_LOGIN" >/dev/null 2>&1;
+              then exit 0;
+              fi;
+              exec node registry/cli.mjs account admin "$ARSENAL_ADMIN_LOGIN"
+          env:
+            {{- include "arsenal.databaseEnv" . | nindent 12 }}
+            - name: ARSENAL_ACCOUNT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "accountBootstrap.accountKeySecret.name is required when bootstrap is enabled" .Values.accountBootstrap.accountKeySecret.name | quote }}
+                  key: {{ .Values.accountBootstrap.accountKeySecret.key | quote }}
+            - name: ARSENAL_ADMIN_LOGIN
+              value: {{ .Values.accountBootstrap.username | quote }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: backend
+          image: {{ include "arsenal.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          env:
+            - name: ARSENAL_RUNTIME
+              value: {{ .Values.runtime | quote }}
+            {{- if $native }}
+            {{- include "arsenal.nativeEnv" . | nindent 12 }}
+            - name: ARSENAL_PORT
+              value: "8080"
+            {{- else }}
+            - name: BIND_ADDRESS
+              value: 127.0.0.1:8080
+            - name: GRPC_BIND_IP
+              value: 127.0.0.1
+            - name: STORAGE_BACKEND
+              value: {{ .Values.backend.storageBackend | quote }}
+            - name: STORAGE_PATH
+              value: /data/storage
+            - name: BACKUP_PATH
+              value: /data/backups
+            - name: PLUGINS_DIR
+              value: /data/plugins
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "backend.jwtSecret.name is required for runtime=full" .Values.backend.jwtSecret.name | quote }}
+                  key: {{ .Values.backend.jwtSecret.key | quote }}
+            {{- if hasPrefix "https://" $externalUrl }}
+            - name: ENVIRONMENT
+              value: production
+            - name: AK_ENFORCE_HTTPS
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- if $externalUrl }}
+            - name: AK_EXTERNAL_URL
+              value: {{ $externalUrl | quote }}
+            {{- end }}
+            {{- include "arsenal.databaseEnv" . | nindent 12 }}
+            {{- $managed := list "ARSENAL_RUNTIME" "ARSENAL_BLOB_ROOT" "ARSENAL_CATALOG" "ARSENAL_PORT" "ARSENAL_ACCOUNT_KEY" "BIND_ADDRESS" "GRPC_BIND_IP" "STORAGE_BACKEND" "STORAGE_PATH" "BACKUP_PATH" "PLUGINS_DIR" "JWT_SECRET" "AK_EXTERNAL_URL" "ARSENAL_TENANT" "INDENTIADB_URL" "INDENTIADB_TOKEN" }}
+            {{- if and (not $native) (hasPrefix "https://" $externalUrl) }}
+            {{- $managed = concat $managed (list "ENVIRONMENT" "AK_ENFORCE_HTTPS") }}
+            {{- end }}
+            {{- include "arsenal.customEnv" (merge (dict "component" "backend" "managed" $managed) .Values.backend) | nindent 12 }}
+          volumeMounts:
+            - name: arsenal-data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            exec:
+              command: ["/usr/bin/curl", "-fsS", {{ ternary "http://127.0.0.1:8080/health" "http://127.0.0.1:8080/livez" $native | quote }}]
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/curl", "-fsS", {{ ternary "http://127.0.0.1:8080/health" "http://127.0.0.1:8080/livez" $native | quote }}]
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.backend.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        - name: web
+          image: {{ include "arsenal.webImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.web.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8081
+              protocol: TCP
+          env:
+            - name: ARSENAL_CADDY_SITES
+              value: kubernetes_site
+            - name: ARSENAL_BACKEND_UPSTREAM
+              value: 127.0.0.1:8080
+            - name: XDG_CONFIG_HOME
+              value: /tmp
+            - name: XDG_DATA_HOME
+              value: /tmp
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- if and $native .Values.worker.enabled }}
+        - name: worker
+          image: {{ include "arsenal.workerImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.worker.pullPolicy }}
+          env:
+            {{- include "arsenal.databaseEnv" . | nindent 12 }}
+            {{- include "arsenal.nativeEnv" . | nindent 12 }}
+            {{- $workerManaged := list "ARSENAL_TENANT" "INDENTIADB_URL" "INDENTIADB_TOKEN" "ARSENAL_BLOB_ROOT" "ARSENAL_CATALOG" "ARSENAL_ACCOUNT_KEY" }}
+            {{- include "arsenal.customEnv" (merge (dict "component" "worker" "managed" $workerManaged) .Values.worker) | nindent 12 }}
+          volumeMounts:
+            - name: arsenal-data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- end }}
+      volumes:
+        - name: arsenal-data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-data" (include "arsenal.fullname" .)) .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.database.embedded.enabled }}
+        - name: database-data
+          {{- if .Values.database.embedded.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-indentiadb" (include "arsenal.fullname" .)) .Values.database.embedded.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
