@@ -5,6 +5,7 @@ import { http, HttpResponse } from "msw";
 import { renderApp } from "../test/render";
 import { resetMockState, state } from "../mocks/handlers";
 import { server } from "../mocks/server";
+import { mockSignInPage } from "../mocks/workspace";
 import { validIssuer } from "./ProvidersPage";
 import { identity } from "../api/identity";
 import { auth } from "../api";
@@ -195,5 +196,35 @@ describe("SSO sign-in", () => {
       "/login#x",
     ])
       expect(safeNext(bad)).toBe("/");
+  });
+});
+
+describe("sign-in page setting", () => {
+  it("switches the sign-in page to SSO only and straight to a chosen provider", async () => {
+    resetMockState(true);
+    const patches: unknown[] = [];
+    server.events.on("request:start", async ({ request }) => {
+      if (request.method === "PATCH" && request.url.endsWith("/api/v1/admin/settings/system"))
+        patches.push(await request.clone().json());
+    });
+    mockSignInPage({ mode: "form", sso_provider: null }, [
+      { id: "z1", name: "ZITADEL" },
+      { id: "k1", name: "Keycloak" },
+    ]);
+    const user = userEvent.setup();
+    renderApp("/admin/oidc");
+    const section = within(await screen.findByRole("region", { name: "Sign-in page" }));
+    expect(await section.findByRole("radio", { name: /SSO buttons and sign-in form/ })).toBeChecked();
+    expect(section.queryByText(/login\?local/)).toBeNull();
+
+    await user.click(section.getByRole("radio", { name: /SSO button only/ }));
+    expect(section.getByText(/\/login\?local$/)).toBeInTheDocument();
+    await user.click(section.getByRole("radio", { name: /Straight to SSO/ }));
+    expect(section.getByText(/with several enabled, the page shows the SSO buttons/)).toBeInTheDocument();
+    await user.selectOptions(section.getByLabelText("Provider"), "k1");
+    await user.click(section.getByRole("button", { name: "Save" }));
+    expect(await section.findByText("Sign-in page saved.")).toBeInTheDocument();
+    await waitFor(() => expect(patches).toEqual([{ login_page: { mode: "sso_redirect", sso_provider: "k1" } }]));
+    server.events.removeAllListeners();
   });
 });

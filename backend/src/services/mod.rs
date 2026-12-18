@@ -65,6 +65,7 @@ pub mod ldap_basic_auth;
 pub mod ldap_env_bootstrap;
 pub mod ldap_service;
 pub mod ldap_sync_service;
+pub mod login_page;
 pub mod manifest_blob_refs_backfill;
 pub mod maven_flat_attribution;
 pub mod mcp_capabilities;

@@ -10,6 +10,7 @@ import { buildUrl } from "../api";
 import { useI18n } from "../i18n/i18n";
 import { CopyButton } from "../components/CopyButton";
 import { ErrorState, Loading } from "../components/State";
+import { SignInPageSection } from "./SignInPageSection";
 
 const key = ["admin", "oidc"] as const;
 const presets = {
@@ -196,6 +197,7 @@ export function ProvidersPage() {
             : "Verify the public backend address behind a proxy. Keep local access until a login succeeds."}
         </p>
       </div>
+      {providers.isSuccess && <SignInPageSection providers={providers.data} />}
       {message && <p role="status">{message}</p>}
       {providers.isError ? (
         <ErrorState error={providers.error} onRetry={() => providers.refetch()} />

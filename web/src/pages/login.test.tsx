@@ -1,12 +1,13 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetMockState, sessionHint, state } from "../mocks/handlers";
 import { server } from "../mocks/server";
 import { expiresAt } from "../session/session";
 import { renderApp } from "../test/render";
-import { REMEMBER_KEY } from "./LoginPage";
+import { mockSignInPage } from "../mocks/workspace";
+import { leave, REMEMBER_KEY } from "./LoginPage";
 
 async function signIn(username = "admin", password = "password") {
   const user = userEvent.setup();
@@ -344,5 +345,89 @@ describe("login through the Indentia gateway", () => {
     expect(alert).toHaveTextContent("Signing in with your organization account did not work: No gateway identity on this request");
     expect(screen.getByLabelText("Username")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Sign in with your organization" })).toBeInTheDocument();
+  });
+});
+
+describe("sign-in page modes", () => {
+  const zitadel = { id: "0b6f2c1e-0a9d-4e8b-9a51-3c2d1e0f9a7b", name: "ZITADEL" };
+  const keycloak = { id: "7d1c3b2a-5e4f-4a6b-8c9d-0e1f2a3b4c5d", name: "Keycloak" };
+  const ssoUrl = (id: string) => `/api/v1/auth/sso/oidc/${id}/login`;
+  afterEach(() => vi.restoreAllMocks());
+
+  it("shows only the SSO button in sso mode", async () => {
+    resetMockState(false);
+    mockSignInPage({ mode: "sso", sso_provider: null }, [zitadel]);
+    renderApp("/login");
+    expect(await screen.findByRole("button", { name: "Sign in with ZITADEL" })).toBeInTheDocument();
+    expect(screen.getByText("Sign in with your organization account.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+  });
+
+  it("goes straight to the only provider in sso_redirect mode", async () => {
+    resetMockState(false);
+    const to = vi.spyOn(leave, "to").mockImplementation(() => {});
+    mockSignInPage({ mode: "sso_redirect", sso_provider: null }, [zitadel]);
+    renderApp("/login?next=/packages");
+    expect(await screen.findByText("Taking you to ZITADEL…")).toBeInTheDocument();
+    await waitFor(() => expect(to).toHaveBeenCalledTimes(1));
+    expect(to.mock.calls[0][0]).toBe(ssoUrl(zitadel.id));
+    expect(sessionStorage.getItem("arsenal.sso.next")).toBe("/packages");
+    expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+  });
+
+  it("uses the configured provider when several are enabled, and the buttons when none is", async () => {
+    resetMockState(false);
+    const to = vi.spyOn(leave, "to").mockImplementation(() => {});
+    mockSignInPage({ mode: "sso_redirect", sso_provider: keycloak.id }, [zitadel, keycloak]);
+    const first = renderApp("/login");
+    await waitFor(() => expect(to).toHaveBeenCalledWith(ssoUrl(keycloak.id)));
+    first.unmount();
+
+    to.mockClear();
+    mockSignInPage({ mode: "sso_redirect", sso_provider: null });
+    renderApp("/login");
+    expect(await screen.findByRole("button", { name: "Sign in with ZITADEL" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in with Keycloak" })).toBeInTheDocument();
+    expect(to).not.toHaveBeenCalled();
+  });
+
+  it("shows the full page with ?local, whatever the mode", async () => {
+    resetMockState(false);
+    const to = vi.spyOn(leave, "to").mockImplementation(() => {});
+    mockSignInPage({ mode: "sso_redirect", sso_provider: null }, [zitadel]);
+    renderApp("/login?local");
+    expect(await screen.findByLabelText("Username")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Sign in with ZITADEL" })).toBeInTheDocument();
+    expect(to).not.toHaveBeenCalled();
+  });
+
+  it("does not sign a user straight back in after signing out", async () => {
+    resetMockState(false);
+    const to = vi.spyOn(leave, "to").mockImplementation(() => {});
+    mockSignInPage({ mode: "sso_redirect", sso_provider: null }, [zitadel]);
+    renderApp("/login?signed_out=1");
+    expect(await screen.findByText("You are signed out.")).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sign in with ZITADEL" }));
+    expect(to).toHaveBeenCalledWith(ssoUrl(zitadel.id));
+    expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+  });
+
+  it("falls back to the form while no SSO provider is enabled", async () => {
+    resetMockState(false);
+    const to = vi.spyOn(leave, "to").mockImplementation(() => {});
+    mockSignInPage({ mode: "sso_redirect", sso_provider: null });
+    renderApp("/login");
+    expect(await screen.findByLabelText("Username")).toBeInTheDocument();
+    expect(to).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the form when the setting cannot be read", async () => {
+    resetMockState(false);
+    mockSignInPage({ mode: "sso", sso_provider: null }, [zitadel]);
+    server.use(http.get("*/api/v1/system/config", () => HttpResponse.json({}, { status: 500 })));
+    renderApp("/login");
+    expect(await screen.findByLabelText("Username")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Sign in with ZITADEL" })).toBeInTheDocument();
   });
 });

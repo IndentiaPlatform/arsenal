@@ -1,4 +1,6 @@
 import { request } from "./http";
+import { toLoginPage } from "./auth";
+import type { LoginPageSettings } from "./types";
 
 export interface OidcSettings {
   name: string;
@@ -18,7 +20,13 @@ const path = (id: string) => {
   if (!id || id === "." || id === "..") throw new Error("Invalid provider");
   return root + "/" + encodeURIComponent(id);
 };
+const settings = "/api/v1/admin/settings/system";
+type RuntimeSettings = { login_page?: Partial<LoginPageSettings> };
 export const identity = {
+  /** The sign-in page setting (`login_page` of the runtime system settings). */
+  loginPage: () => request<RuntimeSettings>(settings).then((r) => toLoginPage(r?.login_page)),
+  saveLoginPage: (login_page: LoginPageSettings) =>
+    request<RuntimeSettings>(settings, { method: "PATCH", body: { login_page } }).then((r) => toLoginPage(r?.login_page)),
   list: () => request<Provider[]>(root),
   create: (body: ProviderInput) => request<Provider>(root, { method: "POST", body }),
   update: (id: string, body: ProviderInput) => request<Provider>(path(id), { method: "PUT", body }),

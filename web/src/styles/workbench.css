@@ -504,6 +504,15 @@ kbd {
   align-items: center;
   accent-color: var(--ar-blue);
 }
+.ar-form label:has([type="radio"]) {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  accent-color: var(--ar-blue);
+}
+.ar-form label:has([type="radio"]) input {
+  margin-top: 3px;
+}
 .ar-form :is(select, textarea) {
   width: 100%;
   padding: 8px;

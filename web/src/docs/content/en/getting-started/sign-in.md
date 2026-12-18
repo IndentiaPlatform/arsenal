@@ -20,6 +20,16 @@ The page is titled **Sign in to Arsenal**. Depending on the server it offers up 
 
 If the server does not answer, a notice **Arsenal is unavailable** covers the page and keeps retrying. Sign-in works again once the service is back.
 
+### Single sign-on only
+
+An administrator can set the page to offer single sign-on only (**Administration › Identity providers › Sign-in page**):
+
+- **SSO buttons and sign-in form**: everything above. This is the default.
+- **SSO button only**: the page shows the provider buttons and no username or password.
+- **Straight to SSO**: there is no sign-in page; Arsenal sends you to the identity provider at once. After you sign out, the page shows **You are signed out.** and a button, so you are not signed straight back in.
+
+These modes apply only while an OpenID Connect or SAML provider is enabled; otherwise the page shows the form. Open `/login?local` to get the full page, form included, whatever the mode. Administrators use it when the identity provider is unreachable. The setting only changes what the page shows: whether an Arsenal account may sign in with a password is decided by the server.
+
 ## Sign in with an identity provider
 
 1. Open Arsenal. You land on **Sign in to Arsenal**.

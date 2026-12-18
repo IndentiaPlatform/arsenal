@@ -17,6 +17,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::services::auth_config_service::AuthConfigService;
 use crate::services::hidden_nav_items;
+use crate::services::login_page::{self, LoginPageSettings};
 
 /// Router for the system configuration endpoint.
 ///
@@ -188,6 +189,12 @@ pub struct UiConfig {
     /// Display only: hidden pages stay reachable and keep their permission
     /// checks. Empty means every entry is shown.
     pub hidden_nav_items: Vec<String>,
+    /// How the sign-in page offers SSO: `form` (SSO buttons and the local
+    /// form), `sso` (buttons only) or `sso_redirect` (straight to the
+    /// provider, `sso_provider` or the only enabled one). Display only: the
+    /// login endpoint enforces the local-login policy on its own, and
+    /// `/login?local` always shows the full page.
+    pub login_page: LoginPageSettings,
 }
 
 /// Runtime configuration values.
@@ -311,6 +318,7 @@ pub async fn get_system_config(
     // the sidebar.
     let ui = UiConfig {
         hidden_nav_items: hidden_nav_items::load_or_default(&state.db).await,
+        login_page: login_page::load_or_default(&state.db).await,
     };
 
     // Non-admin / anonymous callers receive only the public-safe subset. The
@@ -407,7 +415,9 @@ pub async fn get_system_config(
         AuthConfig,
         PermissionsConfig,
         PluginSigningConfig,
-        UiConfig
+        UiConfig,
+        LoginPageSettings,
+        login_page::LoginMode
     ))
 )]
 pub struct SystemConfigApiDoc;

@@ -20,6 +20,16 @@ De pagina heet **Inloggen bij Arsenal**. Afhankelijk van de server zijn er tot d
 
 Antwoordt de server niet, dan ligt de melding **Arsenal is niet beschikbaar** over de pagina en blijft Arsenal het opnieuw proberen. Inloggen werkt weer zodra de service terug is.
 
+### Alleen single sign-on
+
+Een beheerder kan de pagina alleen single sign-on laten aanbieden (**Beheer › Identiteitsproviders › Inlogpagina**):
+
+- **SSO-knoppen en inlogformulier**: alles hierboven. Dit is de standaard.
+- **Alleen SSO-knop**: de pagina toont de providerknoppen, zonder gebruikersnaam en wachtwoord.
+- **Direct naar SSO**: er is geen inlogpagina; Arsenal stuurt je meteen naar de identiteitsprovider. Na het uitloggen toont de pagina **Je bent uitgelogd.** en een knop, zodat je niet meteen weer wordt ingelogd.
+
+Deze modi gelden alleen zolang er een OpenID Connect- of SAML-provider actief is; anders toont de pagina het formulier. Open `/login?local` voor de volledige pagina met formulier, welke modus ook is ingesteld. Beheerders gebruiken dat als de identiteitsprovider onbereikbaar is. De instelling bepaalt alleen wat de pagina toont: of een Arsenal-account met een wachtwoord mag inloggen, beslist de server.
+
 ## Inloggen met een identiteitsprovider
 
 1. Open Arsenal. Je komt op **Inloggen bij Arsenal**.

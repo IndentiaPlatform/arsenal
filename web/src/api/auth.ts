@@ -6,6 +6,7 @@
 import { request } from "./http";
 import type {
   CurrentUser,
+  LoginPageSettings,
   LoginRequest,
   LoginResponse,
   SsoProviderInfo,
@@ -22,6 +23,8 @@ export const authPaths = {
   me: `${AUTH}/me`,
   /** Session for the user the Indentia gateway signed in (404 when not behind it). */
   gate: `${AUTH}/sso/gate`,
+  /** Public runtime configuration; `ui.login_page` says how /login offers SSO. */
+  systemConfig: "/api/v1/system/config",
   /** Enabled SSO providers (OIDC, SAML, LDAP). */
   ssoProviders: `${AUTH}/sso/providers`,
   /** Exchange one-time SSO callback code for session tokens. */
@@ -40,6 +43,15 @@ export const authPaths = {
   changeOwnPassword: "/api/v1/users/me/password",
 } as const;
 
+const LOGIN_MODES = ["form", "sso", "sso_redirect"] as const;
+
+/** The sign-in page setting as sent, with anything unknown read as the form. */
+export function toLoginPage(value?: Partial<LoginPageSettings> | null): LoginPageSettings {
+  const mode = LOGIN_MODES.find((m) => m === value?.mode) ?? "form";
+  const provider = typeof value?.sso_provider === "string" && value.sso_provider ? value.sso_provider : null;
+  return { mode, sso_provider: provider };
+}
+
 export const auth = {
   login: (body: LoginRequest) =>
     request<LoginResponse>(authPaths.login, { method: "POST", body, noAuthRetry: true }),
@@ -49,6 +61,11 @@ export const auth = {
   refresh: () => request<LoginResponse>(authPaths.refresh, { method: "POST", body: {}, noAuthRetry: true }),
   me: (signal?: AbortSignal) => request<CurrentUser>(authPaths.me, { signal }),
   gate: () => request<LoginResponse>(authPaths.gate, { method: "POST", body: {}, noAuthRetry: true }),
+  loginPage: (signal?: AbortSignal) =>
+    request<{ ui?: { login_page?: Partial<LoginPageSettings> } }>(authPaths.systemConfig, {
+      signal,
+      noAuthRetry: true,
+    }).then((config) => toLoginPage(config?.ui?.login_page)),
   ssoProviders: (signal?: AbortSignal) =>
     request<SsoProviderInfo[]>(authPaths.ssoProviders, { signal, noAuthRetry: true }),
   ssoExchange: (code: string) =>

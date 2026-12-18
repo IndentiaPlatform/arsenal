@@ -320,6 +320,14 @@ export type SsoProviderInfo = {
   provider_type: "oidc" | "saml" | "ldap" | string;
   login_url: string;
 };
+/**
+ * How `/login` offers SSO (`ui.login_page` of `GET /api/v1/system/config`):
+ * `form` shows the SSO buttons and the local form, `sso` only the buttons and
+ * `sso_redirect` goes straight to the provider. `/login?local` always shows
+ * the full page.
+ */
+export type LoginMode = "form" | "sso" | "sso_redirect";
+export type LoginPageSettings = { mode: LoginMode; sso_provider: string | null };
 export type TotpSetupResponse = {
   secret: string;
   qr_code_url: string;

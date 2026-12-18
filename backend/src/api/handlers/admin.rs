@@ -7,6 +7,7 @@ use crate::services::guest_access_policy::{
     GuestAccessSource, ResolvedGuestAccess, GUEST_ACCESS_SETTING_KEY,
 };
 use crate::services::hidden_nav_items;
+use crate::services::login_page::{self, LoginPageSettings};
 use crate::services::token_expiry_policy::{self, ApiTokenExpiryPolicy, TokenPolicySource};
 use crate::services::totp_policy::{self, check_policy_activation, TotpPolicy, TotpPolicySource};
 use crate::services::upstream_pause::{self, UpstreamPauseSource, UpstreamPauseState};
@@ -1280,6 +1281,10 @@ pub struct RuntimeSettingsResponse {
     pub upstream_jobs_paused_source: UpstreamPauseSource,
     /// The value stored through this API, if any.
     pub upstream_jobs_paused_stored: Option<bool>,
+    /// How the web UI sign-in page offers SSO: `form` (buttons and the local
+    /// form), `sso` (buttons only) or `sso_redirect` (straight to the
+    /// provider). Display only; `/login?local` always shows the full page.
+    pub login_page: LoginPageSettings,
 }
 
 /// Request body for `PATCH /admin/settings/system`. Omitted fields are left
@@ -1299,6 +1304,10 @@ pub struct UpdateRuntimeSettingsRequest {
     /// upstream (#5288). Takes effect on each job's next tick. While
     /// `UPSTREAM_JOBS_PAUSED=true` the jobs stay paused whatever is stored.
     pub upstream_jobs_paused: Option<bool>,
+    /// Replace the sign-in page setting: `mode` (`form`, `sso` or
+    /// `sso_redirect`) and the optional `sso_provider` id `sso_redirect` uses.
+    #[serde(default)]
+    pub login_page: Option<LoginPageSettings>,
 }
 
 fn runtime_settings_response(
@@ -1316,7 +1325,19 @@ fn runtime_settings_response(
         upstream_jobs_paused: upstream.paused,
         upstream_jobs_paused_source: upstream.source,
         upstream_jobs_paused_stored: upstream.stored,
+        login_page: LoginPageSettings::default(),
     }
+}
+
+/// Fresh read of the sign-in page setting for the admin endpoints; a read
+/// error is a 503, as for [`read_hidden_nav_items`].
+async fn read_login_page(db: &arsenal_store::StorePool) -> Result<LoginPageSettings> {
+    login_page::try_load(db).await.map_err(|e| {
+        tracing::warn!(error = %e, "failed to read the sign-in page setting");
+        AppError::ServiceUnavailable(
+            "the sign-in page setting could not be read; retry shortly".to_string(),
+        )
+    })
 }
 
 /// Fresh read of the #5288 switch for the admin endpoints; a read error is a
@@ -1441,12 +1462,10 @@ pub async fn get_runtime_settings(
     let resolved = read_guest_access(policy).await?;
     let hidden = read_hidden_nav_items(&state.db).await?;
     let upstream = read_upstream_pause(&state.db).await?;
-    Ok(Json(runtime_settings_response(
-        resolved,
-        policy.is_env_pinned(),
-        hidden,
-        upstream,
-    )))
+    let mut response =
+        runtime_settings_response(resolved, policy.is_env_pinned(), hidden, upstream);
+    response.login_page = read_login_page(&state.db).await?;
+    Ok(Json(response))
 }
 
 /// Change runtime system settings. Takes effect immediately: the replica that
@@ -1482,13 +1501,19 @@ pub async fn update_runtime_settings(
     if payload.guest_access_enabled.is_none()
         && payload.hidden_nav_items.is_none()
         && payload.upstream_jobs_paused.is_none()
+        && payload.login_page.is_none()
     {
         return Err(AppError::Validation(
             "no setting to update; supported fields: guest_access_enabled, hidden_nav_items, \
-             upstream_jobs_paused"
+             upstream_jobs_paused, login_page"
                 .to_string(),
         ));
     }
+    let new_login_page = payload
+        .login_page
+        .map(LoginPageSettings::normalize)
+        .transpose()
+        .map_err(AppError::Validation)?;
     let new_hidden = payload
         .hidden_nav_items
         .map(hidden_nav_items::normalize)
@@ -1501,6 +1526,7 @@ pub async fn update_runtime_settings(
     let before = read_guest_access(policy).await?;
     let hidden_before = read_hidden_nav_items(&state.db).await?;
     let upstream_before = read_upstream_pause(&state.db).await?;
+    let login_page_before = read_login_page(&state.db).await?;
 
     let guest = match payload.guest_access_enabled {
         Some(enabled) => {
@@ -1552,12 +1578,30 @@ pub async fn update_runtime_settings(
         None => upstream_before,
     };
 
-    Ok(Json(runtime_settings_response(
-        guest,
-        policy.is_env_pinned(),
-        hidden,
-        upstream,
-    )))
+    let login_page = match new_login_page {
+        Some(settings) => {
+            login_page::store(&state.db, &settings, auth.user_id)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            audit_setting_changed(
+                &state,
+                &auth,
+                login_page::LOGIN_PAGE_SETTING_KEY,
+                serde_json::json!({
+                    "setting": login_page::LOGIN_PAGE_SETTING_KEY,
+                    "from": login_page_before,
+                    "to": settings,
+                }),
+            )
+            .await;
+            settings
+        }
+        None => login_page_before,
+    };
+
+    let mut response = runtime_settings_response(guest, policy.is_env_pinned(), hidden, upstream);
+    response.login_page = login_page;
+    Ok(Json(response))
 }
 
 // ---------------------------------------------------------------------------
@@ -3049,6 +3093,8 @@ pub async fn delete_proxy_scan_verdicts(
         TokenPolicySource,
         RuntimeSettingsResponse,
         UpdateRuntimeSettingsRequest,
+        LoginPageSettings,
+        login_page::LoginMode,
         GuestAccessSource,
         UpstreamPauseSource,
         SystemStats,
@@ -5805,6 +5851,7 @@ mod tests {
                     guest_access_enabled: None,
                     hidden_nav_items: Some(items.into_iter().map(String::from).collect()),
                     upstream_jobs_paused: None,
+                    login_page: None,
                 }),
             )
         };
@@ -5846,6 +5893,76 @@ mod tests {
         assert_eq!(audited, 2, "each navigation write must be audited");
     }
 
+    /// An admin PATCH stores the sign-in page mode (provider id trimmed), GET
+    /// reports it, an invalid provider id writes nothing, and each write is
+    /// audited.
+    #[tokio::test]
+    async fn test_runtime_login_page_round_trip() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::login_page::LoginMode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp/admin-login-page");
+        let auth = admin_auth(user_id, &username);
+        let before = login_page::try_load(&pool).await.expect("read");
+        let patch = |mode: LoginMode, provider: Option<&str>| {
+            update_runtime_settings(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Json(UpdateRuntimeSettingsRequest {
+                    guest_access_enabled: None,
+                    hidden_nav_items: None,
+                    upstream_jobs_paused: None,
+                    login_page: Some(LoginPageSettings {
+                        mode,
+                        sso_provider: provider.map(String::from),
+                    }),
+                }),
+            )
+        };
+
+        let Json(set) = patch(LoginMode::SsoRedirect, Some(" zitadel-1 "))
+            .await
+            .expect("set redirect");
+        let Json(read) = get_runtime_settings(State(state.clone())).await.unwrap();
+        let invalid = patch(LoginMode::Sso, Some("not allowed")).await.err();
+        let Json(after_invalid) = get_runtime_settings(State(state.clone())).await.unwrap();
+        let Json(form) = patch(LoginMode::Form, None)
+            .await
+            .expect("back to the form");
+        let audited = tdh::audit_count_eventually(&pool, user_id, "SETTING_CHANGED", 2).await;
+
+        if before == LoginPageSettings::default() {
+            arsenal_store::query("DELETE FROM system_settings WHERE key = $1")
+                .bind(login_page::LOGIN_PAGE_SETTING_KEY)
+                .execute(&pool)
+                .await
+                .expect("cleanup setting");
+        } else {
+            login_page::store(&pool, &before, user_id)
+                .await
+                .expect("restore setting");
+        }
+        tdh::cleanup_user(&pool, user_id).await;
+
+        let expected = LoginPageSettings {
+            mode: LoginMode::SsoRedirect,
+            sso_provider: Some("zitadel-1".to_string()),
+        };
+        assert_eq!(set.login_page, expected);
+        assert_eq!(read.login_page, expected);
+        assert!(
+            matches!(invalid, Some(AppError::Validation(_))),
+            "{invalid:?}"
+        );
+        assert_eq!(after_invalid.login_page, expected);
+        assert_eq!(form.login_page, LoginPageSettings::default());
+        assert_eq!(audited, 2, "each sign-in page write must be audited");
+    }
+
     /// #5288: an admin PATCH pauses and resumes the scheduled upstream jobs
     /// with no restart, GET reports it, each write is audited, and the other
     /// runtime settings are left alone.
@@ -5872,6 +5989,7 @@ mod tests {
                     guest_access_enabled: None,
                     hidden_nav_items: None,
                     upstream_jobs_paused: Some(paused),
+                    login_page: None,
                 }),
             )
         };
@@ -5998,6 +6116,7 @@ mod tests {
                     guest_access_enabled: v,
                     hidden_nav_items: None,
                     upstream_jobs_paused: None,
+                    login_page: None,
                 }),
             )
         };
@@ -6028,6 +6147,7 @@ mod tests {
                 guest_access_enabled: Some(false),
                 hidden_nav_items: None,
                 upstream_jobs_paused: None,
+                login_page: None,
             }),
         )
         .await
@@ -6064,6 +6184,7 @@ mod tests {
                 guest_access_enabled: Some(false),
                 hidden_nav_items: None,
                 upstream_jobs_paused: None,
+                login_page: None,
             }),
         )
         .await

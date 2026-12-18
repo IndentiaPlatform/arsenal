@@ -10,7 +10,7 @@ import { Checkbox } from "@indentia/ui/primitives/checkbox";
 import { Field, FieldGroup, FieldLabel } from "@indentia/ui/primitives/field";
 import { Input } from "@indentia/ui/primitives/input";
 import { Spinner } from "@indentia/ui/primitives/spinner";
-import { ApiError, artifactoryPaths, auth, buildUrl, queries, type LoginResponse, type SsoProviderInfo } from "../api";
+import { ApiError, artifactoryPaths, auth, buildUrl, queries, type LoginMode, type LoginResponse, type SsoProviderInfo } from "../api";
 import { useI18n } from "../i18n/i18n";
 import { safeNext } from "../session/next";
 import { maySignedIn, recordTokens } from "../session/session";
@@ -403,29 +403,43 @@ function LoginForm({ next }: { next: string }) {
   );
 }
 
+/** OIDC and SAML providers: the ones a button (or a redirect) can start. */
+const browserSso = (providers: SsoProviderInfo[]) =>
+  providers.filter((p) => p.provider_type === "oidc" || p.provider_type === "saml");
+
+/** Leave for the provider's login, remembering where to come back to. */
+function startSso(p: SsoProviderInfo, next: string) {
+  try {
+    sessionStorage.setItem("arsenal.sso.next", safeNext(next));
+  } catch {
+    /* Continue without a return path. */
+  }
+  const protocol = p.provider_type === "saml" ? "saml" : "oidc";
+  leave.to(buildUrl("/api/v1/auth/sso/" + protocol + "/" + encodeURIComponent(p.id) + "/login"));
+}
+
+/** Full-page navigation off the SPA, as an object so tests can observe it. */
+export const leave = { to: (url: string) => window.location.assign(url) };
+
+/**
+ * The provider `sso_redirect` sends the browser to: the configured one, else
+ * the only one. With several and none configured there is no single target,
+ * and the page shows the buttons instead.
+ */
+export function redirectTarget(providers: SsoProviderInfo[], configured: string | null) {
+  const sso = browserSso(providers);
+  return sso.find((p) => p.id === configured) ?? (sso.length === 1 ? sso[0] : undefined);
+}
+
 function OidcButtons({ providers, next }: { providers: SsoProviderInfo[]; next: string }) {
-  const { locale } = useI18n();
-  const oidc = providers.filter((p) => p.provider_type === "oidc" || p.provider_type === "saml");
+  const { t } = useI18n();
+  const oidc = browserSso(providers);
   if (oidc.length === 0) return null;
   return (
     <div className="flex flex-col gap-2">
       {oidc.map((p) => (
-        <Button
-          key={p.id}
-          type="button"
-          onClick={() => {
-            try {
-              sessionStorage.setItem("arsenal.sso.next", safeNext(next));
-            } catch {
-              /* Continue without a return path. */
-            }
-            const protocol = p.provider_type === "saml" ? "saml" : "oidc";
-            window.location.assign(
-              buildUrl("/api/v1/auth/sso/" + protocol + "/" + encodeURIComponent(p.id) + "/login"),
-            );
-          }}
-        >
-          {locale === "nl" ? "Inloggen met" : "Sign in with"} {p.name}
+        <Button key={p.id} type="button" onClick={() => startSso(p, next)}>
+          {t("login.sso.with", { name: p.name })}
         </Button>
       ))}
     </div>
@@ -439,8 +453,21 @@ function OidcButtons({ providers, next }: { providers: SsoProviderInfo[]; next: 
  * OIDC providers are shown as the
  * primary sign-in option, with local credentials + TOTP as fallback.
  */
-function SignIn({ next, auto }: { next: string; auto: boolean }) {
+function SignIn({
+  next,
+  auto,
+  mode,
+  ssoProvider,
+  signedOut,
+}: {
+  next: string;
+  auto: boolean;
+  mode: LoginMode;
+  ssoProvider: string | null;
+  signedOut: boolean;
+}) {
   const { t, locale } = useI18n();
+  const redirected = useRef(false);
   const finish = useFinishSignIn(next);
   const started = useRef(false);
   const gate = useMutation({
@@ -464,6 +491,18 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
     mutate();
   }, [auto, mutate]);
 
+  // `sso_redirect`: straight to the provider once it is known, unless the
+  // gateway sign-in is still being tried or the user just signed out (the
+  // provider's own session would sign them straight back in).
+  const gateBusy = auto && (gate.isIdle || gate.isPending || gate.isSuccess);
+  const target =
+    mode === "sso_redirect" && !signedOut && !gateBusy ? redirectTarget(providers.data ?? [], ssoProvider) : undefined;
+  useEffect(() => {
+    if (!target || redirected.current) return;
+    redirected.current = true;
+    startSso(target, next);
+  }, [target, next]);
+
   const signedIn =
     gate.isSuccess &&
     !gate.data?.totp_required &&
@@ -477,6 +516,22 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
       </div>
     );
   }
+  if (target) {
+    return (
+      <div role="status" className="flex items-center gap-3 text-sm text-muted-foreground">
+        <Spinner role="presentation" aria-hidden="true" aria-label={undefined} />
+        {t("login.sso.redirecting", { name: target.name })}
+      </div>
+    );
+  }
+  if (mode !== "form" && providers.isPending) {
+    return (
+      <div role="status" className="flex items-center gap-3 text-sm text-muted-foreground">
+        <Spinner role="presentation" aria-hidden="true" aria-label={undefined} />
+        {t("login.sso.loading")}
+      </div>
+    );
+  }
   if (gate.data?.totp_enrollment_required && gate.data.totp_token) {
     return <TotpEnrollmentForm totpToken={gate.data.totp_token} onSignedIn={finish} />;
   }
@@ -485,7 +540,10 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
   }
   const noGateway = import.meta.env.VITE_STACK !== "1" || (gate.error instanceof ApiError && gate.error.status === 404);
   const ssoList = providers.data ?? [];
-  const hasOidc = ssoList.some((p) => p.provider_type === "oidc" || p.provider_type === "saml");
+  const hasOidc = browserSso(ssoList).length > 0;
+  // SSO only: the local form is hidden, but only while a provider can take
+  // its place, so a broken or missing provider never locks everyone out.
+  const ssoOnly = mode !== "form" && hasOidc;
 
   return (
     <div className="flex flex-col gap-4">
@@ -497,10 +555,11 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
           </button>
         </p>
       )}
+      {ssoOnly && signedOut ? <p role="status">{t("login.sso.signedOut")}</p> : null}
       {hasOidc ? (
         <>
           <OidcButtons next={next} providers={ssoList} />
-          {noGateway && <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>}
+          {noGateway && !ssoOnly && <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>}
         </>
       ) : null}
       {noGateway ? null : (
@@ -514,10 +573,10 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
               <AlertDescription>{t("login.gate.failed", { message: gate.error.message })}</AlertDescription>
             </Alert>
           ) : null}
-          <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>
+          {!ssoOnly && <p className="text-center text-xs text-muted-foreground">{t("login.gate.or")}</p>}
         </>
       )}
-      <LoginForm next={next} />
+      {ssoOnly ? null : <LoginForm next={next} />}
     </div>
   );
 }
@@ -525,6 +584,11 @@ function SignIn({ next, auto }: { next: string; auto: boolean }) {
 /**
  * `/login`: sign in with OIDC, host-gate SSO, or native auth
  * endpoints (+ TOTP challenge/enrollment), then continue to `?next=`.
+ *
+ * The administrator's sign-in page setting (`ui.login_page`) picks what is
+ * offered once an OIDC or SAML provider is enabled: SSO buttons with the local
+ * form (`form`), SSO buttons only (`sso`) or no page at all (`sso_redirect`).
+ * `?local` always shows the full page; `?signed_out` stops the redirect.
  */
 export function LoginPage() {
   const { t } = useI18n();
@@ -533,12 +597,25 @@ export function LoginPage() {
   // Ask who is signed in only where a session may exist (session/session.ts maySignedIn).
   const session = maySignedIn();
   const me = useQuery({ ...queries.me(), staleTime: 0, enabled: session });
+  // `?local` forces the full page (local form included) whatever the mode,
+  // for an administrator when the identity provider is down.
+  const local = params.has("local");
+  const loginPage = useQuery({
+    queryKey: ["login-page"],
+    queryFn: ({ signal }) => auth.loginPage(signal),
+    retry: false,
+    staleTime: 60_000,
+    enabled: !local,
+  });
+  // Unreadable or forced local: the form, which is the fail-safe.
+  const mode: LoginMode = local ? "form" : (loginPage.data?.mode ?? "form");
 
   if (me.isSuccess) return <Navigate to={next} replace />;
+  const pending = (session && me.isPending) || (!local && loginPage.isPending);
 
   return (
     <main className="ar-login relative flex min-h-screen items-center justify-center bg-muted/40 p-6">
-      {session && me.isPending ? (
+      {pending ? (
         <div className="flex flex-col items-center gap-6">
           <Brand />
           <div role="status" aria-label={t("login.checking")}>
@@ -554,12 +631,15 @@ export function LoginPage() {
             <CardTitle>
               <h1 className="text-xl">{t("login.title")}</h1>
             </CardTitle>
-            <CardDescription>{t("login.subtitle")}</CardDescription>
+            <CardDescription>{t(mode === "form" ? "login.subtitle" : "login.sso.subtitle")}</CardDescription>
           </CardHeader>
           <CardContent>
             <SignIn
               next={next}
-              auto={import.meta.env.VITE_STACK === "1" && !params.has("signed_out") && !params.has("local")}
+              auto={import.meta.env.VITE_STACK === "1" && !params.has("signed_out") && !local}
+              mode={mode}
+              ssoProvider={loginPage.data?.sso_provider ?? null}
+              signedOut={params.has("signed_out")}
             />
           </CardContent>
         </Card>

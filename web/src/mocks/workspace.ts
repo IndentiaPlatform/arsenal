@@ -1,5 +1,6 @@
 import { http, HttpResponse } from "msw";
 import type { Provider, ProviderInput } from "../api/identity";
+import type { LoginPageSettings } from "../api/types";
 import type { Bill, Policy, Watch, ExceptionRule, Scan, Finding, Report } from "../api/scanning";
 
 const oidc = "*/api/v1/admin/sso/oidc";
@@ -14,6 +15,7 @@ const missing = () => HttpResponse.json({ message: "Not found" }, { status: 404 
 const artifact = "10000000-0000-4000-8000-000000000001";
 const repository = "20000000-0000-4000-8000-000000000002";
 const initial = () => ({
+  loginPage: { mode: "form", sso_provider: null } as LoginPageSettings,
   reports: new Map<number, Report>(),
   providers: new Map<string, Provider>(),
   policies: new Map<string, Policy & { project_key?: string }>(),
@@ -50,6 +52,24 @@ let data = initial();
 export function resetWorkspace() {
   data = initial();
 }
+/** Test hook: enable OIDC providers and pick the sign-in page mode. */
+export function mockSignInPage(loginPage: LoginPageSettings, providers: { id: string; name: string }[] = []) {
+  data.loginPage = loginPage;
+  for (const { id, name } of providers)
+    data.providers.set(id, {
+      id,
+      name,
+      issuer_url: "https://sso.example.org",
+      client_id: "arsenal",
+      scopes: ["openid"],
+      is_enabled: true,
+      auto_create_users: true,
+      pkce_enabled: true,
+      map_groups_to_groups: false,
+      attribute_mapping: {},
+      has_secret: true,
+    });
+}
 async function provider(request: Request, id: string) {
   const input = (await request.json()) as ProviderInput;
   const has_secret = input.client_secret === undefined ? !!data.providers.get(id)?.has_secret : !!input.client_secret;
@@ -80,6 +100,16 @@ function documents<T extends { project_key?: string }>(
   ];
 }
 export const workspaceHandlers = [
+  http.get("*/api/v1/system/config", () =>
+    HttpResponse.json({ guest_access_enabled: false, ui: { hidden_nav_items: [], login_page: data.loginPage } }),
+  ),
+  http.get("*/api/v1/admin/settings/system", () => HttpResponse.json({ login_page: data.loginPage })),
+  http.patch("*/api/v1/admin/settings/system", async ({ request }) => {
+    const body = (await request.json()) as { login_page?: LoginPageSettings };
+    if (!body.login_page) return HttpResponse.json({ message: "no setting to update" }, { status: 400 });
+    data.loginPage = { mode: body.login_page.mode, sso_provider: body.login_page.sso_provider?.trim() || null };
+    return HttpResponse.json({ login_page: data.loginPage });
+  }),
   http.get("*/api/v1/auth/sso/providers", () =>
     HttpResponse.json(
       [...data.providers.values()]
