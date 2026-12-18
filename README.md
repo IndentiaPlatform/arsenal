@@ -1,17 +1,5 @@
 # Arsenal
 
-**Arsenal is a fork of [Artifact Keeper](https://github.com/artifact-keeper/artifact-keeper)** — the
-open-source artifact registry by Brandon Geraci and contributors, licensed under the MIT License.
-It was forked from upstream commit `17323002` (2026-11-20) and has diverged since.
-Arsenal itself is distributed under the Apache License 2.0, with those portions retained under MIT.
-Arsenal is maintained by [Indentia Platform](https://github.com/IndentiaPlatform) and is **not
-affiliated with, endorsed by, or supported by** the Artifact Keeper project or its maintainers.
-See [NOTICE](NOTICE) for provenance and attribution.
-
-> **Not a GitHub fork.** This repository was published as a fresh tree without the
-> upstream commit history, so GitHub shows no "forked from" badge. The attribution
-> above, and [NOTICE](NOTICE), are the record of where the code comes from.
-
 [![CI](https://github.com/IndentiaPlatform/arsenal/actions/workflows/ci.yml/badge.svg)](https://github.com/IndentiaPlatform/arsenal/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
@@ -720,9 +708,7 @@ under the MIT License; the retained upstream text is in [LICENSE-MIT](LICENSE-MI
 
 ---
 
-Built with Rust. Arsenal is a fork of [Artifact Keeper](https://github.com/artifact-keeper/artifact-keeper)
-(MIT, Copyright (c) 2026 Brandon Geraci) and is not affiliated with, endorsed by, or supported by
-that project or its maintainers — see [NOTICE](NOTICE).
+Built with Rust.
 
 "JFrog" and "Artifactory" are trademarks of JFrog Ltd. Arsenal is not affiliated with or endorsed
 by JFrog Ltd.
