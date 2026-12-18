@@ -357,7 +357,7 @@ services:
   # In native mode forward port 8080 to the API's loopback listener.
   # In full mode the API listens on 8080 itself and the bridge stays idle.
   backend-bridge:
-    image: alpine/socat@sha256:74a779f66fde2edfc94d0a310bf6d5605ebe24e2ef49997a8a78b69494be764d
+    image: docker.io/alpine/socat@sha256:74a779f66fde2edfc94d0a310bf6d5605ebe24e2ef49997a8a78b69494be764d
     container_name: arsenal-backend-bridge
     network_mode: "service:indentiadb"
     depends_on:
