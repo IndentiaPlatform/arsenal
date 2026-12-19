@@ -1,20 +1,26 @@
 /** react-query options of the packages view. */
-import { queryOptions } from "@tanstack/react-query";
-import { artifactory, type RepositorySummary } from "../api";
+import { keepPreviousData, queryOptions } from "@tanstack/react-query";
+import { ApiError, artifactory, type PackageIndexQuery } from "../api";
 import { sameArtifact } from "../artifacts/details/model";
-import { aqlRepos, gaOf, isMavenLike, groupPackages, packagesAql, type PackageFile, type VersionBuild } from "./model";
+import { gaOf, isMavenLike, type PackageFile, type PackageSummary, type VersionBuild } from "./model";
 
-/** Every package of the given (already project-scoped) repositories. */
-export const packages = (repos: RepositorySummary[] | undefined, project: string | undefined) =>
+/** One page of the server's package index; the previous page stays shown while the next loads. */
+export const packageIndex = (q: PackageIndexQuery) =>
   queryOptions({
-    queryKey: ["packages", project ?? null, repos?.map((r) => r.key) ?? null] as const,
-    queryFn: async ({ signal }) => {
-      const keys = aqlRepos(repos ?? []).map((r) => r.aqlKey);
-      if (keys.length === 0) return [];
-      const res = await artifactory.aql(packagesAql(keys), signal);
-      return groupPackages(res.results, repos ?? []);
-    },
-    enabled: repos !== undefined,
+    queryKey: ["packages", "index", q] as const,
+    queryFn: ({ signal }) => artifactory.packageIndex(q, signal),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  });
+
+export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
+
+/** One package with its versions and files (`repos`: the project scope). */
+export const packageDetail = (type: string, name: string, repos: string[] | undefined) =>
+  queryOptions({
+    queryKey: ["packages", "detail", type, name, repos ?? null] as const,
+    queryFn: async ({ signal }): Promise<PackageSummary> => (await artifactory.packageDetail({ type, name, repos }, signal)).package,
+    retry: (failures, e) => !isNotFound(e) && failures < 2,
     staleTime: 30_000,
   });
 

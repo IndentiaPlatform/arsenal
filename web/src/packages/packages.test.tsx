@@ -6,13 +6,11 @@ import type { AqlItem, RepositorySummary } from "../api";
 import { state } from "../mocks/handlers";
 import { server } from "../mocks/server";
 import { renderApp } from "../test/render";
+import { coordinatesOf, groupPackages } from "../mocks/packages";
 import {
   commonFolder,
   compareVersions,
-  coordinatesOf,
   gaOf,
-  groupPackages,
-  packagesAql,
   parseSkill,
   readmeFile,
   safeHttpUrl,
@@ -29,6 +27,8 @@ const rowNames = async (name: string) =>
     .slice(1)
     .map((r) => within(r).getAllByRole("cell")[0].textContent);
 
+// The server indexes packages (`storage_ext/packages.rs`); the mock backend
+// applies the same rules, checked here.
 describe("packages model", () => {
   it("maps files to package coordinates by package type", () => {
     expect(coordinatesOf("Maven", "org/acme/demo/1.2.0/demo-1.2.0.jar")).toEqual({ name: "org.acme:demo", version: "1.2.0" });
@@ -64,7 +64,7 @@ describe("packages model", () => {
     expect(compareVersions("1.0-rc1", "1.0-rc2")).toBe(-1);
   });
 
-  it("groups AQL items into packages and versions, remotes through their cache", () => {
+  it("groups the mock storage into packages and versions, remotes through their cache", () => {
     const repos: RepositorySummary[] = [
       { key: "m", type: "LOCAL", packageType: "Maven" },
       { key: "n", type: "REMOTE", packageType: "Npm" },
@@ -87,9 +87,6 @@ describe("packages model", () => {
     expect(ab.modified).toBe("2026-02-01T00:00:00Z");
     expect(ab.versions[1]).toMatchObject({ version: "1.0", size: 12, modified: "2026-01-02T00:00:00Z", skill: false });
     expect(ab.versions[0].files[0].props).toEqual({ "build.name": ["x"] });
-    expect(packagesAql(["m", "n-cache"])).toBe(
-      'items.find({"type":"file","$and":[{"$or":[{"repo":"m"},{"repo":"n-cache"}]}]}).include("repo","path","name","size","modified","property")',
-    );
   });
 
   it("parses SKILL.md front matter, lists included", () => {
@@ -166,13 +163,40 @@ describe("packages list page", () => {
     expect(await rowNames("Packages")).toEqual(["pdf-toolsSkill"]);
   });
 
+  it("asks the server for one page at a time and pages on", async () => {
+    const asked: string[] = [];
+    server.use(
+      http.get("*/artifactory/api/v1/packages/index", ({ request }) => {
+        const p = new URL(request.url).searchParams;
+        asked.push(`${p.get("offset")}/${p.get("limit")}`);
+        const offset = Number(p.get("offset"));
+        const row = { type: "generic", typeLabel: "Generic", name: `p${offset}`, latest: "1", versionCount: 1, repos: ["g"] };
+        return HttpResponse.json({ computedAt: "", ageSeconds: 0, refreshing: false, all: 250, total: 250, offset, limit: 100, types: [], repositories: [], packages: [row] });
+      }),
+    );
+    const user = userEvent.setup();
+    renderApp("/packages");
+    expect(await rowNames("Packages")).toEqual(["p0"]);
+    const pager = screen.getByRole("navigation", { name: "Package list pages" });
+    expect(within(pager).getByText("Page 1 of 3")).toBeInTheDocument();
+    expect(within(pager).getByRole("button", { name: "Previous" })).toBeDisabled();
+    await user.click(within(pager).getByRole("button", { name: "Next" }));
+    await waitFor(async () => expect(await rowNames("Packages")).toEqual(["p100"]));
+    expect(asked[0]).toBe("0/100");
+    expect(asked).toContain("100/100");
+  });
+
   it("honours the project scope", async () => {
     renderApp("/packages?project=beta");
     expect(await rowNames("Packages")).toEqual(["requests"]);
   });
 
   it("shows the empty state", async () => {
-    server.use(http.post("*/artifactory/api/search/aql", () => HttpResponse.json({ results: [] })));
+    server.use(
+      http.get("*/artifactory/api/v1/packages/index", () =>
+        HttpResponse.json({ computedAt: "", ageSeconds: 0, refreshing: false, all: 0, total: 0, offset: 0, limit: 100, types: [], repositories: [], packages: [] }),
+      ),
+    );
     renderApp("/packages");
     expect(await screen.findByText("No packages yet")).toBeInTheDocument();
   });
@@ -186,13 +210,13 @@ describe("packages list page", () => {
   it("shows an error with retry", async () => {
     let fail = true;
     server.use(
-      http.post("*/artifactory/api/search/aql", () =>
-        fail ? HttpResponse.json({ errors: [{ status: 500, message: "AQL failed" }] }, { status: 500 }) : undefined,
+      http.get("*/artifactory/api/v1/packages/index", () =>
+        fail ? HttpResponse.json({ errors: [{ status: 500, message: "Index failed" }] }, { status: 500 }) : undefined,
       ),
     );
     const user = userEvent.setup();
     renderApp("/packages");
-    expect(await screen.findByRole("alert")).toHaveTextContent("AQL failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Index failed");
     fail = false;
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await rowNames("Packages")).toHaveLength(10);

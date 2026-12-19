@@ -148,6 +148,8 @@
     "GET /artifactory/api/system/support/bundles",
     "GET /artifactory/api/system/version",
     "GET /artifactory/api/tasks",
+    "GET /artifactory/api/v1/packages/index",
+    "GET /artifactory/api/v1/packages/index/package",
     "GET /artifactory/api/v1/storage/tree",
     "GET /artifactory/api/v1/system/readiness",
     "GET /artifactory/api/v2/security/permissions",
