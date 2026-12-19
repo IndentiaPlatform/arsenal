@@ -268,7 +268,7 @@ FROM aquasecurity/trivy@sha256:e605c01134a09946b5e3f45e9583a1c1471ad1b59187bfc01
 # errata. The stage is named so CI can cache-bust it (`no-cache-filters`),
 # forcing the apk layer to re-resolve current package errata on every publish
 # instead of reusing a stale cached layer.
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 # Refresh the whole base FIRST, then install the runtime deps.
 #

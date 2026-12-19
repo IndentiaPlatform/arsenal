@@ -1,6 +1,6 @@
 # Package the Node.js operator CLI and registry worker from the same explicit
 # allowlist used for the standalone runtime bundle.
-FROM node:22-alpine AS package
+FROM node:25-alpine AS package
 WORKDIR /src
 COPY LICENSE LICENSE-MIT NOTICE THIRD_PARTY_NOTICES ./
 COPY docs/indentiadb.md docs/model-hub.md docs/
@@ -10,7 +10,7 @@ RUN sh registry/package.sh > /tmp/registry.tar.gz \
     && mkdir /out \
     && tar -xzf /tmp/registry.tar.gz -C /out
 
-FROM node:22-alpine
+FROM node:25-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=package /out/ ./
