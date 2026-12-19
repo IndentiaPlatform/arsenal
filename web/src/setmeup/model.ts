@@ -49,8 +49,8 @@ export type RepoSetup = {
 export type DockerConnector = { port: number; host?: string | null; pathEnabled?: boolean };
 
 /** The connector of a repository config, when it has a valid one. */
-export function dockerConnectorOf(config: { dockerConnector?: unknown } | undefined): DockerConnector | undefined {
-  const c = config?.dockerConnector as Partial<DockerConnector> | undefined;
+export function dockerConnectorOf(config: object | undefined): DockerConnector | undefined {
+  const c = (config as { dockerConnector?: unknown } | undefined)?.dockerConnector as Partial<DockerConnector> | undefined;
   if (!c || typeof c.port !== "number" || !Number.isInteger(c.port) || c.port <= 0 || c.port > 65535) return undefined;
   return { port: c.port, host: typeof c.host === "string" && c.host.trim() ? c.host.trim() : null, pathEnabled: c.pathEnabled === true };
 }
