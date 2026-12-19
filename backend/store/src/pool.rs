@@ -1,5 +1,6 @@
 use crate::{
     Cell, Error, Executor, Graph, Record, Response, Result,
+    engine::{Engine, Snapshot},
     graph::{Lease, Remote},
     view::View,
 };
@@ -14,11 +15,27 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, broadcast};
+/// Read engines that may run at once beside the projection.
+const READERS: usize = 4;
+/// A statement that can only read: a query, not a lease. A query that writes
+/// after all (a data-modifying `WITH`) is caught by
+/// [`StorePool::snapshot_read`] and run under the lock.
+fn is_query(sql: &str) -> bool {
+    let sql = sql.trim_start();
+    let word = sql
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    (word.eq_ignore_ascii_case("select") || word.eq_ignore_ascii_case("with"))
+        && !crate::plan::is_lease(sql)
+}
+type Events = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 #[derive(Clone, Debug)]
 pub struct PoolOptions {
     max: u32,
     timeout: Duration,
     scope: Option<String>,
+    snapshot_reads: bool,
     #[cfg(feature = "test-support")]
     probe: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
 }
@@ -28,12 +45,21 @@ impl Default for PoolOptions {
             max: 16,
             timeout: Duration::from_secs(10),
             scope: None,
+            snapshot_reads: std::env::var("ARSENAL_STORE_SNAPSHOT_READS")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on")),
             #[cfg(feature = "test-support")]
             probe: None,
         }
     }
 }
 impl PoolOptions {
+    /// Let a query outside a transaction run on the last committed state
+    /// while the projection is busy, instead of queueing for it (see
+    /// [`StorePool::snapshot_read`]). Default: `ARSENAL_STORE_SNAPSHOT_READS`.
+    pub fn snapshot_reads(mut self, on: bool) -> Self {
+        self.snapshot_reads = on;
+        self
+    }
     #[cfg(feature = "test-support")]
     pub fn count_acquisitions(
         mut self,
@@ -76,6 +102,9 @@ impl PoolOptions {
             #[cfg(feature = "test-support")]
             waiters: std::sync::atomic::AtomicUsize::new(0),
             events: broadcast::channel(2048).0,
+            published: std::sync::Mutex::new(None),
+            readers: std::sync::Mutex::new(vec![]),
+            reader_permits: Arc::new(Semaphore::new(READERS)),
         };
         Ok(StorePool(
             Arc::new(inner),
@@ -98,6 +127,13 @@ struct Pool {
     #[cfg(feature = "test-support")]
     waiters: std::sync::atomic::AtomicUsize,
     events: broadcast::Sender<Option<(String, String)>>,
+    /// The projection's committed state and the head it is at, as of the
+    /// last refresh or commit. Tables are shared, so this costs one map of
+    /// pointers; a write afterwards copies only the tables it changes.
+    published: std::sync::Mutex<Option<(String, Snapshot)>>,
+    /// Idle read engines. Each keeps its own indexes between statements.
+    readers: std::sync::Mutex<Vec<(Engine, Events)>>,
+    reader_permits: Arc<Semaphore>,
 }
 #[derive(Clone)]
 pub struct StorePool(
@@ -167,7 +203,76 @@ impl StorePool {
         for event in view.refresh(remote).await? {
             let _ = self.0.events.send(Some(event));
         }
+        self.publish(&view);
         Ok(view)
+    }
+    /// Offer `view`'s state, which must be committed (no transaction open),
+    /// to [`Self::snapshot_read`].
+    fn publish(&self, view: &View) {
+        if self.0.options.snapshot_reads {
+            *self.0.published.lock().unwrap() =
+                Some((view.head().to_owned(), view.db.state.clone()));
+        }
+    }
+    /// Whether a query outside a transaction should run on the published
+    /// state: snapshot reads are on and the projection is busy.
+    fn reads_beside(&self, sql: &str) -> bool {
+        self.0.options.snapshot_reads && is_query(sql) && self.0.view.try_lock().is_err()
+    }
+    /// Run a query outside a transaction on the committed state at the
+    /// current IndentiaDB head, on a read engine, without the projection
+    /// lock: a slow read no longer holds up every other request.
+    ///
+    /// It sees every write committed before it started, as a read under the
+    /// lock does, but not the open transaction that holds the projection
+    /// (read committed). `None` when the statement changed state or emitted
+    /// an event, or failed: the caller then runs it under the lock, so
+    /// writes and errors behave exactly as before.
+    async fn snapshot_read(&self, sql: &str, args: &[Cell]) -> Result<Option<Response>> {
+        let head = self.remote()?.head().await?;
+        let published = self
+            .0
+            .published
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(at, _)| *at == head)
+            .map(|(_, state)| state.clone());
+        // Another process moved the head: catch up under the lock first.
+        let state = match published {
+            Some(state) => state,
+            None => self.snapshot().await?.db.state.clone(),
+        };
+        let permit = tokio::time::timeout(
+            self.0.options.timeout,
+            self.0.reader_permits.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| Error::PoolTimedOut)?
+        .map_err(|_| Error::PoolClosed)?;
+        let idle = self.0.readers.lock().unwrap().pop();
+        let pool = Arc::clone(&self.0);
+        let (sql, args) = (crate::plan::lower(sql), args.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (mut engine, events) = match idle {
+                Some(reader) => reader,
+                None => {
+                    let events = Events::default();
+                    (Engine::new(events.clone())?, events)
+                }
+            };
+            engine.state = state;
+            let result = engine.run(&sql, args);
+            let pure = engine.state.dirty.is_empty() && events.lock().unwrap().is_empty();
+            engine.abort();
+            // Drop the shared tables, so a later write need not copy them.
+            engine.state = Snapshot::default();
+            pool.readers.lock().unwrap().push((engine, events));
+            Ok(result.ok().filter(|_| pure))
+        })
+        .await
+        .map_err(|e| Error::invalid(&format!("read engine: {e}")))?
     }
     #[cfg(feature = "test-support")]
     pub fn projection_waiters(&self) -> usize {
@@ -359,6 +464,9 @@ impl StoreConnection {
         for event in events {
             let _ = self.pool.0.events.send(Some(event));
         }
+        if let Some(view) = &self.view {
+            self.pool.publish(view);
+        }
         self.view = None;
         self.depth = 0;
         for (_, lease) in self.txlocks.drain() {
@@ -475,6 +583,11 @@ impl StoreConnection {
             }
             v.db.readonly = self.read_only;
             return v.statement(&query, args).await;
+        }
+        if self.pool.reads_beside(trimmed)
+            && let Some(response) = self.pool.snapshot_read(trimmed, &args).await?
+        {
+            return Ok(response);
         }
         for attempt in 0..4 {
             self.start().await?;
@@ -646,6 +759,35 @@ impl Listener {
             },
             _=tokio::time::sleep(Duration::from_millis(500))=>{drop(self.pool.snapshot().await?);}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_query;
+
+    #[test]
+    fn only_a_query_that_is_not_a_lease_may_run_beside_the_projection() {
+        for sql in [
+            "SELECT 1",
+            "  select count(*) FROM groups",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT\n1",
+        ] {
+            assert!(is_query(sql), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO groups(name) VALUES ('a')",
+            "UPDATE groups SET name='b'",
+            "DELETE FROM groups",
+            "SELECT registry_lease($1)",
+            "SELECT registry_try_tx_lease($1)",
+            "SAVEPOINT a",
+            "SELECTED",
+            "",
+        ] {
+            assert!(!is_query(sql), "{sql}");
         }
     }
 }

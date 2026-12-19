@@ -65,6 +65,10 @@ impl View {
     pub fn abort(&mut self) {
         self.db.abort()
     }
+    /// The IndentiaDB revision the projection is at.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
     fn apply(&mut self, items: Vec<Revision>) -> Result<()> {
         self.db.begin();
         let applied = (|| {
