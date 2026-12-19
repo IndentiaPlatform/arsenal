@@ -393,6 +393,85 @@ mod tests {
     use super::*;
     use crate::{Encode, Row};
 
+    fn revision(changes: Value) -> Revision {
+        serde_json::from_value(json!({"parent":"","nonce":Uuid::nil(),"changes":changes})).unwrap()
+    }
+
+    /// `n` permission targets and one principal per target, as revision changes.
+    fn targets_and_principals(n: i64) -> Vec<Value> {
+        let ts = "2026-03-01T10:00:00.000000Z";
+        let targets = (0..n).map(|i| {
+            json!({"table":"compat_permission_targets","id":i + 1,
+                   "fields":[format!("target-{i}"),"{}",ts,ts]})
+        });
+        let principals = (0..n).map(|i| {
+            json!({"table":"compat_permission_principals","id":i + 1,
+                   "fields":[format!("target-{i}"),"user",format!("u{i}"),format!("p{i}")]})
+        });
+        targets.chain(principals).collect()
+    }
+
+    fn principal(target: &str, name: &str) -> Arc<Vec<Cell>> {
+        Arc::new(vec![
+            Cell::Text(target.into()),
+            Cell::Text("user".into()),
+            Cell::Text(name.into()),
+            Cell::Text("p".into()),
+        ])
+    }
+
+    fn is_fk_failure(e: &Error) -> bool {
+        e.to_string().contains(
+            "FOREIGN KEY constraint failed: compat_permission_principals.compat_permission_targets",
+        )
+    }
+
+    #[test]
+    fn full_verify_checks_every_reference_against_the_parent_index() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(64)))])
+            .unwrap();
+        let orphan = json!({"table":"compat_permission_principals","id":999,
+                            "fields":["missing","user","x","p"]});
+        let err = v.apply(vec![revision(json!([orphan]))]).unwrap_err();
+        assert!(is_fk_failure(&err), "{err}");
+        // The refused revision left nothing behind.
+        assert_eq!(
+            v.db.state
+                .rows("compat_permission_principals")
+                .unwrap()
+                .len(),
+            64
+        );
+        // Removing a referenced parent is refused the same way.
+        let gone = json!({"table":"compat_permission_targets","id":7,"fields":null});
+        let err = v.apply(vec![revision(json!([gone]))]).unwrap_err();
+        assert!(is_fk_failure(&err), "{err}");
+    }
+
+    #[test]
+    fn commit_verify_checks_written_rows_by_scan_or_by_index() {
+        use crate::engine::DIRECT_REFERENCE_CHECKS;
+        for written in [1, DIRECT_REFERENCE_CHECKS + 8] {
+            let mut v = View::new().unwrap();
+            v.apply(vec![revision(Value::Array(targets_and_principals(64)))])
+                .unwrap();
+            for i in 0..written {
+                let row = principal(&format!("target-{}", i % 64), &format!("w{i}"));
+                v.db.state
+                    .put("compat_permission_principals", 1000 + i as i64, Some(row))
+                    .unwrap();
+            }
+            v.db.verify(false).unwrap();
+            let orphan = principal("missing", "orphan");
+            v.db.state
+                .put("compat_permission_principals", 5000, Some(orphan))
+                .unwrap();
+            let err = v.db.verify(false).unwrap_err();
+            assert!(is_fk_failure(&err), "{written} rows: {err}");
+        }
+    }
+
     #[test]
     fn v1_revision_replay_preserves_ids_and_rejects_partial_updates() {
         let mut v = View::new().unwrap();

@@ -6,6 +6,11 @@ fn position(fields: &[String], key: &str) -> Result<usize> {
         .position(|k| k.eq_ignore_ascii_case(key))
         .ok_or_else(|| invalid(format!("unknown column {key}")))
 }
+/// Up to this many written rows, a commit checks references by scanning.
+pub(crate) const DIRECT_REFERENCE_CHECKS: usize = 16;
+/// Parent key tuples per (parent table, referred columns), built lazily
+/// for one verify pass and dropped with it.
+type ParentKeys = HashMap<(String, Vec<String>), std::collections::HashSet<Vec<u8>>>;
 fn record(table: &str, id: i64, row: Data) -> Binding {
     Binding {
         alias: table.into(),
@@ -177,16 +182,54 @@ impl Engine {
         self.state.put(table, id, next.map(|b| b.row.clone()))
     }
     fn references(&self, table: &str, b: &Binding) -> Result<()> {
+        self.check_references(table, b, None)
+    }
+    /// Foreign-key check for one row. With `index`, parent keys are looked up
+    /// in a set built once per (parent, columns) for the current state, so a
+    /// whole-table verify is linear instead of scanning the parent per row.
+    /// Keys holding a `Real` keep the scan: `f64` equality is not the same as
+    /// equality of its encoding (`-0.0`, `NaN`).
+    fn check_references(
+        &self,
+        table: &str,
+        b: &Binding,
+        mut index: Option<&mut ParentKeys>,
+    ) -> Result<()> {
         for fk in &CAT.tables[table].refs {
             let keys = fields(b, &fk.columns)?;
             if keys.iter().any(Cell::null) {
                 continue;
             }
             let parent = name(&fk.foreign_table);
-            if !self.state.rows(&parent)?.iter().any(|(&id, v)| {
-                fields(&record(&parent, id, v.clone()), &fk.referred_columns)
-                    .is_ok_and(|vs| vs == keys)
-            }) {
+            let exact = keys.iter().any(|c| matches!(c, Cell::Real(_)));
+            let found = match index.as_deref_mut() {
+                Some(index) if !exact => {
+                    let slot = (
+                        parent.clone(),
+                        fk.referred_columns
+                            .iter()
+                            .map(|c| c.value.to_lowercase())
+                            .collect::<Vec<_>>(),
+                    );
+                    if !index.contains_key(&slot) {
+                        let mut set = std::collections::HashSet::new();
+                        for (&id, v) in self.state.rows(&parent)? {
+                            if let Ok(vs) =
+                                fields(&record(&parent, id, v.clone()), &fk.referred_columns)
+                            {
+                                set.insert(read::tuple_key(&vs)?);
+                            }
+                        }
+                        index.insert(slot.clone(), set);
+                    }
+                    index[&slot].contains(&read::tuple_key(&keys)?)
+                }
+                _ => self.state.rows(&parent)?.iter().any(|(&id, v)| {
+                    fields(&record(&parent, id, v.clone()), &fk.referred_columns)
+                        .is_ok_and(|vs| vs == keys)
+                }),
+            };
+            if !found {
                 return Err(Error::constraint(
                     "23503",
                     &fk.name.as_ref().map(name).unwrap_or_default(),
@@ -208,6 +251,26 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn verify(&mut self, full: bool) -> Result<()> {
+        let mut index = ParentKeys::new();
+        if !full && !self.state.deferred {
+            // Only rows written since the last commit need a reference check.
+            // `dirty` is ordered like the catalog walk below, so the first
+            // failure reported is the same one. A handful of rows is cheaper
+            // to check by scanning than by indexing a large parent table.
+            let dirty = self.state.dirty.iter().cloned().collect::<Vec<_>>();
+            let indexed = dirty.len() > DIRECT_REFERENCE_CHECKS;
+            for (table, id) in dirty {
+                if !CAT.tables.contains_key(&table) {
+                    continue;
+                }
+                let Some(row) = self.state.rows(&table)?.get(&id).cloned() else {
+                    continue;
+                };
+                let b = record(&table, id, row);
+                self.check_references(&table, &b, indexed.then_some(&mut index))?
+            }
+            return self.verify_visibility();
+        }
         for (table, t) in &CAT.tables {
             let rows = self.state.tables[table].clone();
             let mut sets = vec![BTreeSet::new(); t.keys.len()];
@@ -223,9 +286,7 @@ impl Engine {
                         }
                     }
                 }
-                if full || self.state.deferred || self.state.dirty.contains(&(table.clone(), id)) {
-                    self.references(table, &b)?
-                }
+                self.check_references(table, &b, Some(&mut index))?
             }
         }
         self.verify_visibility()

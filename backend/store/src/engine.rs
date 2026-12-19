@@ -13,6 +13,8 @@ mod read;
 mod scalar;
 mod write;
 use catalog::*;
+#[cfg(test)]
+pub(crate) use write::DIRECT_REFERENCE_CHECKS;
 type Data = Arc<Vec<Cell>>;
 type KeyMaps = Vec<HashMap<Vec<u8>, i64>>;
 type Names = Arc<Vec<String>>;
