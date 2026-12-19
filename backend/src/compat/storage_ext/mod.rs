@@ -9,6 +9,7 @@ pub mod copy_meta;
 pub mod list;
 pub mod metadata;
 pub mod migrations;
+pub mod packages;
 pub mod misc;
 pub mod push;
 pub mod stats;

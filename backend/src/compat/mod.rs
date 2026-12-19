@@ -110,6 +110,7 @@ pub fn router(state: &SharedState, native: content::Native) -> Router<SharedStat
         .merge(events::routes())
         .merge(graphql::routes())
         .merge(aql::routes(auth_state.clone()))
+        .merge(storage_ext::packages::routes(auth_state.clone()))
         .merge(search::routes(auth_state.clone()))
         .merge(builds_ui::routes(auth_state.clone()))
         .merge(maven::routes())
