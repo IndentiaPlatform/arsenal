@@ -38,11 +38,14 @@ De legacy-backend heeft deze schermen in de sectie **Beheer**, in de zijbalkgroe
 
 | Scherm | Route | Wat het laat zien |
 | --- | --- | --- |
+| **Dashboard** | `/admin/monitoring/dashboard` | Requests per minuut, foutpercentage, p95-latency, downloads, uploads, mislukte aanmeldingen, scans, opslag tegenover de quota, de databasepool en de scanwachtrij, met grafieken van de laatste 24 uur. Vernieuwt elke 30 seconden. |
 | **Monitoring** | `/admin/monitoring` | Opent **Federatiestatus**: hoe elke gefedereerde repository synchroon blijft met zijn leden, met achterstand en mislukte binaire taken. |
 | **Servicestatus** | `/admin/monitoring/services` | Of het platform draait en gereed is, en de staat van elke service op elke node. |
 | **Opslag** | `/admin/monitoring/storage` | Binaries, gebruik van de bestandsopslag en de ruimte die elke repository inneemt. |
 | **Systeemlogs** | `/admin/monitoring/logs` | Een logbestand van een servernode volgen terwijl het wordt geschreven. |
 | **Supportbundels** | `/admin/monitoring/support` | Archieven met configuratie, systeeminformatie, logs en een thread dump maken en downloaden. |
+
+Het **Dashboard** bewaart zijn geschiedenis van 24 uur in het geheugen van elke server: na een herstart begint die leeg, en je ziet alleen het verkeer van de server waarmee je verbonden bent. Voor langere periodes of meerdere servers samen laat je Prometheus `/metrics` scrapen en importeer je het Grafana-dashboard uit `deploy/grafana/arsenal-overview.json`; zie `docs/operations/metrics.md` in de repository.
 
 **Systeemlogs** en **Supportbundels** verschijnen alleen als de server de bijbehorende endpoints aanbiedt.
 

@@ -26,7 +26,16 @@ export {
   type SupportBundleList,
   type SupportBundleRequest,
 } from "./logs";
-export { monitoring, monitoringPaths, type PlatformHealth, type Readiness, type ServiceHealth } from "./monitoring";
+export {
+  monitoring,
+  monitoringPaths,
+  type CurrentMetrics,
+  type MetricsSummary,
+  type PlatformHealth,
+  type Readiness,
+  type SeriesPoint,
+  type ServiceHealth,
+} from "./monitoring";
 export { evidence, contentEvidence, evidenceList, type EvidenceEntity } from "./evidence";
 export * from "./types";
 export * as queries from "./queries";

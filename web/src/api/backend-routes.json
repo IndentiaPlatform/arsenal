@@ -68,6 +68,7 @@
     "GET /access/api/v2/stages/:p",
     "GET /access/api/v2/users",
     "GET /access/api/v2/users/:p",
+    "GET /api/v1/admin/metrics/summary",
     "GET /api/v1/admin/settings/system",
     "GET /api/v1/admin/sso/oidc",
     "GET /api/v1/auth/me",

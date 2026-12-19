@@ -38,11 +38,14 @@ The legacy compatibility backend has these screens under **Administration**, gro
 
 | Screen | Route | What it shows |
 | --- | --- | --- |
+| **Dashboard** | `/admin/monitoring/dashboard` | Requests per minute, error rate, p95 latency, downloads, uploads, failed sign-ins, scans, storage against its quota, the database pool and the scan queue, with charts of the last 24 hours. Refreshes every 30 seconds. |
 | **Monitoring** | `/admin/monitoring` | Opens **Federation status**: how each federated repository keeps in sync with its members, with lag and failed binary tasks. |
 | **Service status** | `/admin/monitoring/services` | Whether the platform is up and ready, and the state of each service on each node. |
 | **Storage** | `/admin/monitoring/storage` | Binaries, file-store usage and the space each repository takes. |
 | **System logs** | `/admin/monitoring/logs` | Follow a log file of a server node as it is written. |
 | **Support bundles** | `/admin/monitoring/support` | Create and download archives of configuration, system information, logs and a thread dump. |
+
+The **Dashboard** keeps its 24-hour history in the memory of each server: it starts empty after a restart and shows only the traffic of the server you are connected to. For longer periods, or several servers together, scrape `/metrics` with Prometheus and import the Grafana dashboard from `deploy/grafana/arsenal-overview.json`; see `docs/operations/metrics.md` in the repository.
 
 **System logs** and **Support bundles** appear only when the server provides the matching endpoints.
 

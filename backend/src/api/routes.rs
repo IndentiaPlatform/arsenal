@@ -1563,8 +1563,9 @@ fn api_v1_routes(
         .nest(
             "/admin",
             {
-                let admin =
-                    handlers::admin::router().route("/metrics", get(handlers::health::metrics));
+                let admin = handlers::admin::router()
+                    .route("/metrics", get(handlers::health::metrics))
+                    .route("/metrics/summary", get(handlers::health::metrics_summary));
                 #[cfg(feature = "profiling")]
                 let admin = admin
                     .route("/memory-stats", get(handlers::health::memory_stats))

@@ -926,6 +926,10 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     }
 
     app_state.set_metrics_handle(metrics_handle);
+    // One reading a minute for the built-in dashboard's 24-hour history.
+    if let Some(handle) = app_state.metrics_handle.clone() {
+        arsenal_backend::services::metrics_history::spawn_sampler(handle);
+    }
 
     // Per-deployment proxy-cache scope (#3454). Proxy-cache content is
     // anchored at the storage ROOT rather than under `S3_PREFIX` (#3368), so

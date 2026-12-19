@@ -202,6 +202,8 @@ pub mod curation_service;
 pub mod curation_sync;
 pub mod health_monitor_service;
 pub mod lifecycle_service;
+pub mod metrics_catalog;
+pub mod metrics_history;
 pub mod metrics_service;
 pub mod scheduler_service;
 pub mod sync_worker;

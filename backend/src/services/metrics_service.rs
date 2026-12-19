@@ -82,6 +82,9 @@ pub fn init_metrics() -> PrometheusHandle {
         .take();
     let (recorder, handle) = build_global_recorder(otel);
     metrics::set_global_recorder(recorder).expect("failed to install Prometheus recorder");
+    // Help texts and zeroed counters go to the recorder just installed.
+    super::metrics_catalog::describe_all();
+    super::metrics_catalog::zero_unlabelled_counters();
     handle
 }
 
@@ -781,14 +784,31 @@ pub fn record_outbound_url_blocked(reason: &str, label: &str) {
 }
 
 /// Update storage gauge metrics from database stats.
+///
+/// `ak_artifacts`, `ak_repositories` and `ak_users` replace the `_total`
+/// names, which the Prometheus naming rules reserve for counters; the old
+/// names are still written for one release so existing dashboards keep
+/// working.
+///
+/// `ak_storage_used_bytes` has a second writer: with a storage quota set,
+/// `quota::storage::observe` writes the usage ledger (hosted, proxy and OCI
+/// bytes) into it every flush. The two values differ, so writing both made
+/// the gauge jump between them. With a quota the ledger owns it; the logical
+/// artifact size is always in `ak_artifact_bytes`.
 pub fn set_storage_gauge(total_bytes: i64, total_artifacts: i64, total_repos: i64) {
-    gauge!("ak_storage_used_bytes").set(total_bytes as f64);
+    gauge!("ak_artifact_bytes").set(total_bytes as f64);
+    if !super::quota::storage::enabled() {
+        gauge!("ak_storage_used_bytes").set(total_bytes as f64);
+    }
+    gauge!("ak_artifacts").set(total_artifacts as f64);
+    gauge!("ak_repositories").set(total_repos as f64);
     gauge!("ak_artifacts_total").set(total_artifacts as f64);
     gauge!("ak_repositories_total").set(total_repos as f64);
 }
 
-/// Update user count gauge.
+/// Update user count gauge (`ak_users`, and the deprecated `ak_users_total`).
 pub fn set_user_gauge(total_users: i64) {
+    gauge!("ak_users").set(total_users as f64);
     gauge!("ak_users_total").set(total_users as f64);
 }
 

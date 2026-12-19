@@ -68,6 +68,9 @@ const FederationDashboardPage = lazy(() =>
 const ServiceStatusPage = lazy(() =>
   import("../monitoring/ServiceStatusPage").then((m) => ({ default: m.ServiceStatusPage })),
 );
+const MetricsDashboardPage = lazy(() =>
+  import("../monitoring/MetricsDashboardPage").then((m) => ({ default: m.MetricsDashboardPage })),
+);
 const StorageMonitorPage = lazy(() =>
   import("../monitoring/StorageMonitorPage").then((m) => ({ default: m.StorageMonitorPage })),
 );
@@ -338,6 +341,7 @@ export const routes: RouteObject[] = [
       // System logs and support bundles (task 9.6), service status and storage (task 9.7).
       ...(
         [
+          ["admin/monitoring/dashboard", needs(["GET /api/v1/admin/metrics/summary"], <MetricsDashboardPage />)],
           ["admin/monitoring/services", <ServiceStatusPage />],
           ["admin/monitoring/storage", <StorageMonitorPage />],
           [

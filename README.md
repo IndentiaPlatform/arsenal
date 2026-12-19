@@ -73,6 +73,21 @@ the SSO button instead of being redirected straight back. The setting is
 `login_page` in `PATCH /api/v1/admin/settings/system`, and every change is
 audited. It falls back to `form` while no SSO provider is enabled.
 
+### Metrics and the dashboard
+
+**Administration → Dashboard** (`/admin/monitoring/dashboard`) shows requests
+per minute, the 5xx error rate, p95 latency, downloads, uploads, failed
+sign-ins, scans, storage against its quota, the database pool and the scan
+queue, with charts of the last 24 hours. The history is kept in memory per
+server.
+
+For your own monitoring, every metric is in Prometheus format: set
+`METRICS_PORT` and scrape `/metrics`, or push over OTLP with
+`OTEL_METRICS_EXPORTER=otlp`. Import
+[`deploy/grafana/arsenal-overview.json`](deploy/grafana/arsenal-overview.json)
+into Grafana for a ready-made dashboard. See
+[Metrics](docs/operations/metrics.md) for the setup and suggested alerts.
+
 ## Run Arsenal on IndentiaDB
 
 For Kubernetes, see the [Arsenal Helm chart](charts/arsenal/README.md) for
@@ -732,6 +747,7 @@ Before production:
 The documentation lives in [`docs/`](docs/) in this repository, next to the code
 it describes:
 
+- **[Metrics](docs/operations/metrics.md)** — The built-in dashboard, scraping `/metrics` with Prometheus, OTLP push, the Grafana dashboard and suggested alerts
 - **[Air-gapped deployments](docs/air-gapped.md)** — Seed-then-disconnect, low-side/high-side peer replication, offline Remote and scanner settings, the background jobs that reach out, and a verification checklist
 - **[Proxy cache freshness](docs/proxy-cache-freshness.md)** — How mutable metadata and immutable artifacts expire on different schedules, and why an upstream yank surfaces as a resolution failure while the artifact still serves
 - **[Chunked uploads](docs/chunked-uploads.md)** — Resumable upload sessions for large artifacts

@@ -1208,6 +1208,33 @@ async fn probe_storage_connectivity(
     }
 }
 
+/// Headline metrics and their last 24 hours, for the built-in dashboard.
+///
+/// Rates over the last five minutes, counts over the last hour, the current
+/// gauges, and one point per minute of history kept in memory by this
+/// replica (empty right after a restart). Admin only, like `/metrics`.
+#[utoipa::path(
+    get,
+    path = "/metrics/summary",
+    context_path = "/api/v1/admin",
+    tag = "health",
+    responses(
+        (status = 200, description = "Dashboard metrics", body = crate::services::metrics_history::MetricsSummary),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not an administrator"),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn metrics_summary(
+    State(state): State<SharedState>,
+) -> Json<crate::services::metrics_history::MetricsSummary> {
+    use crate::services::metrics_history::{summary_now, MetricsSummary};
+    Json(match state.metrics_handle.as_deref() {
+        Some(handle) => summary_now(handle),
+        None => MetricsSummary::disabled(chrono::Utc::now().timestamp()),
+    })
+}
+
 /// Prometheus metrics endpoint.
 /// Renders all registered metrics from the metrics-exporter-prometheus recorder.
 #[utoipa::path(
@@ -1359,7 +1386,13 @@ pub async fn memory_stats() -> impl IntoResponse {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(health_check, readiness_check, liveness_check, metrics),
+    paths(
+        health_check,
+        readiness_check,
+        liveness_check,
+        metrics,
+        metrics_summary
+    ),
     components(schemas(
         HealthResponse,
         HealthChecks,
@@ -1370,7 +1403,10 @@ pub async fn memory_stats() -> impl IntoResponse {
         ReadyzChecks,
         ReadyzDependencies,
         DependencyStatus,
-        SkippedStorageBackend
+        SkippedStorageBackend,
+        crate::services::metrics_history::MetricsSummary,
+        crate::services::metrics_history::CurrentMetrics,
+        crate::services::metrics_history::SeriesPoint
     ))
 )]
 pub struct HealthApiDoc;
