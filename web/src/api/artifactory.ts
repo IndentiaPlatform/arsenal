@@ -44,6 +44,7 @@ import type {
   RepositorySummary,
   StorageInfo,
   StorageItem,
+  StorageTree,
   StorageStats,
   SystemTask,
   SystemVersion,
@@ -173,6 +174,12 @@ export const artifactory = {
   ping: () => request<string>(artifactoryPaths.ping, { text: true }),
   version: () => request<SystemVersion>(`${AF}/system/version`),
   storageInfo: (signal?: AbortSignal) => request<StorageInfo>(`${AF}/storageinfo`, { signal }),
+  /**
+   * Files and bytes per repository and folder (admins). The server answers from its cached
+   * rollup at once and recounts in the background; `refresh` waits for a new count.
+   */
+  storageTree: (opts: { depth?: number; limit?: number; repo?: string; refresh?: boolean } = {}, signal?: AbortSignal) =>
+    request<StorageTree>(`${AF}/v1/storage/tree`, { query: { ...opts, refresh: opts.refresh || undefined }, signal }),
   /** System configuration document (XML; admins). Read for its `<urlBase>`. */
   systemConfiguration: (signal?: AbortSignal) => request<string>(`${AF}/system/configuration`, { text: true, signal }),
   /**

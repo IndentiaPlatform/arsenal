@@ -22,6 +22,7 @@ import type {
   ReplicationStatus,
   RepositoryConfig,
   StorageInfo,
+  StorageTreeNode,
   StorageItem,
   BuildInfo,
   StorageStats,
@@ -488,6 +489,16 @@ export const mockRepoSizes: Record<string, { usedSpace: string; usedSpaceInBytes
   "pypi-local": { usedSpace: "870 MB", filesCount: 4 },
   "docker-local": { usedSpace: "1.1 GB", usedSpaceInBytes: Math.round(1.1 * 1024 ** 3), filesCount: 40 },
 };
+
+/** The storage rollup of a mock repository: the size from {@link mockRepoSizes}; libs-release-local has folders. */
+export function mockStorageTreeNode(key: string): StorageTreeNode {
+  const files = mockRepoSizes[key]?.filesCount ?? 0;
+  const bytes = mockRepoSizes[key]?.usedSpaceInBytes ?? 0;
+  const node: StorageTreeNode = { name: key, files, bytes, stored: bytes };
+  if (key !== "libs-release-local") return node;
+  const acme = { name: "acme", files: 10, bytes: 2 * 1024 ** 3, stored: 1024 ** 3 };
+  return { ...node, stored: 2 * 1024 ** 3, children: [{ name: "org", files: 12, bytes, stored: 2 * 1024 ** 3, children: [acme], more: 2 }] };
+}
 
 export const mockStorageInfo: StorageInfo = {
   binariesSummary: { binariesCount: "12", binariesSize: "3.4 MB", artifactsCount: "15", artifactsSize: "5.1 MB", optimization: "33.33%", itemsCount: "21" },

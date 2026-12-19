@@ -463,6 +463,32 @@ export type StorageInfo = {
   [extra: string]: unknown;
 };
 
+/** One folder (or repository root) of `GET /artifactory/api/v1/storage/tree`. */
+export type StorageTreeNode = {
+  name: string;
+  files: number;
+  /** Sum of the sizes of the files below this folder. */
+  bytes: number;
+  /** Bytes of the distinct objects stored below this folder: a file stored under several paths counts once. */
+  stored: number;
+  children?: StorageTreeNode[];
+  /** Children the limit left out. */
+  more?: number;
+};
+
+/** `GET /artifactory/api/v1/storage/tree`: the server's cached rollup, one root node per repository. */
+export type StorageTree = {
+  computedAt: string;
+  /** Seconds since the rollup was built. */
+  ageSeconds: number;
+  /** A newer rollup is being built; ask again shortly. */
+  refreshing: boolean;
+  elapsedMs: number;
+  /** Stored files read for the rollup. */
+  rows: number;
+  repositories: StorageTreeNode[];
+};
+
 /** `GET /artifactory/api/search/artifact` (quick search by name). */
 export type ArtifactSearchResult = { results: { uri: string }[] };
 

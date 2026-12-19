@@ -44,6 +44,7 @@ import {
   mockEnvironmentsInUse,
   mockRepoShares,
   mockRepoSizes,
+  mockStorageTreeNode,
   mockPypi,
   mockReleaseBundles,
   mockReceivedBundles,
@@ -1363,6 +1364,17 @@ export const handlers = [
   // backend pending: GET /artifactory/api/npm/auth
   http.get("*/artifactory/api/npm/auth", () =>
     HttpResponse.text(`_auth = ${btoa(`${state.isAdmin ? "admin" : "dev"}:mock-secret`)}\n`),
+  ),
+  // GET /artifactory/api/v1/storage/tree: the server's cached storage rollup.
+  http.get("*/artifactory/api/v1/storage/tree", ({ request }) =>
+    HttpResponse.json({
+      computedAt: "2026-12-19T10:15:00Z",
+      ageSeconds: 30,
+      refreshing: false,
+      elapsedMs: new URL(request.url).searchParams.get("refresh") ? 2400 : 1200,
+      rows: 56,
+      repositories: state.repos.map((r) => mockStorageTreeNode(r.key)),
+    }),
   ),
   // backend pending: GET /artifactory/api/storageinfo
   http.get("*/artifactory/api/storageinfo", () =>

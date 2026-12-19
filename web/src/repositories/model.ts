@@ -61,11 +61,14 @@ export function configIndex(configs: RepositoryConfigurations | undefined): Map<
   return m;
 }
 
+/** Files and bytes of one repository, from the storage rollup or the storage summary. */
+export type Usage = Pick<RepoUsage, "key" | "files" | "bytes">;
+
 export function buildRows(
   list: RepositorySummary[],
   configs: Map<string, RepositoryConfig>,
   activity: RepositoryV3[] | undefined,
-  usage?: RepoUsage[],
+  usage?: Usage[],
 ): RepoRow[] {
   const last = new Map((activity ?? []).map((a) => [a.key, a.lastActivity]));
   const used = new Map((usage ?? []).map((u) => [u.key, u]));

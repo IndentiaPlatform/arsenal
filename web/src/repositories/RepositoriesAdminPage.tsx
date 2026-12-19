@@ -2,13 +2,31 @@
  * `/admin/repositories` (task 3.1): every repository of the header project
  * scope, by class (All, Local, Remote, Virtual, Federated) plus the
  * **Recently viewed** and **Inactive** views. View, name filter, package type
- * and page live in the URL (`view`, `q`, `pkg`, `page`). Row actions: Edit,
+ * and page live in the URL (`view`, `q`, `pkg`, `page`), and so does the
+ * layout (`layout=tree` shows files and sizes as a tree). Row actions: Edit,
  * Set me up, Push configuration and Federation status (federated, task
  * 3.5), Project sharing (task 6.3), Delete; several rows can be deleted at once.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import { Activity, ChevronDown, FolderSymlink, Globe, HardDrive, Layers, MoreHorizontal, Network, Pencil, Plus, Settings2, Share2, Trash2, Zap } from "lucide-react";
+import {
+  Activity,
+  ChevronDown,
+  FolderSymlink,
+  Globe,
+  HardDrive,
+  Layers,
+  List,
+  ListTree,
+  MoreHorizontal,
+  Network,
+  Pencil,
+  Plus,
+  Settings2,
+  Share2,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import { createElement, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { formatBytes } from "@indentia/ui/file-browser";
@@ -37,7 +55,9 @@ import {
 } from "@indentia/ui/primitives/dropdown-menu";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@indentia/ui/primitives/empty";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@indentia/ui/primitives/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@indentia/ui/primitives/toggle-group";
 import { artifactory, queries, type RepoClass, type RepoDeleteReport } from "../api";
+import { served } from "../api/served";
 import { useProjectScope, withScope } from "../app/scope";
 import { packageIcon } from "../artifacts/adapter";
 import { PagePagination } from "../components/PagePagination";
@@ -50,6 +70,7 @@ import { repositoryUsages } from "../projects/model";
 import { ProjectSharingDialog, sharingServed } from "../projects/SharingDialogs";
 import { SetMeUpDialog } from "../setmeup/SetMeUpDialog";
 import { FederationStatusDialog } from "./FederationStatusDialog";
+import { StorageTreeView } from "./StorageTreeView";
 import {
   buildRows,
   CLASSES,
@@ -61,6 +82,7 @@ import {
   rowsForView,
   type RepoRow,
   type RepoView,
+  type Usage,
 } from "./model";
 
 export const PAGE_SIZE = 25;
@@ -85,10 +107,16 @@ function useRepositoryRows(view: RepoView, pkg: string | undefined) {
   const configs = useQuery(queries.repositoryConfigurations());
   // Last activity is extra information: the table does not wait for it or fail on it.
   const activity = useQuery(queries.repositoryActivity());
-  // Files and size are extra information too. The storage summary is slow on a large
-  // registry (it counts every file), so a minute-old answer is good enough.
-  const storage = useQuery({ ...queries.storageInfo(), staleTime: 60_000 });
-  const usage = useMemo(() => (storage.data ? repositoryUsages(storage.data) : undefined), [storage.data]);
+  // Files and size are extra information too. They come from the server's cached storage
+  // rollup, which answers at once; a server without it falls back to the storage summary,
+  // which counts every file and is slow on a large registry.
+  const tree = useQuery(queries.storageTree());
+  const treeServed = served("GET /artifactory/api/v1/storage/tree");
+  const storage = useQuery({ ...queries.storageInfo(), staleTime: 60_000, enabled: !treeServed });
+  const usage = useMemo((): Usage[] | undefined => {
+    if (treeServed) return tree.data?.repositories.map((n) => ({ key: n.name, files: n.files, bytes: n.bytes }));
+    return storage.data ? repositoryUsages(storage.data) : undefined;
+  }, [treeServed, tree.data, storage.data]);
   const index = useMemo(() => configIndex(configs.data), [configs.data]);
   const rows = useMemo(
     () => buildRows(list.data?.items ?? [], index, activity.data, usage),
@@ -99,7 +127,7 @@ function useRepositoryRows(view: RepoView, pkg: string | undefined) {
     project,
     all: all.data?.items ?? [],
     rows,
-    usagePending: storage.isPending,
+    usagePending: treeServed ? tree.isPending : storage.isPending,
     isPending: all.isPending || list.isPending || configs.isPending,
     error: failed?.error,
     retry: () => void failed?.refetch(),
@@ -114,6 +142,7 @@ export function RepositoriesAdminPage() {
   const q = params.get("q") ?? "";
   const pkg = params.get("pkg") || undefined;
   const pageParam = Number(params.get("page") ?? 1);
+  const layout = params.get("layout") === "tree" ? "tree" : "list";
 
   const { project, all, rows, usagePending, isPending, error, retry } = useRepositoryRows(view, pkg);
   /** A files or size cell: the value, "…" while the storage summary loads, "—" when it has none. */
@@ -371,6 +400,8 @@ export function RepositoriesAdminPage() {
         </EmptyContent>
       </Empty>
     );
+  } else if (layout === "tree") {
+    body = <StorageTreeView rows={shown} />;
   } else {
     body = (
       <section aria-label={t("repos.list")} className="flex flex-col gap-2">
@@ -466,6 +497,21 @@ export function RepositoriesAdminPage() {
                           {t("repos.count", { total: shown.length })}
                         </span>
                       ) : null}
+                      <ToggleGroup
+                        type="single"
+                        variant="outline"
+                        size="sm"
+                        aria-label={t("repos.layout")}
+                        value={layout}
+                        onValueChange={(v) => (v ? update({ layout: v === "tree" ? "tree" : undefined, page: undefined }) : undefined)}
+                      >
+                        <ToggleGroupItem value="list" aria-label={t("repos.layout.list")} title={t("repos.layout.list")}>
+                          <List aria-hidden="true" />
+                        </ToggleGroupItem>
+                        <ToggleGroupItem value="tree" aria-label={t("repos.layout.tree")} title={t("repos.layout.tree")}>
+                          <ListTree aria-hidden="true" />
+                        </ToggleGroupItem>
+                      </ToggleGroup>
                     </span>
                   }
                 />
