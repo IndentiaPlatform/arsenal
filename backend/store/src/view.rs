@@ -543,6 +543,59 @@ mod tests {
     }
 
     #[test]
+    fn substring_and_cast_bound_values_match_a_full_scan() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(64)))])
+            .unwrap();
+        let count = |v: &mut View, filter: &str| {
+            let n = |v: &mut View, f: &str| {
+                let sql = format!(
+                    "SELECT COUNT(*) AS n FROM compat_permission_targets t WHERE EXISTS \
+                     (SELECT 1 FROM compat_permission_principals p WHERE {f})"
+                );
+                v.run(&sql, vec![]).unwrap().rows[0].get::<i64, _>("n")
+            };
+            let indexed = n(v, filter);
+            let scanned = n(v, &format!("coalesce({filter}, false)"));
+            assert_eq!(indexed, scanned, "{filter}");
+            indexed
+        };
+        // The bound side computed from the outer row: a substring, a cast, both.
+        assert_eq!(
+            count(&mut v, "p.target = SUBSTRING('x' || t.name FROM 2)"),
+            64
+        );
+        assert_eq!(count(&mut v, "p.target = CAST(t.name AS TEXT)"), 64);
+        // `SUBSTRING(col FROM n)` is lowered to `substr(col,n)`: a function.
+        assert_eq!(count(&mut v, "p.target = SUBSTRING(t.name FROM 1)"), 64);
+        assert_eq!(count(&mut v, "p.target = substr('..' || t.name, 3)"), 64);
+        assert_eq!(count(&mut v, "p.target = lower(upper(t.name))"), 64);
+        assert_eq!(
+            count(&mut v, "p.name = replace(t.name, 'target-', 'u')"),
+            64
+        );
+        assert_eq!(count(&mut v, "p.target = upper(t.name)"), 0);
+        assert_eq!(
+            count(&mut v, "p.target = CAST(SUBSTRING(t.name FROM 1) AS TEXT)"),
+            64
+        );
+        assert_eq!(count(&mut v, "p.target = SUBSTRING(t.name FROM 2)"), 0);
+        assert_eq!(
+            count(&mut v, "p.target = SUBSTRING(t.name FROM 1 FOR 7)"),
+            0
+        );
+        // Fully bound primary key through a substring.
+        assert_eq!(
+            count(
+                &mut v,
+                "p.target = SUBSTRING('..target-5' FROM 3) AND p.kind = 'user' \
+                 AND p.name = 'u5' AND t.name = 'target-5'"
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn v1_revision_replay_preserves_ids_and_rejects_partial_updates() {
         let mut v = View::new().unwrap();
         let change = json!({"table":"advisory_deltas","id":43,"fields":[43,"maven","sample","[]",0,"2026-03-01T10:00:00.000000Z",null]});

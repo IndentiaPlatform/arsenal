@@ -838,6 +838,12 @@ fn column_side<'a>(e: &'a Expr, alias: &str, col: &str) -> Option<Option<&'a str
     }
 }
 
+/// Functions whose result depends only on their arguments, so a probe value
+/// computed once equals what the predicate computes for every row.
+const DETERMINISTIC: &[&str] = &[
+    "substr", "lower", "upper", "trim", "ltrim", "rtrim", "replace", "coalesce", "ifnull",
+];
+
 // Resolve simple equality terms against already-bound relations. The full
 // predicate is still evaluated for the candidate, including all ACL filters.
 fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Probe<'a>> {
@@ -853,6 +859,25 @@ fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Probe<'a>> {
                 op: BinaryOperator::StringConcat,
                 right,
             } => bound(left, alias) && bound(right, alias),
+            // Deterministic in bound inputs: `SUBSTRING($2 FROM 8)` (lowered
+            // to `substr(?2,8)`), casts, and plain text functions.
+            Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
+                DETERMINISTIC.contains(&name(&f.name).to_ascii_lowercase().as_str())
+                    && super::eval::args(f).is_ok_and(|a| a.iter().all(|e| bound(e, alias)))
+            }
+            Expr::Cast { expr, .. } => bound(expr, alias),
+            Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                bound(expr, alias)
+                    && [substring_from, substring_for]
+                        .into_iter()
+                        .flatten()
+                        .all(|e| bound(e, alias))
+            }
             _ => false,
         }
     }
@@ -925,10 +950,14 @@ impl Engine {
             };
             let mut values = vec![];
             for arg in &args {
-                match self.probe(c, arg)? {
-                    Some(v) => values.push(v),
-                    None => return Ok(Some(vec![])),
+                match self.probe(c, arg) {
+                    Ok(Some(v)) => values.push(v),
+                    Ok(None) => return Ok(Some(vec![])),
+                    Err(_) => break,
                 }
+            }
+            if values.len() != args.len() {
+                continue;
             }
             // Numeric comparisons permit cross-type equality. Only use the index
             // for exact text keys so the optimization cannot exclude a valid match.
