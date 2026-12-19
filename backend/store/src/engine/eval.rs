@@ -58,6 +58,30 @@ fn logic(a: &Cell, b: &Cell, and: bool) -> Cell {
     }
 }
 fn like(text: &str, pat: &str, escape: Option<char>) -> Result<bool> {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        // The translated regex per (pattern, escape), so a constant pattern is
+        // translated and compiled once per thread, not once per row.
+        static LIKE: RefCell<HashMap<(String, Option<char>), regex::Regex>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (pat.to_owned(), escape);
+    LIKE.with(|m| {
+        // Matched in place: a cloned `Regex` would start with a cold cache.
+        if let Some(r) = m.borrow().get(&key) {
+            return Ok(r.is_match(text));
+        }
+        let r = like_pattern(pat, escape)?;
+        let matched = r.is_match(text);
+        let mut m = m.borrow_mut();
+        if m.len() >= 256 {
+            m.clear();
+        }
+        m.insert(key, r);
+        Ok(matched)
+    })
+}
+fn like_pattern(pat: &str, escape: Option<char>) -> Result<regex::Regex> {
     let mut source = String::from("(?is)^");
     let mut chars = pat.chars();
     while let Some(c) = chars.next() {
@@ -75,9 +99,7 @@ fn like(text: &str, pat: &str, escape: Option<char>) -> Result<bool> {
         }
     }
     source.push('$');
-    Ok(crate::registry_pattern(&source)
-        .map_err(invalid)?
-        .is_match(text))
+    crate::registry_pattern(&source).map_err(invalid)
 }
 pub(super) fn binary(a: Cell, op: &Op, b: Cell) -> Result<Cell> {
     if matches!(op, Op::And | Op::Or) {
@@ -97,9 +119,7 @@ pub(super) fn binary(a: Cell, op: &Op, b: Cell) -> Result<Cell> {
         Op::StringConcat => format!("{}{}", a.text()?, b.text()?).encode(),
         Op::Arrow | Op::LongArrow => scalar::extract(&a, &b, *op == Op::Arrow)?,
         Op::Regexp | Op::PGRegexMatch | Op::PGRegexNotMatch => {
-            (crate::registry_pattern(&b.text()?)
-                .map_err(invalid)?
-                .is_match(&a.text()?)
+            (crate::pattern::pattern_matches(&b.text()?, &a.text()?).map_err(invalid)?
                 ^ (*op == Op::PGRegexNotMatch))
                 .encode()
         }

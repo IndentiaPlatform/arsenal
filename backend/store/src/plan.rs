@@ -107,8 +107,8 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         let Some(pattern) = ctx.get::<Option<String>>(0)? else {
             return Ok(None);
         };
-        crate::registry_pattern(&pattern)
-            .map(|p| Some(p.is_match(&s)))
+        crate::pattern::pattern_matches(&pattern, &s)
+            .map(Some)
             .map_err(|e| Error::Protocol(e.to_string()))
     })?;
     c.add("registry_event", 2, move |ctx| {
