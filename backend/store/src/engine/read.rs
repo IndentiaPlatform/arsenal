@@ -900,6 +900,57 @@ impl Engine {
                     .collect(),
             ));
         }
-        Ok(None)
+        self.equality_candidates(table, alias, filter, c)
+    }
+    /// No unique key is fully bound: narrow the scan with the text columns the
+    /// filter binds by equality. Candidates only; the caller still evaluates
+    /// the whole predicate on each. Same rule as the unique keys: only exact
+    /// text keys, and a column set holding any non-text value is not indexed.
+    fn equality_candidates(
+        &mut self,
+        table: &str,
+        alias: &str,
+        filter: &Expr,
+        c: &Context,
+    ) -> Result<Option<Vec<i64>>> {
+        let mut cols = vec![];
+        let mut values = vec![];
+        for (i, field) in CAT.tables[table].fields.iter().enumerate() {
+            if let Some(arg) = equality(filter, alias, field)
+                && let Ok(v @ Cell::Text(_)) = self.eval(c, arg)
+            {
+                cols.push(i);
+                values.push(v);
+            }
+        }
+        if cols.is_empty() {
+            return Ok(None);
+        }
+        let slot = (table.to_owned(), cols);
+        if !self.eq_index.contains_key(&slot) {
+            let mut index: HashMap<Vec<u8>, Vec<i64>> = HashMap::new();
+            let mut usable = true;
+            for (&id, row) in self.state.rows(table)? {
+                let key = slot.1.iter().map(|&i| row[i].clone()).collect::<Vec<_>>();
+                if key.iter().any(Cell::null) {
+                    continue;
+                }
+                if !key.iter().all(|v| matches!(v, Cell::Text(_))) {
+                    usable = false;
+                    break;
+                }
+                index.entry(tuple_key(&key)?).or_default().push(id);
+            }
+            self.eq_index.insert(slot.clone(), usable.then_some(index));
+        }
+        let probe = tuple_key(&values)?;
+        Ok(self.eq_index[&slot]
+            .as_ref()
+            .map(|index| index.get(&probe).cloned().unwrap_or_default()))
+    }
+    pub(super) fn forget_eq_index(&mut self, table: &str) {
+        if !self.eq_index.is_empty() {
+            self.eq_index.retain(|(t, _), _| t != table);
+        }
     }
 }

@@ -473,6 +473,35 @@ mod tests {
     }
 
     #[test]
+    fn correlated_equality_reads_match_a_full_scan() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(64)))])
+            .unwrap();
+        // (target, kind) is a prefix of the principals' key, so no unique key
+        // is fully bound and the equality index serves the subquery.
+        let count =
+            |v: &mut View, sql: &str| v.run(sql, vec![]).unwrap().rows[0].get::<i64, _>("n");
+        let without = |kind: &str| {
+            format!(
+                "SELECT COUNT(*) AS n FROM compat_permission_targets t WHERE NOT EXISTS \
+                 (SELECT 1 FROM compat_permission_principals p \
+                 WHERE p.target = t.name AND p.kind = '{kind}')"
+            )
+        };
+        assert_eq!(count(&mut v, &without("user")), 0);
+        assert_eq!(count(&mut v, &without("group")), 64);
+        let joined = "SELECT COUNT(*) AS n FROM compat_permission_principals p \
+             JOIN compat_permission_targets t ON t.name = p.target";
+        assert_eq!(count(&mut v, joined), 64);
+        // A bound value that matches nothing, and one that matches several rows.
+        let none =
+            "SELECT COUNT(*) AS n FROM compat_permission_principals p WHERE p.kind = 'group'";
+        assert_eq!(count(&mut v, none), 0);
+        let all = "SELECT COUNT(*) AS n FROM compat_permission_principals p WHERE p.kind = 'user'";
+        assert_eq!(count(&mut v, all), 64);
+    }
+
+    #[test]
     fn v1_revision_replay_preserves_ids_and_rejects_partial_updates() {
         let mut v = View::new().unwrap();
         let change = json!({"table":"advisory_deltas","id":43,"fields":[43,"maven","sample","[]",0,"2026-03-01T10:00:00.000000Z",null]});

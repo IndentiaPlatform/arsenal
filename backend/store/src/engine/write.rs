@@ -160,6 +160,7 @@ impl Engine {
         Ok(None)
     }
     fn write_row(&mut self, table: &str, id: i64, next: Option<&Binding>) -> Result<()> {
+        self.forget_eq_index(table);
         if self.keys.contains_key(table) {
             let old = self
                 .state
@@ -352,6 +353,7 @@ impl Engine {
         if self.state.rows(table)?.contains_key(&id) {
             return Err(invalid("duplicate row identifier"));
         }
+        self.forget_eq_index(table);
         self.state.put(table, id, Some(b.row.clone()))?;
         scalar::project(&b)
     }

@@ -17,6 +17,9 @@ use catalog::*;
 pub(crate) use write::DIRECT_REFERENCE_CHECKS;
 type Data = Arc<Vec<Cell>>;
 type KeyMaps = Vec<HashMap<Vec<u8>, i64>>;
+/// Row ids per equality-bound text column values, per (table, columns).
+/// `None` marks a column set holding a non-text value, which a scan serves.
+type EqIndex = HashMap<(String, Vec<usize>), Option<HashMap<Vec<u8>, Vec<i64>>>>;
 type Names = Arc<Vec<String>>;
 type Rows = BTreeMap<i64, Data>;
 type Events = Arc<Mutex<Vec<(String, String)>>>;
@@ -221,6 +224,7 @@ pub(crate) struct Engine {
     args: Vec<Cell>,
     ctes: HashMap<String, Relation>,
     keys: HashMap<String, KeyMaps>,
+    eq_index: EqIndex,
     active: Vec<String>,
     inserted: bool,
     pub replay: bool,
@@ -252,6 +256,7 @@ impl Engine {
             args: vec![],
             ctes: HashMap::new(),
             keys: HashMap::new(),
+            eq_index: HashMap::new(),
             active: vec![],
             inserted: false,
             replay: true,
@@ -268,6 +273,7 @@ impl Engine {
         }
         db.replay = false;
         db.keys.clear();
+        db.eq_index.clear();
         db.state.dirty.clear();
         Ok(db)
     }
@@ -318,11 +324,13 @@ impl Engine {
             self.named.retain(|(d, ..)| *d <= self.stack.len());
             self.state = state;
         }
+        self.eq_index.clear();
     }
     pub fn abort(&mut self) {
         if let Some(state) = self.stack.drain(..).next() {
             self.state = state;
         }
+        self.eq_index.clear();
         self.named.clear();
         self.readonly = false;
         self.state.deferred = false;
@@ -397,6 +405,7 @@ impl Engine {
         });
         self.args.clear();
         self.keys.clear();
+        self.eq_index.clear();
         self.ctes.clear();
         self.active.clear();
         match result {
