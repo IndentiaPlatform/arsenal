@@ -990,3 +990,44 @@ fn catalog_winner_is_independent_of_upload_order() {
         assert_eq!(winner.get::<i32, _>(1), 10);
     }
 }
+
+/// The storage summary's per-row `regexp_replace` over many rows (2,000
+/// files in 200 folders and 2 at the root), and the cached patterns behind it.
+#[test]
+fn per_row_regexp_replace_counts_the_parent_folders() {
+    let mut view = View::new().unwrap();
+    let repo = repository(&mut view, "generic");
+    let sql = "INSERT INTO artifacts (repository_id,path,name,size_bytes,checksum_sha256,storage_key,content_type)
+ SELECT $1,'org/f'||(i % 200)||'/file'||i||'.bin','f',i,printf('%064d',i),'k/'||i,'application/octet-stream'
+ FROM (WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<$2) SELECT i FROM nums) g";
+    view.run(sql, vec![repo.encode(), 2_000_i64.encode()])
+        .unwrap();
+    for top in ["top1.bin", "top2.bin"] {
+        package(&mut view, &repo, top).unwrap();
+    }
+    let usage = "SELECT count(*)::bigint, \
+        count(DISTINCT regexp_replace(path, '/[^/]*$', '')) FILTER (WHERE path LIKE '%/%')::bigint \
+        FROM artifacts WHERE is_deleted = false";
+    let row = &view.run(usage, vec![]).unwrap().rows[0];
+    assert_eq!((row.get::<i64, _>(0), row.get::<i64, _>(1)), (2_002, 200));
+    // The flags are part of the cached pattern.
+    let row = &view
+        .run(
+            "SELECT regexp_replace('A/a', 'a', 'x', 'i'), regexp_replace('A/a', 'a', 'x'), \
+                    regexp_replace('A/a', 'a', 'x', 'gi'), registry_match('v1.22.3', '[0-9]+\\.[0-9]+')",
+            vec![],
+        )
+        .unwrap()
+        .rows[0];
+    assert_eq!(
+        (0..4).map(|i| row.get::<String, _>(i)).collect::<Vec<_>>(),
+        ["x/a", "A/x", "x/x", "1.22"]
+    );
+    // An invalid pattern still fails the statement, every time.
+    for _ in 0..2 {
+        assert!(
+            view.run("SELECT regexp_replace('a', '(', '')", vec![])
+                .is_err()
+        );
+    }
+}
