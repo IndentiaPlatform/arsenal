@@ -57,6 +57,7 @@ pub fn routes() -> Router<SharedState> {
         .merge(super::storage_ext::summary::routes())
         .merge(super::storage_ext::misc::routes())
         .merge(super::storage_ext::migrations::routes())
+        .merge(super::storage_ext::tree::routes())
         .route(
             "/artifactory/api/storage/{*rest}",
             get(handle).put(handle).delete(handle),
