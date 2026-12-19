@@ -134,6 +134,11 @@ setup() {
     AKVM_VM_MEMORY_MIB=1 AKVM_SLICE_MEMORY_MIB=infinity
   # shellcheck source=scripts/ci/vm-runner/ak-vm-runner
   source "$SCRIPT"
+  # The host's real MemAvailable would decide whether a 14 GiB VM "fits":
+  # a 16 GB hosted runner often has less than that free, and the cases that
+  # create one failed there. Report a fixed 64 GiB so only the reserve the
+  # case sets (AKVM_MIN_HOST_AVAIL_MIB) decides.
+  mem_available_mib() { echo 65536; }
   set +e
 }
 
