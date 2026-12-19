@@ -123,9 +123,8 @@ static SIDE_FILE: LazyLock<Regex> = LazyLock::new(|| {
 static DASHED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+?)-(\d[^-]*(?:-[^-]+)*)$").unwrap());
 static TGZ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.tgz$").unwrap());
-static GENERIC_ARCHIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\.(tar\.gz|tgz|zip|tar|jar|gem|crate|nupkg)$").unwrap()
-});
+static GENERIC_ARCHIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\.(tar\.gz|tgz|zip|tar|jar|gem|crate|nupkg)$").unwrap());
 static PYPI_SDIST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(tar\.gz|tar\.bz2|zip|egg)$").unwrap());
 static DEB_CRAN: LazyLock<Regex> =
@@ -154,7 +153,8 @@ fn dashed(file: &str, ext: &Regex) -> Option<Coordinates> {
 fn from_props(kind: &str, props: &Props) -> Option<Coordinates> {
     let (_, prefixes) = NAME_PROPS.iter().find(|(k, _)| *k == kind)?;
     prefixes.iter().find_map(|p| {
-        let name = first(props, &format!("{p}.name")).or_else(|| first(props, &format!("{p}.id")))?;
+        let name =
+            first(props, &format!("{p}.name")).or_else(|| first(props, &format!("{p}.id")))?;
         let version = first(props, &format!("{p}.version"))?;
         coords(name, version)
     })
@@ -167,11 +167,15 @@ fn pypi(file: &str, props: &Props) -> Option<Coordinates> {
     if file.to_ascii_lowercase().ends_with(".whl") {
         let mut parts = file.split('-');
         let (n, v) = (parts.next()?, parts.next()?);
-        return (!n.is_empty() && !v.is_empty()).then(|| coords(n, v)).flatten();
+        return (!n.is_empty() && !v.is_empty())
+            .then(|| coords(n, v))
+            .flatten();
     }
     let s = stem(file, &PYPI_SDIST)?;
     let at = s.rfind('-')?;
-    (at > 0 && at < s.len() - 1).then(|| coords(&s[..at], &s[at + 1..])).flatten()
+    (at > 0 && at < s.len() - 1)
+        .then(|| coords(&s[..at], &s[at + 1..]))
+        .flatten()
 }
 
 /// Name and version of a file of a (non-container) repository of package
@@ -213,12 +217,16 @@ pub fn coordinates_of(kind: &str, path: &str, props: &Props) -> Option<Coordinat
         "debian" | "cran" => {
             let mut parts = stem(file, &DEB_CRAN)?.split('_');
             let (n, v) = (parts.next()?, parts.next()?);
-            (!n.is_empty() && !v.is_empty()).then(|| coords(n, v)).flatten()
+            (!n.is_empty() && !v.is_empty())
+                .then(|| coords(n, v))
+                .flatten()
         }
         "conda" => {
             let parts: Vec<&str> = stem(file, &CONDA)?.split('-').collect();
             let n = parts.len();
-            (n >= 3).then(|| coords(parts[..n - 2].join("-"), parts[n - 2])).flatten()
+            (n >= 3)
+                .then(|| coords(parts[..n - 2].join("-"), parts[n - 2]))
+                .flatten()
         }
         _ => match dirs {
             [name @ .., version] if !name.is_empty() => coords(name.join("/"), *version),
@@ -260,9 +268,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             return o;
         }
     }
-    ra.len()
-        .cmp(&rb.len())
-        .then_with(|| b.cmp(a)) // lowercase before uppercase, as ICU sorts
+    ra.len().cmp(&rb.len()).then_with(|| b.cmp(a)) // lowercase before uppercase, as ICU sorts
 }
 
 /// Numeric-aware version order: `1.10` after `1.9`, a pre-release
@@ -387,7 +393,14 @@ impl Builder {
     }
 
     /// A file of a repository that is not a container repository.
-    pub fn add_file(&mut self, repo: Uuid, path: &str, size: i64, modified: DateTime<Utc>, props: &Props) {
+    pub fn add_file(
+        &mut self,
+        repo: Uuid,
+        path: &str,
+        size: i64,
+        modified: DateTime<Utc>,
+        props: &Props,
+    ) {
         let Some(info) = self.repos.get(&repo).filter(|i| !i.container) else {
             return;
         };
@@ -453,11 +466,18 @@ fn admits(scope: &ReadScope, repos: &HashMap<Uuid, RepoInfo>, f: &FileRef) -> bo
 }
 
 /// The versions of `pkg` the caller sees, each with its visible files.
-fn visible<'a>(index: &'a Index, scope: &ReadScope, pkg: &'a Pkg) -> Vec<(&'a str, Vec<&'a FileRef>)> {
+fn visible<'a>(
+    index: &'a Index,
+    scope: &ReadScope,
+    pkg: &'a Pkg,
+) -> Vec<(&'a str, Vec<&'a FileRef>)> {
     pkg.versions
         .iter()
         .filter_map(|(v, files)| {
-            let seen: Vec<&FileRef> = files.iter().filter(|f| admits(scope, &index.repos, f)).collect();
+            let seen: Vec<&FileRef> = files
+                .iter()
+                .filter(|f| admits(scope, &index.repos, f))
+                .collect();
             (!seen.is_empty()).then_some((v.as_str(), seen))
         })
         .collect()
@@ -476,7 +496,9 @@ const fn is_false(b: &bool) -> bool {
 }
 
 fn is_skill(path: &str) -> bool {
-    path.rsplit('/').next().is_some_and(|f| f.eq_ignore_ascii_case("SKILL.md"))
+    path.rsplit('/')
+        .next()
+        .is_some_and(|f| f.eq_ignore_ascii_case("SKILL.md"))
 }
 
 /// One row of the package list.
@@ -532,6 +554,10 @@ pub struct ListQuery {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListBody {
+    /// Every package the caller can see, before `q`, `type` and `repo`:
+    /// the web tells "nothing here" from "no match" by it.
+    pub all: usize,
+    /// The packages left after the filters; `packages` is one page of them.
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
@@ -558,11 +584,13 @@ pub fn list_body(index: &Index, scope: &ReadScope, q: &ListQuery) -> ListBody {
     let mut types = BTreeSet::new();
     let mut repositories = BTreeSet::new();
     let mut rows = Vec::new();
+    let mut all = 0;
     for pkg in &index.pkgs {
         let versions = visible(index, scope, pkg);
         if versions.is_empty() {
             continue;
         }
+        all += 1;
         let r = row(index, pkg, &versions);
         types.insert((pkg.label.clone(), pkg.kind.clone()));
         repositories.extend(r.repos.iter().cloned());
@@ -577,6 +605,7 @@ pub fn list_body(index: &Index, scope: &ReadScope, q: &ListQuery) -> ListBody {
     let offset = q.offset.unwrap_or(0).min(rows.len());
     let total = rows.len();
     ListBody {
+        all,
         total,
         offset,
         limit,
@@ -636,7 +665,10 @@ pub fn package_view<'a>(
     kind: &str,
     name: &str,
 ) -> Option<(PackageView, Vec<&'a FileRef>)> {
-    let pkg = index.pkgs.iter().find(|p| p.kind == kind && p.name == name)?;
+    let pkg = index
+        .pkgs
+        .iter()
+        .find(|p| p.kind == kind && p.name == name)?;
     let mut versions = visible(index, scope, pkg);
     if versions.is_empty() {
         return None;
@@ -658,7 +690,11 @@ pub fn package_view<'a>(
                 files: files
                     .iter()
                     .map(|f| FileView {
-                        repo: index.repos.get(&f.repo).map(|r| r.key.clone()).unwrap_or_default(),
+                        repo: index
+                            .repos
+                            .get(&f.repo)
+                            .map(|r| r.key.clone())
+                            .unwrap_or_default(),
                         path: f.path.clone(),
                         name: f.path.rsplit('/').next().unwrap_or_default().to_string(),
                         size: f.size,
@@ -688,25 +724,28 @@ pub fn package_view<'a>(
 
 /// Every repository but the virtual ones, with its package type.
 async fn load_repos(state: &SharedState) -> ApiResult<HashMap<Uuid, RepoInfo>> {
-    let rows: Vec<(Uuid, String, String, String)> = arsenal_store::query_as(
-        "SELECT id, key, format::text, repo_type::text FROM repositories",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(db_err)?;
-    let compat: HashMap<Uuid, (String, String)> = arsenal_store::query_as::<_, (Uuid, String, String)>(
-        "SELECT repository_id, rclass, package_type FROM compat_repo_config",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(db_err)?
-    .into_iter()
-    .map(|(id, rclass, pt)| (id, (rclass, pt)))
-    .collect();
+    let rows: Vec<(Uuid, String, String, String)> =
+        arsenal_store::query_as("SELECT id, key, format::text, repo_type::text FROM repositories")
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
+    let compat: HashMap<Uuid, (String, String)> =
+        arsenal_store::query_as::<_, (Uuid, String, String)>(
+            "SELECT repository_id, rclass, package_type FROM compat_repo_config",
+        )
+        .fetch_all(&state.db)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|(id, rclass, pt)| (id, (rclass, pt)))
+        .collect();
     Ok(rows
         .into_iter()
         .filter_map(|(id, key, format, repo_type)| {
-            let (rclass, stored) = compat.get(&id).cloned().unwrap_or((repo_type, String::new()));
+            let (rclass, stored) = compat
+                .get(&id)
+                .cloned()
+                .unwrap_or((repo_type, String::new()));
             if rclass.eq_ignore_ascii_case("virtual") {
                 return None;
             }
@@ -1052,42 +1091,85 @@ mod tests {
     fn coordinates_follow_the_web_rules() {
         let none = Props::new();
         let at = |kind: &str, path: &str| coordinates_of(kind, path, &none);
-        assert_eq!(at("maven", "org/acme/demo/1.2.0/demo-1.2.0.jar"), c("org.acme:demo", "1.2.0"));
+        assert_eq!(
+            at("maven", "org/acme/demo/1.2.0/demo-1.2.0.jar"),
+            c("org.acme:demo", "1.2.0")
+        );
         assert_eq!(at("maven", "org/acme/demo/maven-metadata.xml"), None);
         assert_eq!(at("maven", "org/acme/demo/1.2.0/demo-1.2.0.jar.sha1"), None);
         assert_eq!(at("maven", "com/example-1.0.jar"), None);
-        assert_eq!(at("npm", "lodash/lodash-4.17.21.tgz"), c("lodash", "4.17.21"));
-        assert_eq!(at("npm", "@scope/pkg/-/pkg-1.0.0-beta.1.tgz"), c("@scope/pkg", "1.0.0-beta.1"));
+        assert_eq!(
+            at("npm", "lodash/lodash-4.17.21.tgz"),
+            c("lodash", "4.17.21")
+        );
+        assert_eq!(
+            at("npm", "@scope/pkg/-/pkg-1.0.0-beta.1.tgz"),
+            c("@scope/pkg", "1.0.0-beta.1")
+        );
         assert_eq!(at("npm", "lodash-4.17.21.tgz"), c("lodash", "4.17.21"));
         assert_eq!(at("npm", "x/-/other-1.tgz"), None);
         assert_eq!(
-            coordinates_of("npm", "x/-/x-1.tgz", &props(&[("npm.name", "real"), ("npm.version", "2.0.0")])),
+            coordinates_of(
+                "npm",
+                "x/-/x-1.tgz",
+                &props(&[("npm.name", "real"), ("npm.version", "2.0.0")])
+            ),
             c("real", "2.0.0")
         );
-        assert_eq!(at("pypi", "requests/2.32.0/requests-2.32.0.tar.gz"), c("requests", "2.32.0"));
-        assert_eq!(at("pypi", "simple/x/requests-2.32.0-py3-none-any.whl"), c("requests", "2.32.0"));
         assert_eq!(
-            coordinates_of("pypi", "x/y.whl", &props(&[("pypi.name", "n"), ("pypi.version", "1")])),
+            at("pypi", "requests/2.32.0/requests-2.32.0.tar.gz"),
+            c("requests", "2.32.0")
+        );
+        assert_eq!(
+            at("pypi", "simple/x/requests-2.32.0-py3-none-any.whl"),
+            c("requests", "2.32.0")
+        );
+        assert_eq!(
+            coordinates_of(
+                "pypi",
+                "x/y.whl",
+                &props(&[("pypi.name", "n"), ("pypi.version", "1")])
+            ),
             c("n", "1")
         );
         assert_eq!(at("pypi", "misc/notes.txt"), None);
         assert_eq!(at("helm", "demo-0.3.0.tgz"), c("demo", "0.3.0"));
         assert_eq!(
-            coordinates_of("helm", "x.tgz", &props(&[("chart.name", " "), ("helm.name", "h"), ("helm.version", "9")])),
+            coordinates_of(
+                "helm",
+                "x.tgz",
+                &props(&[
+                    ("chart.name", " "),
+                    ("helm.name", "h"),
+                    ("helm.version", "9")
+                ])
+            ),
             c("h", "9")
         );
         assert_eq!(at("helm", "index.yaml"), None);
         assert_eq!(at("debian", "pool/hello_1.0_amd64.deb"), c("hello", "1.0"));
-        assert_eq!(at("cran", "src/contrib/mypkg_1.0.tar.gz"), c("mypkg", "1.0"));
+        assert_eq!(
+            at("cran", "src/contrib/mypkg_1.0.tar.gz"),
+            c("mypkg", "1.0")
+        );
         assert_eq!(at("cran", "src/contrib/mypkg.tar.gz"), None);
-        assert_eq!(at("conda", "noarch/my-tool-1.0-py_0.tar.bz2"), c("my-tool", "1.0"));
+        assert_eq!(
+            at("conda", "noarch/my-tool-1.0-py_0.tar.bz2"),
+            c("my-tool", "1.0")
+        );
         assert_eq!(at("conda", "noarch/repodata.json"), None);
-        assert_eq!(at("generic", "pdf-tools/1.0.0/SKILL.md"), c("pdf-tools", "1.0.0"));
+        assert_eq!(
+            at("generic", "pdf-tools/1.0.0/SKILL.md"),
+            c("pdf-tools", "1.0.0")
+        );
         assert_eq!(at("generic", "tool-2.1.zip"), c("tool", "2.1"));
         assert_eq!(at("generic", "release.zip"), None);
         assert_eq!(at("generic", ""), None);
         assert_eq!(
-            coordinate_keys().iter().filter(|k| k.starts_with("rpm.metadata.")).count(),
+            coordinate_keys()
+                .iter()
+                .filter(|k| k.starts_with("rpm.metadata."))
+                .count(),
             3
         );
     }
@@ -1114,7 +1196,9 @@ mod tests {
         assert!(!m.is_match("reqs"));
         let q = wildcard("a?c").unwrap();
         assert!(q.is_match("xabcx") && !q.is_match("ac"));
-        assert!(wildcard("a.b").unwrap().is_match("a.b") && !wildcard("a.b").unwrap().is_match("axb"));
+        assert!(
+            wildcard("a.b").unwrap().is_match("a.b") && !wildcard("a.b").unwrap().is_match("axb")
+        );
         assert!(wildcard("  ").is_none());
     }
 
@@ -1186,10 +1270,25 @@ mod tests {
     #[test]
     fn the_index_groups_files_and_tags_into_packages() {
         let index = sample();
-        let names: Vec<(&str, &str)> = index.pkgs.iter().map(|p| (p.kind.as_str(), p.name.as_str())).collect();
-        assert_eq!(names, [("docker", "lvmit/app"), ("generic", "secret"), ("generic", "tool")]);
+        let names: Vec<(&str, &str)> = index
+            .pkgs
+            .iter()
+            .map(|p| (p.kind.as_str(), p.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("docker", "lvmit/app"),
+                ("generic", "secret"),
+                ("generic", "tool")
+            ]
+        );
         let app = &index.pkgs[0];
-        assert_eq!(app.versions.keys().collect::<Vec<_>>(), ["1.0"], "a digest reference is no version");
+        assert_eq!(
+            app.versions.keys().collect::<Vec<_>>(),
+            ["1.0"],
+            "a digest reference is no version"
+        );
         let m = &app.versions["1.0"][0];
         assert_eq!(m.path, "lvmit/app/1.0/manifest.json");
         assert_eq!(m.size, 700);
@@ -1199,15 +1298,33 @@ mod tests {
         assert_eq!(
             body.types,
             [
-                TypeFacet { kind: "docker".into(), label: "Docker".into() },
-                TypeFacet { kind: "generic".into(), label: "Generic".into() }
+                TypeFacet {
+                    kind: "docker".into(),
+                    label: "Docker".into()
+                },
+                TypeFacet {
+                    kind: "generic".into(),
+                    label: "Generic".into()
+                }
             ]
         );
         assert_eq!(body.repositories, ["docker", "libs", "team"]);
         let tool = &body.packages[2];
         assert_eq!(
-            (tool.latest.as_str(), tool.version_count, tool.repos.clone(), tool.modified, tool.skill),
-            ("2.0", 3, vec!["libs".to_string(), "team".to_string()], Some(at(9)), true)
+            (
+                tool.latest.as_str(),
+                tool.version_count,
+                tool.repos.clone(),
+                tool.modified,
+                tool.skill
+            ),
+            (
+                "2.0",
+                3,
+                vec!["libs".to_string(), "team".to_string()],
+                Some(at(9)),
+                true
+            )
         );
         let json = serde_json::to_value(&body.packages[0]).unwrap();
         assert_eq!(json["type"], "docker");
@@ -1219,23 +1336,57 @@ mod tests {
     #[test]
     fn filters_and_pages_narrow_the_rows_not_the_choices() {
         let index = sample();
-        let q = |q: Option<&str>, kind: Option<&str>, repo: Option<&str>, offset, limit| ListQuery {
-            q: q.map(String::from),
-            kind: kind.map(String::from),
-            repo: repo.map(String::from),
-            offset,
-            limit,
-            ..Default::default()
+        let q =
+            |q: Option<&str>, kind: Option<&str>, repo: Option<&str>, offset, limit| ListQuery {
+                q: q.map(String::from),
+                kind: kind.map(String::from),
+                repo: repo.map(String::from),
+                offset,
+                limit,
+                ..Default::default()
+            };
+        let names = |b: &ListBody| {
+            b.packages
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
         };
-        let names = |b: &ListBody| b.packages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         let all = everyone();
         let b = list_body(&index, &all, &q(Some("T*L"), None, None, None, None));
         assert_eq!(names(&b), ["tool"]);
+        assert_eq!(
+            (b.all, b.total),
+            (3, 1),
+            "all counts every visible package, total only the matches"
+        );
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(
+            (json["all"].as_u64(), json["total"].as_u64()),
+            (Some(3), Some(1)),
+            "the web reads `all` for its empty state"
+        );
         assert_eq!(b.types.len(), 2, "the choices cover every visible package");
-        assert_eq!(names(&list_body(&index, &all, &q(None, Some("docker"), None, None, None))), ["lvmit/app"]);
-        assert_eq!(names(&list_body(&index, &all, &q(None, Some(""), Some("team"), None, None))), ["secret", "tool"]);
+        assert_eq!(
+            names(&list_body(
+                &index,
+                &all,
+                &q(None, Some("docker"), None, None, None)
+            )),
+            ["lvmit/app"]
+        );
+        assert_eq!(
+            names(&list_body(
+                &index,
+                &all,
+                &q(None, Some(""), Some("team"), None, None)
+            )),
+            ["secret", "tool"]
+        );
         let page = list_body(&index, &all, &q(None, None, None, Some(1), Some(1)));
-        assert_eq!((page.total, page.offset, page.limit, names(&page)), (3, 1, 1, vec!["secret".to_string()]));
+        assert_eq!(
+            (page.total, page.offset, page.limit, names(&page)),
+            (3, 1, 1, vec!["secret".to_string()])
+        );
         let past = list_body(&index, &all, &q(None, None, None, Some(99), Some(0)));
         assert_eq!((past.offset, past.limit, past.packages.len()), (3, 1, 0));
         let big = list_body(&index, &all, &q(None, None, None, None, Some(10_000)));
@@ -1249,14 +1400,19 @@ mod tests {
         let b = list_body(&index, &only_libs, &ListQuery::default());
         assert_eq!(b.repositories, ["libs"]);
         assert_eq!(b.packages[0].name, "tool");
-        assert_eq!((b.packages[0].latest.as_str(), b.packages[0].version_count), ("1.10", 2));
+        assert_eq!(
+            (b.packages[0].latest.as_str(), b.packages[0].version_count),
+            ("1.10", 2)
+        );
 
         // A path-scoped grant: only its paths, and never a container repository.
         let section = crate::compat::security::permissions::Section {
             repositories: vec!["team".into()],
             include: vec!["tool/**".into()],
             exclude: vec![],
-            users: [("u".to_string(), vec!["r".to_string()])].into_iter().collect(),
+            users: [("u".to_string(), vec!["r".to_string()])]
+                .into_iter()
+                .collect(),
             groups: Default::default(),
         };
         let paths = scope(&[
@@ -1264,7 +1420,13 @@ mod tests {
             (DOCKER, "docker", RepoScope::Paths(vec![section])),
         ]);
         let b = list_body(&index, &paths, &ListQuery::default());
-        assert_eq!(b.packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["tool"]);
+        assert_eq!(
+            b.packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tool"]
+        );
         assert_eq!(b.repositories, ["team"]);
     }
 
@@ -1273,18 +1435,33 @@ mod tests {
         let index = sample();
         let (view, refs) = package_view(&index, &everyone(), "generic", "tool").unwrap();
         assert_eq!(
-            view.versions.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(),
+            view.versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
             ["2.0", "1.10", "1.0"]
         );
         let v110 = &view.versions[1];
-        assert_eq!(v110.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["SKILL.md", "tool.zip"]);
-        assert_eq!((v110.size, v110.skill, v110.modified), (21, true, Some(at(3))));
+        assert_eq!(
+            v110.files
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            ["SKILL.md", "tool.zip"]
+        );
+        assert_eq!(
+            (v110.size, v110.skill, v110.modified),
+            (21, true, Some(at(3)))
+        );
         assert_eq!(refs.len(), 4);
         assert_eq!(refs[0].path, "tool/2.0/tool.zip");
         assert!(package_view(&index, &everyone(), "generic", "nope").is_none());
         let only_docker = scope(&[(DOCKER, "docker", RepoScope::Whole)]);
         assert!(package_view(&index, &only_docker, "generic", "tool").is_none());
         let (app, _) = package_view(&index, &only_docker, "docker", "lvmit/app").unwrap();
-        assert_eq!((app.latest.as_str(), app.versions[0].files[0].repo.as_str()), ("1.0", "docker"));
+        assert_eq!(
+            (app.latest.as_str(), app.versions[0].files[0].repo.as_str()),
+            ("1.0", "docker")
+        );
     }
 }
