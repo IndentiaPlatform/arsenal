@@ -808,9 +808,39 @@ impl Engine {
     }
 }
 
+/// A column the filter binds by equality: the expression it must equal, and a
+/// text literal the filter concatenates in front of it (`'p' || a.col = e`).
+struct Probe<'a> {
+    expr: &'a Expr,
+    prefix: Option<&'a str>,
+}
+
+/// `alias.col`, or `'literal' || alias.col` with the literal returned.
+fn column_side<'a>(e: &'a Expr, alias: &str, col: &str) -> Option<Option<&'a str>> {
+    match e {
+        Expr::Nested(e) => column_side(e, alias, col),
+        Expr::CompoundIdentifier(ids) => (ids.len() == 2
+            && ids[0].value.eq_ignore_ascii_case(alias)
+            && ids[1].value.eq_ignore_ascii_case(col))
+        .then_some(None),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::StringConcat,
+            right,
+        } => match (left.as_ref(), column_side(right, alias, col)) {
+            (Expr::Value(v), Some(None)) => match &v.value {
+                Value::SingleQuotedString(p) => Some(Some(p.as_str())),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 // Resolve simple equality terms against already-bound relations. The full
 // predicate is still evaluated for the candidate, including all ACL filters.
-fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<&'a Expr> {
+fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Probe<'a>> {
     fn bound(e: &Expr, alias: &str) -> bool {
         match e {
             Expr::Value(_) => true,
@@ -839,13 +869,10 @@ fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<&'a Expr> {
             right,
         } => {
             for (a, b) in [(left, right), (right, left)] {
-                if let Expr::CompoundIdentifier(ids) = a.as_ref()
-                    && ids.len() == 2
-                    && ids[0].value.eq_ignore_ascii_case(alias)
-                    && ids[1].value.eq_ignore_ascii_case(col)
+                if let Some(prefix) = column_side(a, alias, col)
                     && bound(b, alias)
                 {
-                    return Some(b);
+                    return Some(Probe { expr: b, prefix });
                 }
             }
             None
@@ -854,6 +881,20 @@ fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<&'a Expr> {
     }
 }
 impl Engine {
+    /// The column value a probe asks for, or `None` when no row can match:
+    /// `'p' || col` is text that starts with `p` (or NULL), and text equals
+    /// only identical text, so a bound value that is not text starting with
+    /// `p` rules every row out.
+    fn probe(&mut self, c: &Context, p: &Probe) -> Result<Option<Cell>> {
+        let v = self.eval(c, p.expr)?;
+        let Some(prefix) = p.prefix else {
+            return Ok(Some(v));
+        };
+        Ok(match v {
+            Cell::Text(s) => s.strip_prefix(prefix).map(|rest| Cell::Text(rest.into())),
+            _ => None,
+        })
+    }
     fn lookup(
         &mut self,
         table: &str,
@@ -882,10 +923,13 @@ impl Engine {
             else {
                 continue;
             };
-            let values = args
-                .iter()
-                .map(|arg| self.eval(c, arg))
-                .collect::<Result<Vec<_>>>()?;
+            let mut values = vec![];
+            for arg in &args {
+                match self.probe(c, arg)? {
+                    Some(v) => values.push(v),
+                    None => return Ok(Some(vec![])),
+                }
+            }
             // Numeric comparisons permit cross-type equality. Only use the index
             // for exact text keys so the optimization cannot exclude a valid match.
             if !values.iter().all(|v| matches!(v, Cell::Text(_))) {
@@ -916,11 +960,16 @@ impl Engine {
         let mut cols = vec![];
         let mut values = vec![];
         for (i, field) in CAT.tables[table].fields.iter().enumerate() {
-            if let Some(arg) = equality(filter, alias, field)
-                && let Ok(v @ Cell::Text(_)) = self.eval(c, arg)
-            {
-                cols.push(i);
-                values.push(v);
+            let Some(arg) = equality(filter, alias, field) else {
+                continue;
+            };
+            match self.probe(c, &arg) {
+                Ok(Some(v @ Cell::Text(_))) => {
+                    cols.push(i);
+                    values.push(v);
+                }
+                Ok(None) => return Ok(Some(vec![])),
+                _ => {}
             }
         }
         if cols.is_empty() {

@@ -502,6 +502,47 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_equality_reads_match_a_full_scan() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(64)))])
+            .unwrap();
+        // Each filter is run as written (index-served) and wrapped in a
+        // function the index cannot see through (full scan); both must agree.
+        let count = |v: &mut View, filter: &str| {
+            let n = |v: &mut View, f: &str| {
+                let sql = format!(
+                    "SELECT COUNT(*) AS n FROM compat_permission_targets t WHERE EXISTS \
+                     (SELECT 1 FROM compat_permission_principals p WHERE {f})"
+                );
+                v.run(&sql, vec![]).unwrap().rows[0].get::<i64, _>("n")
+            };
+            let indexed = n(v, filter);
+            let scanned = n(v, &format!("coalesce({filter}, false)"));
+            assert_eq!(indexed, scanned, "{filter}");
+            indexed
+        };
+        // The column side on either hand of `=`; bound side a plain column or
+        // a concatenation itself.
+        assert_eq!(count(&mut v, "'x' || p.target = 'x' || t.name"), 64);
+        assert_eq!(count(&mut v, "'x' || t.name = ('x' || p.target)"), 64);
+        assert_eq!(count(&mut v, "'tar' || p.target = 'tar' || t.name"), 64);
+        // The bound value does not start with the prefix: nothing matches.
+        assert_eq!(count(&mut v, "'x' || p.target = t.name"), 0);
+        // It starts with the prefix but the rest matches no row.
+        assert_eq!(count(&mut v, "'target-' || p.name = t.name"), 0);
+        // A fully bound primary key reached through a prefix, and one whose
+        // prefix rules it out.
+        let pkey = |prefix: &str| {
+            format!(
+                "'{prefix}' || p.target = 'ttarget-3' AND p.kind = 'user' AND p.name = 'u3' \
+                 AND t.name = 'target-3'"
+            )
+        };
+        assert_eq!(count(&mut v, &pkey("t")), 1);
+        assert_eq!(count(&mut v, &pkey("q")), 0);
+    }
+
+    #[test]
     fn v1_revision_replay_preserves_ids_and_rejects_partial_updates() {
         let mut v = View::new().unwrap();
         let change = json!({"table":"advisory_deltas","id":43,"fields":[43,"maven","sample","[]",0,"2026-03-01T10:00:00.000000Z",null]});
