@@ -76,6 +76,22 @@ describe("repository list model", () => {
     expect(editUrl({ key: "a b", rclass: "remote" }, "multi-site")).toBe("/admin/repositories/remote/a%20b/edit?tab=multi-site");
   });
 
+  it("adds each repository's files and size from the storage summary, and leaves them unknown without one", () => {
+    const list = [
+      { key: "docker-hosted", type: "LOCAL", packageType: "Docker" },
+      { key: "docker-group", type: "VIRTUAL", packageType: "Docker" },
+    ];
+    const usage = [{ key: "docker-hosted", type: "local", packageType: "docker", files: 56512, bytes: 12_701_965_806_581 }];
+    expect(buildRows(list, new Map(), undefined, usage).map((r) => [r.key, r.files, r.bytes])).toEqual([
+      ["docker-hosted", 56512, 12_701_965_806_581],
+      ["docker-group", undefined, undefined],
+    ]);
+    expect(buildRows(list, new Map(), undefined).map((r) => [r.files, r.bytes])).toEqual([
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+  });
+
   it("keeps the 20 most recently viewed repositories, newest first, without duplicates", () => {
     expect(readRecentRepos()).toEqual([]);
     for (let i = 0; i < 25; i++) recordRecentRepo(`r${i}`);
@@ -105,6 +121,25 @@ describe("/admin/repositories", () => {
     expect(within(await rowOf("cran-local")).getByText("Resolution off")).toBeInTheDocument();
     expect(within(await rowOf("helm-local")).getByText("Active")).toBeInTheDocument();
     expect(screen.getByText(`${mockRepos.length} repositories`)).toBeInTheDocument();
+  });
+
+  it("shows each repository's files and size from the storage summary, without holding the table for it", async () => {
+    renderApp("/admin/repositories");
+    const release = await rowOf("libs-release-local");
+    expect(screen.getByRole("columnheader", { name: /Files/ })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /Size/ })).toBeInTheDocument();
+    await waitFor(() => expect(within(release).getByText("2,5 GB")).toBeInTheDocument());
+    expect(within(release).getByText("12")).toBeInTheDocument();
+    expect(screen.getByTitle(/counts once per image/)).toBeInTheDocument();
+  });
+
+  it("keeps the list when the storage summary fails, with no files or size", async () => {
+    server.use(http.get("*/artifactory/api/storageinfo", () => HttpResponse.json({ errors: [{ status: 403, message: "Forbidden" }] }, { status: 403 })));
+    renderApp("/admin/repositories");
+    const release = await rowOf("libs-release-local");
+    await waitFor(() => expect(within(release).getAllByText("—").length).toBeGreaterThanOrEqual(2));
+    expect(within(release).queryByText("2,5 GB")).not.toBeInTheDocument();
+    expect(await keysShown()).toHaveLength(mockRepos.length);
   });
 
   it("shows one class per tab, kept in the URL", async () => {

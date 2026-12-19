@@ -11,6 +11,7 @@ import type { ColumnDef } from "@tanstack/react-table";
 import { Activity, ChevronDown, FolderSymlink, Globe, HardDrive, Layers, MoreHorizontal, Network, Pencil, Plus, Settings2, Share2, Trash2, Zap } from "lucide-react";
 import { createElement, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
+import { formatBytes } from "@indentia/ui/file-browser";
 import { DataTable, FilterBar, type FilterDef } from "@indentia/ui/ops/data";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { Alert, AlertDescription } from "@indentia/ui/primitives/alert";
@@ -45,6 +46,7 @@ import { useI18n } from "../i18n/i18n";
 import type { MessageKey } from "../i18n/messages";
 import { formatDate } from "../packages/PackagesPage";
 import { wildcardMatcher } from "../search/model";
+import { repositoryUsages } from "../projects/model";
 import { ProjectSharingDialog, sharingServed } from "../projects/SharingDialogs";
 import { SetMeUpDialog } from "../setmeup/SetMeUpDialog";
 import { FederationStatusDialog } from "./FederationStatusDialog";
@@ -83,13 +85,21 @@ function useRepositoryRows(view: RepoView, pkg: string | undefined) {
   const configs = useQuery(queries.repositoryConfigurations());
   // Last activity is extra information: the table does not wait for it or fail on it.
   const activity = useQuery(queries.repositoryActivity());
+  // Files and size are extra information too. The storage summary is slow on a large
+  // registry (it counts every file), so a minute-old answer is good enough.
+  const storage = useQuery({ ...queries.storageInfo(), staleTime: 60_000 });
+  const usage = useMemo(() => (storage.data ? repositoryUsages(storage.data) : undefined), [storage.data]);
   const index = useMemo(() => configIndex(configs.data), [configs.data]);
-  const rows = useMemo(() => buildRows(list.data?.items ?? [], index, activity.data), [list.data, index, activity.data]);
+  const rows = useMemo(
+    () => buildRows(list.data?.items ?? [], index, activity.data, usage),
+    [list.data, index, activity.data, usage],
+  );
   const failed = [all, list, configs].find((q) => q.isError);
   return {
     project,
     all: all.data?.items ?? [],
     rows,
+    usagePending: storage.isPending,
     isPending: all.isPending || list.isPending || configs.isPending,
     error: failed?.error,
     retry: () => void failed?.refetch(),
@@ -105,7 +115,9 @@ export function RepositoriesAdminPage() {
   const pkg = params.get("pkg") || undefined;
   const pageParam = Number(params.get("page") ?? 1);
 
-  const { project, all, rows, isPending, error, retry } = useRepositoryRows(view, pkg);
+  const { project, all, rows, usagePending, isPending, error, retry } = useRepositoryRows(view, pkg);
+  /** A files or size cell: the value, "…" while the storage summary loads, "—" when it has none. */
+  const usageCell = (v: number | undefined, format: (n: number) => string) => (v === undefined ? (usagePending ? "…" : "—") : format(v));
   const [recent, setRecent] = useState(readRecentRepos);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [setupFor, setSetupFor] = useState<string>();
@@ -227,6 +239,18 @@ export function RepositoriesAdminPage() {
     ...(showClass
       ? [{ id: "class", accessorFn: (r: RepoRow) => t(VIEW_KEYS[r.rclass]), header: t("repos.col.class") } as ColumnDef<RepoRow, unknown>]
       : []),
+    {
+      id: "files",
+      accessorFn: (r) => r.files ?? -1,
+      header: t("repos.col.files"),
+      cell: ({ row }) => <span className="tabular-nums">{usageCell(row.original.files, (n) => n.toLocaleString(locale))}</span>,
+    },
+    {
+      id: "size",
+      accessorFn: (r) => r.bytes ?? -1,
+      header: () => <span title={t("repos.col.sizeHint")}>{t("repos.col.size")}</span>,
+      cell: ({ row }) => <span className="tabular-nums">{usageCell(row.original.bytes, formatBytes)}</span>,
+    },
     {
       id: "lastActivity",
       accessorFn: (r) => r.lastActivity ?? "",
