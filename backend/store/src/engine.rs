@@ -237,6 +237,8 @@ pub(crate) struct Engine {
     functions: plan::Functions,
     events: Events,
     args: Vec<Cell>,
+    /// `= ANY($n)` member sets of the running statement, by placeholder.
+    members: HashMap<String, Arc<eval::MemberSet>>,
     ctes: HashMap<String, Relation>,
     keys: HashMap<String, KeyMaps>,
     eq_index: EqIndex,
@@ -269,6 +271,7 @@ impl Engine {
             stack: vec![],
             named: vec![],
             args: vec![],
+            members: HashMap::new(),
             ctes: HashMap::new(),
             keys: HashMap::new(),
             eq_index: HashMap::new(),
@@ -417,6 +420,7 @@ impl Engine {
             Ok(r)
         });
         self.args.clear();
+        self.members.clear();
         self.ctes.clear();
         self.active.clear();
         match result {

@@ -891,6 +891,54 @@ mod tests {
         assert_eq!(count(&mut v, principals, "principal_id = 'm'"), 2);
     }
 
+    /// `= ANY($n)` decodes its list once per statement and looks text up by
+    /// hash: the answer must equal evaluating the same list inline, row by
+    /// row, for every kind of member, and a list must not outlive its statement.
+    #[test]
+    fn a_bound_member_list_answers_like_an_inline_one() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(16)))])
+            .unwrap();
+        // `coalesce` keeps the term away from the index probe, so every row
+        // evaluates it.
+        let n = |v: &mut View, filter: &str, args: Vec<Cell>| {
+            let sql = format!(
+                "SELECT COUNT(*) AS n FROM compat_permission_principals \
+                 WHERE coalesce({filter}, false)"
+            );
+            v.run(&sql, args).unwrap().rows[0].get::<i64, _>("n")
+        };
+        let lists = [
+            r#"["u1","u2","nope"]"#,
+            r#"["u1",null]"#,
+            "[]",
+            "[null]",
+            "[1,2]",
+            r#"["u3",3]"#,
+        ];
+        let mut found = vec![];
+        for list in lists {
+            for not in ["", "NOT "] {
+                let term = format!("name {not}IN (SELECT value FROM json_each(%))");
+                let inline = n(&mut v, &term.replace('%', &format!("'{list}'")), vec![]);
+                let bound = n(&mut v, &term.replace('%', "$1"), vec![list.encode()]);
+                assert_eq!(bound, inline, "{term} with {list}");
+                found.push(bound);
+            }
+        }
+        // (IN, NOT IN) per list over u0..u15; a NULL member makes every
+        // non-member unknown.
+        assert_eq!(found, [2, 14, 1, 0, 0, 16, 0, 0, 0, 16, 1, 15]);
+        let two = "name = ANY($1) AND target = ANY($2)";
+        let args = vec![r#"["u1","u2"]"#.encode(), r#"["target-2"]"#.encode()];
+        assert_eq!(n(&mut v, two, args), 1);
+        // The next statement binds a new list; the previous one is gone.
+        assert_eq!(n(&mut v, "name = ANY($1)", vec![r#"["u4"]"#.encode()]), 1);
+        let three = r#"["u4","u5","u6"]"#.encode();
+        assert_eq!(n(&mut v, "name = ANY($1)", vec![three]), 3);
+        assert_eq!(n(&mut v, "name <> ALL($1)", vec![r#"["u4"]"#.encode()]), 15);
+    }
+
     fn signing_key(v: &mut View, id: &str, from: Option<&str>) -> Result<Response> {
         v.run(
             "INSERT INTO signing_keys(id, name, key_type, public_key_pem, private_key_enc, \

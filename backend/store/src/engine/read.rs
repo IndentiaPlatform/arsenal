@@ -1047,7 +1047,7 @@ enum Members<'a> {
 
 /// The bound argument of exactly `SELECT value FROM json_each(x)`. Comparing
 /// the rendering rules out any WHERE, LIMIT, ORDER BY or join.
-fn json_values(q: &Query) -> Option<&Expr> {
+pub(super) fn json_values(q: &Query) -> Option<&Expr> {
     let SetExpr::Select(s) = q.body.as_ref() else {
         return None;
     };
@@ -1104,12 +1104,15 @@ impl Engine {
     fn members(&mut self, c: &Context, m: &Members) -> Result<Vec<Cell>> {
         let values = match m {
             Members::List(list) => self.values(c, list)?,
-            Members::Values(q) => self
-                .query(q, c)?
-                .rows
-                .iter()
-                .filter_map(|r| r.first().cloned())
-                .collect(),
+            Members::Values(q) => match self.bound_members(c, q)? {
+                Some(set) => set.items.clone(),
+                None => self
+                    .query(q, c)?
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.first().cloned())
+                    .collect(),
+            },
         };
         Ok(values.into_iter().filter(|v| !v.null()).collect())
     }
