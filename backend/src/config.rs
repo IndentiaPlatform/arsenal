@@ -7944,6 +7944,15 @@ mod tests {
                  pods are. Phase 2 (#3434)",
             ),
             (
+                "Dockerfile.registry-worker",
+                "NOT arbitrary-UID compatible: the Node.js registry worker runs \
+                 as `adduser -u 1001`, primary GID 1001, because the native API \
+                 writes its private blobs readable by UID 1001 only. Under \
+                 restricted-v2 an arbitrary UID in GID 0 cannot read them. The \
+                 Helm chart pins runAsUser 1001 for this pod instead. Moving it \
+                 into OPENSHIFT_RUNTIME needs the blobs group-readable by GID 0",
+            ),
+            (
                 "Dockerfile.backend.dev",
                 "hot-reload development image, not a cluster workload",
             ),
