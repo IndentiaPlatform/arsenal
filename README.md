@@ -6,6 +6,8 @@
 
 An enterprise-grade, open-source artifact registry supporting **45+ package formats**. Built with Rust.
 
+Arsenal works with the free **IndentiaDB Community Edition** (no longer a trial; no license key required).
+
 ## Try it in five minutes
 
 ```sh
@@ -23,7 +25,9 @@ that are not published for your version are built from the checkout, which
 takes 20 to 40 minutes the first time. See [the quick start](#rust-distribution-quick-start)
 for details and the production checklist.
 
-> **IndentiaDB.** The bundled database is
+> **IndentiaDB Community Edition.** Arsenal works with the free **IndentiaDB
+> Community Edition** — this is no longer a time-limited trial, and no license
+> key is required. The bundled database is
 > `ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9`, pinned by commit so
 > every `docker compose up` runs the same build. If the package is not public
 > for your account, run `docker login ghcr.io` first. Set `INDENTIADB_IMAGE` to
@@ -32,6 +36,7 @@ for details and the production checklist.
 ## Rust distribution highlights
 
 - **45+ Package Formats** - Native protocol support for Maven, PyPI, NPM, Docker/OCI, Cargo, Go, Helm, and 38 more
+- **IndentiaDB Community Edition** - Uses the free Community Edition of IndentiaDB, with no license key or trial expiry
 - **WASM Plugin System** - Extend with custom format handlers via WebAssembly (WIT-based, Wasmtime runtime)
 - **Security Scanning** - Automated vulnerability detection with Trivy and Grype, policy engine, quarantine workflow
 - **[Registry operations](docs/registry-operations.md)** - Dragonfly image preheat, Xray-compatible reports, governance and runtime inventory. See [third-party data notices](THIRD_PARTY_NOTICES).
