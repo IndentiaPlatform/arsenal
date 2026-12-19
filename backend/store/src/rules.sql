@@ -74,7 +74,16 @@ END;
 CREATE TRIGGER artifact_origin_immutable BEFORE UPDATE OF origin ON artifacts
 WHEN OLD.origin IS NOT NULL AND OLD.origin<>'{}' AND (NEW.origin IS DISTINCT FROM OLD.origin)
  AND (json_type(OLD.origin,'$.upstream_url') IS DISTINCT FROM 'text' OR
-      NEW.origin IS DISTINCT FROM json_set(OLD.origin,'$.upstream_url',ak_normalize_upstream_url(OLD.origin->>'upstream_url'))) BEGIN
+      NEW.origin IS DISTINCT FROM json_set(OLD.origin,'$.upstream_url',ak_normalize_upstream_url(OLD.origin->>'upstream_url')))
+ -- One-way provenance backfill: an artifact imported before source metadata
+ -- was preserved was stamped `hosted` at insert. A backfill may relabel that
+ -- row `migration` in the same repository, but never the reverse and never
+ -- any other origin transition.
+ AND NOT (
+      json_type(OLD.origin,'$.kind')='text' AND (OLD.origin->>'kind')='hosted'
+      AND json_type(NEW.origin,'$.kind')='text' AND (NEW.origin->>'kind')='migration'
+      AND (NEW.origin->>'repository_key')=(OLD.origin->>'repository_key')
+ ) BEGIN
   SELECT registry_raise('artifact origin is immutable');
 END;
 CREATE TRIGGER artifact_deleted AFTER UPDATE OF is_deleted ON artifacts

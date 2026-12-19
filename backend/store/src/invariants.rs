@@ -332,6 +332,40 @@ fn origin_is_normalized_and_immutable_and_usage_tracks_deletion() {
         )
         .is_err()
     );
+    // A hosted origin may be relabelled migration by a source-metadata
+    // backfill (same repository); the reverse stays immutable.
+    let hosted_repo: String = v
+        .run(
+            "INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) \
+             VALUES ('Hosted','pkg-hosted','local','generic','/data','private') RETURNING id",
+            vec![],
+        )
+        .unwrap()
+        .rows[0]
+        .get(0);
+    let hosted_id = package(&mut v, &hosted_repo, "b/test").unwrap();
+    let hosted_origin: serde_json::Value = v
+        .run(
+            "SELECT origin FROM artifacts WHERE id=$1",
+            vec![hosted_id.encode()],
+        )
+        .unwrap()
+        .rows[0]
+        .get(0);
+    let hosted_text = hosted_origin.to_string();
+    let migration_text = hosted_text.replace("\"hosted\"", "\"migration\"");
+    v.run(
+        "UPDATE artifacts SET origin=$2 WHERE id=$1",
+        vec![hosted_id.encode(), migration_text.encode()],
+    )
+    .unwrap();
+    assert!(
+        v.run(
+            "UPDATE artifacts SET origin=$2 WHERE id=$1",
+            vec![hosted_id.encode(), hosted_text.encode()],
+        )
+        .is_err()
+    );
     let usage = "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id=$1";
     assert_eq!(
         v.run(usage, vec![repo.encode()]).unwrap().rows[0].get::<i64, _>(0),
