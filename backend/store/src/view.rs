@@ -891,6 +891,176 @@ mod tests {
         assert_eq!(count(&mut v, principals, "principal_id = 'm'"), 2);
     }
 
+    fn signing_key(v: &mut View, id: &str, from: Option<&str>) -> Result<Response> {
+        v.run(
+            "INSERT INTO signing_keys(id, name, key_type, public_key_pem, private_key_enc, \
+             rotated_from) VALUES ($1, $1, 'gpg', 'pem', X'00', $2)",
+            vec![id.encode(), from.encode()],
+        )
+    }
+
+    fn signing_keys(v: &mut View) -> Vec<String> {
+        v.run("SELECT id FROM signing_keys ORDER BY id", vec![])
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.get::<String, _>("id"))
+            .collect()
+    }
+
+    #[test]
+    fn deferred_reference_checks_cover_what_the_statement_changed() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(8)))])
+            .unwrap();
+        // Counted by a scan, not through an index.
+        let principals = |v: &mut View, target: &str| {
+            v.run(
+                "SELECT name FROM compat_permission_principals \
+                 WHERE coalesce(target = $1, false)",
+                vec![target.encode()],
+            )
+            .unwrap()
+            .rows
+            .len()
+        };
+        // ON DELETE CASCADE finds the children through the equality index,
+        // which later writes, rollbacks and cascades keep current.
+        v.run(
+            "DELETE FROM compat_permission_targets WHERE name = 'target-2'",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(principals(&mut v, "target-2"), 0);
+        v.run(
+            "INSERT INTO compat_permission_principals(target, kind, name, principal_id) \
+             VALUES ('target-4', 'group', 'extra', 'x')",
+            vec![],
+        )
+        .unwrap();
+        v.db.begin();
+        v.run(
+            "DELETE FROM compat_permission_principals WHERE name = 'u5'",
+            vec![],
+        )
+        .unwrap();
+        v.db.rollback();
+        for target in ["target-4", "target-5"] {
+            assert!(principals(&mut v, target) > 0);
+            v.run(
+                "DELETE FROM compat_permission_targets WHERE name = $1",
+                vec![target.encode()],
+            )
+            .unwrap();
+            assert_eq!(principals(&mut v, target), 0, "{target}");
+        }
+        // ON UPDATE CASCADE.
+        v.run(
+            "UPDATE compat_permission_targets SET name = 'moved' WHERE name = 'target-3'",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(principals(&mut v, "target-3"), 0);
+        assert_eq!(principals(&mut v, "moved"), 1);
+
+        let add = signing_key;
+        let keys = signing_keys;
+        add(&mut v, "a", None).unwrap();
+        add(&mut v, "b", Some("a")).unwrap();
+        add(&mut v, "c", None).unwrap();
+        assert!(add(&mut v, "d", Some("missing")).is_err());
+        // A key still referenced (NO ACTION) cannot go, and nothing changes.
+        let e = v
+            .run("DELETE FROM signing_keys WHERE id = 'a'", vec![])
+            .err()
+            .unwrap();
+        assert!(
+            e.to_string()
+                .contains("FOREIGN KEY constraint failed: signing_keys.signing_keys"),
+            "{e}"
+        );
+        assert_eq!(keys(&mut v), ["a", "b", "c"]);
+        // Nor when the reference is new in the same transaction.
+        v.db.begin();
+        add(&mut v, "e", Some("c")).unwrap();
+        assert!(
+            v.run("DELETE FROM signing_keys WHERE id = 'c'", vec![])
+                .is_err()
+        );
+        v.db.rollback();
+        // An unreferenced key can go, and so can a key with its referrers.
+        v.run("DELETE FROM signing_keys WHERE id = 'c'", vec![])
+            .unwrap();
+        v.run("DELETE FROM signing_keys WHERE id IN ('a', 'b')", vec![])
+            .unwrap();
+        assert!(keys(&mut v).is_empty());
+        // ON DELETE SET NULL keeps the child without the reference.
+        add(&mut v, "p", None).unwrap();
+        v.run(
+            "INSERT INTO users (id, username, email) VALUES ('u-1', 'signer', 's@example.invalid')",
+            vec![],
+        )
+        .unwrap();
+        v.run(
+            "UPDATE signing_keys SET created_by = 'u-1' WHERE id = 'p'",
+            vec![],
+        )
+        .unwrap();
+        v.run("DELETE FROM users WHERE id = 'u-1'", vec![]).unwrap();
+        let by = v
+            .run("SELECT created_by FROM signing_keys WHERE id = 'p'", vec![])
+            .unwrap()
+            .rows[0]
+            .get::<Option<String>, _>("created_by");
+        assert_eq!(by, None);
+        v.db.verify(true).unwrap();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn deferred_reference_checks_see_what_triggers_write() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(8)))])
+            .unwrap();
+        // A row the statement writes after its first removal skips the
+        // immediate check; the end of the statement checks it.
+        v.db.fixture(
+            "CREATE TRIGGER orphan AFTER DELETE ON compat_permission_targets \
+             WHEN OLD.name = 'target-6' BEGIN \
+             INSERT INTO compat_permission_principals(target, kind, name, principal_id) \
+             VALUES ('missing', 'user', 'orphan', 'p'); END;",
+        )
+        .unwrap();
+        let e = v
+            .run(
+                "DELETE FROM compat_permission_targets WHERE name = 'target-6'",
+                vec![],
+            )
+            .err()
+            .unwrap();
+        assert!(is_fk_failure(&e), "{e}");
+        let left = v
+            .run(
+                "SELECT name FROM compat_permission_principals WHERE target = 'target-6'",
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(left.rows.len(), 1);
+        // A key removed and written back by the same statement is still held.
+        signing_key(&mut v, "r", None).unwrap();
+        signing_key(&mut v, "s", Some("r")).unwrap();
+        v.db.fixture(
+            "CREATE TRIGGER rekey AFTER DELETE ON signing_keys WHEN OLD.id = 'r' BEGIN \
+             INSERT INTO signing_keys(id, name, key_type, public_key_pem, private_key_enc) \
+             VALUES ('r', 'again', 'gpg', 'pem', X'00'); END;",
+        )
+        .unwrap();
+        v.run("DELETE FROM signing_keys WHERE id = 'r'", vec![])
+            .unwrap();
+        assert_eq!(signing_keys(&mut v), ["r", "s"]);
+        v.db.verify(true).unwrap();
+    }
+
     #[test]
     fn rows_move_on_write_while_an_index_holds_a_weak_reference() {
         // `engine::current` relies on this: a write through `make_mut` never

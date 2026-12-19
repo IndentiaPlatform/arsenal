@@ -411,7 +411,7 @@ impl Engine {
         self.args = args;
         let result = self.statement(&stmt, &Context::default()).and_then(|r| {
             if self.state.deferred {
-                self.verify(false)?;
+                self.verify_statement(&before)?;
                 self.state.deferred = false;
             }
             Ok(r)

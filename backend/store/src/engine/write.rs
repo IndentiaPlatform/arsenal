@@ -186,7 +186,7 @@ impl Engine {
         Ok(None)
     }
     fn write_row(&mut self, table: &str, id: i64, next: Option<&Binding>) -> Result<()> {
-        self.forget_eq_index(table);
+        let eq_edits = self.eq_index_edits(table, id, next.map(|b| &b.row))?;
         self.forget_stale_keys(table);
         if self.keys.contains_key(table) {
             let old = self
@@ -217,12 +217,116 @@ impl Engine {
                 };
             }
         }
+        self.apply_eq_index_edits(id, eq_edits);
         self.state.put(table, id, next.map(|b| b.row.clone()))?;
-        // The write moved the rows; the maintained index describes them.
+        // The write moved the rows; the maintained indexes describe them.
+        let rows = Arc::downgrade(&self.state.tables[table]);
         if let Some((seen, _)) = self.keys.get_mut(table) {
-            *seen = Arc::downgrade(&self.state.tables[table]);
+            *seen = rows.clone();
+        }
+        for ((t, _), (seen, _)) in self.eq_index.iter_mut() {
+            if t == table {
+                *seen = rows.clone();
+            }
         }
         Ok(())
+    }
+    /// The ids of the rows of `table` whose `columns` hold `values`: from the
+    /// equality index when the values are text, else by a scan.
+    fn rows_with(&mut self, table: &str, columns: &[Ident], values: &[Cell]) -> Result<Vec<i64>> {
+        let names = &CAT.tables[table].fields;
+        let mut probe = columns
+            .iter()
+            .zip(values)
+            .map(|(c, v)| Ok((position(names, &c.value)?, v.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        probe.sort_by_key(|(i, _)| *i);
+        if probe.iter().all(|(_, v)| matches!(v, Cell::Text(_)))
+            && probe.windows(2).all(|w| w[0].0 != w[1].0)
+        {
+            let (cols, probe): (Vec<usize>, Vec<Cell>) = probe.into_iter().unzip();
+            if let Some(ids) = self.eq_rows(table, cols, &[probe])? {
+                return Ok(ids);
+            }
+        }
+        let rows = self.state.tables[table].clone();
+        let mut ids = vec![];
+        for (&id, row) in rows.iter() {
+            if fields(&record(table, id, row.clone()), columns)? == values {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+    /// Whether a row of `parent` holds `values` in `columns`.
+    fn parent_holds(&mut self, parent: &str, columns: &[Ident], values: &[Cell]) -> Result<bool> {
+        if !values.iter().any(|c| matches!(c, Cell::Real(_)))
+            && let Some(i) = parent_key(parent, columns)
+        {
+            self.build_keys(parent)?;
+            return Ok(self.keys[parent].1[i].contains_key(&read::tuple_key(values)?));
+        }
+        Ok(!self.rows_with(parent, columns, values)?.is_empty())
+    }
+    /// The reference check at the end of a statement that deferred it (one
+    /// that removed rows): the rows it wrote reference existing parents, and
+    /// no row still references a key it removed or changed. The rows it did
+    /// not touch were consistent before it, so this is the whole-registry
+    /// check restricted to what the statement can have broken.
+    pub(crate) fn verify_statement(&mut self, before: &Snapshot) -> Result<()> {
+        let row = |s: &Snapshot, t: &str, id: i64| s.tables.get(t)?.get(&id).cloned();
+        let changed = self
+            .state
+            .dirty
+            .iter()
+            .filter(|(t, id)| {
+                CAT.tables.contains_key(t)
+                    && match (row(before, t, *id), row(&self.state, t, *id)) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(&a, &b),
+                        (a, b) => a.is_some() != b.is_some(),
+                    }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for (table, id) in &changed {
+            if let Some(now) = row(&self.state, table, *id) {
+                self.check_references(table, &record(table, *id, now), None)?;
+            }
+        }
+        for (table, id) in &changed {
+            let Some(old) = row(before, table, *id) else {
+                continue;
+            };
+            let old = record(table, *id, old);
+            let new = row(&self.state, table, *id).map(|r| record(table, *id, r));
+            for (child, t) in &CAT.tables {
+                for fk in &t.refs {
+                    if name(&fk.foreign_table) != *table {
+                        continue;
+                    }
+                    let keys = fields(&old, &fk.referred_columns)?;
+                    if keys.iter().any(Cell::null) {
+                        continue;
+                    }
+                    if let Some(new) = &new
+                        && fields(new, &fk.referred_columns)? == keys
+                    {
+                        continue;
+                    }
+                    if self.parent_holds(table, &fk.referred_columns, &keys)?
+                        || self.rows_with(child, &fk.columns, &keys)?.is_empty()
+                    {
+                        continue;
+                    }
+                    return Err(Error::constraint(
+                        "23503",
+                        &fk.name.as_ref().map(name).unwrap_or_default(),
+                        &format!("FOREIGN KEY constraint failed: {child}.{table}"),
+                    ));
+                }
+            }
+        }
+        self.verify_visibility()
     }
     fn references(&mut self, table: &str, b: &Binding) -> Result<()> {
         self.check_references(table, b, None)
@@ -662,9 +766,12 @@ impl Engine {
                 {
                     continue;
                 }
-                let rows = self.state.tables[child].clone();
-                for (&id, row) in rows.iter() {
-                    let b = record(child, id, row.clone());
+                for id in self.rows_with(child, &fk.columns, &keys)? {
+                    // An earlier action of this loop may have changed the row.
+                    let Some(row) = self.state.rows(child)?.get(&id).cloned() else {
+                        continue;
+                    };
+                    let b = record(child, id, row);
                     if fields(&b, &fk.columns)? != keys {
                         continue;
                     }

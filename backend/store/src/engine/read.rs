@@ -995,6 +995,47 @@ fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Probe<'a>> {
         _ => None,
     }
 }
+/// Where a row sits in an equality index.
+#[derive(PartialEq)]
+enum EqKey {
+    /// No row, or a null column: not indexed.
+    Absent,
+    /// A non-text column: the index cannot describe the rows.
+    Unusable,
+    Key(Vec<u8>),
+}
+impl EqKey {
+    fn key(self) -> Option<Vec<u8>> {
+        match self {
+            EqKey::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+fn eq_key(row: Option<&Data>, cols: &[usize]) -> Result<EqKey> {
+    let Some(row) = row else {
+        return Ok(EqKey::Absent);
+    };
+    let key = cols.iter().map(|&i| row[i].clone()).collect::<Vec<_>>();
+    if key.iter().any(Cell::null) {
+        return Ok(EqKey::Absent);
+    }
+    if !key.iter().all(|v| matches!(v, Cell::Text(_))) {
+        return Ok(EqKey::Unusable);
+    }
+    Ok(EqKey::Key(tuple_key(&key)?))
+}
+/// One change a row write makes to an equality index.
+pub(super) enum EqEdit {
+    Drop((String, Vec<usize>)),
+    /// The row's key moves from `old` to `new`; either may be absent.
+    Move {
+        slot: (String, Vec<usize>),
+        old: Option<Vec<u8>>,
+        new: Option<Vec<u8>>,
+    },
+}
+
 /// The values a membership term binds a column to.
 enum Members<'a> {
     /// `col IN (a, b, ...)` with every item bound.
@@ -1192,6 +1233,29 @@ impl Engine {
         if cols.is_empty() {
             return Ok(None);
         }
+        let probes = match many {
+            None => vec![values],
+            Some((at, set)) => set
+                .into_iter()
+                .map(|v| {
+                    let mut probe = values.clone();
+                    probe[at] = v;
+                    probe
+                })
+                .collect(),
+        };
+        self.eq_rows(table, cols, &probes)
+    }
+    /// The ids of the rows whose `cols` (ascending field positions) hold one
+    /// of `probes` (text values, in `cols` order), in table order, from the
+    /// equality index of (`table`, `cols`). `None` when those columns hold a
+    /// non-text value somewhere; a scan serves that.
+    pub(super) fn eq_rows(
+        &mut self,
+        table: &str,
+        cols: Vec<usize>,
+        probes: &[Vec<Cell>],
+    ) -> Result<Option<Vec<i64>>> {
         let slot = (table.to_owned(), cols);
         let rows = self
             .state
@@ -1207,15 +1271,14 @@ impl Engine {
             let mut index: HashMap<Vec<u8>, Vec<i64>> = HashMap::new();
             let mut usable = true;
             for (&id, row) in rows.iter() {
-                let key = slot.1.iter().map(|&i| row[i].clone()).collect::<Vec<_>>();
-                if key.iter().any(Cell::null) {
-                    continue;
+                match eq_key(Some(row), &slot.1)? {
+                    EqKey::Absent => {}
+                    EqKey::Unusable => {
+                        usable = false;
+                        break;
+                    }
+                    EqKey::Key(key) => index.entry(key).or_default().push(id),
                 }
-                if !key.iter().all(|v| matches!(v, Cell::Text(_))) {
-                    usable = false;
-                    break;
-                }
-                index.entry(tuple_key(&key)?).or_default().push(id);
             }
             self.eq_index.insert(
                 slot.clone(),
@@ -1225,22 +1288,86 @@ impl Engine {
         let Some(index) = self.eq_index[&slot].1.as_ref() else {
             return Ok(None);
         };
-        let Some((at, set)) = many else {
-            return Ok(Some(
-                index.get(&tuple_key(&values)?).cloned().unwrap_or_default(),
-            ));
-        };
         let mut ids = vec![];
-        for v in set {
-            values[at] = v;
-            if let Some(found) = index.get(&tuple_key(&values)?) {
+        for probe in probes {
+            if let Some(found) = index.get(&tuple_key(probe)?) {
                 ids.extend_from_slice(found);
             }
         }
-        // Table order, as a scan would produce.
-        ids.sort_unstable();
-        ids.dedup();
+        if probes.len() > 1 {
+            // Table order, as a scan would produce.
+            ids.sort_unstable();
+            ids.dedup();
+        }
         Ok(Some(ids))
+    }
+    /// How writing `next` as row `id` of `table` changes its equality
+    /// indexes. Computed before anything is applied, so an error leaves them
+    /// untouched. An index that no longer describes the rows, or that the
+    /// write would make unusable, is dropped.
+    pub(super) fn eq_index_edits(
+        &self,
+        table: &str,
+        id: i64,
+        next: Option<&Data>,
+    ) -> Result<Vec<EqEdit>> {
+        let mut edits = vec![];
+        let Some(rows) = self.state.tables.get(table) else {
+            return Ok(edits);
+        };
+        for (slot, (seen, index)) in &self.eq_index {
+            if slot.0 != table {
+                continue;
+            }
+            if index.is_none() || !super::current(seen, rows) {
+                edits.push(EqEdit::Drop(slot.clone()));
+                continue;
+            }
+            match (eq_key(rows.get(&id), &slot.1)?, eq_key(next, &slot.1)?) {
+                (EqKey::Unusable, _) | (_, EqKey::Unusable) => {
+                    edits.push(EqEdit::Drop(slot.clone()))
+                }
+                (old, new) if old != new => edits.push(EqEdit::Move {
+                    slot: slot.clone(),
+                    old: old.key(),
+                    new: new.key(),
+                }),
+                _ => {}
+            }
+        }
+        Ok(edits)
+    }
+    /// Applies [`Self::eq_index_edits`] for row `id`. Id lists stay in table
+    /// order.
+    pub(super) fn apply_eq_index_edits(&mut self, id: i64, edits: Vec<EqEdit>) {
+        for edit in edits {
+            let (slot, old, new) = match edit {
+                EqEdit::Drop(slot) => {
+                    self.eq_index.remove(&slot);
+                    continue;
+                }
+                EqEdit::Move { slot, old, new } => (slot, old, new),
+            };
+            let Some((_, Some(index))) = self.eq_index.get_mut(&slot) else {
+                continue;
+            };
+            if let Some(key) = old
+                && let Some(ids) = index.get_mut(&key)
+            {
+                if let Ok(at) = ids.binary_search(&id) {
+                    ids.remove(at);
+                }
+                if ids.is_empty() {
+                    index.remove(&key);
+                }
+            }
+            if let Some(key) = new {
+                let ids = index.entry(key).or_default();
+                if let Err(at) = ids.binary_search(&id) {
+                    ids.insert(at, id);
+                }
+            }
+        }
     }
     pub(super) fn forget_eq_index(&mut self, table: &str) {
         if !self.eq_index.is_empty() {
