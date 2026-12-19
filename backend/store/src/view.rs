@@ -790,6 +790,108 @@ mod tests {
     }
 
     #[test]
+    fn membership_terms_match_a_full_scan() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(16)))])
+            .unwrap();
+        let count = |v: &mut View, from: &str, filter: &str| {
+            let n = |v: &mut View, f: &str| {
+                let sql = format!("SELECT COUNT(*) AS n FROM {from} WHERE {f}");
+                v.run(&sql, vec![]).unwrap().rows[0].get::<i64, _>("n")
+            };
+            let indexed = n(v, filter);
+            let scanned = n(v, &format!("coalesce({filter}, false)"));
+            assert_eq!(indexed, scanned, "{from} WHERE {filter}");
+            indexed
+        };
+        let principals = "compat_permission_principals";
+        assert_eq!(count(&mut v, principals, "name IN ('u1', 'u2', 'nope')"), 2);
+        assert_eq!(count(&mut v, principals, "name IN ('u1', NULL)"), 1);
+        assert_eq!(
+            count(
+                &mut v,
+                principals,
+                r#"name IN (SELECT value FROM json_each('["u3","u4"]')) AND kind = 'user'"#
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                "compat_permission_principals p",
+                "p.name IN (SELECT value FROM json_each(json_array('u5'))) \
+                 AND p.target = 'target-5'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                principals,
+                "name IN (SELECT value FROM json_each('[]'))"
+            ),
+            0
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                principals,
+                "name IN (SELECT value FROM json_each('[null]'))"
+            ),
+            0
+        );
+        // Anything beyond the plain value list is evaluated, not indexed.
+        assert_eq!(
+            count(
+                &mut v,
+                principals,
+                r#"name IN (SELECT value FROM json_each('["u1","u2"]') LIMIT 1)"#
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                principals,
+                "name = 'u1' AND target IN ('target-1', 'target-2')"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                principals,
+                "name IN ('u1', 'u2') AND target IN ('target-2', 'target-9')"
+            ),
+            1
+        );
+        assert_eq!(count(&mut v, principals, "name NOT IN ('u1', 'u2')"), 14);
+        // `= ANY($1)` as the backend writes it, lowered to json_each.
+        let rows = v
+            .run(
+                "SELECT name FROM compat_permission_principals WHERE name = ANY($1) \
+                 ORDER BY name",
+                vec![r#"["u9","u7","u7","x"]"#.encode()],
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, ["u7", "u9"]);
+        let updated = v
+            .run(
+                "UPDATE compat_permission_principals SET principal_id = 'm' \
+                 WHERE name = ANY($1)",
+                vec![r#"["u10","u11"]"#.encode()],
+            )
+            .unwrap()
+            .changes;
+        assert_eq!(updated, 2);
+        assert_eq!(count(&mut v, principals, "principal_id = 'm'"), 2);
+    }
+
+    #[test]
     fn rows_move_on_write_while_an_index_holds_a_weak_reference() {
         // `engine::current` relies on this: a write through `make_mut` never
         // leaves the rows at the address an index recorded.

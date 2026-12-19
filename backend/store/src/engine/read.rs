@@ -931,43 +931,46 @@ fn first_relation_terms(filter: &Expr, table: &TableWithJoins) -> Option<Expr> {
         })
 }
 
+/// Whether `e` is fixed while the relation `alias` is scanned: literals,
+/// other relations' columns, and deterministic functions of those.
+fn bound(e: &Expr, alias: &str) -> bool {
+    match e {
+        Expr::Value(_) => true,
+        Expr::CompoundIdentifier(ids) => {
+            ids.len() == 2 && !ids[0].value.eq_ignore_ascii_case(alias)
+        }
+        Expr::Nested(e) => bound(e, alias),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::StringConcat,
+            right,
+        } => bound(left, alias) && bound(right, alias),
+        // Deterministic in bound inputs: `SUBSTRING($2 FROM 8)` (lowered
+        // to `substr(?2,8)`), casts, and plain text functions.
+        Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
+            DETERMINISTIC.contains(&name(&f.name).to_ascii_lowercase().as_str())
+                && super::eval::args(f).is_ok_and(|a| a.iter().all(|e| bound(e, alias)))
+        }
+        Expr::Cast { expr, .. } => bound(expr, alias),
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            bound(expr, alias)
+                && [substring_from, substring_for]
+                    .into_iter()
+                    .flatten()
+                    .all(|e| bound(e, alias))
+        }
+        _ => false,
+    }
+}
+
 // Resolve simple equality terms against already-bound relations. The full
 // predicate is still evaluated for the candidate, including all ACL filters.
 fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Probe<'a>> {
-    fn bound(e: &Expr, alias: &str) -> bool {
-        match e {
-            Expr::Value(_) => true,
-            Expr::CompoundIdentifier(ids) => {
-                ids.len() == 2 && !ids[0].value.eq_ignore_ascii_case(alias)
-            }
-            Expr::Nested(e) => bound(e, alias),
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::StringConcat,
-                right,
-            } => bound(left, alias) && bound(right, alias),
-            // Deterministic in bound inputs: `SUBSTRING($2 FROM 8)` (lowered
-            // to `substr(?2,8)`), casts, and plain text functions.
-            Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
-                DETERMINISTIC.contains(&name(&f.name).to_ascii_lowercase().as_str())
-                    && super::eval::args(f).is_ok_and(|a| a.iter().all(|e| bound(e, alias)))
-            }
-            Expr::Cast { expr, .. } => bound(expr, alias),
-            Expr::Substring {
-                expr,
-                substring_from,
-                substring_for,
-                ..
-            } => {
-                bound(expr, alias)
-                    && [substring_from, substring_for]
-                        .into_iter()
-                        .flatten()
-                        .all(|e| bound(e, alias))
-            }
-            _ => false,
-        }
-    }
     match filter {
         Expr::Nested(e) => equality(e, alias, col),
         Expr::BinaryOp {
@@ -992,7 +995,83 @@ fn equality<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Probe<'a>> {
         _ => None,
     }
 }
+/// The values a membership term binds a column to.
+enum Members<'a> {
+    /// `col IN (a, b, ...)` with every item bound.
+    List(&'a [Expr]),
+    /// `col IN (SELECT value FROM json_each(x))` with `x` bound: the lowering
+    /// of `col = ANY($n)`.
+    Values(&'a Query),
+}
+
+/// The bound argument of exactly `SELECT value FROM json_each(x)`. Comparing
+/// the rendering rules out any WHERE, LIMIT, ORDER BY or join.
+fn json_values(q: &Query) -> Option<&Expr> {
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return None;
+    };
+    let [
+        TableWithJoins {
+            relation: TableFactor::Table {
+                args: Some(args), ..
+            },
+            ..
+        },
+    ] = s.from.as_slice()
+    else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = args.args.as_slice() else {
+        return None;
+    };
+    (q.to_string() == format!("SELECT value FROM json_each({arg})")).then_some(arg)
+}
+
+/// An AND-term `col IN (...)` of `filter` whose members are all bound.
+fn membership<'a>(filter: &'a Expr, alias: &str, col: &str) -> Option<Members<'a>> {
+    match filter {
+        Expr::Nested(e) => membership(e, alias, col),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => membership(left, alias, col).or_else(|| membership(right, alias, col)),
+        Expr::InList {
+            expr,
+            list,
+            negated: false,
+        } if column_side(expr, alias, col) == Some(None)
+            && list.iter().all(|e| bound(e, alias)) =>
+        {
+            Some(Members::List(list))
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated: false,
+        } if column_side(expr, alias, col) == Some(None)
+            && json_values(subquery).is_some_and(|arg| bound(arg, alias)) =>
+        {
+            Some(Members::Values(subquery))
+        }
+        _ => None,
+    }
+}
+
 impl Engine {
+    /// The non-null values of a membership term.
+    fn members(&mut self, c: &Context, m: &Members) -> Result<Vec<Cell>> {
+        let values = match m {
+            Members::List(list) => self.values(c, list)?,
+            Members::Values(q) => self
+                .query(q, c)?
+                .rows
+                .iter()
+                .filter_map(|r| r.first().cloned())
+                .collect(),
+        };
+        Ok(values.into_iter().filter(|v| !v.null()).collect())
+    }
     /// The column value a probe asks for, or `None` when no row can match:
     /// `'p' || col` is text that starts with `p` (or NULL), and text equals
     /// only identical text, so a bound value that is not text starting with
@@ -1063,9 +1142,11 @@ impl Engine {
         self.equality_candidates(table, alias, filter, c)
     }
     /// No unique key is fully bound: narrow the scan with the text columns the
-    /// filter binds by equality. Candidates only; the caller still evaluates
-    /// the whole predicate on each. Same rule as the unique keys: only exact
-    /// text keys, and a column set holding any non-text value is not indexed.
+    /// filter binds by equality, plus at most one column bound by membership
+    /// (`IN`, `= ANY`), probed once per member. Candidates only; the caller
+    /// still evaluates the whole predicate on each. Same rule as the unique
+    /// keys: only exact text keys, and a column set holding any non-text value
+    /// is not indexed.
     fn equality_candidates(
         &mut self,
         table: &str,
@@ -1075,17 +1156,37 @@ impl Engine {
     ) -> Result<Option<Vec<i64>>> {
         let mut cols = vec![];
         let mut values = vec![];
+        // (position in `values`, member values) of the one membership column.
+        let mut many: Option<(usize, Vec<Cell>)> = None;
         for (i, field) in CAT.tables[table].fields.iter().enumerate() {
-            let Some(arg) = equality(filter, alias, field) else {
+            if let Some(arg) = equality(filter, alias, field) {
+                match self.probe(c, &arg) {
+                    Ok(Some(v @ Cell::Text(_))) => {
+                        cols.push(i);
+                        values.push(v);
+                    }
+                    Ok(None) => return Ok(Some(vec![])),
+                    _ => {}
+                }
+                continue;
+            }
+            if many.is_some() {
+                continue;
+            }
+            let Some(m) = membership(filter, alias, field) else {
                 continue;
             };
-            match self.probe(c, &arg) {
-                Ok(Some(v @ Cell::Text(_))) => {
-                    cols.push(i);
-                    values.push(v);
-                }
-                Ok(None) => return Ok(Some(vec![])),
-                _ => {}
+            let Ok(set) = self.members(c, &m) else {
+                continue;
+            };
+            // `x IN ()` and `x IN (NULL)` are never true.
+            if set.is_empty() {
+                return Ok(Some(vec![]));
+            }
+            if set.iter().all(|v| matches!(v, Cell::Text(_))) {
+                many = Some((values.len(), set));
+                cols.push(i);
+                values.push(Cell::Null);
             }
         }
         if cols.is_empty() {
@@ -1121,11 +1222,25 @@ impl Engine {
                 (Arc::downgrade(&rows), usable.then_some(index)),
             );
         }
-        let probe = tuple_key(&values)?;
-        Ok(self.eq_index[&slot]
-            .1
-            .as_ref()
-            .map(|index| index.get(&probe).cloned().unwrap_or_default()))
+        let Some(index) = self.eq_index[&slot].1.as_ref() else {
+            return Ok(None);
+        };
+        let Some((at, set)) = many else {
+            return Ok(Some(
+                index.get(&tuple_key(&values)?).cloned().unwrap_or_default(),
+            ));
+        };
+        let mut ids = vec![];
+        for v in set {
+            values[at] = v;
+            if let Some(found) = index.get(&tuple_key(&values)?) {
+                ids.extend_from_slice(found);
+            }
+        }
+        // Table order, as a scan would produce.
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
     }
     pub(super) fn forget_eq_index(&mut self, table: &str) {
         if !self.eq_index.is_empty() {
