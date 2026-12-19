@@ -14,8 +14,9 @@ import { Button } from "@indentia/ui/primitives/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@indentia/ui/primitives/card";
 import { Field, FieldLabel } from "@indentia/ui/primitives/field";
 import { Input } from "@indentia/ui/primitives/input";
+import { NativeSelect, NativeSelectOption } from "@indentia/ui/primitives/native-select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@indentia/ui/primitives/tabs";
-import { distribution, queries } from "../api";
+import { distribution, lifecycle, queries } from "../api";
 import { ErrorState, Loading } from "../components/State";
 
 function edgeBadge(st: string): "default" | "secondary" | "destructive" | "outline" {
@@ -46,6 +47,20 @@ export function DistributionPage() {
   });
   const [bundleName, setBundleName] = useState("");
   const [bundleVersion, setBundleVersion] = useState("");
+  const bundles = useQuery({
+    queryKey: ["distribution", "bundles"],
+    queryFn: () => lifecycle.releaseBundleNames(),
+    retry: false,
+  });
+  const records = useQuery({
+    queryKey: ["distribution", "versions", bundleName],
+    queryFn: () => lifecycle.bundleRecords(bundleName),
+    enabled: !!bundleName,
+    retry: false,
+  });
+  const bundleList = (bundles.data ?? []).filter((b) => !!b.release_bundle_name);
+  const versions = (records.data?.versions ?? []).map((v) => v.release_bundle_version).filter(Boolean);
+  const selectedVersion = bundleVersion || versions[0] || "";
 
   const createEdge = useMutation({
     mutationFn: distribution.createEdge,
@@ -99,7 +114,7 @@ export function DistributionPage() {
     e.preventDefault();
     distributeBundle.mutate({
       release_bundle_name: bundleName.trim(),
-      release_bundle_version: bundleVersion.trim(),
+      release_bundle_version: selectedVersion.trim(),
       dry_run: true,
       edge_names: target ? [target] : undefined,
     });
@@ -230,24 +245,54 @@ export function DistributionPage() {
                 <p className="ar-caption mb-3">Preview only. No artifacts are sent.</p>
                 <form onSubmit={submitDist} className="grid gap-3 sm:grid-cols-4 items-end">
                   <Field>
-                    <FieldLabel htmlFor="dist-rb">Bundle name</FieldLabel>
-                    <Input
+                    <FieldLabel htmlFor="dist-rb">Release bundle</FieldLabel>
+                    <NativeSelect
                       id="dist-rb"
-                      placeholder="platform-services"
-                      value={bundleName}
-                      onChange={(e) => setBundleName(e.target.value)}
                       required
-                    />
+                      value={bundleName}
+                      onChange={(e) => {
+                        setBundleName(e.target.value);
+                        setBundleVersion("");
+                      }}
+                    >
+                      <NativeSelectOption value="">
+                        {bundles.isPending
+                          ? "Loading release bundles…"
+                          : bundleList.length === 0
+                            ? "No release bundles yet"
+                            : "Choose a release bundle"}
+                      </NativeSelectOption>
+                      {bundleList.map((b) => (
+                        <NativeSelectOption key={b.release_bundle_name} value={b.release_bundle_name}>
+                          {b.release_bundle_name}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
                   </Field>
                   <Field>
                     <FieldLabel htmlFor="dist-ver">Version</FieldLabel>
-                    <Input
+                    <NativeSelect
                       id="dist-ver"
-                      placeholder="2026.12.1"
-                      value={bundleVersion}
-                      onChange={(e) => setBundleVersion(e.target.value)}
                       required
-                    />
+                      value={selectedVersion}
+                      disabled={!bundleName || records.isPending}
+                      onChange={(e) => setBundleVersion(e.target.value)}
+                    >
+                      <NativeSelectOption value="">
+                        {!bundleName
+                          ? "Choose a bundle first"
+                          : records.isPending
+                            ? "Loading versions…"
+                            : versions.length === 0
+                              ? "No versions found"
+                              : "Choose a version"}
+                      </NativeSelectOption>
+                      {versions.map((v) => (
+                        <NativeSelectOption key={v} value={v}>
+                          {v}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
                   </Field>
                   <label>
                     Target
@@ -266,11 +311,13 @@ export function DistributionPage() {
                   </label>
                   <Button
                     type="submit"
-                    disabled={distributeBundle.isPending || !bundleName.trim() || !bundleVersion.trim()}
+                    disabled={distributeBundle.isPending || !bundleName.trim() || !selectedVersion.trim()}
                   >
                     <Send className="size-4 mr-1" /> Preview
                   </Button>
                 </form>
+                {bundles.isError ? <ErrorState error={bundles.error} onRetry={() => void bundles.refetch()} /> : null}
+                {records.isError ? <ErrorState error={records.error} onRetry={() => void records.refetch()} /> : null}
               </CardContent>
             </Card>
           ) : null}

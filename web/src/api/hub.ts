@@ -141,6 +141,22 @@ export type HubModelInfo = {
   usedStorage?: number;
 };
 
+export type HubModelSummary = {
+  id: string;
+  modelId?: string;
+  author?: string;
+  sha?: string;
+  lastModified?: string;
+  private?: boolean;
+  gated?: boolean | string;
+  downloads?: number;
+  likes?: number;
+  tags?: string[];
+  pipeline_tag?: string | null;
+  library_name?: string | null;
+  cardData?: { license?: string | null };
+};
+
 export type HubDatasetInfo = {
   id: string;
   datasetId: string;
@@ -291,6 +307,7 @@ export type DiscoverDetail = DiscoverItem & {
   repo_type?: "model" | "dataset";
   siblings?: { rfilename: string; size?: number }[];
   cardData?: Record<string, unknown>;
+  source_url?: string;
 };
 
 export type RepoLikeState = { liked: boolean };
@@ -311,6 +328,7 @@ export const hub = {
       request<void>(`/api/hub/repos/${enc(type)}/${enc(ns)}/${enc(name)}`, { method: "DELETE" }),
   },
   models: {
+    list: () => request<HubModelSummary[]>("/api/models"),
     info: (ns: string, name: string) => request<HubModelInfo>(`/api/models/${enc(ns)}/${enc(name)}`),
     revision: (ns: string, name: string, rev: string) =>
       request<HubModelInfo>(`/api/models/${enc(ns)}/${enc(name)}/revision/${enc(rev)}`),

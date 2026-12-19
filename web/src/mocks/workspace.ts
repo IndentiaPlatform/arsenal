@@ -140,6 +140,47 @@ export const workspaceHandlers = [
     return empty();
   }),
   http.delete(oidc + "/:id", ({ params }) => (data.providers.delete(String(params.id)) ? empty() : missing())),
+  http.get("*/api/v1/repositories", () =>
+    HttpResponse.json({
+      items: [
+        { id: repository, key: "libs-release-local", name: "libs-release-local", repo_type: "local", format: "maven" },
+        { id: "30000000-0000-4000-8000-000000000003", key: "npm-remote", name: "npm-remote", repo_type: "remote", format: "npm" },
+        { id: "40000000-0000-4000-8000-000000000004", key: "staging-local", name: "Staging", repo_type: "staging", format: "generic" },
+      ],
+      pagination: { page: 1, per_page: 200, total: 3, total_pages: 1 },
+    }),
+  ),
+  http.get("*/api/v1/search/quick", ({ request }) => {
+    const q = (new URL(request.url).searchParams.get("q") ?? "").toLowerCase();
+    const results = [
+      {
+        id: artifact,
+        type: "artifact",
+        name: "example-1.0.jar",
+        path: "com/example/example-1.0.jar",
+        repository_key: "libs-release-local",
+        version: "1.0",
+      },
+      {
+        id: "10000000-0000-4000-8000-000000000009",
+        type: "artifact",
+        name: "demo-1.2.0.jar",
+        path: "com/acme/demo/1.2.0/demo-1.2.0.jar",
+        repository_key: "libs-release-local",
+        version: "1.2.0",
+      },
+    ].filter((r) => !q || r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q));
+    return HttpResponse.json({
+      results,
+      items: results.map((r) => ({
+        repository: r.repository_key,
+        path: r.path,
+        sha256: "a".repeat(64),
+        size: 2048,
+        quarantine: "released",
+      })),
+    });
+  }),
   http.get(scans + "/scans", () => HttpResponse.json({ items: data.scans, total: data.scans.length })),
   http.post(scans + "/scan", async ({ request }) => {
     const target = (await request.json()) as { artifact_id?: string; repository_id?: string };
