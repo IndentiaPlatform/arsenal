@@ -5,7 +5,7 @@ use sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 mod catalog;
 mod eval;
@@ -16,13 +16,28 @@ use catalog::*;
 #[cfg(test)]
 pub(crate) use write::DIRECT_REFERENCE_CHECKS;
 type Data = Arc<Vec<Cell>>;
-type KeyMaps = Vec<HashMap<Vec<u8>, i64>>;
-/// Row ids per equality-bound text column values, per (table, columns).
-/// `None` marks a column set holding a non-text value, which a scan serves.
-type EqIndex = HashMap<(String, Vec<usize>), Option<HashMap<Vec<u8>, Vec<i64>>>>;
+/// Row id per unique-key value, per key of one table, with the rows it
+/// describes (see [`current`]).
+type KeyMaps = (Weak<Rows>, Vec<HashMap<Vec<u8>, i64>>);
+/// Row ids per equality-bound text column values, per (table, columns), with
+/// the rows they describe (see [`current`]). `None` marks a column set holding
+/// a non-text value, which a scan serves.
+type EqIndex = HashMap<(String, Vec<usize>), (Weak<Rows>, Option<HashMap<Vec<u8>, Vec<i64>>>)>;
 type Names = Arc<Vec<String>>;
 type Rows = BTreeMap<i64, Data>;
 type Events = Arc<Mutex<Vec<(String, String)>>>;
+/// Whether an index built from `seen` still describes `rows`.
+///
+/// The indexes outlive statements and transactions, so they must notice every
+/// change to a table: engine writes, replayed revisions, imports, rollbacks
+/// and savepoint restores. Each index holds a weak reference to the rows it
+/// was built from. While a weak reference exists, `Arc::make_mut` moves the
+/// rows to a new allocation on every write, and the old allocation cannot be
+/// reused for other rows. Equal pointers therefore mean the rows are unchanged
+/// since the index was built or last maintained.
+fn current(seen: &Weak<Rows>, rows: &Arc<Rows>) -> bool {
+    std::ptr::eq(seen.as_ptr(), Arc::as_ptr(rows))
+}
 fn invalid(detail: impl std::fmt::Display) -> Error {
     Error::fault("HY000", &format!("{detail}"))
 }
@@ -324,13 +339,11 @@ impl Engine {
             self.named.retain(|(d, ..)| *d <= self.stack.len());
             self.state = state;
         }
-        self.eq_index.clear();
     }
     pub fn abort(&mut self) {
         if let Some(state) = self.stack.drain(..).next() {
             self.state = state;
         }
-        self.eq_index.clear();
         self.named.clear();
         self.readonly = false;
         self.state.deferred = false;
@@ -404,8 +417,6 @@ impl Engine {
             Ok(r)
         });
         self.args.clear();
-        self.keys.clear();
-        self.eq_index.clear();
         self.ctes.clear();
         self.active.clear();
         match result {

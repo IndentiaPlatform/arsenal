@@ -42,6 +42,17 @@ fn target(f: &TableFactor) -> Result<(String, String)> {
             .unwrap_or_else(|| name(n)),
     ))
 }
+/// The unique key of `parent` whose columns are exactly `columns`, in order,
+/// covering every row (no partial-index filter).
+fn parent_key(parent: &str, columns: &[Ident]) -> Option<usize> {
+    CAT.tables.get(parent)?.keys.iter().position(|k| {
+        k.filter.is_none()
+            && k.columns.len() == columns.len()
+            && k.columns.iter().zip(columns).all(|(e, c)| {
+                matches!(e, Expr::Identifier(id) if id.value.eq_ignore_ascii_case(&c.value))
+            })
+    })
+}
 fn index_key(s: &str) -> String {
     s.to_lowercase()
         .chars()
@@ -121,9 +132,23 @@ impl Engine {
         }
         Ok(Some(vs))
     }
-    // These indexes are scoped to one statement, including its rules.
-    // They never outlive a rollback, refresh or transaction boundary.
+    /// Drops the unique-key index of `table` when its rows changed outside
+    /// [`Self::write_row`], or were replaced by a rollback or a restore.
+    fn forget_stale_keys(&mut self, table: &str) {
+        if let Some((seen, _)) = self.keys.get(table)
+            && !self
+                .state
+                .tables
+                .get(table)
+                .is_some_and(|rows| super::current(seen, rows))
+        {
+            self.keys.remove(table);
+        }
+    }
+    // These indexes outlive the statement: `write_row` maintains them, and
+    // `forget_stale_keys` drops them once the rows changed any other way.
     pub(super) fn build_keys(&mut self, table: &str) -> Result<()> {
+        self.forget_stale_keys(table);
         if self.keys.contains_key(table) {
             return Ok(());
         }
@@ -139,7 +164,8 @@ impl Engine {
                 }
             }
         }
-        self.keys.insert(table.into(), maps);
+        self.keys
+            .insert(table.into(), (Arc::downgrade(&rows), maps));
         Ok(())
     }
     fn conflict(
@@ -151,7 +177,7 @@ impl Engine {
         self.build_keys(table)?;
         for (i, key) in CAT.tables[table].keys.iter().enumerate() {
             if let Some(values) = self.key(b, key)?
-                && let Some(&id) = self.keys[table][i].get(&read::tuple_key(&values)?)
+                && let Some(&id) = self.keys[table].1[i].get(&read::tuple_key(&values)?)
                 && Some(id) != skip
             {
                 return Ok(Some((key, id)));
@@ -161,37 +187,55 @@ impl Engine {
     }
     fn write_row(&mut self, table: &str, id: i64, next: Option<&Binding>) -> Result<()> {
         self.forget_eq_index(table);
+        self.forget_stale_keys(table);
         if self.keys.contains_key(table) {
             let old = self
                 .state
                 .rows(table)?
                 .get(&id)
                 .map(|row| record(table, id, row.clone()));
+            // Evaluate every key before touching the index, so an error
+            // cannot leave it half updated.
+            let mut edits = vec![];
             for (i, key) in CAT.tables[table].keys.iter().enumerate() {
                 if let Some(ref b) = old
                     && let Some(v) = self.key(b, key)?
                 {
-                    self.keys.get_mut(table).unwrap()[i].remove(&read::tuple_key(&v)?);
+                    edits.push((i, read::tuple_key(&v)?, None));
                 }
                 if let Some(b) = next
                     && let Some(v) = self.key(b, key)?
                 {
-                    self.keys.get_mut(table).unwrap()[i].insert(read::tuple_key(&v)?, id);
+                    edits.push((i, read::tuple_key(&v)?, Some(id)));
                 }
             }
+            let maps = &mut self.keys.get_mut(table).unwrap().1;
+            for (i, value, owner) in edits {
+                match owner {
+                    Some(id) => maps[i].insert(value, id),
+                    None => maps[i].remove(&value),
+                };
+            }
         }
-        self.state.put(table, id, next.map(|b| b.row.clone()))
+        self.state.put(table, id, next.map(|b| b.row.clone()))?;
+        // The write moved the rows; the maintained index describes them.
+        if let Some((seen, _)) = self.keys.get_mut(table) {
+            *seen = Arc::downgrade(&self.state.tables[table]);
+        }
+        Ok(())
     }
-    fn references(&self, table: &str, b: &Binding) -> Result<()> {
+    fn references(&mut self, table: &str, b: &Binding) -> Result<()> {
         self.check_references(table, b, None)
     }
     /// Foreign-key check for one row. With `index`, parent keys are looked up
     /// in a set built once per (parent, columns) for the current state, so a
     /// whole-table verify is linear instead of scanning the parent per row.
-    /// Keys holding a `Real` keep the scan: `f64` equality is not the same as
-    /// equality of its encoding (`-0.0`, `NaN`).
+    /// Without it, a parent whose unique key is exactly the referred columns
+    /// answers from its kept unique-key index. Keys holding a `Real` keep the
+    /// scan: `f64` equality is not the same as equality of its encoding
+    /// (`-0.0`, `NaN`).
     fn check_references(
-        &self,
+        &mut self,
         table: &str,
         b: &Binding,
         mut index: Option<&mut ParentKeys>,
@@ -203,6 +247,22 @@ impl Engine {
             }
             let parent = name(&fk.foreign_table);
             let exact = keys.iter().any(|c| matches!(c, Cell::Real(_)));
+            let unique = if exact || index.is_some() {
+                None
+            } else {
+                parent_key(&parent, &fk.referred_columns)
+            };
+            if let Some(i) = unique {
+                self.build_keys(&parent)?;
+                if !self.keys[&parent].1[i].contains_key(&read::tuple_key(&keys)?) {
+                    return Err(Error::constraint(
+                        "23503",
+                        &fk.name.as_ref().map(name).unwrap_or_default(),
+                        &format!("FOREIGN KEY constraint failed: {table}.{parent}"),
+                    ));
+                }
+                continue;
+            }
             let found = match index.as_deref_mut() {
                 Some(index) if !exact => {
                     let slot = (
@@ -257,7 +317,8 @@ impl Engine {
             // Only rows written since the last commit need a reference check.
             // `dirty` is ordered like the catalog walk below, so the first
             // failure reported is the same one. A handful of rows is cheaper
-            // to check by scanning than by indexing a large parent table.
+            // to check against the parents' kept unique-key indexes (or by
+            // scanning) than by indexing every large parent table afresh.
             let dirty = self.state.dirty.iter().cloned().collect::<Vec<_>>();
             let indexed = dirty.len() > DIRECT_REFERENCE_CHECKS;
             for (table, id) in dirty {
@@ -658,6 +719,37 @@ impl Engine {
         self.cascade(t, b, None)?;
         self.fire(t, "AFTER", "DELETE", Some(b), None, &[])
     }
+    /// The rows an UPDATE or DELETE may touch: the candidates `lookup`
+    /// derives from its WHERE clause, or every row. Only without joined
+    /// tables, whose bindings would shadow the target's bare column names.
+    /// The statement still evaluates its full condition on each candidate.
+    fn mutation_candidates(
+        &mut self,
+        t: &str,
+        alias: &str,
+        selection: Option<&Expr>,
+        joined: bool,
+        outer: &Context,
+    ) -> Result<Vec<(i64, Data)>> {
+        if !joined
+            && let Some(filter) = selection
+            && let Some(mut ids) = self.lookup(t, alias, filter, &outer.child())?
+        {
+            ids.sort_unstable();
+            ids.dedup();
+            let rows = self.state.rows(t)?;
+            return Ok(ids
+                .into_iter()
+                .filter_map(|id| rows.get(&id).map(|v| (id, v.clone())))
+                .collect());
+        }
+        Ok(self
+            .state
+            .rows(t)?
+            .iter()
+            .map(|(&id, v)| (id, v.clone()))
+            .collect())
+    }
     pub(super) fn update(&mut self, u: &Update, outer: &Context) -> Result<Relation> {
         let (t, alias) = target(&u.table.relation)?;
         let from = match &u.from {
@@ -694,11 +786,8 @@ impl Engine {
                 .map(|v| vec![(id, v.clone())])
                 .unwrap_or_default()
         } else {
-            self.state
-                .rows(&t)?
-                .iter()
-                .map(|(&id, v)| (id, v.clone()))
-                .collect()
+            let joined = !from.is_empty() || !u.table.joins.is_empty();
+            self.mutation_candidates(&t, &alias, u.selection.as_ref(), joined, outer)?
         };
 
         if let Some(p) = &u.returning {
@@ -731,12 +820,13 @@ impl Engine {
                 .relation,
         )?;
         let mut result = Relation::default();
-        let rows = self
-            .state
-            .tables
-            .get(&t)
-            .ok_or_else(|| invalid(format!("unknown table {t}")))?
-            .clone();
+        if !self.state.tables.contains_key(&t) {
+            return Err(invalid(format!("unknown table {t}")));
+        }
+        let joined = tables.len() > 1
+            || tables.first().is_some_and(|f| !f.joins.is_empty())
+            || d.using.as_deref().is_some_and(|u| !u.is_empty());
+        let rows = self.mutation_candidates(&t, &alias, d.selection.as_ref(), joined, outer)?;
         if let Some(p) = &d.returning {
             result.names = read::headings(
                 &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
@@ -744,8 +834,8 @@ impl Engine {
             )?
         }
         let mut selected = vec![];
-        for (&id, row) in rows.iter() {
-            let mut old = record(&t, id, row.clone());
+        for (id, row) in rows {
+            let mut old = record(&t, id, row);
             old.alias = alias.clone();
             let mut c = outer.child();
             c.bindings.push(old.clone());

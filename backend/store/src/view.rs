@@ -543,6 +543,393 @@ mod tests {
     }
 
     #[test]
+    fn where_terms_narrow_the_first_relation_of_a_join() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(64)))])
+            .unwrap();
+        // Each query as written, and with its WHERE clause wrapped in a
+        // function the pushdown cannot see through; both must agree.
+        let count = |v: &mut View, from: &str, filter: &str| {
+            let n = |v: &mut View, f: &str| {
+                let sql = format!("SELECT COUNT(*) AS n FROM {from} WHERE {f}");
+                v.run(&sql, vec![]).unwrap().rows[0].get::<i64, _>("n")
+            };
+            let indexed = n(v, filter);
+            let scanned = n(v, &format!("coalesce({filter}, false)"));
+            assert_eq!(indexed, scanned, "{from} WHERE {filter}");
+            indexed
+        };
+        let inner = "compat_permission_principals p \
+                     JOIN compat_permission_targets t ON t.name = p.target";
+        assert_eq!(count(&mut v, inner, "p.name = 'u5'"), 1);
+        assert_eq!(
+            count(&mut v, inner, "p.name = 'u5' AND t.name = 'target-5'"),
+            1
+        );
+        assert_eq!(
+            count(&mut v, inner, "p.name = 'u5' AND t.name = 'target-6'"),
+            0
+        );
+        // A term naming the joined relation is not pushed down.
+        assert_eq!(
+            count(&mut v, inner, "p.target = t.name AND p.kind = 'user'"),
+            64
+        );
+        let left = "compat_permission_targets t LEFT JOIN compat_permission_principals p \
+                    ON p.target = t.name AND p.kind = 'group'";
+        assert_eq!(count(&mut v, left, "t.name = 'target-7'"), 1);
+        assert_eq!(
+            count(&mut v, left, "t.name = 'target-7' AND p.name IS NULL"),
+            1
+        );
+        // The inner FROM clause reuses the outer alias `t`: its `t.name` is
+        // the inner relation's, never the outer row's.
+        let shadowed = "compat_permission_targets t";
+        assert_eq!(
+            count(
+                &mut v,
+                shadowed,
+                "EXISTS (SELECT 1 FROM compat_permission_principals p \
+                 JOIN compat_permission_targets t ON t.name = p.target \
+                 WHERE p.target = t.name AND p.name = 'u1')"
+            ),
+            64
+        );
+    }
+
+    #[test]
+    fn bare_column_names_match_a_full_scan_in_reads_and_writes() {
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(16)))])
+            .unwrap();
+        // Each query as written, and with its WHERE clause wrapped in a
+        // function the index cannot see through; both must agree.
+        let count = |v: &mut View, from: &str, filter: &str| {
+            let n = |v: &mut View, f: &str| {
+                let sql = format!("SELECT COUNT(*) AS n FROM {from} WHERE {f}");
+                v.run(&sql, vec![]).unwrap().rows[0].get::<i64, _>("n")
+            };
+            let indexed = n(v, filter);
+            let scanned = n(v, &format!("coalesce({filter}, false)"));
+            assert_eq!(indexed, scanned, "{from} WHERE {filter}");
+            indexed
+        };
+        let targets = "compat_permission_targets";
+        let principals = "compat_permission_principals";
+        assert_eq!(count(&mut v, targets, "name = 'target-3'"), 1);
+        assert_eq!(count(&mut v, targets, "name = 'nope'"), 0);
+        assert_eq!(
+            count(&mut v, principals, "name = 'u3' AND kind = 'user'"),
+            1
+        );
+        assert_eq!(count(&mut v, principals, "'x' || name = 'xu3'"), 1);
+        // Inside a subquery a bare name is the inner table's column when it
+        // has one, and the outer row's otherwise.
+        assert_eq!(
+            count(
+                &mut v,
+                "compat_permission_targets t",
+                "EXISTS (SELECT 1 FROM compat_permission_principals \
+                 WHERE target = t.name AND name = 'u3')"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                "compat_permission_principals p",
+                "EXISTS (SELECT 1 FROM compat_permission_targets WHERE name = target)"
+            ),
+            16
+        );
+        assert_eq!(
+            count(
+                &mut v,
+                "compat_permission_principals p",
+                "EXISTS (SELECT 1 FROM compat_permission_targets WHERE name = p.target \
+                 AND name = 'target-9')"
+            ),
+            1
+        );
+        // In a join a bare name is the last relation's that has it, so the
+        // pushdown into the first relation must not take it.
+        let joined = "compat_permission_principals p \
+                      JOIN compat_permission_targets t ON name = p.target";
+        assert_eq!(count(&mut v, joined, "kind = 'user' AND p.name = 'u4'"), 1);
+        assert_eq!(count(&mut v, joined, "name = 'target-4'"), 1);
+        assert_eq!(count(&mut v, joined, "name = 'u4'"), 0);
+
+        let changes = |v: &mut View, sql: &str| v.run(sql, vec![]).unwrap().changes;
+        assert_eq!(
+            changes(
+                &mut v,
+                "UPDATE compat_permission_principals SET principal_id = 'z' WHERE name = 'u3'"
+            ),
+            1
+        );
+        assert_eq!(count(&mut v, principals, "principal_id = 'z'"), 1);
+        let returned = v
+            .run(
+                "UPDATE compat_permission_principals SET principal_id = 'k' \
+                 WHERE kind = 'user' RETURNING name",
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(returned.rows.len(), 16);
+        let mut scanned = v
+            .run(
+                "SELECT name FROM compat_permission_principals ORDER BY rowid",
+                vec![],
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect::<Vec<_>>();
+        let mut names = returned
+            .rows
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, scanned, "RETURNING keeps row order");
+        names.sort();
+        scanned.sort();
+        assert_eq!(names, scanned);
+        // A key update through a bare name cascades to the children.
+        assert_eq!(
+            changes(
+                &mut v,
+                "UPDATE compat_permission_targets SET name = 'moved' WHERE name = 'target-1'"
+            ),
+            1
+        );
+        assert_eq!(count(&mut v, principals, "target = 'moved'"), 1);
+        assert_eq!(count(&mut v, principals, "target = 'target-1'"), 0);
+        assert_eq!(
+            changes(
+                &mut v,
+                "DELETE FROM compat_permission_principals WHERE name = 'u5'"
+            ),
+            1
+        );
+        assert_eq!(
+            changes(
+                &mut v,
+                "DELETE FROM compat_permission_principals WHERE target = 'nope'"
+            ),
+            0
+        );
+        assert_eq!(count(&mut v, principals, "name = 'u5'"), 0);
+        // DELETE ... USING joins another table: the scan serves it.
+        assert_eq!(
+            changes(
+                &mut v,
+                "DELETE FROM compat_permission_principals USING compat_permission_targets t \
+                 WHERE t.name = target AND t.name = 'target-6'"
+            ),
+            1
+        );
+        assert_eq!(count(&mut v, principals, "true"), 14);
+    }
+
+    #[test]
+    fn written_rows_check_references_against_the_parent_key_index() {
+        let ts = "2026-03-01T10:00:00.000000Z";
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(8)))])
+            .unwrap();
+        let add = |v: &mut View, target: &str, name: &str| {
+            v.run(
+                "INSERT INTO compat_permission_principals(target, kind, name, principal_id) \
+                 VALUES ($1, 'user', $2, 'p')",
+                vec![target.encode(), name.encode()],
+            )
+        };
+        add(&mut v, "target-1", "x1").unwrap();
+        assert!(is_fk_failure(&add(&mut v, "missing", "x2").err().unwrap()));
+        // A parent added and rolled back.
+        v.db.begin();
+        v.run(
+            "INSERT INTO compat_permission_targets(name, document) VALUES ('later', '{}')",
+            vec![],
+        )
+        .unwrap();
+        add(&mut v, "later", "x3").unwrap();
+        v.db.rollback();
+        assert!(is_fk_failure(&add(&mut v, "later", "x3").err().unwrap()));
+        // A parent deleted (cascading to its children) or renamed.
+        v.run(
+            "DELETE FROM compat_permission_targets WHERE name = 'target-2'",
+            vec![],
+        )
+        .unwrap();
+        assert!(is_fk_failure(&add(&mut v, "target-2", "x4").err().unwrap()));
+        v.run(
+            "UPDATE compat_permission_targets SET name = 'renamed' WHERE name = 'target-3'",
+            vec![],
+        )
+        .unwrap();
+        assert!(is_fk_failure(&add(&mut v, "target-3", "x5").err().unwrap()));
+        add(&mut v, "renamed", "x5").unwrap();
+        // A parent written by a replayed revision, outside the engine's writes.
+        v.apply(vec![revision(json!([
+            {"table":"compat_permission_targets","id":50,"fields":["replayed","{}",ts,ts]}
+        ]))])
+        .unwrap();
+        add(&mut v, "replayed", "x6").unwrap();
+        // An UPDATE of the child is checked the same way.
+        assert!(is_fk_failure(
+            &v.run(
+                "UPDATE compat_permission_principals SET target = 'gone' WHERE name = 'x6'",
+                vec![],
+            )
+            .err()
+            .unwrap()
+        ));
+        v.db.verify(true).unwrap();
+    }
+
+    #[test]
+    fn rows_move_on_write_while_an_index_holds_a_weak_reference() {
+        // `engine::current` relies on this: a write through `make_mut` never
+        // leaves the rows at the address an index recorded.
+        let mut rows: Arc<std::collections::BTreeMap<i64, Arc<Vec<Cell>>>> = Arc::default();
+        let seen = Arc::downgrade(&rows);
+        let before = Arc::as_ptr(&rows);
+        Arc::make_mut(&mut rows).insert(1, Arc::new(vec![]));
+        assert!(!std::ptr::eq(seen.as_ptr(), Arc::as_ptr(&rows)));
+        assert!(std::ptr::eq(seen.as_ptr(), before));
+        let shared = rows.clone();
+        let seen = Arc::downgrade(&rows);
+        Arc::make_mut(&mut rows).insert(2, Arc::new(vec![]));
+        assert!(!std::ptr::eq(seen.as_ptr(), Arc::as_ptr(&rows)));
+        assert_eq!(shared.len(), 1);
+    }
+
+    #[test]
+    fn indexes_kept_across_statements_follow_every_change_of_the_rows() {
+        let ts = "2026-03-01T10:00:00.000000Z";
+        let mut v = View::new().unwrap();
+        v.apply(vec![revision(Value::Array(targets_and_principals(8)))])
+            .unwrap();
+        let insert = |v: &mut View, name: &str| {
+            v.run(
+                "INSERT INTO compat_permission_targets(name, document) VALUES ($1, '{}')",
+                vec![name.encode()],
+            )
+        };
+        // Unique key: the primary key `name`.
+        let targets = |v: &mut View, name: &str| {
+            v.run(
+                "SELECT name FROM compat_permission_targets WHERE name = $1",
+                vec![name.encode()],
+            )
+            .unwrap()
+            .rows
+            .len()
+        };
+        // Equality index: `name` alone is not a key of the principals.
+        let principals = |v: &mut View, name: &str| {
+            v.run(
+                "SELECT target FROM compat_permission_principals WHERE name = $1",
+                vec![name.encode()],
+            )
+            .unwrap()
+            .rows
+            .len()
+        };
+
+        // Built once, then maintained by later statements.
+        assert_eq!(targets(&mut v, "target-1"), 1);
+        assert!(insert(&mut v, "target-1").is_err());
+        insert(&mut v, "fresh").unwrap();
+        assert_eq!(targets(&mut v, "fresh"), 1);
+        assert!(insert(&mut v, "fresh").is_err());
+        v.run(
+            "UPDATE compat_permission_targets SET name = 'renamed' WHERE name = 'fresh'",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(targets(&mut v, "fresh"), 0);
+        insert(&mut v, "fresh").unwrap();
+        assert!(insert(&mut v, "renamed").is_err());
+
+        assert_eq!(principals(&mut v, "u3"), 1);
+        v.run(
+            "INSERT INTO compat_permission_principals(target, kind, name, principal_id) \
+             VALUES ('target-4', 'group', 'u3', 'x')",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(principals(&mut v, "u3"), 2);
+
+        // A rolled-back transaction leaves no trace in either index.
+        v.db.begin();
+        insert(&mut v, "rolled").unwrap();
+        v.run(
+            "DELETE FROM compat_permission_principals WHERE name = 'u3'",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(targets(&mut v, "rolled"), 1);
+        assert_eq!(principals(&mut v, "u3"), 0);
+        v.db.rollback();
+        assert_eq!(targets(&mut v, "rolled"), 0);
+        assert_eq!(principals(&mut v, "u3"), 2);
+        insert(&mut v, "rolled").unwrap();
+
+        // Rolling back to a savepoint does the same.
+        v.db.begin();
+        v.run("SAVEPOINT s", vec![]).unwrap();
+        insert(&mut v, "saved").unwrap();
+        assert_eq!(targets(&mut v, "saved"), 1);
+        v.run("ROLLBACK TO SAVEPOINT s", vec![]).unwrap();
+        assert_eq!(targets(&mut v, "saved"), 0);
+        insert(&mut v, "saved").unwrap();
+        v.db.release().unwrap();
+        assert!(insert(&mut v, "saved").is_err());
+
+        // A failed statement keeps none of the rows it wrote before failing.
+        assert!(
+            v.run(
+                "INSERT INTO compat_permission_targets(name, document) \
+                 VALUES ('half', '{}'), ('target-2', '{}')",
+                vec![],
+            )
+            .is_err()
+        );
+        assert_eq!(targets(&mut v, "half"), 0);
+        insert(&mut v, "half").unwrap();
+
+        // Rows written by a replayed revision, outside the engine's writes.
+        v.apply(vec![revision(json!([
+            {"table":"compat_permission_targets","id":100,"fields":["applied","{}",ts,ts]},
+            {"table":"compat_permission_principals","id":100,
+             "fields":["applied","user","u3","p"]}
+        ]))])
+        .unwrap();
+        assert_eq!(targets(&mut v, "applied"), 1);
+        assert!(insert(&mut v, "applied").is_err());
+        assert_eq!(principals(&mut v, "u3"), 3);
+
+        // And the indexes agree with a full scan at the end.
+        for name in [
+            "applied", "half", "saved", "rolled", "fresh", "renamed", "target-7",
+        ] {
+            let scanned = v
+                .run(
+                    "SELECT name FROM compat_permission_targets WHERE coalesce(name = $1, false)",
+                    vec![name.encode()],
+                )
+                .unwrap()
+                .rows
+                .len();
+            assert_eq!(targets(&mut v, name), scanned, "{name}");
+            assert_eq!(scanned, 1, "{name}");
+        }
+    }
+
+    #[test]
     fn substring_and_cast_bound_values_match_a_full_scan() {
         let mut v = View::new().unwrap();
         v.apply(vec![revision(Value::Array(targets_and_principals(64)))])

@@ -426,6 +426,13 @@ impl Engine {
         table: &TableWithJoins,
         filter: Option<&Expr>,
     ) -> Result<Batch> {
+        // With joins, the WHERE terms that name no other relation of this
+        // FROM clause still narrow the first relation's scan.
+        let first_terms = if table.joins.is_empty() {
+            None
+        } else {
+            filter.and_then(|f| first_relation_terms(f, table))
+        };
         for (src, op) in std::iter::once((&table.relation, None)).chain(
             table
                 .joins
@@ -448,6 +455,7 @@ impl Engine {
                     match constraint {
                         Some(JoinConstraint::On(e)) => Some(e),
                         None if table.joins.is_empty() => filter,
+                        None => first_terms.as_ref(),
                         _ => None,
                     },
                 )?;
@@ -819,6 +827,11 @@ struct Probe<'a> {
 fn column_side<'a>(e: &'a Expr, alias: &str, col: &str) -> Option<Option<&'a str>> {
     match e {
         Expr::Nested(e) => column_side(e, alias, col),
+        // A bare name resolves to the innermost binding that has the column.
+        // Callers pass only filters where that binding is this relation: the
+        // WHERE of a sole relation, the ON of a joined one, an UPDATE or
+        // DELETE without joined tables. `col` is one of its columns.
+        Expr::Identifier(id) => id.value.eq_ignore_ascii_case(col).then_some(None),
         Expr::CompoundIdentifier(ids) => (ids.len() == 2
             && ids[0].value.eq_ignore_ascii_case(alias)
             && ids[1].value.eq_ignore_ascii_case(col))
@@ -843,6 +856,80 @@ fn column_side<'a>(e: &'a Expr, alias: &str, col: &str) -> Option<Option<&'a str
 const DETERMINISTIC: &[&str] = &[
     "substr", "lower", "upper", "trim", "ltrim", "rtrim", "replace", "coalesce", "ifnull",
 ];
+
+/// The alias (or table name) a FROM relation is referred to by.
+fn relation_alias(f: &TableFactor) -> Option<String> {
+    match f {
+        TableFactor::Table {
+            name: object,
+            alias,
+            ..
+        } => Some(
+            alias
+                .as_ref()
+                .map_or_else(|| name(object), |a| name(&a.name)),
+        ),
+        TableFactor::Derived { alias, .. } | TableFactor::NestedJoin { alias, .. } => {
+            alias.as_ref().map(|a| name(&a.name))
+        }
+        _ => None,
+    }
+}
+
+/// The AND-terms of a WHERE clause that mention no relation of `table`
+/// other than its first one, joined back with AND. They only narrow the first
+/// relation's scan through [`Engine::lookup`]: the whole WHERE clause is still
+/// evaluated on every joined row. A term naming another relation of the same
+/// FROM clause is left out, since that relation is not bound while the first
+/// one is scanned and an outer relation of the same name must not stand in.
+fn first_relation_terms(filter: &Expr, table: &TableWithJoins) -> Option<Expr> {
+    fn split<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                split(left, out);
+                split(right, out);
+            }
+            Expr::Nested(inner) => split(inner, out),
+            _ => out.push(e),
+        }
+    }
+    let first = relation_alias(&table.relation)?;
+    let others: Vec<String> = table
+        .joins
+        .iter()
+        .map(|j| relation_alias(&j.relation))
+        .collect::<Option<_>>()?;
+    let mut terms = vec![];
+    split(filter, &mut terms);
+    terms
+        .into_iter()
+        .filter(|term| {
+            visit_expressions(*term, |e| match e {
+                Expr::CompoundIdentifier(ids)
+                    if ids.len() == 2
+                        && !ids[0].value.eq_ignore_ascii_case(&first)
+                        && others.iter().any(|o| ids[0].value.eq_ignore_ascii_case(o)) =>
+                {
+                    ControlFlow::Break(())
+                }
+                // In the joined row a bare name resolves to the last relation
+                // that has the column, which need not be the first one.
+                Expr::Identifier(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            })
+            .is_continue()
+        })
+        .cloned()
+        .reduce(|left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: BinaryOperator::And,
+            right: Box::new(right),
+        })
+}
 
 // Resolve simple equality terms against already-bound relations. The full
 // predicate is still evaluated for the candidate, including all ACL filters.
@@ -920,7 +1007,7 @@ impl Engine {
             _ => None,
         })
     }
-    fn lookup(
+    pub(super) fn lookup(
         &mut self,
         table: &str,
         alias: &str,
@@ -966,7 +1053,7 @@ impl Engine {
             }
             self.build_keys(table)?;
             return Ok(Some(
-                self.keys[table][i]
+                self.keys[table].1[i]
                     .get(&tuple_key(&values)?)
                     .copied()
                     .into_iter()
@@ -1005,10 +1092,20 @@ impl Engine {
             return Ok(None);
         }
         let slot = (table.to_owned(), cols);
-        if !self.eq_index.contains_key(&slot) {
+        let rows = self
+            .state
+            .tables
+            .get(table)
+            .cloned()
+            .ok_or_else(|| invalid(format!("unknown table {table}")))?;
+        if !self
+            .eq_index
+            .get(&slot)
+            .is_some_and(|(seen, _)| super::current(seen, &rows))
+        {
             let mut index: HashMap<Vec<u8>, Vec<i64>> = HashMap::new();
             let mut usable = true;
-            for (&id, row) in self.state.rows(table)? {
+            for (&id, row) in rows.iter() {
                 let key = slot.1.iter().map(|&i| row[i].clone()).collect::<Vec<_>>();
                 if key.iter().any(Cell::null) {
                     continue;
@@ -1019,10 +1116,14 @@ impl Engine {
                 }
                 index.entry(tuple_key(&key)?).or_default().push(id);
             }
-            self.eq_index.insert(slot.clone(), usable.then_some(index));
+            self.eq_index.insert(
+                slot.clone(),
+                (Arc::downgrade(&rows), usable.then_some(index)),
+            );
         }
         let probe = tuple_key(&values)?;
         Ok(self.eq_index[&slot]
+            .1
             .as_ref()
             .map(|index| index.get(&probe).cloned().unwrap_or_default()))
     }
