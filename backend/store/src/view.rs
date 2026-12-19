@@ -909,6 +909,63 @@ mod tests {
     }
 
     #[test]
+    fn upsert_takes_the_conflict_target_before_other_keys() {
+        // nexus_blob_stores: `name` is the primary key, `name_lower` is
+        // unique and comes first in the table's key list.
+        let mut v = View::new().unwrap();
+        let store = |v: &mut View, name: &str, lower: &str, path: &str| {
+            v.run(
+                "INSERT INTO nexus_blob_stores(name, name_lower, path) VALUES ($1, $2, $3) \
+                 ON CONFLICT (name) DO UPDATE SET name_lower = EXCLUDED.name_lower, \
+                 path = EXCLUDED.path",
+                vec![name.encode(), lower.encode(), path.encode()],
+            )
+        };
+        let path = |v: &mut View, name: &str| {
+            v.run(
+                "SELECT path FROM nexus_blob_stores WHERE name = $1",
+                vec![name.encode()],
+            )
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("path"))
+            .collect::<Vec<_>>()
+        };
+        store(&mut v, "Default", "default", "/a").unwrap();
+        store(&mut v, "Other", "other", "/b").unwrap();
+        // The same row collides on the target and on name_lower: updated.
+        store(&mut v, "Default", "default", "/c").unwrap();
+        assert_eq!(path(&mut v, "Default"), vec!["/c".to_string()]);
+        // No collision on the target, one on name_lower: refused.
+        let e = store(&mut v, "DEFAULT", "default", "/d")
+            .err()
+            .expect("refused");
+        assert!(
+            e.to_string().contains("nexus_blob_stores.name_lower"),
+            "{e}"
+        );
+        // The target's row, updated onto another row's name_lower: refused.
+        let e = store(&mut v, "Default", "other", "/e")
+            .err()
+            .expect("refused");
+        assert!(
+            e.to_string().contains("nexus_blob_stores.name_lower"),
+            "{e}"
+        );
+        assert_eq!(path(&mut v, "Default"), vec!["/c".to_string()]);
+        // DO NOTHING on the target leaves a row that collides on both keys.
+        v.run(
+            "INSERT INTO nexus_blob_stores(name, name_lower, path) \
+             VALUES ('Other', 'other', '/f') ON CONFLICT (name) DO NOTHING",
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(path(&mut v, "Other"), vec!["/b".to_string()]);
+        v.db.verify(true).unwrap();
+    }
+
+    #[test]
     fn deferred_reference_checks_cover_what_the_statement_changed() {
         let mut v = View::new().unwrap();
         v.apply(vec![revision(Value::Array(targets_and_principals(8)))])

@@ -174,9 +174,21 @@ impl Engine {
         b: &Binding,
         skip: Option<i64>,
     ) -> Result<Option<(&'static Key, i64)>> {
+        self.conflict_on(table, b, skip, |_| true)
+    }
+    /// The first of `table`'s keys that `wanted` accepts on which `b`
+    /// collides with a row other than `skip`, and that row.
+    fn conflict_on(
+        &mut self,
+        table: &str,
+        b: &Binding,
+        skip: Option<i64>,
+        wanted: impl Fn(&Key) -> bool,
+    ) -> Result<Option<(&'static Key, i64)>> {
         self.build_keys(table)?;
         for (i, key) in CAT.tables[table].keys.iter().enumerate() {
-            if let Some(values) = self.key(b, key)?
+            if wanted(key)
+                && let Some(values) = self.key(b, key)?
                 && let Some(&id) = self.keys[table].1[i].get(&read::tuple_key(&values)?)
                 && Some(id) != skip
             {
@@ -677,7 +689,22 @@ impl Engine {
             let id = self.prepare_id(t, &mut b)?;
             self.fire(t, "BEFORE", "INSERT", None, Some(&b), &[])?;
             self.check_row(t, &b)?;
-            if let Some((key, existing)) = self.conflict(t, &b, None)? {
+            // The conflict target decides first, as in PostgreSQL: a row that
+            // collides on it takes the DO action even when it also collides
+            // on another key, which is usually the same existing row. Any
+            // other collision is a violation; the DO UPDATE checks its result
+            // against the other rows.
+            let arbiter = match &i.on {
+                Some(OnInsert::OnConflict(on)) => {
+                    self.conflict_on(t, &b, None, |key| applies(key, on))?
+                }
+                _ => None,
+            };
+            let collision = match arbiter {
+                Some(hit) => Some(hit),
+                None => self.conflict(t, &b, None)?,
+            };
+            if let Some((key, existing)) = collision {
                 let Some(OnInsert::OnConflict(on)) = &i.on else {
                     return Err(violation(key, t));
                 };
