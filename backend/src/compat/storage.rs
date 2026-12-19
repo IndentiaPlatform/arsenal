@@ -733,7 +733,9 @@ pub(super) async fn find_node(
         }
         return Ok(Some(Node::Folder(chrono::Utc::now(), children)));
     }
-    if t.oci && !path.is_empty() {
+    // Only a manifest or blob name can be a file of the container tree; for a
+    // folder, synthesising the files below it would read every manifest.
+    if t.oci && oci_storage::may_be_file(path) {
         if let Some(item) = oci_storage::files(state, t.repo_id, path)
             .await
             .remove(path)
@@ -741,7 +743,13 @@ pub(super) async fn find_node(
             return Ok(Some(Node::File(item, None)));
         }
     }
-    if !path.is_empty() {
+    // Above the tag folders the children come from image names and tags.
+    let oci_children = if t.oci {
+        oci_storage::folder_children(state, t.repo_id, path).await
+    } else {
+        None
+    };
+    if oci_children.is_none() && !path.is_empty() {
         let candidates = if t.npm {
             npm::stored_candidates(path)
         } else {
@@ -754,16 +762,26 @@ pub(super) async fn find_node(
             }
         }
     }
-    let paths = hosted_paths(state, t, path).await?;
-    if paths.is_empty() && !path.is_empty() {
-        return Ok(None);
-    }
+    let children = match oci_children {
+        Some(children) => children,
+        None => {
+            let paths = hosted_paths(state, t, path).await?;
+            if paths.is_empty() && !path.is_empty() {
+                return Ok(None);
+            }
+            children_of(path, paths.iter().map(String::as_str))
+        }
+    };
     let created: Option<chrono::DateTime<chrono::Utc>> = if path.is_empty() {
         arsenal_store::query_scalar("SELECT created_at FROM repositories WHERE id = $1")
             .bind(t.repo_id)
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?
+    } else if t.oci {
+        // Container manifests are stored at `v2/<image>/manifests/<ref>`, so
+        // no artifact path lies under a tree folder.
+        None
     } else {
         arsenal_store::query_scalar(
             "SELECT min(created_at) FROM artifacts WHERE repository_id = $1 \
@@ -775,7 +793,6 @@ pub(super) async fn find_node(
         .await
         .map_err(db_err)?
     };
-    let children = children_of(path, paths.iter().map(String::as_str));
     Ok(Some(Node::Folder(
         created.unwrap_or_else(chrono::Utc::now),
         children,
@@ -891,6 +908,23 @@ pub(super) async fn file_list(
             Some("1") | Some("true")
         )
     };
+    // A one-level listing above the tag folders holds folders only, so it is
+    // answered from image names and tags without reading any manifest.
+    if t.oci && !flag("deep") {
+        if let Some(children) = oci_storage::folder_children(state, t.repo_id, path).await {
+            let list_folders = flag("listFolders");
+            let entries: Vec<ListEntry> = children
+                .into_iter()
+                .filter(|(_, folder)| list_folders || !folder)
+                .map(|(rel, folder)| ListEntry {
+                    rel,
+                    folder,
+                    item: None,
+                })
+                .collect();
+            return Ok(file_list_body(base, &t.key, path, created, &entries));
+        }
+    }
     let oci_files = if t.oci {
         oci_storage::files(state, t.repo_id, path).await
     } else {

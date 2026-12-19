@@ -18,6 +18,8 @@ import { ItemActions, type ItemChange } from "./actions/ItemActions";
 import { parentOf } from "./actions/model";
 import { DeployButton } from "./deploy/DeployDialog";
 import { SetMeUpButton } from "../setmeup/SetMeUpDialog";
+import { familyOf, parseBaseUrl } from "../setmeup/model";
+import { dockerRepoFacts } from "./details/dockerRepo";
 import { cacheRepo, repoClass } from "./adapter";
 import { BuildsTab } from "./details/BuildsTab";
 import { LabelsTab, LayersTab, ManifestListTab, TagInfoTab, useDockerTag } from "./details/DockerTabs";
@@ -33,6 +35,38 @@ const field = (label: string, value: string | undefined): MetadataField[] =>
 function CopyPath({ text }: { text: string }) {
   const { t } = useI18n();
   return <CopyButton text={text} label={t("artifacts.details.copyPath")} copiedLabel={t("artifacts.details.copied")} />;
+}
+
+/**
+ * The Docker section of a container repository's details: registry address,
+ * pull and push commands, image and tag counts, and the virtual repositories
+ * that serve it. `undefined` for other repositories or while loading.
+ */
+function useDockerSection(key: string, enabled: boolean): MetadataSection | undefined {
+  const { t } = useI18n();
+  const config = useQuery({ ...queries.repository(key), enabled });
+  const configurations = useQuery({ ...queries.repositoryConfigurations(), enabled });
+  const sysConf = useQuery({ ...queries.systemConfiguration(), enabled });
+  if (!enabled || !config.data) return undefined;
+  const baseUrl = parseBaseUrl(sysConf.data) ?? window.location.origin;
+  const facts = dockerRepoFacts(config.data, baseUrl, configurations.data);
+  const number = (n: number | undefined) => (n === undefined ? undefined : n.toLocaleString());
+  const code = (text: string) => <code className="break-all font-mono text-xs">{text}</code>;
+  return {
+    id: "docker",
+    title: t("artifacts.docker.title"),
+    fields: [
+      { label: t("artifacts.docker.registry"), value: facts.registry, copyable: true },
+      { label: t("artifacts.docker.pull"), value: code(facts.pull), copyable: true, copyValue: facts.pull },
+      ...(facts.push
+        ? [{ label: t("artifacts.docker.push"), value: code(facts.push), copyable: true, copyValue: facts.push }]
+        : []),
+      ...field(t("artifacts.docker.images"), number(facts.images)),
+      ...field(t("artifacts.docker.tags"), number(facts.tags)),
+      ...field(t("artifacts.docker.groups"), facts.groups.join(", ") || undefined),
+      ...(facts.insecure ? field(t("artifacts.docker.insecure"), t("artifacts.docker.insecureHint")) : []),
+    ],
+  };
 }
 
 /**
@@ -66,6 +100,9 @@ export function ItemDetails({
   const isAdmin = me.data?.is_admin === true;
   const cls = repoClass(repo);
   const storageRepo = cls === "remote" ? cacheRepo(repo.key) : repo.key;
+  // Container repositories are filled with `docker push`, not file uploads.
+  const isDocker = familyOf(repo.packageType) === "docker";
+  const dockerSection = useDockerSection(repo.key, isDocker);
   const item = useQuery({ ...queries.storage(storageRepo, path), enabled: isFile });
   const isFolder = isFile && item.data?.children !== undefined;
   useEffect(() => {
@@ -118,11 +155,11 @@ export function ItemDetails({
   return (
     <ScrollArea className="h-full">
       <section aria-label={t("artifacts.details")} className="flex flex-col gap-2 pb-3">
-        <MetadataPanel sections={[repoSection]} />
+        <MetadataPanel sections={dockerSection ? [repoSection, dockerSection] : [repoSection]} />
         {isFile && item.isPending ? <Loading /> : null}
         {ready && !isFolder ? (
           <div className="flex flex-wrap gap-2 px-3">
-            {cls === "local" || cls === "federated" ? (
+            {(cls === "local" || cls === "federated") && !isDocker ? (
               <DeployButton repo={repo} folder={isFile ? parentOf(path) : path} onChanged={onChanged} />
             ) : null}
             <SetMeUpButton repo={repo.key} />
