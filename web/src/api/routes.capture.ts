@@ -137,6 +137,16 @@ const ARGS: Record<string, unknown[][]> = {
   "projects:projects.removeMember": MEMBER_KINDS.map((k) => [P(), k, P()]),
   "artifactory:artifactory.reindex": REINDEX_TYPES.map((t) => [reindexPath(t, PLACEHOLDER)]),
   "artifactory:artifactory.searchAdvanced": SEARCH_KINDS.map((k) => [k, {}, undefined]),
+  "hub:hub.discussions.list": ["model", "dataset"].map((k) => [k, P(), P()]),
+  "hub:hub.discussions.create": ["model", "dataset"].map((k) => [k, P(), P(), P()]),
+  "hub:hub.discussions.get": ["model", "dataset"].map((k) => [k, P(), P(), P()]),
+  "hub:hub.discussions.patch": ["model", "dataset"].map((k) => [k, P(), P(), P(), P()]),
+  "hub:hub.discussions.comment": ["model", "dataset"].map((k) => [k, P(), P(), P(), P()]),
+  "hub:hub.discussions.editComment": ["model", "dataset"].map((k) => [k, P(), P(), P(), P(), P()]),
+  "hub:hub.discussions.hideComment": ["model", "dataset"].map((k) => [k, P(), P(), P(), P()]),
+  "hub:hub.discussions.merge": ["model", "dataset"].map((k) => [k, P(), P(), P()]),
+  "hub:hub.discussions.status": ["model", "dataset"].map((k) => [k, P(), P(), P(), P()]),
+  "hub:hub.discussions.title": ["model", "dataset"].map((k) => [k, P(), P(), P(), P()]),
 };
 
 /** `<module>:<name>` of every exported API function, mapped to the calls it made. */

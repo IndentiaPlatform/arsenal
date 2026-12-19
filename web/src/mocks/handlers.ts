@@ -16,6 +16,7 @@ import { monitoringHandlers, resetMonitoringState } from "./monitoring";
 import { applyMaintenancePatch, maintenanceHandlers, maintenanceXml, resetMaintenanceState } from "./maintenance";
 import { cleanupHandlers, resetCleanupState } from "./cleanup";
 import { resetWebhookState, webhookHandlers } from "./webhooks";
+import { hubHandlers } from "./hub";
 import {
   mockBuildArtifacts,
   mockBuildData,
@@ -3228,6 +3229,7 @@ export const handlers = [
 
   ...evidenceHandlers,
   ...webhookHandlers(() => state.isAdmin),
+  ...hubHandlers,
 
   // Platform shell probes: not served by Arsenal.
   http.get("*/session", () => new HttpResponse(null, { status: 404 })),

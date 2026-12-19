@@ -149,6 +149,121 @@ See the [model hub guide](docs/model-hub.md) for the upload URL, credentials,
 SeaweedFS setup, worker configuration, protocol limits and reproducible
 integration checks with real model weights.
 
+## Hub: datasets, viewers, Git, Ollama and imports
+
+The standalone IndentiaDB runtime (`arsenal-indentiadb`) includes a
+Hangar-compatible model and dataset hub. Metadata, snapshots, jobs and
+community state live in IndentiaDB; blobs, LFS objects, Xet xorbs and imported
+files stay in the configured blob store (filesystem or SeaweedFS/S3). See the
+[Hub guide](docs/hub.md) for the complete endpoint and environment reference.
+
+### Import models and datasets from S3 (Ceph RGW) or Hugging Face
+
+Open **Import** at `/import` in the web UI (Indentia-UI). Two tabs are
+available:
+
+- **S3 / Ceph RGW** — enter an `s3://bucket/prefix` URL, the S3 endpoint, region
+  and optional credentials. The viewer lists objects, detects a 40-hex
+  revision segment and suggests namespace/name before importing. For the
+  Hetzner HDD-tier archive this is for example:
+
+  - **Endpoint:** `http://10.10.0.7:7480` (`htz-fsn1-06` Ceph RGW, region `us-east-1`)
+  - **S3 URL:** `s3://deepseek-v41-flash-uncensored-archives/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/fd9ada7b1790658c30f1b930e5bcff3ca2d0a409/`
+
+  Access/secret keys are only held in memory for the import job and are never
+  written to IndentiaDB or logs. Leave them empty to use the server's
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`; endpoint can also come from
+  `S3_ENDPOINT` / `AWS_ENDPOINT_URL`.
+
+- **Hugging Face Viewer** — paste a URL such as
+  `https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214` (or a dataset
+  URL / `org/name`) to inspect upstream metadata, license, tags and file list,
+  then download directly into Arsenal. Private or gated repositories can use
+  an HF token in the form or `HF_TOKEN` on the server. `ARSENAL_HUB_UPSTREAM`
+  overrides the upstream origin (default `https://huggingface.co`).
+
+Both importers stream files into the blob store, verify sizes and hashes
+(SHA-256 for LFS objects, git blob oid for regular files), store large weight
+files (`.safetensors`, `.gguf`, `.parquet`, `.bin`, etc. or ≥10 MiB) as LFS
+objects, create a released snapshot and materialise the corresponding Git
+commit. Progress is tracked in IndentiaDB (`hubImports`) and visible live on
+`/import`:
+
+- `POST /api/hub/imports/s3/preview`, `POST /api/hub/imports/s3`
+- `POST /api/hub/imports/hf/preview`, `POST /api/hub/imports/hf`
+- `GET /api/hub/imports`, `GET /api/hub/imports/{id}`,
+  `POST /api/hub/imports/{id}/cancel`
+
+### Import CLI
+
+The `arsenal-indentiadb` binary has an import CLI that talks to a running
+server over HTTP. Set `ARSENAL_URL` (default `http://127.0.0.1:8080`) and
+`ARSENAL_TOKEN` (`login:key`) and run:
+
+```sh
+# Import a model archive from Ceph RGW / S3
+arsenal-indentiadb import s3 \
+  --s3-url s3://deepseek-v41-flash-uncensored-archives/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/fd9ada7b1790658c30f1b930e5bcff3ca2d0a409/ \
+  --endpoint http://10.10.0.7:7480 \
+  --region us-east-1 \
+  --repo OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored \
+  --access-key "$AWS_ACCESS_KEY_ID" --secret-key "$AWS_SECRET_ACCESS_KEY"
+
+# Download directly from a Hugging Face URL
+arsenal-indentiadb import hf \
+  --url https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --repo acme/deepseek-v4.1-flash-1214
+```
+
+Useful flags: `--bucket`, `--prefix`, `--revision`, `--hf-token`, `--type
+model|dataset`, `--visibility public|internal|private`, `--license`, `--task`,
+`--library`, `--tags`, `--description`, `--json`, `--no-wait`, `--api-url`,
+`--token`. Run `arsenal-indentiadb import s3 --help` or `import hf --help`
+(or `arsenal-indentiadb --help`) for the complete usage text. The CLI prints
+progress to stderr and exits non-zero when an import fails or is cancelled.
+
+### Datasets, Dataset Viewer and community
+
+- First-class dataset repositories with Hugging Face dataset API under
+  `/api/datasets/...`, refs/tree/resolve/preupload/commit, Parquet/Croissant
+  endpoints and a built-in **Dataset Viewer**.
+- `/datasets-server/...` serves `info`, `splits`, `first-rows`, `rows`,
+  `search`, `filter`, `statistics` and `size` for CSV, TSV, JSON, JSONL and
+  text datasets. Parquet row statistics/export are currently safe stubs.
+- Web pages: `/models`, `/models/:ns/:name`, `/datasets`,
+  `/datasets/:ns/:name`, `/discover`, `/collections`,
+  `/collections/:owner/:slug`, `/ollama`, `/import` and
+  `/admin/access-requests`.
+- Community API and UI for collections, likes, gated access requests and
+  discussions/pull requests, plus model/dataset metadata editing, safetensors
+  and GGUF header viewers, quantization lists and dependency detection.
+
+### Git smart HTTP, git-lfs and Xet uploads
+
+- Clone/push model repositories at `/{ns}/{name}.git` and datasets at
+  `/datasets/{ns}/{name}.git` using the system `git` binary (install `git` on
+  the runtime host). HTTP Basic auth uses any username and the API key as
+  password; public repos allow anonymous clone.
+- Git LFS batch/upload/download/verify is supported, with SHA-256 verification
+  and per-user object ownership checks at commit time. Lock endpoints return
+  404 with `Locking is not supported`.
+- Hub API commits are synced into the bare repository and successful pushes to
+  `main` are imported back into Hub snapshots (including the Dataset Viewer).
+- Xet write-token, xorb and shard upload endpoints under `/xet-cas` validate
+  and reassemble uploads into normal SHA-256 LFS objects; Xet downloads are not
+  offered.
+
+### Ollama and LM Studio
+
+- Ollama registry endpoints `/v2/{ns}/{name}/manifests/{tag}` and
+  `/v2/{ns}/{name}/blobs/{digest}` serve GGUF models with automatic quant
+  selection (`latest` prefers `Q4_K_M`; tags match quant groups or file names).
+- Private/internal/gated models use Ollama's Ed25519 registry token flow;
+  register keys at `/ollama` or `GET/POST /api/v1/me/ollama-keys`.
+- `/ollama` also shows `ollama pull <host>/<ns>/<name>:<quant>` commands and
+  LM Studio folder-layout download instructions using `HF_ENDPOINT` +
+  `hf download`.
+
 ## Software supply chain knowledge graph
 
 Arsenal connects an application to its running containers, their immutable image
@@ -618,6 +733,7 @@ it describes:
 - **[mise / aqua GitHub-Releases proxy](docs/mise-aqua.md)** — Mirror GitHub release assets using the github, mise or aqua format with finite caching
 - **[MCP registry](docs/mcp-registry.md)** — Host an MCP server catalog for VS Code, Copilot and `mcp-publisher`; every package a server runs resolves to an Arsenal repository and is gated like any other artifact
 - **[Hugging Face proxy](docs/huggingface.md)** — Proxy and cache huggingface.co for `huggingface_hub` / `hf download` via `HF_ENDPOINT`
+- **[Hub: datasets, viewers, Git, Ollama and imports](docs/hub.md)** — Hangar-compatible Hub layer on IndentiaDB, Dataset Viewer, Git smart HTTP/LFS, Xet uploads, Ollama/LM Studio, S3 (Ceph RGW) and Hugging Face URL imports, CLI and Indentia-UI pages
 - **[Bazel module registries](docs/bazel.md)** — `--registry=` setup, and how a hosted module name hides the upstream versions in a virtual repository
 
 ## Project Structure

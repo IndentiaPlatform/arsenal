@@ -88,6 +88,15 @@ async function registeredRoutes() {
       }
     }
   }
+  for (const file of ["mod.rs", "community.rs", "datasets.rs", "discover.rs", "git.rs", "imports.rs", "index.rs", "ollama.rs", "xet.rs"]) {
+    const text = fs.readFileSync("../backend/indentiadb/src/hub/" + file, "utf8");
+    for (const [, path, chain] of text.matchAll(
+      /\.route\(\s*"([^"]+)"\s*,\s*((?:(?:get|put|post|patch|delete|head|any)\([^()]*\)\s*\.?\s*)+)/g,
+    )) {
+      for (const [, method] of chain.matchAll(/\.?(get|put|post|patch|delete|head|any)\(/g))
+        routes.add(method.toUpperCase() + " " + template(path));
+    }
+  }
   for (const file of ["lib", "models/mod"]) {
     const source = fs.readFileSync("../backend/indentiadb/src/" + file + ".rs", "utf8");
     for (const [, path, chain] of source.matchAll(

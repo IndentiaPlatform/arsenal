@@ -63,7 +63,7 @@ fn key(db: &Db, hash: &str) -> ApiResult<Key> {
     )))
 }
 
-pub(super) async fn persist(db: &Db, temp: NamedTempFile, hash: &str) -> ApiResult<()> {
+pub(crate) async fn persist(db: &Db, temp: NamedTempFile, hash: &str) -> ApiResult<()> {
     let Some(store) = &db.model_store else {
         let path = files::blob(db, hash)?;
         tokio::fs::create_dir_all(path.parent().ok_or(Code::SERVICE_UNAVAILABLE)?)
@@ -106,7 +106,7 @@ pub(super) async fn persist(db: &Db, temp: NamedTempFile, hash: &str) -> ApiResu
 
 // Verify the complete object before returning even a byte range. Multipart ETags
 // are not content digests. The anonymous staging file is dropped with the stream.
-pub(super) async fn checked(db: &Db, hash: &str, size: u64) -> ApiResult<File> {
+pub(crate) async fn checked(db: &Db, hash: &str, size: u64) -> ApiResult<File> {
     let Some(store) = &db.model_store else {
         return files::checked_file(db, hash, size).await;
     };

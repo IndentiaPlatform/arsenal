@@ -78,7 +78,7 @@ impl Connection {
             client,
         }))
     }
-    pub(super) async fn post(&self, path: &str, query: &str) -> ApiResult<Value> {
+    pub(crate) async fn post(&self, path: &str, query: &str) -> ApiResult<Value> {
         let mut req = self
             .client
             .post(format!("{}/{path}", self.url))
@@ -233,4 +233,20 @@ impl Connection {
             _ => Err(Code::SERVICE_UNAVAILABLE),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_db() -> Db {
+    let root = std::env::temp_dir().join(format!("arsenal-hub-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("test root");
+    Arc::new(Connection {
+        tenant: "test".into(),
+        ns: "https://id.indentia.ai/sources/test/arsenal/".into(),
+        catalog: None,
+        root,
+        model_store: None,
+        url: "http://127.0.0.1:1".into(),
+        token: None,
+        client: reqwest::Client::new(),
+    })
 }

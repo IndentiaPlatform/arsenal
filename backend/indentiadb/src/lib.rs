@@ -2,6 +2,7 @@
 //! tenant-scoped records and conditional updates in IndentiaDB.
 mod db;
 mod files;
+mod hub;
 mod jobs;
 mod models;
 mod oci;
@@ -114,15 +115,12 @@ async fn ready(State(db): State<Db>) -> ApiResult<Code> {
     Ok(Code::OK)
 }
 
-pub async fn serve(
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
-    let db = db::Connection::configured()?;
-    let port = std::env::var("ARSENAL_PORT")
-        .unwrap_or_else(|_| "8080".into())
-        .parse::<u16>()?;
+/// Build the complete Axum application. Split out so tests can verify every
+/// route merge (Axum panics at construction time on overlapping patterns).
+pub(crate) fn app(db: Db) -> anyhow::Result<Router> {
     let routes = Router::new()
         .merge(models::router())
+        .merge(hub::router())
         .route("/api/v1/containers", get(oci::overview).post(oci::update))
         .route("/api/v1/containers/evidence", get(oci::evidence))
         .route("/api/v1/containers/manifest", get(oci::manifest))
@@ -153,6 +151,7 @@ pub async fn serve(
         )
         .route_layer(middleware::from_fn_with_state(db.clone(), authorize))
         .merge(models::ticket_router())
+        .merge(hub::public_router())
         .merge(oci::routes())
         .route("/api/v1/auth/login", post(session::login))
         .route("/api/v1/auth/logout", post(session::logout))
@@ -173,6 +172,17 @@ pub async fn serve(
             res
         }))
         .with_state(db);
+    Ok(routes)
+}
+
+pub async fn serve(
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let db = db::Connection::configured()?;
+    let port = std::env::var("ARSENAL_PORT")
+        .unwrap_or_else(|_| "8080".into())
+        .parse::<u16>()?;
+    let routes = app(db)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!(
         "Arsenal IndentiaDB listening on http://{}",
@@ -182,4 +192,15 @@ pub async fn serve(
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_route_merges_without_conflicts() {
+        let db = db::test_db();
+        let _ = app(db).expect("the full router builds");
+    }
 }

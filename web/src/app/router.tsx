@@ -20,6 +20,16 @@ const ProvidersPage = lazy(() => import("../identity/ProvidersPage").then((m) =>
 const ScanningPage = lazy(() => import("../scanning/ScanningPage").then((m) => ({ default: m.ScanningPage })));
 const GovernancePage = lazy(() => import("../governance/GovernancePage").then((m) => ({ default: m.GovernancePage })));
 const ModelsPage = lazy(() => import("../models/ModelsPage").then((m) => ({ default: m.ModelsPage })));
+const HubModelsPage = lazy(() => import("../hub/HubModelsPage").then((m) => ({ default: m.HubModelsPage })));
+const ModelDetailPage = lazy(() => import("../hub/ModelDetailPage").then((m) => ({ default: m.ModelDetailPage })));
+const HubDatasetsPage = lazy(() => import("../hub/HubDatasetsPage").then((m) => ({ default: m.HubDatasetsPage })));
+const DatasetDetailPage = lazy(() => import("../hub/DatasetDetailPage").then((m) => ({ default: m.DatasetDetailPage })));
+const DiscoverPage = lazy(() => import("../hub/DiscoverPage").then((m) => ({ default: m.DiscoverPage })));
+const CollectionsPage = lazy(() => import("../hub/CollectionsPage").then((m) => ({ default: m.CollectionsPage })));
+const CollectionDetailPage = lazy(() => import("../hub/CollectionsPage").then((m) => ({ default: m.CollectionDetailPage })));
+const OllamaPage = lazy(() => import("../hub/OllamaPage").then((m) => ({ default: m.OllamaPage })));
+const ImportPage = lazy(() => import("../hub/ImportPage").then((m) => ({ default: m.ImportPage })));
+const AccessRequestsPage = lazy(() => import("../hub/AccessRequestsPage").then((m) => ({ default: m.AccessRequestsPage })));
 const DistributionPage = lazy(() =>
   import("../distribution/DistributionPage").then((m) => ({ default: m.DistributionPage })),
 );
@@ -214,6 +224,15 @@ export const routes: RouteObject[] = [
       // Own profile and identity tokens (task 5.5).
       { path: "profile", element: <ProfilePage /> },
       { path: "search", element: <SearchPage /> },
+      { path: "models", element: <HubModelsPage /> },
+      { path: "models/:ns/:name", element: <ModelDetailPage /> },
+      { path: "datasets", element: <HubDatasetsPage /> },
+      { path: "datasets/:ns/:name", element: <DatasetDetailPage /> },
+      { path: "discover", element: <DiscoverPage /> },
+      { path: "collections", element: <CollectionsPage /> },
+      { path: "collections/:owner/:slug", element: <CollectionDetailPage /> },
+      { path: "ollama", element: <OllamaPage /> },
+      { path: "import", element: <ImportPage /> },
       // Builds list and a build's runs (task 7.1); one run (task 7.2).
       { path: "builds", element: <BuildsPage /> },
       { path: "builds/:name", element: <BuildRoute /> },
@@ -228,6 +247,14 @@ export const routes: RouteObject[] = [
         element: (
           <AdminRoute>
             <GovernancePage />
+          </AdminRoute>
+        ),
+      },
+      {
+        path: "admin/access-requests",
+        element: (
+          <AdminRoute>
+            <AccessRequestsPage />
           </AdminRoute>
         ),
       },

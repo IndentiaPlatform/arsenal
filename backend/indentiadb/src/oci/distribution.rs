@@ -40,6 +40,15 @@ async fn client(db: &Db, headers: &HeaderMap) -> Result<Identity> {
     }
 }
 async fn handle(State(db): State<Db>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    if crate::hub::ollama::wants(&db, req.method(), &path).await {
+        let mut r = crate::hub::ollama::handle_http(&db, req).await;
+        r.headers_mut().insert(
+            "docker-distribution-api-version",
+            "registry/2.0".parse().unwrap(),
+        );
+        return r;
+    }
     let mut res = match dispatch(&db, req).await {
         Ok(r) => r,
         Err(code) => {

@@ -43,6 +43,12 @@ export const NATIVE_CALLS: readonly Call[] = [
   "POST /api/v1/jobs",
   "GET /api/v1/jobs/:p",
   "GET /api/v1/supply-chain",
+  "GET /api/hub/repos",
+  "GET /api/hub/upstreams",
+  "GET /api/hub/access-requests",
+  "GET /api/collections",
+  "GET /api/v1/me/ollama-keys",
+  "GET /api/hub/imports",
 ];
 const NATIVE: ReadonlySet<string> = new Set(NATIVE_CALLS);
 /** The model hub: the model pages need both. */
