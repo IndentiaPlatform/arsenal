@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "runtime": {
+      "type": "string",
+      "enum": ["full", "indentiadb"]
+    },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "database": {
+      "type": "object",
+      "properties": {
+        "url": {"type": "string"},
+        "tenant": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
+        "tokenSecret": {
+          "$ref": "#/definitions/secretRef"
+        },
+        "embedded": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "passwordSecret": {"$ref": "#/definitions/secretRef"},
+            "persistence": {"$ref": "#/definitions/persistence"}
+          }
+        }
+      }
+    },
+    "backend": {
+      "type": "object",
+      "properties": {
+        "storageBackend": {"enum": ["filesystem", "s3", "gcs", "azure"]},
+        "jwtSecret": {"$ref": "#/definitions/secretRef"},
+        "extraEnv": {"$ref": "#/definitions/extraEnv"},
+        "secretEnv": {"$ref": "#/definitions/secretEnv"}
+      }
+    },
+    "worker": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "extraEnv": {"$ref": "#/definitions/extraEnv"},
+        "secretEnv": {"$ref": "#/definitions/secretEnv"}
+      }
+    },
+    "native": {
+      "type": "object",
+      "properties": {
+        "catalog": {"type": "string", "pattern": "^([a-f0-9]{64})?$"}
+      }
+    },
+    "accountBootstrap": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "username": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9@._+-]{0,254}$"},
+        "accountKeySecret": {"$ref": "#/definitions/secretRef"}
+      }
+    },
+    "persistence": {"$ref": "#/definitions/persistence"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"runtime": {"const": "full"}}},
+      "then": {
+        "properties": {
+          "backend": {
+            "required": ["jwtSecret"],
+            "properties": {"jwtSecret": {"properties": {"name": {"minLength": 1}, "key": {"minLength": 1}}}}
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"database": {"properties": {"embedded": {"properties": {"enabled": {"const": false}}}}}}},
+      "then": {
+        "properties": {
+          "database": {
+            "required": ["url", "tokenSecret"],
+            "properties": {
+              "url": {"minLength": 1, "pattern": "^https://"},
+              "tokenSecret": {"properties": {"name": {"minLength": 1}, "key": {"minLength": 1}}}
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"database": {"properties": {"embedded": {"properties": {"enabled": {"const": true}}}}}}},
+      "then": {
+        "properties": {
+          "database": {
+            "properties": {"embedded": {"properties": {"passwordSecret": {"properties": {"name": {"minLength": 1}, "key": {"minLength": 1}}}}}}
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"accountBootstrap": {"properties": {"enabled": {"const": true}}}}},
+      "then": {
+        "properties": {
+          "runtime": {"const": "indentiadb"},
+          "accountBootstrap": {
+            "required": ["accountKeySecret"],
+            "properties": {"accountKeySecret": {"properties": {"name": {"minLength": 1}, "key": {"minLength": 1}}}}
+          }
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "extraEnv": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+      "additionalProperties": {"type": ["string", "number", "boolean"]}
+    },
+    "secretEnv": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+      "additionalProperties": {"$ref": "#/definitions/secretRef"}
+    },
+    "secretRef": {
+      "type": "object",
+      "required": ["name", "key"],
+      "properties": {
+        "name": {"type": "string"},
+        "key": {"type": "string"}
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "existingClaim": {"type": "string"},
+        "storageClassName": {"type": "string"},
+        "size": {"type": "string", "minLength": 1},
+        "accessModes": {
+          "type": "array",
+          "items": {"type": "string", "enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]},
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    }
+  }
+}

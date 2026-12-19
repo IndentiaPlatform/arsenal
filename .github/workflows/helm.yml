@@ -1,0 +1,33 @@
+name: Helm Chart
+
+on:
+  pull_request:
+    paths:
+      - 'charts/arsenal/**'
+      - '.github/workflows/helm.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'charts/arsenal/**'
+      - '.github/workflows/helm.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.21.0
+      - name: Lint and render the deployment examples
+        run: |
+          set -euo pipefail
+          chart=charts/arsenal
+          for profile in "$chart"/examples/*.yaml; do
+            helm lint "$chart" --strict --values "$profile"
+            helm template arsenal "$chart" --namespace arsenal --values "$profile" >/dev/null
+          done
+          helm package "$chart" --destination "$RUNNER_TEMP"

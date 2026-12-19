@@ -130,7 +130,8 @@ setup() {
   export PATH="$STUB:$PATH"
   export AKVM_STATE_DIR="$T/state" AKVM_TOKEN_FILE="$T/token" AKVM_HOST_TAG=t \
     AKVM_VM_COUNT=1 AKVM_LABELS=ak-vm AKVM_CACHE_IMAGE="" RUNTIME_DIRECTORY="$T/run" \
-    AKVM_MIN_FREE_PCT=0 AKVM_MIN_HOST_AVAIL_MIB=0 AKVM_VM_MEMORY_MIB=1 AKVM_SLICE_MEMORY_MIB=infinity
+    AKVM_MIN_FREE_PCT=0 AKVM_CRIT_FREE_PCT=0 AKVM_MIN_HOST_AVAIL_MIB=0 \
+    AKVM_VM_MEMORY_MIB=1 AKVM_SLICE_MEMORY_MIB=infinity
   # shellcheck source=scripts/ci/vm-runner/ak-vm-runner
   source "$SCRIPT"
   set +e

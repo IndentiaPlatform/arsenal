@@ -165,13 +165,14 @@ revoke the original grant and check the same reader session again. Override
 the default debug executable paths with `ARSENAL_TEST_BIN` and
 `ARSENAL_TEST_IMPORTER` when using a custom Cargo target directory.
 
-For CI, provision the IndentiaDB executable on each test runner. Set
-`INDENTIADB_TEST_BINARY` to its absolute path as a workflow variable, or
-install `indentiagraph` on PATH. The harness creates its own tenant and
-short-lived credentials. It must never point to a shared installation.
+For CI, the workflow extracts `indentiagraph` from the public IndentiaDB Community Edition image for
+each test runner. To use a separately provisioned executable, set the
+`INDENTIADB_TEST_BINARY` workflow variable to its absolute path. The harness
+creates its own tenant and short-lived credentials. It must never point to a
+shared installation.
 
 The statement check parses the extracted queries and tries them against the
-fixture with null parameters. Each trial is rolled back. It reports lease
+fixture with null parameters. Each statement check is rolled back. It reports lease
 operations and required inputs separately. Dynamic queries, correct result
 values with real inputs and application request paths need separate tests.
 Test the full API separately. The in-memory projection must fit in each

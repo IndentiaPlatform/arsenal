@@ -1,9 +1,8 @@
 name: Publish Images
 
-# Builds the three images the stock docker-compose.yml runs (backend, openscap
-# and web) on GitHub-hosted runners and publishes them to ghcr.io as
-# multi-arch manifests:
-#   ghcr.io/indentiaplatform/arsenal-{backend,openscap,web}
+# Builds the Compose images (backend, openscap and web) and the native Helm
+# worker on GitHub-hosted runners and publishes them as multi-arch manifests:
+#   ghcr.io/indentiaplatform/arsenal-{backend,openscap,web,registry-worker}
 #
 # Tags: `latest` and `sha-<short>` for main, `X.Y.Z` and `X.Y` for a vX.Y.Z
 # tag. docker compose pulls these (ARSENAL_VERSION, default latest) and only
@@ -30,6 +29,12 @@ on:
       - 'backend/**'
       - 'web/**'
       - 'docker/**'
+      - 'registry/**'
+      - 'docs/indentiadb.md'
+      - 'docs/model-hub.md'
+      - 'LICENSE*'
+      - 'NOTICE'
+      - 'THIRD_PARTY_NOTICES'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -60,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [backend, openscap, web]
+        image: [backend, openscap, web, registry-worker]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -75,6 +80,8 @@ jobs:
             dockerfile: docker/Dockerfile.openscap
           - image: web
             dockerfile: docker/Dockerfile.web
+          - image: registry-worker
+            dockerfile: docker/Dockerfile.registry-worker
     steps:
       - name: Runner gate
         id: gate
@@ -169,7 +176,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [backend, openscap, web]
+        image: [backend, openscap, web, registry-worker]
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

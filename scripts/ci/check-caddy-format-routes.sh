@@ -15,8 +15,8 @@
 # backend/src/api/routes.rs, with `handlers::<name>::MOUNT_PREFIX` constants
 # resolved from the handler module. A mount is covered when the Caddyfile's
 # `(backend_routes)` snippet has `reverse_proxy /<first-segment>/* backend:8080`
-# (or `/<first-segment>*`), so `/api/cargo` is covered by `/api/*` and
-# `/conda/t` by `/conda/*`.
+# (or `/<first-segment>*`) with a literal upstream or its Caddy environment
+# placeholder. For example, `/api/cargo` is covered by `/api/*`.
 #
 # Usage: check-caddy-format-routes.sh [routes.rs] [Caddyfile]
 
@@ -71,8 +71,9 @@ snippet = re.search(r"^\(backend_routes\)\s*\{(.*?)^\}", caddy, re.S | re.M)
 if not snippet:
     sys.exit(f"FAIL: {caddy_path}: no (backend_routes) snippet")
 routed = set()
+upstream = r"(?:backend:8080|\{\$ARSENAL_BACKEND_UPSTREAM:backend:8080\})"
 for line in snippet.group(1).splitlines():
-    r = re.match(r"\s*reverse_proxy\s+/([^/\s*]+)(?:/\*|\*)\s+backend:8080\s*$", line)
+    r = re.fullmatch(rf"\s*reverse_proxy\s+/([^/\s*]+)(?:/\*|\*)\s+{upstream}\s*", line)
     if r:
         routed.add(r.group(1))
 

@@ -75,6 +75,9 @@ audited. It falls back to `form` while no SSO provider is enabled.
 
 ## Run Arsenal on IndentiaDB
 
+For Kubernetes, see the [Arsenal Helm chart](charts/arsenal/README.md) for
+both runtime profiles and the embedded IndentiaDB Community Edition setup.
+
 The default `arsenal` binary uses **IndentiaDB** for accounts, groups, roles,
 permissions, package metadata, search, scan queues and other background jobs.
 This is the full API with protocol handlers, SSO and replication. Artifact
