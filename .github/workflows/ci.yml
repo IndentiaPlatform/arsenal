@@ -608,6 +608,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/free-runner-disk
+
       # rust-toolchain.toml pins the compiler (#3551); this installs exactly
       # that version, with the clippy and rustfmt components the file lists.
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -854,6 +856,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/free-runner-disk
+
       # rust-toolchain.toml already lists the target; naming it here as
       # well keeps the job self-describing, as release.yml's leg does.
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -997,14 +1001,22 @@ jobs:
       # (main.rs and bin/**; their test modules are gated to it, #6133).
       # test-shards.py `check` fails if this is not the shard they carry.
       BIN_SHARD: router
+    # packages: read lets the IndentiaDB test-engine step pull its private
+    # ghcr.io image with the job token (see install-test-engine.sh).
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/free-runner-disk
 
       - name: Install IndentiaDB test engine
         timeout-minutes: 3
         run: bash scripts/indentiadb/install-test-engine.sh
         env:
           INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
+          INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
       # rust-toolchain.toml pins the compiler; this installs exactly that
       # version plus llvm-tools (llvm-profdata / llvm-cov for cargo-llvm-cov).
@@ -1303,14 +1315,22 @@ jobs:
       # Let cargo retry transient registry errors itself before the fetch
       # step below fails.
       CARGO_NET_RETRY: "10"
+    # packages: read lets the IndentiaDB test-engine step pull its private
+    # ghcr.io image with the job token (see install-test-engine.sh).
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/free-runner-disk
 
       - name: Install IndentiaDB test engine
         timeout-minutes: 3
         run: bash scripts/indentiadb/install-test-engine.sh
         env:
           INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
+          INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
       # rust-toolchain.toml pins the compiler (#3551); this installs exactly
       # that version, and the next step proves it is the one in force.
@@ -1777,6 +1797,8 @@ jobs:
       CONTRACT_FILTER: "test(/^(ci_test_surface|config)::/)"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/free-runner-disk
 
       - uses: dtolnay/rust-toolchain@1.98.0
 
@@ -3492,6 +3514,8 @@ jobs:
     if: ${{ !cancelled() && needs.detect-changes.result == 'success' && (needs.detect-changes.outputs.backend == 'true' || (github.event_name == 'pull_request' && needs.changes.outputs.ci_image == 'true')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/free-runner-disk
 
       # The `ci`-profile lib rustc in the builder stage needs 17.2 GiB
       # (measured in a 4-CPU container with this Dockerfile's command,

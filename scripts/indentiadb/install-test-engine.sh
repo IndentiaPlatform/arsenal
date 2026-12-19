@@ -19,6 +19,19 @@ else
   }
   trap cleanup EXIT
 
+  # The image is private. INDENTIADB_REGISTRY_TOKEN is the job token (it
+  # needs `packages: read` and Actions access to the indentiadb package) or a
+  # read:packages token in the INDENTIADB_PULL_TOKEN secret. Without one the
+  # pull is anonymous and only works where the host is already logged in.
+  if [[ -n "${INDENTIADB_REGISTRY_TOKEN:-}" ]]; then
+    printf '%s' "$INDENTIADB_REGISTRY_TOKEN" |
+      docker login "${image%%/*}" -u "${GITHUB_ACTOR:-indentiadb-ci}" --password-stdin >/dev/null
+  fi
+  if ! docker pull --quiet "$image" >/dev/null; then
+    echo "::error title=IndentiaDB test image not readable::docker pull $image failed. Give this repository read access to the indentiadb package (package settings, Manage Actions access) or store a read:packages token as the INDENTIADB_PULL_TOKEN secret." >&2
+    exit 1
+  fi
+
   container="$(docker create "$image")"
   rm -f "$binary"
   docker cp "$container:/usr/local/bin/indentiagraph" "$binary"
