@@ -1031,3 +1031,137 @@ fn per_row_regexp_replace_counts_the_parent_folders() {
         );
     }
 }
+
+/// A join on a CTE or view puts the joined rows in a hash table once
+/// (`Engine::hash_join`). It must return exactly what the nested loop does:
+/// the same rows in the same order, for text, mixed numeric (`1 = 1.0`),
+/// null and composite keys, extra non-`=` terms, and LEFT JOIN. Appending
+/// `OR 1 = 0` leaves the meaning alone but has no top-level `=` term, so that
+/// form still runs the nested loop and serves as the reference.
+#[test]
+fn a_hash_join_returns_what_the_nested_loop_returns() {
+    let mut view = View::new().unwrap();
+    let ctes = "WITH a AS (\
+          SELECT 'x' AS k, 1 AS n, 1 AS v UNION ALL SELECT 'y', 2, 2 \
+          UNION ALL SELECT NULL, 3, 3 UNION ALL SELECT 'X', 1.0, 4 \
+          UNION ALL SELECT 'z', 4, 5 UNION ALL SELECT 'y', 2, 6 UNION ALL SELECT 'x', NULL, 7), \
+        b AS (\
+          SELECT 'y' AS k, 2.0 AS n, 10 AS w UNION ALL SELECT 'x', 1, 20 \
+          UNION ALL SELECT 'x', 1, 30 UNION ALL SELECT NULL, 3, 40 \
+          UNION ALL SELECT '1', 1, 50 UNION ALL SELECT 'x', 7, 60)";
+    let mut run = |join: &str, on: &str| -> Vec<String> {
+        let sql = format!("{ctes} SELECT a.v || ':' || coalesce(b.w, '-') FROM a {join} b ON {on}");
+        view.run(&sql, vec![])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .rows
+            .iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect()
+    };
+    let on = [
+        "b.k = a.k",
+        "a.n = b.n",
+        "a.k = b.k AND a.n = b.n",
+        "a.k = b.k AND b.w > a.v * 5",
+        "lower(a.k) = b.k",
+        "a.n = b.k",
+        "b.k = 'x' AND a.v = b.w / 10 - 1",
+    ];
+    for join in ["JOIN", "LEFT JOIN"] {
+        for on in on {
+            let hashed = run(join, on);
+            assert_eq!(
+                hashed,
+                run(join, &format!("({on}) OR 1 = 0")),
+                "{join} ON {on}"
+            );
+        }
+    }
+    // Not vacuous: the text key joins duplicates on both sides, in left order.
+    assert_eq!(
+        run("LEFT JOIN", "b.k = a.k"),
+        [
+            "1:20", "1:30", "1:60", "2:10", "3:-", "4:-", "5:-", "6:10", "7:20", "7:30", "7:60"
+        ]
+    );
+    // An integer equals a real of the same value; text never equals a number.
+    assert_eq!(
+        run("JOIN", "a.n = b.n"),
+        [
+            "1:20", "1:30", "1:50", "2:10", "3:40", "4:20", "4:30", "4:50", "6:10"
+        ]
+    );
+    assert_eq!(run("JOIN", "a.n = b.k"), Vec::<String>::new());
+    // A derived table without LATERAL is computed once and joined the same
+    // way, also when it reads a column of an enclosing query.
+    let derived = [
+        "SELECT a.v || ':' || coalesce(d.w, '-') FROM a \
+         LEFT JOIN (SELECT k, max(w) AS w FROM b GROUP BY k) d ON {on}",
+        "SELECT (SELECT count(*) FROM a JOIN (SELECT k FROM b WHERE b.w > o.w) d ON {on})::text FROM b o",
+    ];
+    let mut outputs = vec![];
+    for sql in derived {
+        let mut forms = vec![];
+        for on in ["d.k = a.k", "(d.k = a.k) OR 1 = 0"] {
+            let sql = format!("{ctes} {}", sql.replace("{on}", on));
+            let rows = view
+                .run(&sql, vec![])
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .rows;
+            forms.push(
+                rows.iter()
+                    .map(|r| r.get::<String, _>(0))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(forms[0], forms[1], "{sql}");
+        outputs.push(forms.remove(0));
+    }
+    assert_eq!(
+        outputs[0],
+        ["1:60", "2:10", "3:-", "4:-", "5:-", "6:10", "7:60"]
+    );
+    // Per outer row: the pairs whose b row is heavier than the outer one.
+    assert_eq!(outputs[1], ["6", "4", "2", "2", "2", "0"]);
+    // A term reading the joined relation on both sides is no hash key, also
+    // where an outer relation of the same name would let its left side
+    // evaluate (to the outer row's value).
+    let sql = format!(
+        "{ctes} SELECT (SELECT count(*) FROM a JOIN b ON a.k = b.k AND b.k = lower(b.k))::bigint FROM b"
+    );
+    let counts: Vec<i64> = view
+        .run(&sql, vec![])
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(counts, [8; 6]);
+    // A key that does not evaluate ('x' is no UUID), on either side, falls
+    // back to evaluating ON on every pair, which fails the statement as before.
+    for on in ["a.k = CAST(b.k AS UUID)", "CAST(a.k AS UUID) = b.k"] {
+        for on in [on.to_string(), format!("({on}) OR 1 = 0")] {
+            let sql = format!("{ctes} SELECT 1 FROM a JOIN b ON {on}");
+            assert!(view.run(&sql, vec![]).is_err(), "{on}");
+        }
+    }
+}
+
+/// The storage-stats shape at scale: two CTEs of 2,000 rows joined on a text
+/// key, which the nested loop takes 4,000,000 pairs to answer.
+#[test]
+fn a_hash_join_scales_with_the_rows_not_the_pairs() {
+    let mut view = View::new().unwrap();
+    let sql = "WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<$1), \
+        a AS (SELECT 'k'||(i % 500) AS k, i AS v FROM nums), \
+        b AS (SELECT 'k'||i AS k, i AS w FROM nums) \
+        SELECT count(*)::bigint, sum(b.w)::bigint FROM a JOIN b ON b.k = a.k";
+    let started = std::time::Instant::now();
+    let row = &view.run(sql, vec![2_000_i64.encode()]).unwrap().rows[0];
+    // Keys k1..k499 match one row of b each, four times over; k0 matches none.
+    assert_eq!(
+        (row.get::<i64, _>(0), row.get::<i64, _>(1)),
+        (1_996, 4 * (499 * 500 / 2))
+    );
+    eprintln!("2,000 x 2,000 join: {:?}", started.elapsed());
+}

@@ -446,6 +446,13 @@ impl Engine {
                 None => None,
                 _ => return Err(invalid("unsupported join")),
             };
+            if let Some(JoinConstraint::On(on)) = constraint
+                && batch.1.len() > 1
+                && let Some(joined) = self.hash_join(&batch, src, on, left)?
+            {
+                batch = joined;
+                continue;
+            }
             let mut result = vec![];
             let mut shape = None;
             for ctx in batch.1 {
@@ -494,6 +501,127 @@ impl Engine {
             batch = (shape, result)
         }
         Ok(batch)
+    }
+    /// `JOIN src ON on` where `src` is a CTE, a view, the catalog or a derived
+    /// table without LATERAL: rows that do not depend on the left row, which
+    /// the loop still reads (or computes) again for every left row. Read them
+    /// once, put them in a hash table by the joined side of the `=` terms of
+    /// `on` ([`hash_terms`]), and evaluate the whole of `on` for each left
+    /// row only on the rows that share its key. A pair the key rules out fails
+    /// an `=` term and so cannot join; the result is the nested loop's, rows
+    /// and order. None when `on` has no such term or a joined row's key does
+    /// not evaluate, so the caller loops over every pair as before.
+    fn hash_join(
+        &mut self,
+        batch: &Batch,
+        src: &TableFactor,
+        on: &Expr,
+        left: bool,
+    ) -> Result<Option<Batch>> {
+        let alias = match src {
+            TableFactor::Table {
+                name: object,
+                args: None,
+                alias,
+                ..
+            } => {
+                let key = name(object);
+                // The relations `source` reads whole; a base table is probed
+                // through its indexes per left row instead.
+                if !(self.ctes.contains_key(&key)
+                    || key == "registry_catalog"
+                    || CAT.views.contains_key(&key))
+                {
+                    return Ok(None);
+                }
+                alias.as_ref().map_or(key, |a| name(&a.name))
+            }
+            // Without LATERAL a derived table cannot read the left row, so one
+            // evaluation serves every left row.
+            TableFactor::Derived {
+                lateral: false,
+                alias: Some(a),
+                ..
+            } => name(&a.name),
+            _ => return Ok(None),
+        };
+        let terms = hash_terms(on, &alias);
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let (shape, rows) = self.source(src, &batch.0, None)?;
+        let mut table: HashMap<Vec<JoinKey>, Vec<usize>> = HashMap::new();
+        let mut joined = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let mut keys = Vec::with_capacity(terms.len());
+            for (_, side) in &terms {
+                let Ok(v) = self.eval(&row, side) else {
+                    return Ok(None);
+                };
+                keys.push(JoinKey::of(v));
+            }
+            // A null key equals nothing: the row joins no left row by key.
+            if let Some(keys) = keys.into_iter().collect::<Option<Vec<_>>>() {
+                table.entry(keys).or_default().push(joined.len());
+            }
+            joined.push(row.bindings.pop().ok_or_else(|| invalid("joined row"))?);
+        }
+        let null = shape
+            .bindings
+            .last()
+            .ok_or_else(|| invalid("joined row"))?
+            .clone();
+        let every: Vec<usize> = (0..joined.len()).collect();
+        let mut result = vec![];
+        for ctx in &batch.1 {
+            let mut keys = Some(Vec::with_capacity(terms.len()));
+            let mut all = false;
+            for (side, _) in &terms {
+                match self.eval(ctx, side) {
+                    Ok(v) => {
+                        keys = keys.and_then(|mut k: Vec<JoinKey>| {
+                            k.push(JoinKey::of(v)?);
+                            Some(k)
+                        })
+                    }
+                    // Evaluate `on` on every row, so its error surfaces as in the loop.
+                    Err(_) => {
+                        all = true;
+                        break;
+                    }
+                }
+            }
+            let candidates = if all {
+                every.as_slice()
+            } else {
+                keys.and_then(|k| table.get(&k))
+                    .map_or(&[][..], Vec::as_slice)
+            };
+            let mut found = false;
+            for &i in candidates {
+                let mut row = ctx.clone();
+                row.bindings.push(joined[i].clone());
+                if self.eval(&row, on)?.truth() {
+                    found = true;
+                    result.push(row)
+                }
+            }
+            if !found && left {
+                let mut row = ctx.clone();
+                row.bindings.push(null.clone());
+                result.push(row)
+            }
+        }
+        // The loop's shape: the first left row, the joined relation null.
+        let shape = match batch.1.first() {
+            Some(ctx) => {
+                let mut s = ctx.clone();
+                s.bindings.push(null);
+                s
+            }
+            None => shape,
+        };
+        Ok(Some((shape, result)))
     }
     pub(super) fn join_tables(&mut self, c: &Context, tables: &[TableWithJoins]) -> Result<Batch> {
         let mut b = (c.clone(), vec![c.clone()]);
@@ -876,6 +1004,84 @@ fn relation_alias(f: &TableFactor) -> Option<String> {
     }
 }
 
+/// The terms of `e` joined by AND (through parentheses), in order.
+fn and_terms<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match e {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            and_terms(left, out);
+            and_terms(right, out);
+        }
+        Expr::Nested(inner) => and_terms(inner, out),
+        _ => out.push(e),
+    }
+}
+
+/// What a hash join keys a value on. Two values that `=` holds between
+/// always share a key: text by its bytes, a number by the `f64` it compares
+/// as (`1 = 1.0`), a blob by its bytes; text never equals a number or a blob.
+/// Values that are not equal may still share one (two integers beyond 2^53
+/// that round to one `f64`), so a key only picks the candidates: the join
+/// still evaluates its whole ON condition on each. `NULL` equals nothing and
+/// has no key.
+#[derive(Hash, PartialEq, Eq)]
+enum JoinKey {
+    Text(String),
+    Number(u64),
+    Blob(Vec<u8>),
+}
+impl JoinKey {
+    fn of(v: Cell) -> Option<Self> {
+        match v {
+            Cell::Null => None,
+            Cell::Text(s) => Some(Self::Text(s)),
+            Cell::Integer(i) => Some(Self::Number((i as f64).to_bits())),
+            Cell::Real(r) => Some(Self::Number(r.to_bits())),
+            Cell::Blob(b) => Some(Self::Blob(b)),
+        }
+    }
+}
+
+/// The `=` terms of a join's ON condition that a hash join keys on, as (left
+/// side, joined side): the joined side reads columns of `alias` and nothing
+/// else, the other side none of them, both deterministically ([`fixed`]).
+/// Top-level AND terms only: a term under OR or NOT need not hold for a pair
+/// to join.
+fn hash_terms<'a>(on: &'a Expr, alias: &str) -> Vec<(&'a Expr, &'a Expr)> {
+    let joined = |e: &Expr| {
+        fixed(e, &|q| q.eq_ignore_ascii_case(alias))
+            && visit_expressions(e, |x| match x {
+                Expr::CompoundIdentifier(ids) if ids[0].value.eq_ignore_ascii_case(alias) => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            })
+            .is_break()
+    };
+    let mut terms = vec![];
+    and_terms(on, &mut terms);
+    terms
+        .into_iter()
+        .filter_map(|term| {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = term
+            else {
+                return None;
+            };
+            [(left, right), (right, left)]
+                .into_iter()
+                .find(|(l, j)| bound(l, alias) && joined(j))
+                .map(|(l, j)| (&**l, &**j))
+        })
+        .collect()
+}
+
 /// The AND-terms of a WHERE clause that mention no relation of `table`
 /// other than its first one, joined back with AND. They only narrow the first
 /// relation's scan through [`Engine::lookup`]: the whole WHERE clause is still
@@ -883,20 +1089,6 @@ fn relation_alias(f: &TableFactor) -> Option<String> {
 /// FROM clause is left out, since that relation is not bound while the first
 /// one is scanned and an outer relation of the same name must not stand in.
 fn first_relation_terms(filter: &Expr, table: &TableWithJoins) -> Option<Expr> {
-    fn split<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-        match e {
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::And,
-                right,
-            } => {
-                split(left, out);
-                split(right, out);
-            }
-            Expr::Nested(inner) => split(inner, out),
-            _ => out.push(e),
-        }
-    }
     let first = relation_alias(&table.relation)?;
     let others: Vec<String> = table
         .joins
@@ -904,7 +1096,7 @@ fn first_relation_terms(filter: &Expr, table: &TableWithJoins) -> Option<Expr> {
         .map(|j| relation_alias(&j.relation))
         .collect::<Option<_>>()?;
     let mut terms = vec![];
-    split(filter, &mut terms);
+    and_terms(filter, &mut terms);
     terms
         .into_iter()
         .filter(|term| {
@@ -934,35 +1126,40 @@ fn first_relation_terms(filter: &Expr, table: &TableWithJoins) -> Option<Expr> {
 /// Whether `e` is fixed while the relation `alias` is scanned: literals,
 /// other relations' columns, and deterministic functions of those.
 fn bound(e: &Expr, alias: &str) -> bool {
+    fixed(e, &|q| !q.eq_ignore_ascii_case(alias))
+}
+
+/// Whether `e` is a deterministic function of literals and of `rel.col`
+/// columns whose relation `reads` accepts, so it has one value per value of
+/// those columns. A bare column name is not: it may resolve to any relation.
+fn fixed(e: &Expr, reads: &dyn Fn(&str) -> bool) -> bool {
     match e {
         Expr::Value(_) => true,
-        Expr::CompoundIdentifier(ids) => {
-            ids.len() == 2 && !ids[0].value.eq_ignore_ascii_case(alias)
-        }
-        Expr::Nested(e) => bound(e, alias),
+        Expr::CompoundIdentifier(ids) => ids.len() == 2 && reads(&ids[0].value),
+        Expr::Nested(e) => fixed(e, reads),
         Expr::BinaryOp {
             left,
             op: BinaryOperator::StringConcat,
             right,
-        } => bound(left, alias) && bound(right, alias),
-        // Deterministic in bound inputs: `SUBSTRING($2 FROM 8)` (lowered
+        } => fixed(left, reads) && fixed(right, reads),
+        // Deterministic in fixed inputs: `SUBSTRING($2 FROM 8)` (lowered
         // to `substr(?2,8)`), casts, and plain text functions.
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() => {
             DETERMINISTIC.contains(&name(&f.name).to_ascii_lowercase().as_str())
-                && super::eval::args(f).is_ok_and(|a| a.iter().all(|e| bound(e, alias)))
+                && super::eval::args(f).is_ok_and(|a| a.iter().all(|e| fixed(e, reads)))
         }
-        Expr::Cast { expr, .. } => bound(expr, alias),
+        Expr::Cast { expr, .. } => fixed(expr, reads),
         Expr::Substring {
             expr,
             substring_from,
             substring_for,
             ..
         } => {
-            bound(expr, alias)
+            fixed(expr, reads)
                 && [substring_from, substring_for]
                     .into_iter()
                     .flatten()
-                    .all(|e| bound(e, alias))
+                    .all(|e| fixed(e, reads))
         }
         _ => false,
     }
