@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import { state } from "../../mocks/handlers";
 import { server } from "../../mocks/server";
 import { renderApp } from "../../test/render";
-import { createTrashAdapter } from "../adapter";
 import { originalLocation, restoreTarget, trashFacts } from "./model";
 
 const OLD = "libs-release-local/old/old-0.9.jar";
@@ -41,15 +40,6 @@ describe("trash can model", () => {
     expect(restoreTarget("libs", "a/../b")).toEqual({ problem: "invalid" });
   });
 
-  it("lists the trash can through the storage API", async () => {
-    const adapter = createTrashAdapter("Trash can");
-    expect(adapter.label).toBe("Trash can");
-    expect(adapter.capabilities.download).toBeFalsy();
-    expect((await adapter.list("/libs-release-local/old/")).nodes.map((n) => n.path)).toEqual([
-      "/libs-release-local/old/old-0.9.jar",
-      "/libs-release-local/old/notes.txt",
-    ]);
-  });
 });
 
 describe("trash can", () => {
@@ -169,7 +159,7 @@ describe("trash can", () => {
     state.trashEnabled = false;
     renderApp("/artifacts/libs-release-local/");
     const nav = await sources();
-    expect(within(nav).getByRole("button", { name: "libs-release-local" })).toBeInTheDocument();
+    expect(await within(nav).findByRole("button", { name: /^libs-release-local/ })).toBeInTheDocument();
     expect(within(nav).queryByRole("button", { name: "Trash can" })).not.toBeInTheDocument();
   });
 
@@ -204,7 +194,8 @@ describe("trash can", () => {
 
   it("speaks Dutch", async () => {
     renderApp("/artifacts/auto-trashcan/libs-release-local/old/", "nl");
-    expect(await screen.findByRole("button", { name: "Prullenbak" })).toBeInTheDocument();
+    const nav = within(await screen.findByRole("region", { name: "Repositorybrowser" })).getByRole("navigation", { name: "Repositories" });
+    expect(within(nav).getByRole("button", { name: "Prullenbak" })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "old-0.9.jar terugzetten…" })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: "Oorspronkelijke locatie" })).toBeInTheDocument();
   });

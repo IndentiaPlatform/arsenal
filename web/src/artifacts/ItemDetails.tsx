@@ -1,12 +1,10 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ExternalLink } from "lucide-react";
 import { MetadataPanel, type MetadataField, type MetadataSection } from "@indentia/ui/ops/data";
 import { Badge } from "@indentia/ui/primitives/badge";
-import { buttonVariants } from "@indentia/ui/primitives/button";
 import { ScrollArea } from "@indentia/ui/primitives/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@indentia/ui/primitives/tabs";
-import { ApiError, artifactoryPaths, buildUrl, queries, type RepositorySummary } from "../api";
+import { ApiError, queries, type RepositorySummary } from "../api";
 import { useProjectScope } from "../app/scope";
 import { CopyButton } from "../components/CopyButton";
 import { ErrorState, Loading } from "../components/State";
@@ -268,18 +266,6 @@ export function ItemDetails({
             <ErrorState error={item.error} onRetry={() => item.refetch()} />
           </div>
         ) : null}
-        <div className="px-3">
-          <a
-            href={buildUrl(artifactoryPaths.native(repo.key, isFile ? path.split("/").slice(0, -1).join("/") : path))}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            <ExternalLink aria-hidden="true" />
-            {t("artifacts.native")}
-            <span className="sr-only"> ({t("artifacts.native.hint")})</span>
-          </a>
-        </div>
       </section>
     </ScrollArea>
   );

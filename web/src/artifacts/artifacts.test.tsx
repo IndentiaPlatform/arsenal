@@ -5,15 +5,15 @@ import { describe, expect, it } from "vitest";
 import { server } from "../mocks/server";
 import { renderApp } from "../test/render";
 import { artifactsUrl, parseSplat } from "./paths";
-import { createRepoAdapter, folderPath, ListTimeoutError, packageIcon, withTimeout } from "./adapter";
+import { ListTimeoutError, packageIcon, withTimeout } from "./adapter";
+import { listFolder } from "./browse/queries";
 import { dockerRepoFacts } from "./details/dockerRepo";
 
 const browser = () => screen.findByRole("region", { name: "Repository browser" });
-/** Re-queries the region: the browser remounts when the URL changes outside it. */
-const row = (name: string) =>
-  waitFor(() =>
-    within(screen.getByRole("region", { name: "Repository browser" })).getByRole("option", { name: new RegExp(name) }),
-  );
+const tree = async () => within(await browser()).getByRole("navigation", { name: "Repositories" });
+/** A row of the open folder's table, by the name in its first cell. */
+const row = (name: string | RegExp) =>
+  waitFor(() => within(screen.getByRole("region", { name: "Repository browser" })).getByRole("button", { name }));
 
 describe("artifact browser paths", () => {
   it("builds and parses deep links", () => {
@@ -24,32 +24,24 @@ describe("artifact browser paths", () => {
     expect(parseSplat("com/")).toEqual({ folder: "com" });
     expect(parseSplat("com/a.jar")).toEqual({ folder: "com", file: "com/a.jar" });
     expect(parseSplat("a.jar")).toEqual({ folder: "", file: "a.jar" });
-    expect(folderPath("")).toBe("/");
-    expect(folderPath("/a/b")).toBe("/a/b/");
     expect(packageIcon("Docker")).not.toBe(packageIcon("npm"));
   });
 
   it("merges cached and upstream content of a remote", async () => {
-    const adapter = createRepoAdapter(
-      { key: "npm-remote", type: "REMOTE", packageType: "Npm" },
-      { uncached: "(not cached)", timeout: "timed out" },
-    );
-    const { nodes } = await adapter.list("/lodash/");
-    expect(nodes.map((n) => [n.name, n.path, n.metadata])).toEqual([
-      ["lodash-4.17.21.tgz", "/lodash/lodash-4.17.21.tgz", { cached: true }],
-      ["lodash-4.17.20.tgz (not cached)", "/lodash/lodash-4.17.20.tgz", { uncached: true }],
+    const entries = await listFolder("npm-remote", true, "lodash", "timed out");
+    expect(entries.map((e) => [e.uri, e.uncached ?? false])).toEqual([
+      ["/lodash-4.17.21.tgz", false],
+      ["/lodash-4.17.20.tgz", true],
     ]);
-    expect(nodes[0].size).toBe(2048);
-    const hits = await adapter.search!("*20*", "/lodash/");
-    expect(hits.map((n) => n.path)).toEqual(["/lodash/lodash-4.17.20.tgz"]);
+    expect(entries[0].size).toBe(2048);
   });
 
-  it("shows only cached content when the upstream cannot list", async () => {
+  it("lists a missing folder as empty and passes other errors on", async () => {
+    expect(await listFolder("libs-release-local", false, "nope", "t")).toEqual([]);
     server.use(
-      http.get("*/artifactory/api/storage/npm-remote", () => HttpResponse.json({ errors: [{ status: 404 }] }, { status: 404 })),
+      http.get("*/artifactory/api/storage/*", () => HttpResponse.json({ errors: [{ status: 500, message: "boom" }] }, { status: 500 })),
     );
-    const adapter = createRepoAdapter({ key: "npm-remote", type: "REMOTE", packageType: "npm" }, { uncached: "x", timeout: "t" });
-    expect((await adapter.list("/")).nodes.map((n) => n.name)).toEqual(["lodash"]);
+    await expect(listFolder("libs-release-local", false, "", "t")).rejects.toThrow("boom");
   });
 });
 
@@ -118,17 +110,121 @@ describe("docker repository facts", () => {
 });
 
 describe("artifacts page", () => {
-  it("lists repositories and browses into a folder, keeping the path in the URL", async () => {
+  it("shows the repositories as a tree with their file counts and sizes, largest first", async () => {
+    renderApp("/artifacts/libs-release-local/");
+    expect(await screen.findByRole("heading", { name: "Artifacts" })).toBeInTheDocument();
+    const nav = await tree();
+    const current = await within(nav).findByRole("button", { name: /^libs-release-local/ });
+    expect(current).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(current).toHaveTextContent(/12 · 2[.,]5 GB/));
+    // Package types are groups; the Maven group is open, the empty repositories are folded away.
+    expect(within(nav).getByRole("button", { name: /^maven/i })).toHaveAttribute("aria-expanded", "true");
+    const empty = within(nav).getByRole("button", { name: /Empty repositories/ });
+    expect(empty).toHaveAttribute("aria-expanded", "false");
+    expect(within(nav).queryByRole("button", { name: /^helm-local/ })).not.toBeInTheDocument();
+    await userEvent.setup().click(empty);
+    expect(within(nav).getByRole("button", { name: /^helm-local/ })).toBeInTheDocument();
+    // A remote is never claimed to be empty.
+    expect(within(nav).getByRole("button", { name: /^npm-remote/ })).not.toHaveTextContent(/·/);
+  });
+
+  it("opens a folder of the tree one level at a time with its own figures", async () => {
     const user = userEvent.setup();
     const { router } = renderApp("/artifacts/libs-release-local/");
-    expect(await screen.findByRole("heading", { name: "Artifacts" })).toBeInTheDocument();
-    const nav = within(await browser()).getByRole("navigation", { name: "Repositories" });
-    expect(within(nav).getByRole("button", { name: "libs-release-local" })).toHaveAttribute("aria-current", "page");
-    expect(within(nav).getByRole("button", { name: "npm-remote" })).toBeInTheDocument();
+    const nav = await tree();
+    const org = await within(nav).findByRole("button", { name: /^org/ });
+    expect(org).toHaveTextContent(/12 · 2[.,]5 GB/);
+    await user.click(within(nav).getByRole("button", { name: "Expand org" }));
+    expect(await within(nav).findByRole("button", { name: /^acme/ })).toHaveTextContent(/10 · 2 GB/);
+    await user.click(within(nav).getByRole("button", { name: /^acme/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/org/acme/"));
+  });
 
-    await user.dblClick(await row("com"));
+  it("shows the folder's figures and a sortable table, and browses into a folder", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/artifacts/libs-release-local/");
+    const region = await browser();
+    expect(await within(region).findByText("Sub-folders")).toBeInTheDocument();
+    const table = await within(region).findByRole("table");
+    await waitFor(() => expect(within(table).getAllByRole("row")).toHaveLength(3));
+    // The rollup gives org its size: by size first.
+    const [, first, second] = within(table).getAllByRole("row");
+    expect(first).toHaveTextContent(/org.*12.*2[.,]5 GB/);
+    expect(second).toHaveTextContent(/com/);
+    await user.click(within(table).getByRole("button", { name: "Name" }));
+    expect(within(table).getAllByRole("row")[1]).toHaveTextContent(/com/);
+    expect(within(table).getByRole("columnheader", { name: /Name/ })).toHaveAttribute("aria-sort", "ascending");
+
+    await user.click(await row("com"));
     await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/com/"));
     expect(await row("example-1.0.jar")).toBeInTheDocument();
+  });
+
+  it("opens a file from the table and shows its details", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/artifacts/libs-release-local/com/");
+    await user.click(await row("example-1.0.jar"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/com/example-1.0.jar"));
+    const details = await screen.findByRole("region", { name: "Details" });
+    expect(await within(details).findByText("1 KB")).toBeInTheDocument();
+    expect(within(details).getByText("libs-release-local/com/example-1.0.jar")).toBeInTheDocument();
+    expect(within(await browser()).getByRole("link", { name: "Download example-1.0.jar" })).toHaveAttribute(
+      "href",
+      "/artifactory/libs-release-local/com/example-1.0.jar",
+    );
+    await user.click(screen.getByRole("button", { name: "Close details" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/com/"));
+  });
+
+  it("links the folder listing and copies the path from the location bar", async () => {
+    const user = userEvent.setup();
+    navigator.clipboard.writeText = async () => {};
+    renderApp("/artifacts/libs-release-local/com/");
+    const location = within(await browser()).getByRole("navigation", { name: "Location" });
+    const native = within(await browser()).getByRole("link", { name: /Folder listing/ });
+    expect(native).toHaveAttribute("href", "/artifactory/libs-release-local/com/");
+    expect(native).toHaveAttribute("target", "_blank");
+    await user.click(within(location).getByRole("button", { name: "Copy path" }));
+    expect(await within(location).findByText("Path copied")).toBeInTheDocument();
+  });
+
+  it("opens the details pane inside a folder but not at a repository root", async () => {
+    const user = userEvent.setup();
+    const { router, unmount } = renderApp("/artifacts/libs-release-local/");
+    await browser();
+    expect(screen.queryByRole("region", { name: "Details" })).not.toBeInTheDocument();
+    expect(within(await browser()).getByRole("button", { name: /Set me up/ })).toBeInTheDocument();
+    await user.click(within(await browser()).getByRole("button", { name: "Details" }));
+    expect(await screen.findByRole("region", { name: "Details" })).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?details=1");
+    unmount();
+
+    renderApp("/artifacts/libs-release-local/com/");
+    expect(await screen.findByRole("region", { name: "Details" })).toBeInTheDocument();
+    await user.click(within(await browser()).getByRole("button", { name: "Details", pressed: true }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Details" })).not.toBeInTheDocument());
+  });
+
+  it("filters the open folder and searches the repository or everything", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/artifacts/libs-release-local/com/");
+    await row("example-1.0.jar");
+    const search = screen.getByRole("searchbox", { name: "Search artifacts" });
+    await user.type(search, "*.pom");
+    expect(await screen.findByText("Nothing in this folder matches “*.pom”.")).toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, "example*");
+    expect(await row("example-1.0.jar")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("radio", { name: "Everywhere" }));
+    await user.clear(search);
+    await user.type(search, "requests");
+    const results = await screen.findByRole("region", { name: "Search results" });
+    expect(await within(results).findByText("2 found")).toBeInTheDocument();
+    await user.click(within(results).getByRole("button", { name: "requests-2.32.0.tar.gz" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/pypi-local/requests/2.32.0/requests-2.32.0.tar.gz"));
+    // The search does not follow into the opened file.
+    expect(router.state.location.search).toBe("");
   });
 
   it("browses a remote's cache storage through the remote", async () => {
@@ -137,36 +233,13 @@ describe("artifacts page", () => {
     expect(screen.queryByText(/does not exist/)).not.toBeInTheDocument();
   });
 
-  it("opens the first repository when the URL names none", async () => {
-    const { router } = renderApp("/artifacts?project=beta");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/pypi-local/"));
-    expect(router.state.location.search).toBe("?project=beta");
-  });
-
-  it("opens a file with the keyboard and shows its details", async () => {
-    const user = userEvent.setup();
-    const { router } = renderApp("/artifacts/libs-release-local/com/");
-    await row("example-1.0.jar");
-    (await browser()).focus();
-    await user.keyboard("{ArrowDown}{Enter}");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/com/example-1.0.jar"));
-    const details = await screen.findByRole("region", { name: "Details" });
-    expect(await within(details).findByText("1 KB")).toBeInTheDocument();
-    expect(within(details).getByText("libs-release-local/com/example-1.0.jar")).toBeInTheDocument();
-    const native = within(details).getByRole("link", { name: /Open native listing/ });
-    expect(native).toHaveAttribute("href", "/artifactory/libs-release-local/com/");
-    expect(native).toHaveAttribute("target", "_blank");
-  });
-
-  it("deep-links to a file and copies its path", async () => {
-    const user = userEvent.setup();
-    const writeText = (navigator.clipboard.writeText = async () => {});
-    void writeText;
-    renderApp("/artifacts/libs-release-local/com/example-1.0.jar");
-    expect(await row("example-1.0.jar")).toBeInTheDocument();
-    const details = await screen.findByRole("region", { name: "Details" });
-    await user.click(within(details).getByRole("button", { name: "Copy path" }));
-    expect(await within(details).findByText("Path copied")).toBeInTheDocument();
+  it("opens the largest repository when the URL names none", async () => {
+    const { router, unmount } = renderApp("/artifacts");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/"));
+    unmount();
+    const beta = renderApp("/artifacts?project=beta");
+    await waitFor(() => expect(beta.router.state.location.pathname).toBe("/artifacts/pypi-local/"));
+    expect(beta.router.state.location.search).toBe("?project=beta");
   });
 
   it("turns a folder link without a trailing slash into a folder URL", async () => {
@@ -175,21 +248,27 @@ describe("artifacts page", () => {
     expect(await row("example-1.0.jar")).toBeInTheDocument();
   });
 
-  it("follows the URL when it changes outside the browser", async () => {
+  it("follows the URL when it changes", async () => {
     const { router } = renderApp("/artifacts/libs-release-local/com/");
     await row("example-1.0.jar");
-    await router.navigate("/artifacts/libs-federated/");
+    await router.navigate("/artifacts/libs-federated/?details=1");
     expect(await row("release.zip")).toBeInTheDocument();
     const details = await screen.findByRole("region", { name: "Details" });
     expect(within(details).getByText("Federated")).toBeInTheDocument();
   });
 
-  it("marks uncached upstream items of a remote", async () => {
+  it("marks uncached upstream items of a remote and says only the cache is listed", async () => {
     renderApp("/artifacts/npm-remote/lodash/");
-    expect(await row("lodash-4.17.21.tgz")).toBeInTheDocument();
-    expect(await row("lodash-4.17.20.tgz \\(not cached\\)")).toBeInTheDocument();
-    const details = await screen.findByRole("region", { name: "Details" });
-    expect(within(details).getByText("https://registry.npmjs.org")).toBeInTheDocument();
+    expect(await row(/lodash-4\.17\.21\.tgz/)).toBeInTheDocument();
+    expect(await row(/lodash-4\.17\.20\.tgz.*not cached/)).toBeInTheDocument();
+    expect(screen.getByText(/Remote repository of https:\/\/registry\.npmjs\.org: only what has been cached/)).toBeInTheDocument();
+  });
+
+  it("explains an empty remote instead of an empty folder", async () => {
+    server.use(http.get("*/artifactory/api/storage/npm-remote*", () => HttpResponse.json({ files: [] })));
+    renderApp("/artifacts/npm-remote/");
+    expect(await screen.findByText("Nothing cached yet")).toBeInTheDocument();
+    expect(screen.getByText(/fetches files from https:\/\/registry\.npmjs\.org/)).toBeInTheDocument();
   });
 
   it("says an uncached remote file is not cached yet", async () => {
@@ -198,41 +277,23 @@ describe("artifacts page", () => {
     expect(await within(details).findByText(/Not cached yet/)).toBeInTheDocument();
   });
 
-  it("filters repositories by name and offers to clear a filter that matches nothing", async () => {
+  it("filters the tree by name and keeps the browsed repository listed", async () => {
     const user = userEvent.setup();
-    const { router } = renderApp("/artifacts");
+    const { router } = renderApp("/artifacts/libs-release-local/");
     await browser();
-    // jsdom gives every element a 0×0 box, so the resize handles claim any
-    // pointer event; focus the field and type without clicking.
-    const filter = screen.getByRole("textbox", { name: "Filter repositories" });
-    filter.focus();
-    await user.type(filter, "pypi", { skipClick: true });
-    await waitFor(() => expect(router.state.location.search).toBe("?q=pypi"));
-    const nav = within(await browser()).getByRole("navigation", { name: "Repositories" });
-    await waitFor(() => expect(within(nav).queryByRole("button", { name: "npm-remote" })).not.toBeInTheDocument());
-    expect(within(nav).getByRole("button", { name: "pypi-local" })).toBeInTheDocument();
-    expect(screen.getByText("1 of 14 repositories")).toBeInTheDocument();
-
-    await user.type(filter, "-nothing", { skipClick: true });
-    expect(await screen.findByText("No repositories match")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Clear filters" }));
-    await waitFor(() => expect(router.state.location.search).toBe(""));
-    expect(await browser()).toBeInTheDocument();
-  });
-
-  it("filters by class from the URL and keeps the browsed repository listed", async () => {
-    renderApp("/artifacts/libs-release-local/?class=remote");
-    const nav = within(await browser()).getByRole("navigation", { name: "Repositories" });
-    expect(within(nav).getByRole("button", { name: "npm-remote" })).toBeInTheDocument();
-    expect(within(nav).getByRole("button", { name: "libs-release-local" })).toBeInTheDocument();
-    expect(within(nav).queryByRole("button", { name: "pypi-local" })).not.toBeInTheDocument();
+    await user.type(screen.getByRole("searchbox", { name: "Filter repositories" }), "pypi");
+    await waitFor(() => expect(router.state.location.search).toBe("?rf=pypi"));
+    const nav = await tree();
+    await waitFor(() => expect(within(nav).queryByRole("button", { name: /^npm-remote/ })).not.toBeInTheDocument());
+    expect(within(nav).getByRole("button", { name: /^pypi-local/ })).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: /^libs-release-local/ })).toBeInTheDocument();
   });
 
   it("lists only the repositories of the header project", async () => {
     renderApp("/artifacts?project=beta");
-    const nav = within(await browser()).getByRole("navigation", { name: "Repositories" });
-    await waitFor(() => expect(within(nav).getByRole("button", { name: "pypi-local" })).toBeInTheDocument());
-    expect(within(nav).queryByRole("button", { name: "libs-release-local" })).not.toBeInTheDocument();
+    const nav = await tree();
+    await waitFor(() => expect(within(nav).getByRole("button", { name: /^pypi-local/ })).toBeInTheDocument());
+    expect(within(nav).queryByRole("button", { name: /^libs-release-local/ })).not.toBeInTheDocument();
   });
 
   it("says when the header project has no repositories", async () => {
@@ -249,7 +310,7 @@ describe("artifacts page", () => {
       ),
     );
     renderApp("/artifacts");
-    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(screen.getAllByRole("status").length).toBeGreaterThan(0);
     expect(await screen.findByText("boom")).toBeInTheDocument();
     fail = false;
     await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
@@ -263,8 +324,8 @@ describe("artifacts page", () => {
       ),
     );
     renderApp("/artifacts/libs-release-local/");
-    expect(await within(await browser()).findByText("This folder could not be loaded")).toBeInTheDocument();
-    expect(within(await browser()).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(await within(await browser()).findByText("disk on fire")).toBeInTheDocument();
+    expect(within(await browser()).getAllByRole("button", { name: "Retry" }).length).toBeGreaterThan(0);
   });
 
   it("says when a repository does not exist", async () => {
@@ -281,5 +342,7 @@ describe("artifacts page", () => {
     renderApp("/artifacts/libs-release-local/", "nl");
     expect(await screen.findByRole("heading", { name: "Artefacten" })).toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Repositorybrowser" })).toBeInTheDocument();
+    expect(await screen.findByText("Submappen")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Overal" })).toBeInTheDocument();
   });
 });

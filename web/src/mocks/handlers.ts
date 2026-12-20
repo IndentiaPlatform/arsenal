@@ -5,7 +5,7 @@
 import {operationHandlers,resetOperations} from "./operations";
 import { workspaceHandlers,resetWorkspace } from "./workspace";
 import { http, HttpResponse } from "msw";
-import type { AccessGroup, KeyPair, LifecycleAnswer, PromotionRequest, PromotionStatus, ReleaseBundlePatch, ReleaseBundleRecord, ReleaseBundleCreateRequest, ReleaseBundleExportRequest, ReleaseBundleExportStatus, ReleaseBundleName, BuildDeleteRequest, BuildDiff, BuildDiffGroup, BuildInfo, BuildPromotionRequest, BuildRetentionRequest, Project, ProjectBody, ProjectMember, ProjectMemberKind, GlobalRole, AccessPermission, AccessUser, MavenIndexer, PackageSettings, PropertySet, ReplicationConfig, RepoLayout, RepositoryConfig, RepositoryExportRequest, Stage } from "../api/types";
+import type { AccessGroup, KeyPair, LifecycleAnswer, PromotionRequest, PromotionStatus, ReleaseBundlePatch, ReleaseBundleRecord, ReleaseBundleCreateRequest, ReleaseBundleExportRequest, ReleaseBundleExportStatus, ReleaseBundleName, BuildDeleteRequest, BuildDiff, BuildDiffGroup, BuildInfo, BuildPromotionRequest, BuildRetentionRequest, Project, ProjectBody, ProjectMember, ProjectMemberKind, GlobalRole, AccessPermission, AccessUser, MavenIndexer, PackageSettings, PropertySet, ReplicationConfig, RepoLayout, RepositoryConfig, RepositoryExportRequest, Stage, StorageTreeNode } from "../api/types";
 import { defaultLayout } from "../repositories/editorModel";
 import { isBuiltInLayout } from "../settings/configModel";
 import { wildcardMatcher, wildcardRegExp } from "../search/model";
@@ -1390,16 +1390,37 @@ export const handlers = [
     HttpResponse.text(`_auth = ${btoa(`${state.isAdmin ? "admin" : "dev"}:mock-secret`)}\n`),
   ),
   // GET /artifactory/api/v1/storage/tree: the server's cached storage rollup.
-  http.get("*/artifactory/api/v1/storage/tree", ({ request }) =>
-    HttpResponse.json({
+  // `repo` + `path` answer one folder (its children paged by `offset`/`limit`).
+  http.get("*/artifactory/api/v1/storage/tree", ({ request }) => {
+    const q = new URL(request.url).searchParams;
+    const head = {
       computedAt: "2026-12-19T10:15:00Z",
       ageSeconds: 30,
       refreshing: false,
-      elapsedMs: new URL(request.url).searchParams.get("refresh") ? 2400 : 1200,
+      elapsedMs: q.get("refresh") ? 2400 : 1200,
       rows: 56,
-      repositories: state.repos.map((r) => mockStorageTreeNode(r.key)),
-    }),
-  ),
+    };
+    const repo = q.get("repo");
+    const path = q.get("path");
+    if (repo && path !== null) {
+      let node: StorageTreeNode | undefined = state.repos.some((r) => r.key === repo) ? mockStorageTreeNode(repo) : undefined;
+      for (const seg of path.split("/").filter(Boolean)) node = node?.children?.find((c) => c.name === seg);
+      if (!node || node.files === 0) return HttpResponse.json({ ...head, node: null });
+      const offset = Number(q.get("offset") ?? 0);
+      const limit = Number(q.get("limit") ?? 500);
+      const children = (node.children ?? []).slice(offset, offset + limit).map(({ children: _c, more: _m, ...c }) => c);
+      const more = Math.max(0, (node.children ?? []).length - offset - limit);
+      return HttpResponse.json({ ...head, node: { ...node, children, more: more || undefined } });
+    }
+    const depth = Number(q.get("depth") ?? 3);
+    return HttpResponse.json({
+      ...head,
+      repositories: state.repos.map((r) => {
+        const n = mockStorageTreeNode(r.key);
+        return depth === 0 ? { ...n, children: undefined, more: undefined } : n;
+      }),
+    });
+  }),
   // backend pending: GET /artifactory/api/storageinfo
   http.get("*/artifactory/api/storageinfo", () =>
     HttpResponse.json({
@@ -1817,7 +1838,15 @@ export const handlers = [
       if (upstream) return HttpResponse.json(upstream);
       const children = state.storage[key]?.children;
       if (isRemote || !children) return err(404, "Unable to find item");
-      return HttpResponse.json({ files: children.map((c) => ({ uri: c.uri, folder: c.folder })) });
+      const base = segs.filter(Boolean).join("/");
+      return HttpResponse.json({
+        files: children.map((c) => {
+          const item = state.storage[`${repo}/${base ? `${base}/` : ""}${c.uri.replace(/^\/+/, "")}`];
+          return c.folder || !item
+            ? { uri: c.uri, folder: c.folder }
+            : { uri: c.uri, folder: false, size: Number(item.size ?? 0), lastModified: item.lastModified };
+        }),
+      });
     }
     // backend pending: GET /artifactory/api/storage/{repo}/{path}?properties (404 when the item has none)
     if (new URL(request.url).searchParams.has("properties")) {

@@ -6,7 +6,6 @@ import { state } from "../../mocks/handlers";
 import { mockRepos, toSummary } from "../../mocks/data";
 import { server } from "../../mocks/server";
 import { renderApp } from "../../test/render";
-import { createRepoAdapter } from "../adapter";
 import { cleanTargetPath, itemActions, parentOf, targetRepositories, type ActionContext } from "./model";
 
 const JAR = "org/acme/demo/1.2.0/demo-1.2.0.jar";
@@ -75,14 +74,6 @@ describe("item actions model", () => {
     expect(parentOf("a")).toBe("");
   });
 
-  it("gives the file browser a download URL for its context menu", () => {
-    const adapter = createRepoAdapter(toSummary(mockRepos[0]), { uncached: "(not cached)", timeout: "timed out" });
-    expect(adapter.capabilities.download).toBe(true);
-    expect(adapter.capabilities.delete).toBe(false);
-    expect(adapter.downloadUrl?.({ id: "x", name: "demo.jar", kind: "file", path: "/org/demo.jar" })).toBe(
-      "/artifactory/libs-release-local/org/demo.jar",
-    );
-  });
 });
 
 describe("item actions", () => {
@@ -105,7 +96,7 @@ describe("item actions", () => {
     expect(within(bar).queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
     unmount();
 
-    renderApp("/artifacts/libs-release-local/");
+    renderApp("/artifacts/libs-release-local/?details=1");
     await within(await details()).findByText("Release builds");
     expect(screen.queryByRole("toolbar")).not.toBeInTheDocument();
   });

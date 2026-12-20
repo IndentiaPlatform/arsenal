@@ -471,6 +471,8 @@ export type StorageTreeNode = {
   bytes: number;
   /** Bytes of the distinct objects stored below this folder: a file stored under several paths counts once. */
   stored: number;
+  /** Latest change of a file below this folder. */
+  modified?: string;
   children?: StorageTreeNode[];
   /** Children the limit left out. */
   more?: number;
@@ -484,9 +486,12 @@ export type StorageTree = {
   /** A newer rollup is being built; ask again shortly. */
   refreshing: boolean;
   elapsedMs: number;
-  /** Stored files read for the rollup. */
-  rows: number;
-  repositories: StorageTreeNode[];
+  /** Stored files read for the rollup (admins only). */
+  rows?: number;
+  /** The repositories the caller may read (absent when one folder was asked for). */
+  repositories?: StorageTreeNode[];
+  /** The folder asked for with `repo` + `path`; `null` when it holds no file. */
+  node?: StorageTreeNode | null;
 };
 
 /** `GET /artifactory/api/search/artifact` (quick search by name). */

@@ -82,8 +82,9 @@ describe("deploy model", () => {
 async function openDeploy(url: string, repo: string) {
   const user = userEvent.setup();
   const view = renderApp(url);
-  const details = await screen.findByRole("region", { name: "Details" });
-  await user.click(await within(details).findByRole("button", { name: "Deploy…" }));
+  // At a repository root the button is in the browser's toolbar, in a folder in the details pane.
+  const browser = await screen.findByRole("region", { name: "Repository browser" });
+  await user.click((await within(browser).findAllByRole("button", { name: "Deploy…" }))[0]);
   const dialog = await screen.findByRole("dialog", { name: `Deploy to ${repo}` });
   return { user, dialog, ...view };
 }
@@ -114,15 +115,16 @@ describe("deploy dialog", () => {
     unmount();
 
     const second = renderApp("/artifacts/libs-release-local/");
-    expect(await within(await screen.findByRole("region", { name: "Details" })).findByRole("button", { name: "Deploy…" })).toBeInTheDocument();
+    expect(await within(await screen.findByRole("region", { name: "Repository browser" })).findByRole("button", { name: "Deploy…" })).toBeInTheDocument();
     second.unmount();
 
     // A container repository is filled with `docker push`: no upload, but its pull and push commands.
-    renderApp("/artifacts/docker-local/");
+    renderApp("/artifacts/docker-local/?details=1");
     const docker = await screen.findByRole("region", { name: "Details" });
     expect(await within(docker).findByText("docker push arsenal.example.test/docker-local/<image>:<tag>", { exact: false })).toBeInTheDocument();
     expect(within(docker).getByText("docker-virtual")).toBeInTheDocument();
     expect(within(docker).queryByRole("button", { name: "Deploy…" })).not.toBeInTheDocument();
+    expect(within(await screen.findByRole("region", { name: "Repository browser" })).queryByRole("button", { name: "Deploy…" })).toBeNull();
   });
 
   it("deploys a file with properties into the folder and opens it", async () => {
@@ -238,8 +240,8 @@ describe("deploy dialog", () => {
   it("shows Dutch labels", async () => {
     const user = userEvent.setup();
     renderApp("/artifacts/libs-federated/", "nl");
-    const details = await screen.findByRole("region", { name: "Details" });
-    await user.click(await within(details).findByRole("button", { name: "Uploaden…" }));
+    const browser = await screen.findByRole("region", { name: "Repositorybrowser" });
+    await user.click(await within(browser).findByRole("button", { name: "Uploaden…" }));
     const dialog = await screen.findByRole("dialog", { name: "Uploaden naar libs-federated" });
     expect(within(dialog).getByLabelText("Sleep bestanden hierheen of klik om bestanden te kiezen om te uploaden")).toBeInTheDocument();
   });

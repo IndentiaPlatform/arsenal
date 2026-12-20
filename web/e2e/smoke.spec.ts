@@ -10,17 +10,18 @@ test("overview renders inside the Arsenal shell @smoke", async ({ page }) => {
 test("artifact browser: repository → folder → file with details @smoke", async ({ page }) => {
   await page.goto("/artifacts");
   const browser = page.getByRole("region", { name: "Repository browser" });
-  await browser.getByRole("navigation", { name: "Repositories" }).getByRole("button", { name: "libs-release-local" }).click();
+  const tree = browser.getByRole("navigation", { name: "Repositories" });
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/$/);
-  await browser.getByRole("option", { name: /com/ }).dblclick();
+  await expect(tree.getByRole("button", { name: /^libs-release-local/ })).toHaveAttribute("aria-current", "page");
+  await browser.getByRole("table").getByRole("button", { name: "com", exact: true }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/com\/$/);
-  await browser.getByRole("option", { name: /example-1\.0\.jar/ }).dblclick();
+  await browser.getByRole("table").getByRole("button", { name: "example-1.0.jar" }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/com\/example-1\.0\.jar$/);
   await expect(page.getByRole("region", { name: "Details" }).getByText("1 KB")).toBeVisible();
-  await page.getByRole("textbox", { name: "Filter repositories" }).fill("npm");
-  await browser.getByRole("navigation", { name: "Repositories" }).getByRole("button", { name: "npm-remote" }).click();
-  await browser.getByRole("option", { name: /lodash/ }).dblclick();
-  await expect(browser.getByRole("option", { name: /lodash-4\.17\.20\.tgz \(not cached\)/ })).toBeVisible();
+  await page.getByRole("searchbox", { name: "Filter repositories" }).fill("npm");
+  await tree.getByRole("button", { name: /^npm-remote/ }).click();
+  await browser.getByRole("table").getByRole("button", { name: "lodash" }).click();
+  await expect(browser.getByRole("button", { name: /lodash-4\.17\.20\.tgz.*not cached/ })).toBeVisible();
 });
 
 test("item details: General, Effective permissions and Builds tabs @smoke", async ({ page }) => {
@@ -54,8 +55,8 @@ test("shell: switch to Administration and scope by project @smoke", async ({ pag
   await page.getByRole("navigation", { name: "Section navigation" }).getByRole("button", { name: "Artifacts" }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/\?project=alpha$/);
   const repos = page.getByRole("region", { name: "Repository browser" }).getByRole("navigation", { name: "Repositories" });
-  await expect(repos.getByRole("button", { name: "libs-release-local" })).toBeVisible();
-  await expect(repos.getByRole("button", { name: "pypi-local" })).toHaveCount(0);
+  await expect(repos.getByRole("button", { name: /^libs-release-local/ })).toBeVisible();
+  await expect(repos.getByRole("button", { name: /^pypi-local/ })).toHaveCount(0);
   await page.getByRole("link", { name: "Administration" }).first().click();
   await expect(page.getByRole("navigation", { name: "Section navigation" }).getByRole("button", { name: "Monitoring" })).toBeVisible();
 });
@@ -129,7 +130,7 @@ test("artifact actions: dry-run copy, copy, then delete @smoke", async ({ page }
 
 test("deploy: upload a file with a property and open it @smoke", async ({ page }) => {
   await page.goto("/artifacts/libs-federated/");
-  await page.getByRole("region", { name: "Details" }).getByRole("button", { name: "Deploy…" }).click();
+  await page.getByRole("region", { name: "Repository browser" }).getByRole("button", { name: "Deploy…" }).click();
   const dialog = page.getByRole("dialog", { name: "Deploy to libs-federated" });
   await dialog.getByRole("textbox", { name: "Target folder" }).fill("tools");
   await dialog.getByRole("textbox", { name: "Property 1 name" }).fill("team");
@@ -163,7 +164,7 @@ test("trash can: restore a deleted item, then empty the trash @smoke", async ({ 
 
 test("set me up: repository snippets with a generated token, then build info @smoke", async ({ page }) => {
   await page.goto("/artifacts/libs-release-local/");
-  await page.getByRole("region", { name: "Details" }).getByRole("button", { name: "Set me up" }).click();
+  await page.getByRole("region", { name: "Repository browser" }).getByRole("button", { name: "Set me up" }).click();
   const dialog = page.getByRole("dialog", { name: "Set me up" });
   await expect(dialog.getByText(/<password><TOKEN><\/password>/)).toBeVisible();
   await dialog.getByRole("switch", { name: "Generate a token and put it into the snippets" }).click();

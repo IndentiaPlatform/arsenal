@@ -29,7 +29,7 @@ export function StorageTreeView({ rows }: { rows: RepoRow[] }) {
     mutationFn: () => artifactory.storageTree({ ...queries.STORAGE_TREE, refresh: true }),
     onSuccess: (data) => client.setQueryData(options.queryKey, data),
   });
-  const nodes = useMemo(() => (tree.data ? storageTreeRows(rows, tree.data.repositories) : []), [rows, tree.data]);
+  const nodes = useMemo(() => (tree.data ? storageTreeRows(rows, tree.data.repositories ?? []) : []), [rows, tree.data]);
 
   if (tree.isPending) return <Loading />;
   if (tree.isError) return <ErrorState error={tree.error} onRetry={() => void tree.refetch()} />;

@@ -114,7 +114,7 @@ function useRepositoryRows(view: RepoView, pkg: string | undefined) {
   const treeServed = served("GET /artifactory/api/v1/storage/tree");
   const storage = useQuery({ ...queries.storageInfo(), staleTime: 60_000, enabled: !treeServed });
   const usage = useMemo((): Usage[] | undefined => {
-    if (treeServed) return tree.data?.repositories.map((n) => ({ key: n.name, files: n.files, bytes: n.bytes }));
+    if (treeServed) return tree.data?.repositories?.map((n) => ({ key: n.name, files: n.files, bytes: n.bytes }));
     return storage.data ? repositoryUsages(storage.data) : undefined;
   }, [treeServed, tree.data, storage.data]);
   const index = useMemo(() => configIndex(configs.data), [configs.data]);

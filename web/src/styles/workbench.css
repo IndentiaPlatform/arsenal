@@ -963,58 +963,63 @@ kbd {
     display: none;
   }
 }
-/* The current FileBrowser supplies pixel sizes meant as percentages. Keep the
-   three panes readable at every container width, including a folded shell. */
-.ar-browser {
+/* Artifact browser: repository tree | folder | details (details only when open). */
+.ar-browse {
   container-type: inline-size;
-  height: max(465px, calc(100dvh - 303px));
-}
-.ar-browser [data-slot="resizable-panel-group"] {
-  display: grid !important;
-  grid-template-columns: clamp(170px, 20%, 265px) minmax(0, 1fr) clamp(270px, 32%, 540px);
+  display: grid;
+  grid-template-columns: clamp(220px, 24%, 330px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
+  height: max(520px, calc(100dvh - 230px));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--background);
 }
-.ar-browser [data-slot="resizable-handle"] {
-  display: none;
+.ar-browse[data-details="open"] {
+  grid-template-columns: clamp(220px, 22%, 310px) minmax(0, 1fr) clamp(300px, 30%, 500px);
 }
-.ar-browser [data-slot="resizable-panel"] {
-  overflow: auto !important;
-}
-.ar-browser [data-slot="resizable-panel"] > div {
-  min-width: 0;
-  font-size: 13px;
-}
-.ar-browser [data-slot="resizable-panel"]:not(:nth-child(3)) {
+.ar-browse-tree {
+  overflow: auto;
+  border-right: 1px solid var(--border);
   background: var(--card);
 }
-.ar-browser :is(.text-xs, .text-\[11px\]) {
-  font-size: 12px;
+.ar-browse-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  overflow: hidden;
 }
-.ar-browser [role="region"] > :first-child {
-  overflow-x: auto;
+.ar-browse-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
-@container (max-width:880px) {
-  .ar-browser [data-slot="resizable-panel-group"] {
-    grid-template-columns: 175px minmax(0, 1fr);
+.ar-browse-details {
+  overflow: auto;
+  border-left: 1px solid var(--border);
+  background: var(--card);
+}
+@media (max-width: 1100px) {
+  .ar-browse[data-details="open"] {
+    grid-template-columns: clamp(200px, 26%, 280px) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .ar-browser [data-slot="resizable-panel"]:last-child {
-    grid-column: 1/-1;
+  .ar-browse[data-details="open"] .ar-browse-details {
+    grid-column: 1 / -1;
+    border-left: 0;
     border-top: 1px solid var(--border);
   }
 }
-@container (max-width:550px) {
-  .ar-browser [data-slot="resizable-panel-group"] {
+@media (max-width: 700px) {
+  .ar-browse,
+  .ar-browse[data-details="open"] {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 125px minmax(0, 1fr) minmax(0, 1.3fr);
+    grid-template-rows: 180px minmax(0, 1fr) auto;
+    height: auto;
   }
-  .ar-browser [data-slot="resizable-panel"]:first-child {
+  .ar-browse-tree {
+    border-right: 0;
     border-bottom: 1px solid var(--border);
-  }
-}
-@media (max-width: 880px) {
-  .ar-browser {
-    height: max(740px, calc(100dvh - 340px));
   }
 }
 .ar-page [data-slot="tabs-list"] {
