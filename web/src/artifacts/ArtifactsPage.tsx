@@ -14,19 +14,35 @@ import { CopyButton } from "../components/CopyButton";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
 import type { MessageKey } from "../i18n/messages";
-import { cacheRepo, repoClass, trimSlashes } from "./adapter";
+import { cacheRepo, repoClass, trimSlashes, type RepoClassName } from "./adapter";
 import type { ItemChange } from "./actions/ItemActions";
 import { FolderView } from "./browse/FolderView";
-import { crumbs, groupRepos, parseScope, scopeRepos, SEARCH_SCOPES, type SearchScope } from "./browse/model";
+import {
+  countClasses,
+  crumbs,
+  defaultTreeSort,
+  filterRepos,
+  formatSort,
+  groupRepos,
+  parseScope,
+  parseSort,
+  scopeRepos,
+  SEARCH_SCOPES,
+  type SearchScope,
+  type Sort,
+} from "./browse/model";
 import { repoFigures, treeServed } from "./browse/queries";
 import { RepoTree } from "./browse/RepoTree";
 import { SearchResults } from "./browse/SearchResults";
+import { TreeControls } from "./browse/TreeControls";
 import { DeployButton } from "./deploy/DeployDialog";
 import { ItemDetails } from "./ItemDetails";
 import { SetMeUpButton } from "../setmeup/SetMeUpDialog";
 import { familyOf } from "../setmeup/model";
 import { artifactsUrl, parseSplat } from "./paths";
 import { TrashPane } from "./trash/TrashPane";
+
+const CLASS_NAMES: RepoClassName[] = ["local", "remote", "virtual", "federated"];
 
 /** Stands in for the trash can, which is not in the repository list. */
 const TRASH_SUMMARY: RepositorySummary = { key: TRASH_REPO, type: "LOCAL", packageType: "Generic" };
@@ -71,6 +87,12 @@ export function ArtifactsPage() {
   const q = params.get("q") ?? "";
   const scope = parseScope(params.get("in"));
   const repoFilter = params.get("rf") ?? "";
+  // The tree's order and what it shows, kept in the URL like its filter.
+  const treeCounted = counted && figures.isSuccess;
+  const treeSort = parseSort(params.get("ts")) ?? defaultTreeSort(treeCounted);
+  const classes = (params.get("tc") ?? "").split(",").filter((c): c is RepoClassName => CLASS_NAMES.includes(c as RepoClassName));
+  const grouped = params.get("tg") !== "flat";
+  const hideEmpty = params.get("te") === "hide";
   const detailsParam = params.get("details");
   const setParam = (name: string, value: string | undefined) =>
     setParams(
@@ -90,15 +112,26 @@ export function ArtifactsPage() {
 
   const all = useMemo(() => repos.data?.items ?? [], [repos.data]);
   const current = inTrash ? TRASH_SUMMARY : all.find((r) => r.key === repoKey);
+  const classKey = classes.join(",");
+  const named = useMemo(() => filterRepos(all, repoFilter, []), [all, repoFilter]);
+  const classCounts = useMemo(() => countClasses(named), [named]);
   const filtered = useMemo(() => {
-    const needle = repoFilter.trim().toLowerCase();
-    const shown = needle ? all.filter((r) => r.key.toLowerCase().includes(needle)) : all;
+    const shown = filterRepos(named, "", classKey ? (classKey.split(",") as RepoClassName[]) : []);
     // The repository being browsed stays in the tree even when filtered out.
     return current && !inTrash && !shown.includes(current) ? [current, ...shown] : shown;
-  }, [all, repoFilter, current, inTrash]);
+  }, [named, classKey, current, inTrash]);
+  const sortKey = formatSort(treeSort);
+  const narrowed = Boolean(repoFilter.trim());
   const groups = useMemo(
-    () => groupRepos(filtered, counted ? figures.data?.repositories : undefined, !repoFilter.trim(), t("artifacts.tree.emptyGroup")),
-    [filtered, counted, figures.data, repoFilter, t],
+    () =>
+      groupRepos(filtered, counted ? figures.data?.repositories : undefined, !narrowed, t("artifacts.tree.emptyGroup"), {
+        sort: parseSort(sortKey),
+        grouped,
+        hideEmpty,
+        keep: inTrash ? undefined : current?.key,
+        allLabel: t("artifacts.tree.allGroup"),
+      }),
+    [filtered, counted, figures.data, narrowed, t, sortKey, grouped, hideEmpty, inTrash, current],
   );
   const ownFigures = groups.flatMap((g) => g.repos).find((e) => e.repo.key === repoKey)?.figures;
 
@@ -195,12 +228,27 @@ export function ArtifactsPage() {
               aria-label={t("artifacts.filter.name")}
               className="h-8 text-[13px]"
             />
+            <TreeControls
+              sort={treeSort}
+              onSort={(s: Sort) =>
+                setParam("ts", formatSort(s) === formatSort(defaultTreeSort(treeCounted)) ? undefined : formatSort(s))
+              }
+              counted={treeCounted}
+              classes={classes}
+              onClasses={(c) => setParam("tc", c.join(",") || undefined)}
+              classCounts={classCounts}
+              grouped={grouped}
+              onGrouped={(g) => setParam("tg", g ? undefined : "flat")}
+              hideEmpty={hideEmpty}
+              onHideEmpty={(h) => setParam("te", h ? "hide" : undefined)}
+            />
           </div>
           <RepoTree
             groups={groups}
             location={{ repo: current.key, folder }}
             onOpen={openFolder}
-            counted={counted && figures.isSuccess}
+            counted={treeCounted}
+            sort={treeSort}
             trash={trashOn ? { label: t("trash.title") } : undefined}
           />
         </aside>

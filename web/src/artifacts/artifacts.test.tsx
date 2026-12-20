@@ -292,6 +292,46 @@ describe("artifacts page", () => {
     expect(within(nav).getByRole("button", { name: /^libs-release-local/ })).toBeInTheDocument();
   });
 
+  it("sorts and filters the tree with its own buttons, kept in the URL", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/artifacts/libs-release-local/");
+    const nav = await tree();
+    await within(nav).findByRole("button", { name: /^libs-release-local/ });
+    const sorts = screen.getByRole("group", { name: "Sort" });
+    const size = within(sorts).getByRole("button", { name: /Size/ });
+    await waitFor(() => expect(size).toHaveAttribute("aria-pressed", "true"));
+
+    // Name sorts A to Z; pressing it again turns the order around.
+    await user.click(within(sorts).getByRole("button", { name: "Name" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?ts=name-asc"));
+    const groupHeads = () => within(nav).getAllByRole("button", { expanded: true }).filter((b) => b.id.startsWith("ar-tree-group-"));
+    const ascending = groupHeads().map((b) => b.id);
+    expect(ascending).toEqual([...ascending].sort());
+    await user.click(within(sorts).getByRole("button", { name: /Sorted by Name, ascending/ }));
+    await waitFor(() => expect(router.state.location.search).toBe("?ts=name-desc"));
+    expect(groupHeads().map((b) => b.id)).toEqual([...ascending].reverse());
+
+    // Only the remotes, in one list.
+    await user.click(screen.getByRole("button", { name: /^Remote\s*\d/ }));
+    await user.click(screen.getByRole("button", { name: "By type" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?ts=name-desc&tc=remote&tg=flat"));
+    expect(within(nav).getByRole("button", { name: /All repositories/ })).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: /^npm-remote/ })).toBeInTheDocument();
+    expect(within(nav).queryByRole("button", { name: /^pypi-local/ })).not.toBeInTheDocument();
+    // The browsed repository stays listed.
+    expect(within(nav).getByRole("button", { name: /^libs-release-local/ })).toBeInTheDocument();
+  });
+
+  it("hides the empty repositories on request", async () => {
+    const user = userEvent.setup();
+    const { router } = renderApp("/artifacts/libs-release-local/");
+    const nav = await tree();
+    await within(nav).findByRole("button", { name: /Empty repositories/ });
+    await user.click(screen.getByRole("button", { name: "Hide empty" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?te=hide"));
+    expect(within(nav).queryByRole("button", { name: /Empty repositories/ })).not.toBeInTheDocument();
+  });
+
   it("lists only the repositories of the header project", async () => {
     renderApp("/artifacts?project=beta");
     const nav = await tree();

@@ -1,10 +1,11 @@
 /**
  * Left pane of the artifact browser: every repository in scope, grouped by
- * package type and largest first, each with its file count and size; the
- * repositories that hold nothing are folded into one group at the bottom.
- * A repository or folder opens one level at a time (sub-folders with their
- * own counts from the server's storage rollup, or from the listing where
- * the rollup has none, as for a virtual repository).
+ * package type (or in one list) in the order the user picked (largest
+ * first by default), each with its file count and size; the repositories
+ * that hold nothing are folded into one group at the bottom. A repository
+ * or folder opens one level at a time (sub-folders with their own counts
+ * from the server's storage rollup, or from the listing where the rollup
+ * has none, as for a virtual repository), in the same order.
  */
 import { createElement, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -14,7 +15,7 @@ import { TRASH_REPO } from "../../api";
 import { useI18n } from "../../i18n/i18n";
 import type { MessageKey } from "../../i18n/messages";
 import { packageIcon } from "../adapter";
-import { EMPTY_GROUP, isEmptyRepo, type RepoEntry, type RepoGroup } from "./model";
+import { compareBy, EMPTY_GROUP, isEmptyRepo, type RepoEntry, type RepoGroup, type Sort } from "./model";
 import { folderFigures, folderListing } from "./queries";
 
 const cn = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
@@ -32,12 +33,14 @@ type Props = {
   trash?: { label: string };
   /** Whether the server counts files and bytes (otherwise no figures are shown). */
   counted: boolean;
+  /** The order of the folders below a repository (the groups come ordered). */
+  sort: Sort;
 };
 
 const figuresText = (files: number | undefined, bytes: number | undefined, locale: string) =>
   files === undefined ? "" : `${files.toLocaleString(locale)} · ${formatBytes(bytes ?? 0)}`;
 
-export function RepoTree({ groups, location, onOpen, trash, counted }: Props) {
+export function RepoTree({ groups, location, onOpen, trash, counted, sort }: Props) {
   const { t, locale } = useI18n();
   const [closedGroups, setClosedGroups] = useState<Set<string>>(() => new Set([EMPTY_GROUP]));
   const toggleGroup = (id: string) =>
@@ -67,13 +70,17 @@ export function RepoTree({ groups, location, onOpen, trash, counted }: Props) {
               {closed ? <ChevronRight aria-hidden className="size-3" /> : <ChevronDown aria-hidden className="size-3" />}
               <span className="flex-1 truncate">{g.label}</span>
               <span className="tabular-nums normal-case">
-                {g.id === EMPTY_GROUP ? g.repos.length : counted ? formatBytes(g.bytes) : g.repos.length}
+                {g.id === EMPTY_GROUP || !counted || !g.counted
+                  ? g.repos.length
+                  : sort.key === "files"
+                    ? g.files.toLocaleString(locale)
+                    : formatBytes(g.bytes)}
               </span>
             </button>
             {closed ? null : (
               <ul role="list" className="flex flex-col">
                 {g.repos.map((e) => (
-                  <RepoNode key={e.repo.key} entry={e} location={location} onOpen={onOpen} counted={counted} locale={locale} />
+                  <RepoNode key={e.repo.key} entry={e} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} />
                 ))}
               </ul>
             )}
@@ -104,12 +111,14 @@ function RepoNode({
   onOpen,
   counted,
   locale,
+  sort,
 }: {
   entry: RepoEntry;
   location: TreeLocation;
   onOpen: Props["onOpen"];
   counted: boolean;
   locale: string;
+  sort: Sort;
 }) {
   const { t } = useI18n();
   const key = entry.repo.key;
@@ -134,7 +143,7 @@ function RepoNode({
         muted={empty}
       />
       {open && !empty ? (
-        <Children repo={entry} folder="" depth={1} location={location} onOpen={onOpen} counted={counted} locale={locale} />
+        <Children repo={entry} folder="" depth={1} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} />
       ) : null}
     </li>
   );
@@ -148,6 +157,7 @@ function Children({
   onOpen,
   counted,
   locale,
+  sort,
 }: {
   repo: RepoEntry;
   folder: string;
@@ -156,6 +166,7 @@ function Children({
   onOpen: Props["onOpen"];
   counted: boolean;
   locale: string;
+  sort: Sort;
 }) {
   const { t } = useI18n();
   const key = repo.repo.key;
@@ -169,12 +180,13 @@ function Children({
   });
   const [limit, setLimit] = useState(SHOWN);
 
-  const folders = useRollup
-    ? (figures.data?.children ?? []).map((c) => ({ name: c.name, files: c.files as number | undefined, bytes: c.bytes as number | undefined }))
-    : (listing.data ?? [])
-        .filter((e) => e.folder)
-        .map((e) => ({ name: e.uri.replace(/^\/+|\/+$/g, "").split("/").pop() ?? e.uri, files: undefined, bytes: undefined }))
-        .sort((a, b) => a.name.localeCompare(b.name));
+  const folders: { name: string; files?: number; bytes?: number; modified?: string }[] = (
+    useRollup
+      ? (figures.data?.children ?? []).map((c) => ({ name: c.name, files: c.files, bytes: c.bytes, modified: c.modified }))
+      : (listing.data ?? [])
+          .filter((e) => e.folder)
+          .map((e) => ({ name: e.uri.replace(/^\/+|\/+$/g, "").split("/").pop() ?? e.uri }))
+  ).sort(compareBy(sort));
   const pending = useRollup ? figures.isPending : listing.isPending;
   const failed = useRollup ? figures.isError : listing.isError;
 
@@ -209,6 +221,7 @@ function Children({
             onOpen={onOpen}
             counted={counted}
             locale={locale}
+            sort={sort}
           />
         );
       })}
@@ -238,6 +251,7 @@ function FolderNode({
   onOpen,
   counted,
   locale,
+  sort,
 }: {
   repo: RepoEntry;
   path: string;
@@ -248,6 +262,7 @@ function FolderNode({
   onOpen: Props["onOpen"];
   counted: boolean;
   locale: string;
+  sort: Sort;
 }) {
   const here = location.repo === repo.repo.key;
   const onPath = here && (location.folder === path || location.folder.startsWith(`${path}/`));
@@ -268,7 +283,7 @@ function FolderNode({
         meta={meta}
       />
       {open ? (
-        <Children repo={repo} folder={path} depth={depth + 1} location={location} onOpen={onOpen} counted={counted} locale={locale} />
+        <Children repo={repo} folder={path} depth={depth + 1} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} />
       ) : null}
     </li>
   );

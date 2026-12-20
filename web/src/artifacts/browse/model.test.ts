@@ -1,14 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { RepositorySummary, StorageTreeNode } from "../../api/types";
 import {
+  ALL_GROUP,
+  compareBy,
+  countClasses,
   crumbs,
   defaultSort,
   EMPTY_GROUP,
+  filterRepos,
   folderRows,
+  formatSort,
   groupRepos,
   isEmptyRepo,
   mergePages,
   parseScope,
+  parseSort,
   scopeRepos,
   share,
   sortRows,
@@ -74,6 +80,62 @@ describe("repository groups", () => {
     expect(plain.map((g) => g.label)).toEqual(["Docker", "Generic", "Pypi"]);
     expect(plain[1].repos.map((r) => r.repo.key)).toEqual(["empty-local", "tools"]);
     expect(plain[1].repos[0].figures).toBeUndefined();
+  });
+});
+
+describe("tree order and filters", () => {
+  const repos = [
+    repo("docker-hosted", "LOCAL", "Docker"),
+    repo("docker-hub", "REMOTE", "Docker"),
+    repo("tools", "LOCAL", "Generic"),
+    repo("empty-local", "LOCAL", "Generic"),
+    repo("pypi-hosted", "LOCAL", "Pypi"),
+  ];
+  const rollup = [
+    node("docker-hosted", 10, 11e12, { modified: "2026-12-01T00:00:00Z" }),
+    node("docker-hub", 0, 0),
+    node("tools", 900, 18e9, { modified: "2026-12-19T00:00:00Z" }),
+    node("empty-local", 0, 0),
+    node("pypi-hosted", 27, 214e6, { modified: "2026-11-01T00:00:00Z" }),
+  ];
+  const keys = (groups: ReturnType<typeof groupRepos>) => groups.flatMap((g) => g.repos.map((r) => r.repo.key));
+
+  it("orders groups and repositories by the picked key, unknown figures last either way", () => {
+    const byFiles = groupRepos(repos, rollup, true, "Empty", { sort: { key: "files", desc: true }, grouped: false, allLabel: "All" });
+    expect(byFiles.map((g) => [g.id, g.label])).toEqual([[ALL_GROUP, "All"], [EMPTY_GROUP, "Empty"]]);
+    expect(keys(byFiles)).toEqual(["tools", "pypi-hosted", "docker-hosted", "docker-hub", "empty-local"]);
+    const bySmallest = groupRepos(repos, rollup, false, "Empty", { sort: { key: "bytes", desc: false }, grouped: false });
+    expect(keys(bySmallest)).toEqual(["empty-local", "pypi-hosted", "tools", "docker-hosted", "docker-hub"]);
+    const byName = groupRepos(repos, rollup, true, "Empty", { sort: { key: "name", desc: true } });
+    expect(byName.map((g) => g.label)).toEqual(["Pypi", "Generic", "Docker", "Empty"]);
+    expect(byName[2].repos.map((r) => r.repo.key)).toEqual(["docker-hub", "docker-hosted"]);
+    const byChange = groupRepos(repos, rollup, true, "Empty", { sort: { key: "modified", desc: true } });
+    expect(byChange.map((g) => g.label)).toEqual(["Generic", "Docker", "Pypi", "Empty"]);
+    expect(byChange[0].modified).toBe("2026-12-19T00:00:00Z");
+  });
+
+  it("hides empty repositories on request, but never the one being browsed", () => {
+    expect(keys(groupRepos(repos, rollup, true, "Empty", { hideEmpty: true }))).not.toContain("empty-local");
+    const kept = groupRepos(repos, rollup, true, "Empty", { hideEmpty: true, keep: "empty-local" });
+    expect(kept.some((g) => g.id === EMPTY_GROUP)).toBe(false);
+    expect(kept.find((g) => g.label === "Generic")?.repos.map((r) => r.repo.key)).toEqual(["tools", "empty-local"]);
+  });
+
+  it("filters by name and class and counts the classes", () => {
+    expect(filterRepos(repos, " DOCKER ", []).map((r) => r.key)).toEqual(["docker-hosted", "docker-hub"]);
+    expect(filterRepos(repos, "", ["remote"]).map((r) => r.key)).toEqual(["docker-hub"]);
+    expect(filterRepos(repos, "tools", ["remote"])).toEqual([]);
+    expect(countClasses(repos)).toEqual({ local: 4, remote: 1, virtual: 0, federated: 0 });
+  });
+
+  it("writes the order to the URL and reads it back", () => {
+    expect(formatSort({ key: "files", desc: true })).toBe("files-desc");
+    expect(parseSort("name-asc")).toEqual({ key: "name", desc: false });
+    expect(parseSort("size-desc")).toBeUndefined();
+    expect(parseSort("name")).toBeUndefined();
+    expect(parseSort(null)).toBeUndefined();
+    const cmp = compareBy({ key: "bytes", desc: true });
+    expect([{ name: "b" }, { name: "a", bytes: 1 }, { name: "c", bytes: 5 }].sort(cmp).map((x) => x.name)).toEqual(["c", "a", "b"]);
   });
 });
 
