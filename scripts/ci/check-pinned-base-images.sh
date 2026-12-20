@@ -161,8 +161,10 @@ probe_tag_digest() { # <registry> <name> <tag>
     *) log "unknown registry '${registry}'"; return 1 ;;
   esac
 
-  token=$(curl -sS --proto '=https' --max-time 30 \
-    -H "Authorization: Bearer ${GHCR_TOKEN:-${GITHUB_TOKEN:-}}" \
+  # Basic credentials: ghcr's token endpoint ignores a Bearer header.
+  local auth=() gh_token="${GHCR_TOKEN:-${GITHUB_TOKEN:-}}"
+  [ -n "$gh_token" ] && auth=(-u "x-access-token:${gh_token}")
+  token=$(curl -sS --proto '=https' --max-time 30 ${auth[@]+"${auth[@]}"} \
     "https://${host}/token?service=${host}&scope=repository:${name}:pull" 2>/dev/null \
     | jq -r '.token // empty' 2>/dev/null)
   if [ -z "$token" ]; then
