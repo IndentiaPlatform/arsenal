@@ -909,12 +909,24 @@ pub(super) async fn file_list(
             Some("1") | Some("true")
         )
     };
+    let entries = list_entries(state, t, path, flag("deep"), flag("listFolders")).await?;
+    Ok(file_list_body(base, &t.key, path, created, &entries))
+}
+
+/// The entries of a folder listing: files (with their metadata when known)
+/// and, when `list_folders`, folders; one level unless `deep`.
+async fn list_entries(
+    state: &SharedState,
+    t: &Target,
+    path: &str,
+    deep: bool,
+    list_folders: bool,
+) -> ApiResult<Vec<ListEntry>> {
     // A one-level listing above the tag folders holds folders only, so it is
     // answered from image names and tags without reading any manifest.
-    if t.oci && !flag("deep") {
+    if t.oci && !deep {
         if let Some(children) = oci_storage::folder_children(state, t.repo_id, path).await {
-            let list_folders = flag("listFolders");
-            let entries: Vec<ListEntry> = children
+            return Ok(children
                 .into_iter()
                 .filter(|(_, folder)| list_folders || !folder)
                 .map(|(rel, folder)| ListEntry {
@@ -922,8 +934,7 @@ pub(super) async fn file_list(
                     folder,
                     item: None,
                 })
-                .collect();
-            return Ok(file_list_body(base, &t.key, path, created, &entries));
+                .collect());
         }
     }
     let oci_files = if t.oci {
@@ -936,12 +947,7 @@ pub(super) async fn file_list(
         None if t.oci => oci_files.keys().cloned().collect(),
         None => hosted_paths(state, t, path).await?,
     };
-    let listed = list_paths(
-        path,
-        all.iter().map(String::as_str),
-        flag("deep"),
-        flag("listFolders"),
-    );
+    let listed = list_paths(path, all.iter().map(String::as_str), deep, list_folders);
     let prefix = if path.is_empty() {
         String::new()
     } else {
@@ -957,7 +963,7 @@ pub(super) async fn file_list(
     } else {
         list_items(state, t, &files).await
     };
-    let entries: Vec<ListEntry> = listed
+    Ok(listed
         .into_iter()
         .map(|(rel, folder)| {
             let item = (!folder)
@@ -965,8 +971,56 @@ pub(super) async fn file_list(
                 .flatten();
             ListEntry { rel, folder, item }
         })
-        .collect();
-    Ok(file_list_body(base, &t.key, path, created, &entries))
+        .collect())
+}
+
+/// One folder as the HTML folder index shows it (`content/listing.rs`).
+pub struct FolderListing {
+    /// Children one level down, folders included.
+    pub entries: Vec<ListEntry>,
+    /// The upstream of a remote repository: its listing shows only what is
+    /// cached.
+    pub upstream: Option<String>,
+}
+
+/// The folder `<key>/<path>` for the HTML folder index of any repository
+/// (remote, virtual, container): the same children the storage API's
+/// `?list&listFolders=1` reports, under the same visibility (an unreadable
+/// repository is missing). `Ok(None)` when the path names no folder. A
+/// virtual repository is listed through the first member holding the path,
+/// as the storage API does; an empty repository root is an empty folder.
+pub async fn folder_listing(
+    state: &SharedState,
+    user: &AuthExtension,
+    key: &str,
+    path: &str,
+) -> ApiResult<Option<FolderListing>> {
+    let target = resolve(state, user, key).await?;
+    let upstream = target.remote.as_ref().and_then(|r| r.upstream.clone());
+    let empty = || {
+        path.is_empty().then(|| FolderListing {
+            entries: Vec::new(),
+            upstream: upstream.clone(),
+        })
+    };
+    let target = if target.virtual_repo {
+        let read =
+            super::storage_ext::metadata::virtual_read(state, user, &target, &Method::GET, path);
+        match read.await {
+            Ok(t) => t,
+            Err(_) => return Ok(empty()),
+        }
+    } else {
+        target
+    };
+    match find_node(state, &target, path).await? {
+        Some(Node::Folder(..)) => Ok(Some(FolderListing {
+            entries: list_entries(state, &target, path, false, true).await?,
+            upstream,
+        })),
+        Some(Node::File(..)) => Ok(None),
+        None => Ok(empty()),
+    }
 }
 
 /// The storage view of `<key>/<path>` a WebDAV `PROPFIND` renders
