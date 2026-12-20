@@ -19,7 +19,9 @@ name: Publish Images
 # ARSENAL_BACKEND_RUNNER_AMD64 and ARSENAL_BACKEND_RUNNER_ARM64 name a larger
 # runner (a GitHub larger runner label or a self-hosted label); without them
 # the legs skip with a notice, and docker compose builds the backend from the
-# checkout instead.
+# checkout instead. A manual dispatch can provide a one-off runner label for
+# each architecture when a repository variable is not configured; both labels
+# must target registered runners with at least 32 GiB RAM to publish a manifest.
 
 on:
   push:
@@ -40,6 +42,15 @@ on:
       - 'rust-toolchain.toml'
       - '.github/workflows/publish-images.yml'
   workflow_dispatch:
+    inputs:
+      backend_amd64_runner:
+        description: Existing runner label for the backend amd64 build (at least 32 GiB RAM)
+        required: false
+        type: string
+      backend_arm64_runner:
+        description: Existing ARM64 runner label for the backend arm64 build (at least 32 GiB RAM)
+        required: false
+        type: string
 
 # Publishing must never be cut short half-way (#2099): a cancelled run can
 # leave per-arch digests pushed without the manifest list that names them.
@@ -57,7 +68,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.image }} (${{ matrix.arch }})
-    runs-on: ${{ matrix.image == 'backend' && vars[matrix.backend-runner-var] || matrix.runner }}
+    runs-on: ${{ matrix.image == 'backend' && (github.event_name == 'workflow_dispatch' && github.event.inputs[matrix.backend_runner_input] || vars[matrix.backend-runner-var]) || matrix.runner }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -71,9 +82,11 @@ jobs:
           - arch: amd64
             runner: ubuntu-24.04
             backend-runner-var: ARSENAL_BACKEND_RUNNER_AMD64
+            backend_runner_input: backend_amd64_runner
           - arch: arm64
             runner: ubuntu-24.04-arm
             backend-runner-var: ARSENAL_BACKEND_RUNNER_ARM64
+            backend_runner_input: backend_arm64_runner
           - image: backend
             dockerfile: docker/Dockerfile.backend
           - image: openscap
@@ -87,7 +100,7 @@ jobs:
         id: gate
         env:
           IMAGE: ${{ matrix.image }}
-          BACKEND_RUNNER: ${{ vars[matrix.backend-runner-var] }}
+          BACKEND_RUNNER: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs[matrix.backend_runner_input] || vars[matrix.backend-runner-var] }}
           RUNNER_VAR: ${{ matrix.backend-runner-var }}
         run: |
           if [ "$IMAGE" = backend ] && [ -z "$BACKEND_RUNNER" ]; then
