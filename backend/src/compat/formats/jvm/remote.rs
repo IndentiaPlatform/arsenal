@@ -172,7 +172,9 @@ pub async fn before_read(state: &SharedState, repo: &FmtRepo, path: &str) -> Opt
         None => Vec::new(),
     };
     let entries = children(path, &cached);
-    if entries.is_empty() {
+    // The root of a repository always exists: an empty cache lists nothing
+    // there instead of a folder that "could not be found".
+    if entries.is_empty() && !path.is_empty() {
         return Some(
             ArtifactoryError::not_found(format!(
                 "Could not find folder '{}' in remote repository '{}'",
@@ -257,6 +259,8 @@ mod tests {
         let off = repo("remote", json!({}));
         let got = before_read(&state, &off, "g/a/1/").await.expect("refused");
         assert_eq!(got.status(), StatusCode::NOT_FOUND);
+        let root = before_read(&state, &off, "").await.expect("listed");
+        assert_eq!(root.status(), StatusCode::OK);
         let on = repo("remote", json!({"listRemoteFolderItems": true}));
         assert!(before_read(&state, &on, "g/a/1/").await.is_none());
         assert!(before_read(&state, &off, "g/a/1/a-1.jar").await.is_none());
