@@ -46,7 +46,11 @@ function useDockerSection(key: string, enabled: boolean): MetadataSection | unde
   const { t } = useI18n();
   const config = useQuery({ ...queries.repository(key), enabled });
   const configurations = useQuery({ ...queries.repositoryConfigurations(), enabled });
-  const sysConf = useQuery({ ...queries.systemConfiguration(), enabled });
+  const sysConfOptions = queries.systemConfiguration();
+  // Preserve the `served()` gate from the query definition: an unsupported
+  // system/configuration endpoint answers a Basic-auth 401 challenge, which
+  // browsers turn into a login popup on the repository details page.
+  const sysConf = useQuery({ ...sysConfOptions, enabled: enabled && sysConfOptions.enabled !== false });
   if (!enabled || !config.data) return undefined;
   const baseUrl = parseBaseUrl(sysConf.data) ?? window.location.origin;
   const facts = dockerRepoFacts(config.data, baseUrl, configurations.data);
