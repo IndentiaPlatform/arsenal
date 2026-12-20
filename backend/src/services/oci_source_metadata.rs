@@ -601,23 +601,25 @@ struct CandidateRow {
     properties: Option<Value>,
 }
 
+/// id, path, checksum_sha256, storage_key, origin and metadata properties of one manifest row.
+type ManifestRow = (Uuid, String, String, String, Option<Value>, Option<Value>);
+
 async fn rows_for_repository(
     db: &StorePool,
     repository_id: Uuid,
 ) -> arsenal_store::Result<Vec<CandidateRow>> {
-    let rows: Vec<(Uuid, String, String, String, Option<Value>, Option<Value>)> =
-        arsenal_store::query_as(
-            "SELECT a.id, a.path, a.checksum_sha256, a.storage_key, a.origin, am.properties \
+    let rows: Vec<ManifestRow> = arsenal_store::query_as(
+        "SELECT a.id, a.path, a.checksum_sha256, a.storage_key, a.origin, am.properties \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
          WHERE a.repository_id = $1 AND a.is_deleted = false \
            AND (a.path LIKE 'v2/%/manifests/%' OR a.path LIKE '%/manifest.json' \
                 OR a.path LIKE '%/list.manifest.json') \
          ORDER BY a.path",
-        )
-        .bind(repository_id)
-        .fetch_all(db)
-        .await?;
+    )
+    .bind(repository_id)
+    .fetch_all(db)
+    .await?;
     Ok(rows
         .into_iter()
         .map(
@@ -869,7 +871,7 @@ pub async fn run_oci_metadata_backfill(
                             .await?;
                     }
                     record_migration_metadata_with_existing(
-                        &mut *tx,
+                        &mut tx,
                         row.id,
                         &format,
                         &doc,

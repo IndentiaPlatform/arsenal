@@ -2952,7 +2952,7 @@ impl MigrationWorker {
                             .await?;
                     }
                     record_migration_metadata(
-                        &mut *tx,
+                        &mut tx,
                         artifact_id,
                         package_type,
                         &migration_document,
