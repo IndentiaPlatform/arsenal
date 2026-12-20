@@ -999,6 +999,12 @@ kbd {
   border-left: 1px solid var(--border);
   background: var(--card);
 }
+/* Radix's scroll viewport wraps its content in a `display: table` box that
+   grows to the widest unbreakable value (a `docker pull` command), pushing
+   the right-aligned values out of the pane; a block box keeps them inside. */
+.ar-browse-details [data-slot="scroll-area-viewport"] > div {
+  display: block !important;
+}
 @media (max-width: 1100px) {
   .ar-browse[data-details="open"] {
     grid-template-columns: clamp(200px, 26%, 280px) minmax(0, 1fr);
