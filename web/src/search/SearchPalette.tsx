@@ -23,7 +23,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { queries } from "../api";
 import { withScope } from "../app/scope";
 import { useI18n } from "../i18n/i18n";
-import { SEARCH_TYPES, searchHref, TYPE_LABEL, type SearchHit, type SearchType } from "./model";
+import { SCOPE_LABEL, SEARCH_TYPES, searchHref, TYPE_LABEL, type SearchHit, type SearchScope } from "./model";
 import { clearRecent, pushRecent, readRecent, type RecentEntry } from "./recent";
 
 export const PALETTE_MIN_CHARS = 2;
@@ -41,8 +41,8 @@ function useDebounced<T>(value: T, ms: number): T {
 type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** The type picked in the header; its "search all" entry comes first. */
-  type: SearchType;
+  /** The type picked in the header (or everything); its results come first. */
+  type: SearchScope;
   project?: string;
 };
 
@@ -53,7 +53,7 @@ export function SearchPalette({ open, onOpenChange, type, project }: Props) {
   const [recent, setRecent] = useState<RecentEntry[]>(readRecent);
   const query = useDebounced(input.trim(), 250);
   const active = query.length >= PALETTE_MIN_CHARS;
-  const ordered = [type, ...SEARCH_TYPES.filter((s) => s !== type)];
+  const ordered = type === "all" ? [...SEARCH_TYPES] : [type, ...SEARCH_TYPES.filter((s) => s !== type)];
   const results = useQueries({
     queries: ordered.map((s) => ({ ...queries.search(s, query, project), enabled: open && active })),
   });
@@ -84,11 +84,7 @@ export function SearchPalette({ open, onOpenChange, type, project }: Props) {
           label={t("search.palette.placeholder")}
           className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-muted-foreground [&_[cmdk-item]]:px-2 [&_[cmdk-item]]:py-2"
         >
-          <CommandInput
-            value={input}
-            onValueChange={setInput}
-            placeholder={t("search.palette.placeholder")}
-          />
+          <CommandInput value={input} onValueChange={setInput} placeholder={t("search.palette.placeholder")} />
           <CommandList className="max-h-[420px]">
             {typed.length === 0 ? (
               recent.length === 0 ? (
@@ -99,7 +95,7 @@ export function SearchPalette({ open, onOpenChange, type, project }: Props) {
                     {recent.map((r) => (
                       <CommandItem key={`${r.kind}:${r.to}`} value={`${r.kind}:${r.to}`} onSelect={() => go(r)}>
                         <span className="truncate">{r.kind === "query" ? `“${r.label}”` : r.label}</span>
-                        <CommandShortcut>{t(TYPE_LABEL[r.type])}</CommandShortcut>
+                        <CommandShortcut>{t(SCOPE_LABEL[r.type])}</CommandShortcut>
                       </CommandItem>
                     ))}
                   </CommandGroup>
@@ -124,7 +120,9 @@ export function SearchPalette({ open, onOpenChange, type, project }: Props) {
                     value={`search-all:${typed}`}
                     onSelect={() => go({ kind: "query", type, label: typed, to: searchHref(type, typed, project) })}
                   >
-                    {t("search.palette.searchAll", { type: t(TYPE_LABEL[type]), q: typed })}
+                    {type === "all"
+                      ? t("search.palette.searchEverywhere", { q: typed })
+                      : t("search.palette.searchAll", { type: t(TYPE_LABEL[type]), q: typed })}
                     <CommandShortcut>↵</CommandShortcut>
                   </CommandItem>
                 </CommandGroup>

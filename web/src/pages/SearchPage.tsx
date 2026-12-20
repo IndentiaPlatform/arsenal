@@ -1,5 +1,6 @@
 /**
- * `/search?type=&q=`: results of the header search for one object type.
+ * `/search?type=&q=`: results of the header search, for every object type at
+ * once (no `type`, the default; see search/AllResults.tsx) or for one type.
  * Artifacts get their own results (task 4.1: name or `repo:path` search,
  * repository filter, sizes, dates, paging, download); the other types render
  * the shared search hits. Artifacts can also be asked for in natural
@@ -15,46 +16,30 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@indentia/u
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@indentia/ui/primitives/empty";
 import { Label } from "@indentia/ui/primitives/label";
 import { NativeSelect, NativeSelectOption } from "@indentia/ui/primitives/native-select";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@indentia/ui/primitives/table";
 import { ToggleGroup, ToggleGroupItem } from "@indentia/ui/primitives/toggle-group";
 import { queries } from "../api";
 import { useProjectScope, withScope } from "../app/scope";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
-import type { MessageKey } from "../i18n/messages";
 import { AdvancedResults } from "../search/AdvancedResults";
+import { AllResults } from "../search/AllResults";
 import { AdvancedSearchPanel } from "../search/AdvancedSearchPanel";
 import { ADVANCED_PARAMS, advancedParams, parseAdvanced } from "../search/advancedSearch";
 import { ArtifactResults } from "../search/ArtifactResults";
-import { parseSearchType, SEARCH_TYPES, searchHref, TYPE_LABEL, type SearchHit, type SearchType } from "../search/model";
+import { HitTable } from "../search/HitTable";
+import { parseSearchScope, SCOPE_LABEL, SEARCH_SCOPES, searchHref, type SearchScope } from "../search/model";
 import { naturalParams, NaturalQueryField, NaturalQueryHelp, NaturalResults } from "../search/NaturalSearch";
 import { pushRecent } from "../search/recent";
-
-const DETAIL_COLUMN: Record<SearchType, MessageKey> = {
-  artifacts: "search.col.location",
-  packages: "search.col.files",
-  builds: "search.col.started",
-  releaseBundles: "search.col.latest",
-};
-
-function Detail({ hit }: { hit: SearchHit }) {
-  const { locale } = useI18n();
-  if (!hit.detail) return null;
-  if (hit.type === "builds") {
-    const d = new Date(hit.detail);
-    return <>{Number.isNaN(d.getTime()) ? hit.detail : d.toLocaleString(locale)}</>;
-  }
-  return <>{hit.detail}</>;
-}
 
 export function SearchPage() {
   const { t } = useI18n();
   const [params, setParams] = useSearchParams();
   const [project] = useProjectScope();
-  const type = parseSearchType(params.get("type"));
+  const type = parseSearchScope(params.get("type"));
   const q = (params.get("q") ?? "").trim();
-  // The artifact results run their own search (with sizes and dates).
-  const results = useQuery({ ...queries.search(type, q, project), enabled: !!q && type !== "artifacts" });
+  // Artifacts and "everything" run their own searches (artifacts with sizes and dates).
+  const single = type === "all" || type === "artifacts" ? undefined : type;
+  const results = useQuery({ ...queries.search(single ?? "packages", q, project), enabled: !!q && !!single });
   // Advanced criteria (task 4.2) replace the name query of an artifact search.
   const advanced = type === "artifacts" ? parseAdvanced(params) : undefined;
   const [advancedOpen, setAdvancedOpen] = useState(!!advanced);
@@ -85,17 +70,19 @@ export function SearchPage() {
     }
     const next = new URLSearchParams(params);
     next.delete("nl");
-    next.set("type", draft.type);
+    if (draft.type === "all") next.delete("type");
+    else next.set("type", draft.type);
     next.set("q", draft.q.trim());
     // A new query starts on page 1; the repository filter only applies to artifacts.
     next.delete("page");
     for (const k of ADVANCED_PARAMS) next.delete(k);
-    if (draft.type !== "artifacts") next.delete("repo");
-    if (draft.q.trim()) pushRecent({ kind: "query", type: draft.type, label: draft.q.trim(), to: searchHref(draft.type, draft.q, project) });
+    if (draft.type !== "artifacts" && draft.type !== "all") next.delete("repo");
+    if (draft.q.trim())
+      pushRecent({ kind: "query", type: draft.type, label: draft.q.trim(), to: searchHref(draft.type, draft.q, project) });
     setParams(next);
   };
 
-  const typeLabel = t(TYPE_LABEL[type]);
+  const typeLabel = t(SCOPE_LABEL[type]);
   return (
     <section className="flex flex-col gap-6">
       <PageHeading
@@ -112,11 +99,11 @@ export function SearchPage() {
           <NativeSelect
             id="search-type"
             value={draft.type}
-            onChange={(e) => setDraft((d) => ({ ...d, type: e.target.value as SearchType }))}
+            onChange={(e) => setDraft((d) => ({ ...d, type: e.target.value as SearchScope }))}
           >
-            {SEARCH_TYPES.map((s) => (
+            {SEARCH_SCOPES.map((s) => (
               <NativeSelectOption key={s} value={s}>
-                {t(TYPE_LABEL[s])}
+                {t(SCOPE_LABEL[s])}
               </NativeSelectOption>
             ))}
           </NativeSelect>
@@ -172,7 +159,10 @@ export function SearchPage() {
             <CollapsibleTrigger asChild>
               <Button variant="outline" size="sm">
                 {t("search.adv.toggle")}
-                <ChevronDown aria-hidden="true" className={advancedOpen ? "rotate-180 transition-transform" : "transition-transform"} />
+                <ChevronDown
+                  aria-hidden="true"
+                  className={advancedOpen ? "rotate-180 transition-transform" : "transition-transform"}
+                />
               </Button>
             </CollapsibleTrigger>
           </div>
@@ -197,6 +187,8 @@ export function SearchPage() {
             <EmptyDescription>{t("search.prompt.description")}</EmptyDescription>
           </EmptyHeader>
         </Empty>
+      ) : type === "all" ? (
+        <AllResults q={q} project={project} />
       ) : type === "artifacts" ? (
         <ArtifactResults q={q} project={project} />
       ) : results.isPending ? (
@@ -215,32 +207,7 @@ export function SearchPage() {
           <p className="text-sm text-muted-foreground" aria-live="polite">
             {t("search.count", { count: results.data.length })}
           </p>
-          <Table aria-label={t("search.results")}>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t("search.col.name")}</TableHead>
-                <TableHead>{t(DETAIL_COLUMN[type])}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {results.data.map((hit) => (
-                <TableRow key={hit.id}>
-                  <TableCell className="font-medium">
-                    <Link
-                      className="text-primary hover:underline"
-                      to={withScope(hit.to, project)}
-                      onClick={() => pushRecent({ kind: "item", type: hit.type, label: hit.label, to: hit.to })}
-                    >
-                      {hit.label}
-                    </Link>
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    <Detail hit={hit} />
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <HitTable hits={results.data} type={single ?? "packages"} project={project} label={t("search.results")} />
         </div>
       )}
     </section>

@@ -64,10 +64,11 @@ test("shell: switch to Administration and scope by project @smoke", async ({ pag
 test("header search: Enter opens results, Ctrl+K opens the palette @smoke", async ({ page }) => {
   await page.goto("/");
   const header = page.getByRole("banner").first();
-  await header.getByRole("textbox", { name: "Search Artifacts…" }).fill("example");
-  await header.getByRole("textbox", { name: "Search Artifacts…" }).press("Enter");
-  await expect(page).toHaveURL(/\/search\?type=artifacts&q=example$/);
-  await page.getByRole("link", { name: "example-1.0.jar", exact: true }).click();
+  await header.getByRole("textbox", { name: "Search everything…" }).fill("example");
+  await header.getByRole("textbox", { name: "Search everything…" }).press("Enter");
+  await expect(page).toHaveURL(/\/search\?q=example$/);
+  await expect(page.getByRole("navigation", { name: "Results per type" })).toBeVisible();
+  await page.getByRole("region", { name: "Search results" }).getByRole("link", { name: "example-1.0.jar", exact: true }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/com\/example-1\.0\.jar$/);
   await page.keyboard.press("Control+k");
   const dialog = page.getByRole("dialog", { name: "Search Arsenal" });
