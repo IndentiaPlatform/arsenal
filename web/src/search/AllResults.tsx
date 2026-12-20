@@ -9,7 +9,6 @@ import { Link } from "react-router";
 import { Badge } from "@indentia/ui/primitives/badge";
 import { Button } from "@indentia/ui/primitives/button";
 import { queries } from "../api";
-import { ErrorState } from "../components/State";
 import { useI18n } from "../i18n/i18n";
 import { ArtifactResults } from "./ArtifactResults";
 import { HitTable } from "./HitTable";
@@ -28,9 +27,11 @@ export function AllResults({ q, project }: { q: string; project?: string }) {
   const { repo, scopeReady, scope } = useSearchRepos(project);
   const artifacts = useQuery({ ...queries.artifactSearch(q, scope), enabled: scopeReady });
 
-  const counts = new Map<SearchType, number | undefined>([
-    ["artifacts", artifacts.data ? (artifacts.data.status === "ok" ? artifacts.data.rows.length : undefined) : undefined],
-    ...OTHER_TYPES.map((s, i) => [s, others[i].data?.length] as const),
+  // A count, "…" while the search runs, "—" when it failed or has no count (a pattern that needs a repository).
+  const counted = (pending: boolean, count: number | undefined) => (count !== undefined ? count : pending ? "…" : "—");
+  const counts = new Map<SearchType, number | string>([
+    ["artifacts", counted(artifacts.isPending, artifacts.data?.status === "ok" ? artifacts.data.rows.length : undefined)],
+    ...OTHER_TYPES.map((s, i) => [s, counted(others[i].isPending, others[i].data?.length)] as const),
   ]);
   // Artifacts stay visible when a filter or a pattern needs explaining.
   const artifactsEmpty = artifacts.data?.status === "ok" && artifacts.data.rows.length === 0 && !repo;
@@ -48,13 +49,13 @@ export function AllResults({ q, project }: { q: string; project?: string }) {
       <nav aria-label={t("search.all.summary")} className="flex flex-wrap gap-2">
         {SEARCH_TYPES.map((s) => {
           const label = t(TYPE_LABEL[s]);
-          const count = counts.get(s);
+          const count = counts.get(s) ?? "…";
           return (
             <Button key={s} asChild variant={count === 0 ? "ghost" : "outline"} size="sm">
-              <Link to={searchHref(s, q, project)} aria-label={t("search.all.typeCount", { type: label, count: count ?? "…" })}>
+              <Link to={searchHref(s, q, project)} aria-label={t("search.all.typeCount", { type: label, count })}>
                 {label}
                 <Badge variant="secondary" className="tabular-nums">
-                  {count ?? "…"}
+                  {count}
                 </Badge>
               </Link>
             </Button>
@@ -71,24 +72,28 @@ export function AllResults({ q, project }: { q: string; project?: string }) {
               {t("search.palette.loading", { type: label })}
             </p>
           );
-        if (!r.isError && r.data.length === 0) return null;
+        // One line, not an error box: the other types still answer the search.
+        if (r.isError)
+          return (
+            <p key={s} role="alert" className="flex flex-wrap items-center gap-x-2 text-sm text-destructive">
+              {t("search.palette.failed", { type: label, message: r.error.message })}
+              <Button variant="link" size="sm" className="h-auto p-0" onClick={() => r.refetch()}>
+                {t("common.retry")}
+              </Button>
+            </p>
+          );
+        if (r.data.length === 0) return null;
         return (
           <section key={s} aria-labelledby={`search-all-${s}`} className="flex flex-col gap-2">
             <h2 id={`search-all-${s}`} className="text-base font-semibold">
               {label}
             </h2>
-            {r.isError ? (
-              <ErrorState error={r.error} onRetry={() => r.refetch()} />
-            ) : (
-              <>
-                <HitTable hits={r.data.slice(0, ALL_SECTION_LIMIT)} type={s} project={project} label={label} />
-                {r.data.length > ALL_SECTION_LIMIT ? (
-                  <Link className="text-sm text-primary hover:underline" to={searchHref(s, q, project)}>
-                    {t("search.all.more", { count: r.data.length, type: label })}
-                  </Link>
-                ) : null}
-              </>
-            )}
+            <HitTable hits={r.data.slice(0, ALL_SECTION_LIMIT)} type={s} project={project} label={label} />
+            {r.data.length > ALL_SECTION_LIMIT ? (
+              <Link className="text-sm text-primary hover:underline" to={searchHref(s, q, project)}>
+                {t("search.all.more", { count: r.data.length, type: label })}
+              </Link>
+            ) : null}
           </section>
         );
       })}

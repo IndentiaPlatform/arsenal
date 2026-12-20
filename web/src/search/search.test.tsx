@@ -152,6 +152,21 @@ describe("search page", () => {
     expect(await screen.findByText(/^Nothing found in .*Release bundles\.$/)).toBeInTheDocument();
   });
 
+  it("marks a type whose search failed instead of waiting for its count", async () => {
+    server.use(
+      http.get("*/lifecycle/api/v2/release_bundle/names", () =>
+        HttpResponse.json({ errors: [{ status: 400, message: "Bundles unavailable" }] }, { status: 400 }),
+      ),
+    );
+    renderApp("/search?q=arsenal");
+    const alert = await screen.findByRole("alert", {}, { timeout: 10000 });
+    expect(alert).toHaveTextContent("Release bundles could not be searched: Bundles unavailable");
+    expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Release bundles" })).not.toBeInTheDocument();
+    const counts = screen.getByRole("navigation", { name: "Results per type" });
+    expect(within(counts).getByRole("link", { name: "Release bundles: —" })).toBeInTheDocument();
+  });
+
   it("says so once when no type has a hit", async () => {
     renderApp("/search?q=zzzz-nothing");
     expect(
