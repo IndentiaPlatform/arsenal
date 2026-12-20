@@ -48,7 +48,6 @@ export function ConnectedItemActions({
   const stored = !uncached;
   const docker = useDockerTag({
     packageType: repo.packageType,
-    repoKey: repo.key,
     storageRepo,
     path,
     isFile,
