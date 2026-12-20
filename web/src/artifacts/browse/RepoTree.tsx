@@ -17,6 +17,8 @@ import type { MessageKey } from "../../i18n/messages";
 import { packageIcon } from "../adapter";
 import { compareBy, EMPTY_GROUP, isEmptyRepo, type RepoEntry, type RepoGroup, type Sort } from "./model";
 import { folderFigures, folderListing } from "./queries";
+import type { ItemChange } from "../actions/ItemActions";
+import { ItemMenu } from "../actions/ItemMenu";
 
 const cn = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
@@ -24,6 +26,14 @@ const cn = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ")
 const SHOWN = 100;
 
 export type TreeLocation = { repo?: string; folder: string };
+
+/** What the "…" menu of a repository or folder node needs. */
+export type TreeActions = {
+  onChanged: (change: ItemChange) => void;
+  onNotice: (message: string) => void;
+  /** Open a repository root or folder with its details pane. */
+  onDetails: (repo: string, path: string) => void;
+};
 
 type Props = {
   groups: RepoGroup[];
@@ -35,12 +45,14 @@ type Props = {
   counted: boolean;
   /** The order of the folders below a repository (the groups come ordered). */
   sort: Sort;
+  /** The nodes' actions menu (none without). */
+  actions?: TreeActions;
 };
 
 const figuresText = (files: number | undefined, bytes: number | undefined, locale: string) =>
   files === undefined ? "" : `${files.toLocaleString(locale)} · ${formatBytes(bytes ?? 0)}`;
 
-export function RepoTree({ groups, location, onOpen, trash, counted, sort }: Props) {
+export function RepoTree({ groups, location, onOpen, trash, counted, sort, actions }: Props) {
   const { t, locale } = useI18n();
   const [closedGroups, setClosedGroups] = useState<Set<string>>(() => new Set([EMPTY_GROUP]));
   const toggleGroup = (id: string) =>
@@ -80,7 +92,7 @@ export function RepoTree({ groups, location, onOpen, trash, counted, sort }: Pro
             {closed ? null : (
               <ul role="list" className="flex flex-col">
                 {g.repos.map((e) => (
-                  <RepoNode key={e.repo.key} entry={e} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} />
+                  <RepoNode key={e.repo.key} entry={e} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} actions={actions} />
                 ))}
               </ul>
             )}
@@ -112,6 +124,7 @@ function RepoNode({
   counted,
   locale,
   sort,
+  actions,
 }: {
   entry: RepoEntry;
   location: TreeLocation;
@@ -119,6 +132,7 @@ function RepoNode({
   counted: boolean;
   locale: string;
   sort: Sort;
+  actions?: TreeActions;
 }) {
   const { t } = useI18n();
   const key = entry.repo.key;
@@ -141,9 +155,21 @@ function RepoNode({
         badge={entry.cls === "local" ? undefined : t(`artifacts.class.${entry.cls}` as MessageKey)}
         meta={counted ? figuresText(entry.figures?.files, entry.figures?.bytes, locale) : ""}
         muted={empty}
+        menu={
+          actions ? (
+            <ItemMenu
+              repo={entry.repo}
+              path=""
+              isFile={false}
+              onChanged={actions.onChanged}
+              onNotice={actions.onNotice}
+              onDetails={() => actions.onDetails(key, "")}
+            />
+          ) : null
+        }
       />
       {open && !empty ? (
-        <Children repo={entry} folder="" depth={1} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} />
+        <Children repo={entry} folder="" depth={1} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} actions={actions} />
       ) : null}
     </li>
   );
@@ -158,6 +184,7 @@ function Children({
   counted,
   locale,
   sort,
+  actions,
 }: {
   repo: RepoEntry;
   folder: string;
@@ -167,6 +194,7 @@ function Children({
   counted: boolean;
   locale: string;
   sort: Sort;
+  actions?: TreeActions;
 }) {
   const { t } = useI18n();
   const key = repo.repo.key;
@@ -222,6 +250,7 @@ function Children({
             counted={counted}
             locale={locale}
             sort={sort}
+            actions={actions}
           />
         );
       })}
@@ -252,6 +281,7 @@ function FolderNode({
   counted,
   locale,
   sort,
+  actions,
 }: {
   repo: RepoEntry;
   path: string;
@@ -263,6 +293,7 @@ function FolderNode({
   counted: boolean;
   locale: string;
   sort: Sort;
+  actions?: TreeActions;
 }) {
   const here = location.repo === repo.repo.key;
   const onPath = here && (location.folder === path || location.folder.startsWith(`${path}/`));
@@ -281,9 +312,21 @@ function FolderNode({
         icon={<Folder aria-hidden className="size-4 shrink-0 text-muted-foreground" />}
         label={name}
         meta={meta}
+        menu={
+          actions ? (
+            <ItemMenu
+              repo={repo.repo}
+              path={path}
+              isFile={false}
+              onChanged={actions.onChanged}
+              onNotice={actions.onNotice}
+              onDetails={() => actions.onDetails(repo.repo.key, path)}
+            />
+          ) : null
+        }
       />
       {open ? (
-        <Children repo={repo} folder={path} depth={depth + 1} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} />
+        <Children repo={repo} folder={path} depth={depth + 1} location={location} onOpen={onOpen} counted={counted} locale={locale} sort={sort} actions={actions} />
       ) : null}
     </li>
   );
@@ -303,6 +346,7 @@ function Line({
   badge,
   meta,
   muted,
+  menu,
 }: {
   depth: number;
   open: boolean;
@@ -315,6 +359,8 @@ function Line({
   badge?: string;
   meta: string;
   muted?: boolean;
+  /** The node's actions menu, shown on hover or focus. */
+  menu?: React.ReactNode;
 }) {
   const { t } = useI18n();
   return (
@@ -354,6 +400,11 @@ function Line({
         </span>
         {meta ? <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{meta}</span> : null}
       </button>
+      {menu ? (
+        <span className="shrink-0 opacity-0 focus-within:opacity-100 group-hover:opacity-100 [&:has([data-state=open])]:opacity-100">
+          {menu}
+        </span>
+      ) : null}
     </div>
   );
 }

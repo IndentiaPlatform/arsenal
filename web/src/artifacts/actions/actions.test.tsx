@@ -9,8 +9,8 @@ import { renderApp } from "../../test/render";
 import { cleanTargetPath, itemActions, parentOf, targetRepositories, type ActionContext } from "./model";
 
 const JAR = "org/acme/demo/1.2.0/demo-1.2.0.jar";
-const details = () => screen.findByRole("region", { name: "Details" });
-const toolbar = async (name: string) => within(await details()).findByRole("toolbar", { name: `Actions for ${name}` });
+/** The actions toolbar of `name`: a file's in the details pane, a folder's or repository root's in the browser's toolbar. */
+const toolbar = (name: string) => screen.findByRole("toolbar", { name: `Actions for ${name}` });
 
 /**
  * Open the Actions menu with the keyboard (radix menus open on pointerdown,
@@ -28,6 +28,36 @@ async function choose(bar: HTMLElement, item: string) {
   return user;
 }
 
+/** The entries of `bar`'s Actions menu (opened with the keyboard, then closed). */
+async function menuEntries(bar: HTMLElement): Promise<string[]> {
+  const user = userEvent.setup();
+  within(bar).getByRole("button", { name: "Actions" }).focus();
+  await user.keyboard("{Enter}");
+  const menu = await screen.findByRole("menu");
+  const names = within(menu)
+    .getAllByRole("menuitem")
+    .map((m) => m.textContent ?? "");
+  await user.keyboard("{Escape}");
+  return names;
+}
+
+/**
+ * Open the "…" menu named `name` (a row, tree node or search hit) the way
+ * the keyboard does: focus arms it, Enter on the real menu button opens it.
+ */
+async function openMenu(name: string, root: HTMLElement = document.body) {
+  const user = userEvent.setup();
+  (await within(root).findByRole("button", { name })).focus();
+  const trigger = await waitFor(() => {
+    const b = within(root).getByRole("button", { name });
+    expect(b).toHaveAttribute("aria-haspopup", "menu");
+    return b;
+  });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  return { user, menu: await screen.findByRole("menu") };
+}
+
 const base: ActionContext = {
   cls: "local",
   path: "a/b",
@@ -39,9 +69,32 @@ const base: ActionContext = {
 };
 
 describe("item actions model", () => {
-  it("offers every action on a local file and nothing on a repository root", () => {
-    expect(itemActions(base)).toEqual({ download: "file", copy: true, move: true, delete: "item", deleteVersions: false });
-    expect(itemActions({ ...base, path: "" })).toEqual({ download: null, copy: false, move: false, delete: null, deleteVersions: false });
+  it("offers every action on a local file, and the listing, reindex and settings on a repository root", () => {
+    expect(itemActions(base)).toEqual({
+      download: "file",
+      copy: true,
+      move: true,
+      delete: "item",
+      deleteVersions: false,
+      nativeListing: false,
+      reindex: false,
+      editRepository: false,
+    });
+    expect(itemActions({ ...base, path: "" })).toEqual({
+      download: null,
+      copy: false,
+      move: false,
+      delete: null,
+      deleteVersions: false,
+      nativeListing: true,
+      reindex: false,
+      editRepository: false,
+    });
+    // Reindex and settings are for admins; reindex only where the type has an index and content is stored.
+    expect(itemActions({ ...base, path: "", isAdmin: true, reindexable: true })).toMatchObject({ reindex: true, editRepository: true });
+    expect(itemActions({ ...base, path: "", isAdmin: true })).toMatchObject({ reindex: false, editRepository: true });
+    expect(itemActions({ ...base, path: "", cls: "remote", isAdmin: true, reindexable: true }).reindex).toBe(false);
+    expect(itemActions({ ...base, isFile: false }).nativeListing).toBe(true);
   });
 
   it("offers an archive and delete versions on folders with sub-folders", () => {
@@ -50,8 +103,8 @@ describe("item actions model", () => {
   });
 
   it("keeps virtual and remote repositories read-only, except copying or evicting a cached remote file", () => {
-    expect(itemActions({ ...base, cls: "virtual" })).toEqual({ download: "file", copy: false, move: false, delete: null, deleteVersions: false });
-    expect(itemActions({ ...base, cls: "remote" })).toEqual({ download: "file", copy: true, move: false, delete: "item", deleteVersions: false });
+    expect(itemActions({ ...base, cls: "virtual" })).toMatchObject({ download: "file", copy: false, move: false, delete: null, deleteVersions: false });
+    expect(itemActions({ ...base, cls: "remote" })).toMatchObject({ download: "file", copy: true, move: false, delete: "item", deleteVersions: false });
     expect(itemActions({ ...base, cls: "remote", stored: false })).toMatchObject({ copy: false, delete: null });
     expect(itemActions({ ...base, cls: "remote", isFile: false })).toMatchObject({ download: null, delete: null });
   });
@@ -89,16 +142,21 @@ describe("item actions", () => {
     expect(zip).toHaveAttribute("href", "/artifactory/api/archive/download/libs-release-local/org/acme?archiveType=zip");
   });
 
-  it("offers only the download in a virtual repository, and nothing on a repository root", async () => {
-    const { unmount } = renderApp("/artifacts/libs-virtual/org/acme/?details=1");
+  it("offers only reading actions in a virtual repository, and no download or delete on a repository root", async () => {
+    const { unmount } = renderApp("/artifacts/libs-virtual/org/acme/");
     const bar = await toolbar("acme");
     expect(within(bar).getByRole("link", { name: "Download as zip" })).toBeInTheDocument();
-    expect(within(bar).queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
+    expect(await menuEntries(bar)).toEqual(["Folder listing", "Copy path", "Copy URL"]);
     unmount();
 
-    renderApp("/artifacts/libs-release-local/?details=1");
-    await within(await details()).findByText("Release builds");
-    expect(screen.queryByRole("toolbar")).not.toBeInTheDocument();
+    renderApp("/artifacts/libs-release-local/");
+    const root = await toolbar("libs-release-local");
+    expect(within(root).queryByRole("link", { name: /Download/ })).not.toBeInTheDocument();
+    const entries = await menuEntries(root);
+    expect(entries).toContain("Folder listing");
+    expect(entries.some((e) => e.startsWith("Delete"))).toBe(false);
+    // The details pane of a folder carries no second copy of the actions.
+    expect(screen.getAllByRole("toolbar", { name: /^Actions for/ })).toHaveLength(1);
   });
 
   it("previews a copy with a dry run, then copies to another repository", async () => {
@@ -229,7 +287,65 @@ describe("item actions", () => {
     renderApp("/artifacts/npm-remote/lodash/lodash-4.17.20.tgz");
     const bar2 = await toolbar("lodash-4.17.20.tgz");
     expect(within(bar2).getByRole("link", { name: "Download" })).toBeInTheDocument();
-    expect(within(bar2).queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
+    expect(await menuEntries(bar2)).toEqual(["Copy path", "Copy URL"]);
+  });
+
+  it("deletes a file from its row in the folder table", async () => {
+    renderApp("/artifacts/libs-release-local/com/");
+    expect(state.storage["libs-release-local/com/example-1.0.jar"]).toBeDefined();
+    const { user, menu } = await openMenu("Actions for example-1.0.jar");
+    expect(within(menu).getByRole("menuitem", { name: "Download" })).toHaveAttribute("href", "/artifactory/libs-release-local/com/example-1.0.jar");
+    const entry = within(menu).getByRole("menuitem", { name: "Delete…" });
+    entry.focus();
+    await user.keyboard("{Enter}");
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete example-1.0.jar?" });
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(state.storage["libs-release-local/com/example-1.0.jar"]).toBeUndefined());
+    expect(await screen.findByText("Deleted libs-release-local/com/example-1.0.jar.")).toBeInTheDocument();
+  });
+
+  it("opens a folder's details from its row, and a hit's folder from the search", async () => {
+    const { router } = renderApp("/artifacts/libs-release-local/");
+    const { user, menu } = await openMenu("Actions for com");
+    const entry = within(menu).getByRole("menuitem", { name: "Details" });
+    entry.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(router.state.location.pathname + router.state.location.search).toBe("/artifacts/libs-release-local/com/?details=1"));
+
+    await user.click(screen.getByRole("radio", { name: "Everywhere" }));
+    await user.type(screen.getByRole("searchbox", { name: "Search artifacts" }), "requests");
+    const hit = await openMenu("Actions for requests-2.32.0.tar.gz");
+    const open = within(hit.menu).getByRole("menuitem", { name: "Open folder" });
+    open.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/pypi-local/requests/2.32.0/"));
+  });
+
+  it("offers the repository's actions on its tree node, reindex and settings for admins", async () => {
+    const { router } = renderApp("/artifacts/libs-release-local/");
+    const nav = await screen.findByRole("navigation", { name: "Repositories" });
+    const { user, menu } = await openMenu("Actions for pypi-local", nav);
+    expect(within(menu).getByRole("menuitem", { name: "Repository settings" })).toHaveAttribute(
+      "href",
+      "/admin/repositories/local/pypi-local/edit",
+    );
+    const reindex = within(menu).getByRole("menuitem", { name: "Reindex packages" });
+    reindex.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(state.reindexed).toEqual(["pypi-local"]));
+    expect(await screen.findByText("Reindex of pypi-local started.")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/artifacts/libs-release-local/");
+  });
+
+  it("copies a path from the menu and says so", async () => {
+    renderApp("/artifacts/libs-release-local/com/");
+    const { user, menu } = await openMenu("Actions for example-1.0.jar");
+    const entry = within(menu).getByRole("menuitem", { name: "Copy URL" });
+    entry.focus();
+    await user.keyboard("{Enter}");
+    // user-event puts its own clipboard in place, which can be read back.
+    expect(await screen.findByText(/^Copied http/)).toBeInTheDocument();
+    expect(await navigator.clipboard.readText()).toBe(`${window.location.origin}/artifactory/libs-release-local/com/example-1.0.jar`);
   });
 
   it("shows the actions in Dutch", async () => {

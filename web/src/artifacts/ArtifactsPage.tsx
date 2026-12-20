@@ -16,6 +16,8 @@ import { useI18n } from "../i18n/i18n";
 import type { MessageKey } from "../i18n/messages";
 import { cacheRepo, repoClass, trimSlashes, type RepoClassName } from "./adapter";
 import type { ItemChange } from "./actions/ItemActions";
+import { ConnectedItemActions } from "./actions/ItemMenu";
+import { parentOf } from "./actions/model";
 import { FolderView } from "./browse/FolderView";
 import {
   countClasses,
@@ -169,6 +171,21 @@ export function ArtifactsPage() {
     [client, navigate, keepSearch],
   );
 
+  // A folder's details open beside the table; a file is selected.
+  const openDetails = useCallback(
+    (repo: string, path: string, isFolder: boolean) => {
+      const p = new URLSearchParams(repo === repoKey ? keepSearch : search);
+      if (isFolder) p.set("details", "1");
+      navigate(artifactsUrl(repo, path, isFolder, p.toString()));
+    },
+    [navigate, keepSearch, search, repoKey],
+  );
+  const repoOf = useCallback((key: string) => all.find((r) => r.key === key), [all]);
+  const treeActions = useMemo(
+    () => ({ onChanged, onNotice: setStatus, onDetails: (repo: string, path: string) => openDetails(repo, path, true) }),
+    [onChanged, openDetails],
+  );
+
   const debounced = useDebounced(q, 300);
 
   if (repos.isPending || (repoKey === TRASH_REPO && trash.isPending)) return <Frame status={status}><Loading /></Frame>;
@@ -249,6 +266,7 @@ export function ArtifactsPage() {
             onOpen={openFolder}
             counted={treeCounted}
             sort={treeSort}
+            actions={treeActions}
             trash={trashOn ? { label: t("trash.title") } : undefined}
           />
         </aside>
@@ -295,6 +313,16 @@ export function ArtifactsPage() {
                 <DeployButton repo={current} folder={path} onChanged={onChanged} />
               ) : null}
               {!path && !inTrash ? <SetMeUpButton repo={current.key} /> : null}
+              {!file && !inTrash ? (
+                <ConnectedItemActions
+                  repo={current}
+                  path={path}
+                  isFile={false}
+                  variant="toolbar"
+                  onChanged={onChanged}
+                  onNotice={setStatus}
+                />
+              ) : null}
               {file || inTrash ? null : (
                 <Button variant="ghost" size="sm" aria-pressed={detailsOpen} onClick={() => setParam("details", detailsOpen ? "0" : "1")}>
                   {detailsOpen ? <PanelRightClose aria-hidden /> : <PanelRightOpen aria-hidden />}
@@ -338,7 +366,15 @@ export function ArtifactsPage() {
             {inTrash ? (
               <TrashFolder folder={folder} onOpen={(p, isFolder) => openItem(p, isFolder)} selected={file} />
             ) : searching ? (
-              <SearchResults q={debounced} repos={scopeRepos(scope, current.key, project ? all.map((r) => r.key) : undefined)} onOpen={openHit} />
+              <SearchResults
+                q={debounced}
+                repos={scopeRepos(scope, current.key, project ? all.map((r) => r.key) : undefined)}
+                onOpen={openHit}
+                repoOf={repoOf}
+                onChanged={onChanged}
+                onNotice={setStatus}
+                onShowFolder={(repo, p) => openFolder(repo, parentOf(p))}
+              />
             ) : (
               <FolderView
                 key={`${current.key}/${folder}`}
@@ -348,6 +384,9 @@ export function ArtifactsPage() {
                 filter={scope === "folder" ? q : ""}
                 selected={file}
                 onOpen={openItem}
+                onChanged={onChanged}
+                onNotice={setStatus}
+                onDetails={(p, isFolder) => openDetails(current.key, p, isFolder)}
               />
             )}
           </div>

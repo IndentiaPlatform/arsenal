@@ -222,9 +222,11 @@ describe("artifacts page", () => {
     await user.click(screen.getByRole("radio", { name: "Everywhere" }));
     await user.clear(search);
     await user.type(search, "requests");
-    const results = await screen.findByRole("region", { name: "Search results" });
-    expect(await within(results).findByText("2 found")).toBeInTheDocument();
-    await user.click(within(results).getByRole("button", { name: "requests-2.32.0.tar.gz" }));
+    // The debounced search can still redraw the hits after a first answer, so wait for the final one.
+    await waitFor(() =>
+      expect(within(screen.getByRole("region", { name: "Search results" })).getByText("2 found")).toBeInTheDocument(),
+    );
+    await user.click(await screen.findByRole("button", { name: "requests-2.32.0.tar.gz" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/artifacts/pypi-local/requests/2.32.0/requests-2.32.0.tar.gz"));
     // The search does not follow into the opened file.
     expect(router.state.location.search).toBe("");
@@ -262,8 +264,8 @@ describe("artifacts page", () => {
 
   it("marks uncached upstream items of a remote and says only the cache is listed", async () => {
     renderApp("/artifacts/npm-remote/lodash/");
-    expect(await row(/lodash-4\.17\.21\.tgz/)).toBeInTheDocument();
-    expect(await row(/lodash-4\.17\.20\.tgz.*not cached/)).toBeInTheDocument();
+    expect(await row(/^lodash-4\.17\.21\.tgz/)).toBeInTheDocument();
+    expect(await row(/^lodash-4\.17\.20\.tgz.*not cached/)).toBeInTheDocument();
     expect(screen.getByText(/Remote repository of https:\/\/registry\.npmjs\.org: only what has been cached/)).toBeInTheDocument();
   });
 

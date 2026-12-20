@@ -15,12 +15,12 @@ test("artifact browser: repository → folder → file with details @smoke", asy
   await expect(tree.getByRole("button", { name: /^libs-release-local/ })).toHaveAttribute("aria-current", "page");
   await browser.getByRole("table").getByRole("button", { name: "com", exact: true }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/com\/$/);
-  await browser.getByRole("table").getByRole("button", { name: "example-1.0.jar" }).click();
+  await browser.getByRole("table").getByRole("button", { name: "example-1.0.jar", exact: true }).click();
   await expect(page).toHaveURL(/\/artifacts\/libs-release-local\/com\/example-1\.0\.jar$/);
   await expect(page.getByRole("region", { name: "Details" }).getByText("1 KB")).toBeVisible();
   await page.getByRole("searchbox", { name: "Filter repositories" }).fill("npm");
   await tree.getByRole("button", { name: /^npm-remote/ }).click();
-  await browser.getByRole("table").getByRole("button", { name: "lodash" }).click();
+  await browser.getByRole("table").getByRole("button", { name: "lodash", exact: true }).click();
   await expect(browser.getByRole("button", { name: /lodash-4\.17\.20\.tgz.*not cached/ })).toBeVisible();
 });
 

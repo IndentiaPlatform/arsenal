@@ -1,6 +1,7 @@
 /**
  * Which item actions (download, copy, move, delete, delete versions, delete a
- * multi-arch tag) the details pane offers for a selection, and the path rules
+ * multi-arch tag, the folder index, and at a repository root reindex and
+ * settings) the browser offers for a selection, and the path rules
  * they share. Pure, so the rules are unit-tested without rendering.
  */
 import type { RepositorySummary } from "../../api";
@@ -28,12 +29,34 @@ export type ItemActionSet = {
   /** `docker`: through the container API, removing every architecture (admins only). */
   delete: "item" | "docker" | null;
   deleteVersions: boolean;
+  /** The server's HTML folder index of a folder or repository root. */
+  nativeListing: boolean;
+  /** Recalculate the package index of the repository (its root, admins, types with an index). */
+  reindex: boolean;
+  /** Open the repository's settings (its root, admins). */
+  editRepository: boolean;
 };
 
 const writable = (cls: RepoClassName) => cls === "local" || cls === "federated";
 
-export function itemActions(c: ActionContext): ItemActionSet {
-  if (!c.path) return { download: null, copy: false, move: false, delete: null, deleteVersions: false };
+/**
+ * The actions on a selection. Copying its path or URL is always offered and
+ * is not part of the set. `reindexable`: the package type has an index the
+ * server can rebuild (see `reindexPath`).
+ */
+export function itemActions(c: ActionContext & { reindexable?: boolean }): ItemActionSet {
+  if (!c.path) {
+    return {
+      download: null,
+      copy: false,
+      move: false,
+      delete: null,
+      deleteVersions: false,
+      nativeListing: true,
+      reindex: c.isAdmin && writable(c.cls) && !!c.reindexable,
+      editRepository: c.isAdmin,
+    };
+  }
   const write = writable(c.cls);
   // A remote's cached files can be copied out of, or evicted from, its cache.
   const cachedRemoteFile = c.cls === "remote" && c.isFile && c.stored;
@@ -45,6 +68,9 @@ export function itemActions(c: ActionContext): ItemActionSet {
     move: write,
     delete: del,
     deleteVersions: write && !c.isFile && c.hasSubfolders,
+    nativeListing: !c.isFile,
+    reindex: false,
+    editRepository: false,
   };
 }
 

@@ -18,6 +18,8 @@ import { ErrorState, Loading } from "../../components/State";
 import { useI18n } from "../../i18n/i18n";
 import { wildcardMatcher } from "../../search/model";
 import { repoClass } from "../adapter";
+import type { ItemChange } from "../actions/ItemActions";
+import { ItemMenu } from "../actions/ItemMenu";
 import { defaultSort, folderRows, share, sortRows, type Figures, type Row, type Sort, type SortKey } from "./model";
 import { folderFigures, folderListing, treeServed } from "./queries";
 
@@ -33,9 +35,14 @@ type Props = {
   filter: string;
   selected?: string;
   onOpen: (path: string, folder: boolean) => void;
+  /** An action on a row changed the repository (copy, move, delete). */
+  onChanged: (change: ItemChange) => void;
+  onNotice: (message: string) => void;
+  /** Show a row in the details pane. */
+  onDetails: (path: string, folder: boolean) => void;
 };
 
-export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen }: Props) {
+export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen, onChanged, onNotice, onDetails }: Props) {
   const { t, locale } = useI18n();
   const cls = repoClass(repo);
   const counted = treeServed() && cls !== "virtual";
@@ -55,15 +62,17 @@ export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen
     : folder
       ? undefined
       : repoFigures;
-  const date = (iso?: string) =>
-    iso ? new Date(iso).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) : "—";
+  const date = (iso?: string) => (iso ? new Date(iso).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) : "—");
   const subFolders = rows.filter((r) => r.folder).length;
   const looseFiles = rows.length - subFolders;
 
   const head = (key: SortKey, label: string, align?: "right") => {
     const active = order.key === key;
     return (
-      <TableHead className={align === "right" ? "text-right" : undefined} aria-sort={active ? (order.desc ? "descending" : "ascending") : "none"}>
+      <TableHead
+        className={align === "right" ? "text-right" : undefined}
+        aria-sort={active ? (order.desc ? "descending" : "ascending") : "none"}
+      >
         <button
           type="button"
           className={`inline-flex items-center gap-1 hover:text-foreground ${active ? "text-foreground" : ""}`}
@@ -81,7 +90,9 @@ export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen
   else if (listing.isError) body = <ErrorState error={listing.error} onRetry={() => void listing.refetch()} />;
   else if (rows.length === 0) body = <EmptyFolder repo={repo} folder={folder} />;
   else if (shown.length === 0) {
-    body = <p className="px-3 py-6 text-center text-sm text-muted-foreground">{t("artifacts.browse.noFilterMatch", { filter })}</p>;
+    body = (
+      <p className="px-3 py-6 text-center text-sm text-muted-foreground">{t("artifacts.browse.noFilterMatch", { filter })}</p>
+    );
   } else {
     const whole = own?.bytes;
     body = (
@@ -94,7 +105,7 @@ export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen
               {head("bytes", t("artifacts.col.size"), "right")}
               <TableHead className="w-28">{t("artifacts.col.share")}</TableHead>
               {head("modified", t("artifacts.col.modified"))}
-              <TableHead className="w-8">
+              <TableHead className="w-16">
                 <span className="sr-only">{t("artifacts.col.actions")}</span>
               </TableHead>
             </TableRow>
@@ -104,12 +115,15 @@ export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen
               <EntryRow
                 key={r.path}
                 row={r}
-                repo={repo.key}
+                repo={repo}
                 selected={selected === r.path}
                 pct={share(r.bytes, whole)}
                 date={date(r.modified)}
                 locale={locale}
                 onOpen={onOpen}
+                onChanged={onChanged}
+                onNotice={onNotice}
+                onDetails={onDetails}
               />
             ))}
           </TableBody>
@@ -153,7 +167,9 @@ export function FolderView({ repo, folder, repoFigures, filter, selected, onOpen
         </p>
       ) : null}
       {cls === "virtual" ? (
-        <p className="rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">{t("artifacts.browse.virtualNote")}</p>
+        <p className="rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
+          {t("artifacts.browse.virtualNote")}
+        </p>
       ) : null}
       {body}
     </div>
@@ -168,19 +184,29 @@ function EntryRow({
   date,
   locale,
   onOpen,
+  onChanged,
+  onNotice,
+  onDetails,
 }: {
   row: Row;
-  repo: string;
+  repo: RepositorySummary;
   selected: boolean;
   pct: number;
   date: string;
   locale: string;
   onOpen: Props["onOpen"];
+  onChanged: Props["onChanged"];
+  onNotice: Props["onNotice"];
+  onDetails: Props["onDetails"];
 }) {
   const { t } = useI18n();
   const Icon = row.folder ? Folder : File;
   return (
-    <TableRow data-state={selected ? "selected" : undefined} className="cursor-pointer" onClick={() => onOpen(row.path, row.folder)}>
+    <TableRow
+      data-state={selected ? "selected" : undefined}
+      className="cursor-pointer"
+      onClick={() => onOpen(row.path, row.folder)}
+    >
       <TableCell className="max-w-0 w-[45%]">
         <button
           type="button"
@@ -193,11 +219,15 @@ function EntryRow({
           <Icon aria-hidden className={`size-4 shrink-0 ${row.folder ? "text-primary" : "text-muted-foreground"}`} />
           <span className="truncate">{row.name}</span>
           {row.uncached ? (
-            <span className="shrink-0 rounded-full border px-1.5 text-[10px] text-muted-foreground">{t("artifacts.browse.uncached")}</span>
+            <span className="shrink-0 rounded-full border px-1.5 text-[10px] text-muted-foreground">
+              {t("artifacts.browse.uncached")}
+            </span>
           ) : null}
         </button>
       </TableCell>
-      <TableCell className="text-right tabular-nums">{row.files === undefined ? "—" : row.files.toLocaleString(locale)}</TableCell>
+      <TableCell className="text-right tabular-nums">
+        {row.files === undefined ? "—" : row.files.toLocaleString(locale)}
+      </TableCell>
       <TableCell className="text-right tabular-nums">{row.bytes === undefined ? "—" : formatBytes(row.bytes)}</TableCell>
       <TableCell>
         <div
@@ -213,16 +243,27 @@ function EntryRow({
       </TableCell>
       <TableCell className="whitespace-nowrap text-muted-foreground">{date}</TableCell>
       <TableCell onClick={(e) => e.stopPropagation()}>
-        {row.folder ? null : (
-          <a
-            href={buildUrl(artifactoryPaths.file(repo, row.path))}
-            download
-            className="grid size-6 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-            aria-label={t("artifacts.browse.download", { name: row.name })}
-          >
-            <Download aria-hidden className="size-3.5" />
-          </a>
-        )}
+        <div className="flex items-center justify-end gap-0.5">
+          {row.folder || row.uncached ? null : (
+            <a
+              href={buildUrl(artifactoryPaths.file(repo.key, row.path))}
+              download
+              className="grid size-6 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              aria-label={t("artifacts.browse.download", { name: row.name })}
+            >
+              <Download aria-hidden className="size-3.5" />
+            </a>
+          )}
+          <ItemMenu
+            repo={repo}
+            path={row.path}
+            isFile={!row.folder}
+            uncached={row.uncached}
+            onChanged={onChanged}
+            onNotice={onNotice}
+            onDetails={() => onDetails(row.path, row.folder)}
+          />
+        </div>
       </TableCell>
     </TableRow>
   );

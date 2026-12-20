@@ -7,9 +7,11 @@ import { useQuery } from "@tanstack/react-query";
 import { File } from "lucide-react";
 import { formatBytes } from "@indentia/ui/file-browser";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@indentia/ui/primitives/table";
-import { queries } from "../../api";
+import { queries, type RepositorySummary } from "../../api";
 import { ErrorState, Loading } from "../../components/State";
 import { useI18n } from "../../i18n/i18n";
+import type { ItemChange } from "../actions/ItemActions";
+import { ItemMenu } from "../actions/ItemMenu";
 
 /** Hits listed at most. */
 const SHOWN = 200;
@@ -18,11 +20,21 @@ export function SearchResults({
   q,
   repos,
   onOpen,
+  repoOf,
+  onChanged,
+  onNotice,
+  onShowFolder,
 }: {
   q: string;
   /** Repositories searched; `undefined` is every one. */
   repos: string[] | undefined;
   onOpen: (repo: string, path: string) => void;
+  /** The repository of a hit, for its actions (none for a repository out of view). */
+  repoOf: (key: string) => RepositorySummary | undefined;
+  onChanged: (change: ItemChange) => void;
+  onNotice: (message: string) => void;
+  /** Open the folder holding a hit. */
+  onShowFolder: (repo: string, path: string) => void;
 }) {
   const { t, locale } = useI18n();
   const search = useQuery(queries.artifactSearch(q, repos));
@@ -54,6 +66,9 @@ export function SearchResults({
               <TableHead>{t("artifacts.col.location")}</TableHead>
               <TableHead className="text-right">{t("artifacts.col.size")}</TableHead>
               <TableHead>{t("artifacts.col.modified")}</TableHead>
+              <TableHead className="w-8">
+                <span className="sr-only">{t("artifacts.col.actions")}</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -76,6 +91,19 @@ export function SearchResults({
                 <TableCell className="text-right tabular-nums">{r.size === undefined ? "—" : formatBytes(r.size)}</TableCell>
                 <TableCell className="whitespace-nowrap text-muted-foreground">
                   {r.modified ? new Date(r.modified).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) : "—"}
+                </TableCell>
+                <TableCell onClick={(e) => e.stopPropagation()}>
+                  {repoOf(r.repo) ? (
+                    <ItemMenu
+                      repo={repoOf(r.repo)!}
+                      path={r.path}
+                      isFile
+                      onChanged={onChanged}
+                      onNotice={onNotice}
+                      onDetails={() => onOpen(r.repo, r.path)}
+                      onShowFolder={() => onShowFolder(r.repo, r.path)}
+                    />
+                  ) : null}
                 </TableCell>
               </TableRow>
             ))}
