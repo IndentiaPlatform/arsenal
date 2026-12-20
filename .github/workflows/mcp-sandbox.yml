@@ -76,14 +76,23 @@ jobs:
         timeout-minutes: 15
         run: |
           set -eux
-          curl -fsSL --retry 3 --max-time 60 https://gvisor.dev/archive.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
-            | sudo tee /etc/apt/sources.list.d/gvisor.list
-          bash scripts/ci/apt-install-bounded.sh runsc protobuf-compiler
-          sudo runsc install
-          sudo systemctl restart docker
-          docker info --format '{{json .Runtimes}}' | grep -q runsc
+          # A self-hosted runner registers runsc once, with the flags its host
+          # needs (an unprivileged LXC cannot load gVisor's device-cgroup
+          # filter, so it runs with --ignore-cgroups). Re-registering and
+          # restarting dockerd there would drop those flags and kill the
+          # containers of every other job on the same daemon.
+          if docker info --format '{{json .Runtimes}}' | grep -q runsc; then
+            echo "runsc is already registered with Docker; using it as is"
+          else
+            curl -fsSL --retry 3 --max-time 60 https://gvisor.dev/archive.key \
+              | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
+              | sudo tee /etc/apt/sources.list.d/gvisor.list
+            bash scripts/ci/apt-install-bounded.sh runsc protobuf-compiler
+            sudo runsc install
+            sudo systemctl restart docker
+            docker info --format '{{json .Runtimes}}' | grep -q runsc
+          fi
           # gVisor answers with its own kernel, not the runner's.
           guest="$(docker run --rm --runtime=runsc docker.io/library/alpine:3.20 uname -r)"
           test "$guest" != "$(uname -r)"
