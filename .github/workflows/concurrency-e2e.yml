@@ -54,7 +54,7 @@ concurrency:
 jobs:
   lint:
     name: Lint harness scripts
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7.0.1
       - name: shellcheck

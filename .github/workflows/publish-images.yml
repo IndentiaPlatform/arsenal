@@ -169,7 +169,7 @@ jobs:
   manifest:
     name: ${{ matrix.image }} manifest
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: write

@@ -57,7 +57,7 @@ jobs:
     # stack from a prebuilt image: 2m24s for that whole job on ubuntu-24.04
     # (main run 39011451391: stack up 29 s, all four suites done 29 s later).
     # With the build gone nothing here needs a pool-local daemon.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: read
@@ -148,7 +148,7 @@ jobs:
   dependency-check:
     name: 🔍 Dependency Check
     if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "dependency-check"]'), inputs.job)) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -172,7 +172,7 @@ jobs:
     # fail made "Security Scan is green/red" a coin flip over meaning.
     name: Security audit report (non-gating)
     if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "security-scan"]'), inputs.job)) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,7 +209,7 @@ jobs:
   windows-cross-build:
     name: 🪟 Windows Cross-Build
     if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "windows-cross-build"]'), inputs.job)) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       issues: write
@@ -306,7 +306,7 @@ jobs:
   duplication-report:
     name: Whole-repo duplication report
     if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 5 * * 1') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "duplication-report"]'), inputs.job)) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -349,7 +349,7 @@ jobs:
   backend-image:
     name: Build backend image (e2e)
     if: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "nightly-e2e", "mesh-e2e", "oci-storage-e2e"]'), inputs.job)) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -400,7 +400,7 @@ jobs:
     name: Mesh replication E2E (two peers)
     needs: backend-image
     if: ${{ !cancelled() && needs.backend-image.result == 'success' && ((github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "mesh-e2e"]'), inputs.job))) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: read
@@ -468,7 +468,7 @@ jobs:
     name: OCI push/pull E2E (${{ matrix.storage }})
     needs: backend-image
     if: ${{ !cancelled() && needs.backend-image.result == 'success' && ((github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["all", "oci-storage-e2e"]'), inputs.job))) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: read

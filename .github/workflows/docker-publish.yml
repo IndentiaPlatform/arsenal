@@ -179,7 +179,7 @@ env:
 jobs:
   publish-preflight:
     name: Publish identity preflight
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Scheduled cache-warm runs (#3044) only make sense in the canonical repo:
     # forks have no business refreshing our ghcr buildcache and would just
     # burn runner minutes. Every other job needs this one (directly or
@@ -976,7 +976,7 @@ jobs:
 
   scan-containers:
     name: Security Scan
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # `build-backend-alpine` removed from `needs` while alpine builds are
     # suspended. Re-add it (and re-enable the alpine-gated steps below)
     # when the alpine variant comes back online.
@@ -1433,7 +1433,7 @@ jobs:
 
   merge-backend:
     name: Backend Multi-Arch Manifest
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # `scan-containers` is a real gate (#2609): a CRITICAL/HIGH fixable CVE in
     # ANY of the three images blocks ALL tag publication, because the scan job
     # scans them together. `.trivyignore` is the exception path if one image
@@ -1865,7 +1865,7 @@ jobs:
 
   merge-openscap:
     name: OpenSCAP Multi-Arch Manifest
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Gated on the container scan; see merge-backend (#2609).
     needs: [publish-preflight, build-openscap, scan-containers]
     # Normal build (build + scan green) OR PROMOTE mode. See merge-backend.
@@ -2135,7 +2135,7 @@ jobs:
 
   merge-scanner-adapter:
     name: Scanner Adapter Multi-Arch Manifest
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Gated on the container scan; see merge-backend (#2609).
     needs: [publish-preflight, build-scanner-adapter, scan-containers]
     # Normal build (build + scan green) OR PROMOTE mode. See merge-backend.
@@ -2583,7 +2583,7 @@ jobs:
     name: Backend Alpine Multi-Arch Manifest
     # Alpine builds suspended; the multi-arch manifest job follows them.
     if: false
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Gated on the container scan; see merge-backend (#2609).
     needs: [publish-preflight, build-backend-alpine, scan-containers]
     permissions:
@@ -2770,7 +2770,7 @@ jobs:
   # ══════════════════════════════════════════════════════════════════════════
   apply-floating-tags:
     name: Apply Floating Tags
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # The sibling barrier, stated over DIRECT results (#3652). The intent has
     # always been "all three merges succeeded, or no floating tag moves"; the
     # first version expressed it as the implicit default `success()`, which
@@ -3080,7 +3080,7 @@ jobs:
   # ════════════════════════════════════════════════════════════════════════════
   verify-published:
     name: Verify Published Tags
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Exactly what the two checks below need, and nothing else (#3519):
     #   contents:     read  -- the checkout; this job now runs scripts/ci/**
     #                          and reads docker/scanner-adapter/VERSION.
@@ -3274,7 +3274,7 @@ jobs:
 
   summary:
     name: Publish Summary
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions: {}
     needs: [merge-backend, merge-openscap, merge-scanner-adapter, apply-floating-tags]
     # always() would otherwise run this even when the fork guard on

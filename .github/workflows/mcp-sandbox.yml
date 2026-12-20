@@ -48,7 +48,7 @@ concurrency:
 jobs:
   sandboxed-probe:
     name: 🧪 MCP sandboxed probe (gVisor)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # A cold build of the backend crate's dependency graph plus the bin.
     timeout-minutes: 45
     env:

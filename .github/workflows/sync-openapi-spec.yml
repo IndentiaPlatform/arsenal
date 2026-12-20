@@ -38,7 +38,7 @@ jobs:
     name: Export & Lint OpenAPI Spec
     # Pinned rather than `ubuntu-latest`: the memory budget below is sized for
     # this image's 16 GB, and a silent image move should not re-size it.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # A release-only workflow almost never finds a warm rust-cache, so this is
     # usually a cold build of the whole dependency graph on 4 vCPU plus the
     # one-shard test harness. 15 was the budget for the old build, which the
@@ -195,7 +195,7 @@ jobs:
   push-spec:
     name: Push Spec to API Repo
     needs: sync-spec
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
