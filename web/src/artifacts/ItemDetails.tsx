@@ -78,7 +78,7 @@ function useDockerSection(key: string, enabled: boolean): MetadataSection | unde
  * Helm, Conda files) or the container tag tabs (Tag info, Layers, Labels,
  * Manifest list), Effective permissions (admins), Builds (files) and Evidence
  * (stored files outside remote caches, task 8.7). Local and
- * federated repositories get a Deploy button for the folder being browsed.
+ * federated repositories get a Deploy button for the file's folder.
  */
 export function ItemDetails({
   repo,
@@ -161,8 +161,9 @@ export function ItemDetails({
         {isFile && item.isPending ? <Loading /> : null}
         {ready && !isFolder ? (
           <div className="flex flex-wrap gap-2 px-3">
-            {(cls === "local" || cls === "federated") && !isDocker ? (
-              <DeployButton repo={repo} folder={isFile ? parentOf(path) : path} onChanged={onChanged} />
+            {/* A folder's Deploy is in the browser's toolbar. */}
+            {isFile && (cls === "local" || cls === "federated") && !isDocker ? (
+              <DeployButton repo={repo} folder={parentOf(path)} onChanged={onChanged} />
             ) : null}
             <SetMeUpButton repo={repo.key} />
           </div>

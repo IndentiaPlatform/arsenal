@@ -168,7 +168,7 @@ describe("item details tabs", () => {
   });
 
   it("shows a folder's general facts without checksums or builds", async () => {
-    renderApp("/artifacts/libs-release-local/com/");
+    renderApp("/artifacts/libs-release-local/com/?details=1");
     const pane = await details();
     expect(await tab("General")).toBeInTheDocument();
     expect(within(pane).queryByRole("tab", { name: "Builds" })).not.toBeInTheDocument();

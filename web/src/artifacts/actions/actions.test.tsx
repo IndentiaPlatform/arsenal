@@ -84,13 +84,13 @@ describe("item actions", () => {
     expect(link).toHaveAttribute("download", "demo-1.2.0.jar");
     unmount();
 
-    renderApp("/artifacts/libs-release-local/org/acme/");
+    renderApp("/artifacts/libs-release-local/org/acme/?details=1");
     const zip = within(await toolbar("acme")).getByRole("link", { name: "Download as zip" });
     expect(zip).toHaveAttribute("href", "/artifactory/api/archive/download/libs-release-local/org/acme?archiveType=zip");
   });
 
   it("offers only the download in a virtual repository, and nothing on a repository root", async () => {
-    const { unmount } = renderApp("/artifacts/libs-virtual/org/acme/");
+    const { unmount } = renderApp("/artifacts/libs-virtual/org/acme/?details=1");
     const bar = await toolbar("acme");
     expect(within(bar).getByRole("link", { name: "Download as zip" })).toBeInTheDocument();
     expect(within(bar).queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
@@ -147,7 +147,7 @@ describe("item actions", () => {
   });
 
   it("moves a folder and opens it at its new place", async () => {
-    const { router } = renderApp("/artifacts/libs-release-local/org/acme/demo/");
+    const { router } = renderApp("/artifacts/libs-release-local/org/acme/demo/?details=1");
     const user = await choose(await toolbar("demo"), "Move…");
     const dialog = await screen.findByRole("dialog", { name: "Move demo" });
     const path = await within(dialog).findByRole("textbox", { name: "Target path" });
@@ -182,7 +182,7 @@ describe("item actions", () => {
   });
 
   it("deletes chosen versions of a package", async () => {
-    renderApp("/artifacts/pypi-local/requests/");
+    renderApp("/artifacts/pypi-local/requests/?details=1");
     const user = await choose(await toolbar("requests"), "Delete versions…");
     const dialog = await screen.findByRole("dialog", { name: "Delete versions of requests" });
     await user.click(within(dialog).getByRole("button", { name: "Delete selected (0)" }));
@@ -195,7 +195,7 @@ describe("item actions", () => {
   });
 
   it("deletes a multi-arch tag with all its architectures after listing them", async () => {
-    const { router } = renderApp("/artifacts/docker-local/app/multi/");
+    const { router } = renderApp("/artifacts/docker-local/app/multi/?details=1");
     const user = await choose(await toolbar("multi"), "Delete tag with all architectures…");
     const dialog = await screen.findByRole("alertdialog", { name: "Delete multi?" });
     const list = within(dialog).getByRole("list", { name: "Architectures" });
@@ -208,7 +208,7 @@ describe("item actions", () => {
 
   it("hides the multi-arch tag delete from non-admins", async () => {
     state.isAdmin = false;
-    renderApp("/artifacts/docker-local/app/multi/");
+    renderApp("/artifacts/docker-local/app/multi/?details=1");
     const bar = await toolbar("multi");
     const user = userEvent.setup();
     within(bar).getByRole("button", { name: "Actions" }).focus();

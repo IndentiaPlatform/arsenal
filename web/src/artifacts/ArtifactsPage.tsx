@@ -173,9 +173,9 @@ export function ArtifactsPage() {
 
   const path = trimSlashes(file ?? folder);
   const searching = scope !== "folder" && debounced.trim().length > 0;
-  // Open by default inside a folder (its actions and tabs live there), closed
-  // at a repository root, where the toolbar carries upload and set-up.
-  const detailsOpen = detailsParam === "1" || (detailsParam !== "0" && Boolean(path));
+  // Closed until asked for (or a file is selected), so the folder table keeps
+  // the width; the Details button opens the folder's actions and tabs.
+  const detailsOpen = detailsParam === "1";
   const showDetails = Boolean(file) || detailsOpen || inTrash;
   const cls = repoClass(current);
   const fullPath = path ? `${current.key}/${path}` : current.key;
@@ -243,14 +243,10 @@ export function ArtifactsPage() {
                   <span className="sr-only"> ({t("artifacts.native.hint")})</span>
                 </a>
               )}
-              {!path && !inTrash ? (
-                <>
-                  {(cls === "local" || cls === "federated") && familyOf(current.packageType) !== "docker" ? (
-                    <DeployButton repo={current} folder="" onChanged={onChanged} />
-                  ) : null}
-                  <SetMeUpButton repo={current.key} />
-                </>
+              {!file && !inTrash && (cls === "local" || cls === "federated") && familyOf(current.packageType) !== "docker" ? (
+                <DeployButton repo={current} folder={path} onChanged={onChanged} />
               ) : null}
+              {!path && !inTrash ? <SetMeUpButton repo={current.key} /> : null}
               {file || inTrash ? null : (
                 <Button variant="ghost" size="sm" aria-pressed={detailsOpen} onClick={() => setParam("details", detailsOpen ? "0" : "1")}>
                   {detailsOpen ? <PanelRightClose aria-hidden /> : <PanelRightOpen aria-hidden />}

@@ -188,7 +188,7 @@ describe("artifacts page", () => {
     expect(await within(location).findByText("Path copied")).toBeInTheDocument();
   });
 
-  it("opens the details pane inside a folder but not at a repository root", async () => {
+  it("keeps the details pane closed until asked for or a file is selected", async () => {
     const user = userEvent.setup();
     const { router, unmount } = renderApp("/artifacts/libs-release-local/");
     await browser();
@@ -200,6 +200,9 @@ describe("artifacts page", () => {
     unmount();
 
     renderApp("/artifacts/libs-release-local/com/");
+    await row("example-1.0.jar");
+    expect(screen.queryByRole("region", { name: "Details" })).not.toBeInTheDocument();
+    await user.click(within(await browser()).getByRole("button", { name: "Details" }));
     expect(await screen.findByRole("region", { name: "Details" })).toBeInTheDocument();
     await user.click(within(await browser()).getByRole("button", { name: "Details", pressed: true }));
     await waitFor(() => expect(screen.queryByRole("region", { name: "Details" })).not.toBeInTheDocument());

@@ -82,7 +82,7 @@ describe("deploy model", () => {
 async function openDeploy(url: string, repo: string) {
   const user = userEvent.setup();
   const view = renderApp(url);
-  // At a repository root the button is in the browser's toolbar, in a folder in the details pane.
+  // The button is in the browser's toolbar for every folder.
   const browser = await screen.findByRole("region", { name: "Repository browser" });
   await user.click((await within(browser).findAllByRole("button", { name: "Deploy…" }))[0]);
   const dialog = await screen.findByRole("dialog", { name: `Deploy to ${repo}` });
@@ -108,7 +108,7 @@ function storedZip(files: Record<string, string>): File {
 
 describe("deploy dialog", () => {
   it("is offered on local and federated repositories only", async () => {
-    const { unmount } = renderApp("/artifacts/libs-virtual/org/acme/");
+    const { unmount } = renderApp("/artifacts/libs-virtual/org/acme/?details=1");
     const details = await screen.findByRole("region", { name: "Details" });
     await within(details).findByText("libs-virtual");
     expect(within(details).queryByRole("button", { name: "Deploy…" })).not.toBeInTheDocument();

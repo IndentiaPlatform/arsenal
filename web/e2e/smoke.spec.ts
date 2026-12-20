@@ -94,7 +94,7 @@ test("artifact properties: add and delete a property @smoke", async ({ page }) =
 });
 
 test("package info: container tag tabs and PyPI info @smoke", async ({ page }) => {
-  await page.goto("/artifacts/docker-local/app/multi/");
+  await page.goto("/artifacts/docker-local/app/multi/?details=1");
   const details = page.getByRole("region", { name: "Details" });
   await details.getByRole("tab", { name: "Manifest list" }).click();
   const list = details.getByRole("region", { name: "Manifest list" });

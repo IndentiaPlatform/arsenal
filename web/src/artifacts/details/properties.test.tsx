@@ -80,7 +80,7 @@ describe("properties tab", () => {
 
   it("adds a property to a folder and everything under it", async () => {
     const user = userEvent.setup();
-    renderApp("/artifacts/libs-release-local/com/");
+    renderApp("/artifacts/libs-release-local/com/?details=1");
     const panel = await openProperties();
     expect(await within(panel).findByRole("cell", { name: "owner" })).toBeInTheDocument();
     await user.click(within(panel).getByRole("button", { name: "Add property" }));
