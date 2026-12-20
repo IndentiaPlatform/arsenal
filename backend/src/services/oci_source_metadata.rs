@@ -110,10 +110,6 @@ impl ResolvedOciMetadata {
             self.labels = config.labels;
         }
     }
-
-    fn is_empty(&self) -> bool {
-        self.config_created.is_none() && self.labels.is_none() && self.annotations.is_none()
-    }
 }
 
 /// Parse an RFC 3339 timestamp from a source listing or OCI config. A bare
@@ -643,8 +639,11 @@ async fn rows_for_repository(
 /// metadata does not yet carry a `migration` document, reads the stored
 /// manifest and config blob, derives `config.created` / labels / annotations,
 /// sets `artifacts.created_at` to the source timestamp, records the migration
-/// metadata document, and stamps a hosted origin as `migration`. Idempotent
-/// once a row carries the metadata document. Never deletes content.
+/// metadata document, and stamps a hosted origin as `migration`. A readable
+/// manifest whose config carries no source metadata (cosign `.sig`/`.att`,
+/// scratch/epoch images) still gets the migration document and origin stamp,
+/// so it is not rescanned on every run. Idempotent once a row carries the
+/// metadata document. Never deletes content.
 pub async fn run_oci_metadata_backfill(
     db: &StorePool,
     registry: Arc<StorageRegistry>,
@@ -763,6 +762,18 @@ pub async fn run_oci_metadata_backfill(
                                         Err("manifest body missing from storage".to_string()),
                                     );
                                 };
+                                if parse_oci_manifest(&body).is_none() {
+                                    return (
+                                        key,
+                                        Err("stored manifest is not valid OCI JSON".to_string()),
+                                    );
+                                }
+                                // A readable manifest with an empty config (cosign
+                                // `.sig`/`.att`, scratch images with an epoch
+                                // `created`, ...) still has migration metadata to
+                                // preserve: system, source URL and source path. Write
+                                // the document so the row is marked processed and a
+                                // later run does not rescan it forever.
                                 let resolved = resolve_stored_oci_metadata(
                                     blob_keys_ref,
                                     manifest_keys_ref,
@@ -770,12 +781,6 @@ pub async fn run_oci_metadata_backfill(
                                     &body,
                                 )
                                 .await;
-                                if resolved.resolved.is_empty() {
-                                    return (
-                                        key,
-                                        Err("no source metadata in OCI config".to_string()),
-                                    );
-                                }
                                 (key, Ok(resolved))
                             }
                         })
@@ -835,21 +840,31 @@ pub async fn run_oci_metadata_backfill(
                     annotations: meta.resolved.annotations.clone(),
                     ..MigrationMetadataInput::default()
                 });
+                let replace_origin =
+                    matches!(origin_kind(row.origin.as_ref()), Some("hosted") | None);
+                let origin = if replace_origin {
+                    ArtifactOrigin::migration(&repo_key, options.source_url.as_deref()).to_json()
+                } else {
+                    row.origin.clone().unwrap_or(Value::Null)
+                };
                 let result = async {
+                    // One artifacts statement per row: the store engine clones
+                    // the full table snapshot for every statement, so folding
+                    // the timestamp and origin into a single UPDATE roughly
+                    // halves the statement count of a full backfill.
                     if let Some(created) = meta.resolved.config_created {
-                        arsenal_store::query("UPDATE artifacts SET created_at = $2 WHERE id = $1")
-                            .bind(row.id)
-                            .bind(created)
-                            .execute(&mut *tx)
-                            .await?;
-                    }
-                    let is_hosted = origin_kind(row.origin.as_ref()) == Some("hosted");
-                    if is_hosted || row.origin.is_none() {
-                        let origin =
-                            ArtifactOrigin::migration(&repo_key, options.source_url.as_deref());
+                        arsenal_store::query(
+                            "UPDATE artifacts SET created_at = $2, origin = $3 WHERE id = $1",
+                        )
+                        .bind(row.id)
+                        .bind(created)
+                        .bind(origin)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else if replace_origin {
                         arsenal_store::query("UPDATE artifacts SET origin = $2 WHERE id = $1")
                             .bind(row.id)
-                            .bind(origin.to_json())
+                            .bind(origin)
                             .execute(&mut *tx)
                             .await?;
                     }
@@ -1060,6 +1075,53 @@ mod tests {
         .await
         .expect("insert artifact");
 
+        // A cosign-style manifest whose config is `{}` has no timestamp or
+        // labels, but it must still be stamped and marked processed.
+        let empty_config = br#"{}"#;
+        let empty_config_digest = compute_sha256(empty_config);
+        let empty_manifest_body = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{}","size":{}}},"layers":[]}}"#,
+            empty_config_digest,
+            empty_config.len()
+        );
+        let empty_manifest_digest = compute_sha256(empty_manifest_body.as_bytes());
+        let empty_manifest_key =
+            crate::api::handlers::oci_v2::manifest_storage_key(&empty_manifest_digest);
+        backend
+            .put(
+                &crate::api::handlers::oci_v2::blob_storage_key(&empty_config_digest),
+                Bytes::from_static(empty_config),
+            )
+            .await
+            .expect("store empty config");
+        backend
+            .put(
+                &empty_manifest_key,
+                Bytes::from(empty_manifest_body.clone().into_bytes()),
+            )
+            .await
+            .expect("store empty manifest");
+        let empty_checksum = empty_manifest_digest.strip_prefix("sha256:").unwrap();
+        let empty_id: Uuid = arsenal_store::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key) VALUES ($1, $2, 'demo:sig', $3, $4, \
+             'application/vnd.oci.image.manifest.v1+json', $5) RETURNING id",
+        )
+        .bind(fx.repo_id)
+        .bind("v2/demo/manifests/sig")
+        .bind(empty_manifest_body.len() as i64)
+        .bind(empty_checksum)
+        .bind(&empty_manifest_key)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("insert empty-config artifact");
+        let empty_created_before: chrono::DateTime<Utc> =
+            arsenal_store::query_scalar("SELECT created_at FROM artifacts WHERE id = $1")
+                .bind(empty_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("read empty artifact created_at");
+
         let options = BackfillOptions {
             repository_key: Some(fx.repo_key.clone()),
             source_url: Some("HTTPS://Quay.LVM.LOCAL/".to_string()),
@@ -1073,7 +1135,7 @@ mod tests {
             run_oci_metadata_backfill(&fx.pool, fx.state.storage_registry.clone(), &options)
                 .await
                 .expect("backfill");
-        assert_eq!(report.artifacts_updated, 1);
+        assert_eq!(report.artifacts_updated, 2);
         assert_eq!(report.artifacts_with_created_at, 1);
 
         let (created_at, origin, properties): (chrono::DateTime<Utc>, Value, Value) =
@@ -1100,12 +1162,36 @@ mod tests {
             "https://gitlab.lvm.local/x"
         );
 
+        let (empty_created_at, empty_origin, empty_properties): (
+            chrono::DateTime<Utc>,
+            Value,
+            Value,
+        ) = arsenal_store::query_as(
+            "SELECT a.created_at, a.origin, am.properties FROM artifacts a \
+             JOIN artifact_metadata am ON am.artifact_id = a.id WHERE a.id = $1",
+        )
+        .bind(empty_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("read empty-config artifact");
+        assert_eq!(empty_created_at, empty_created_before);
+        assert_eq!(empty_origin["kind"], "migration");
+        assert_eq!(empty_origin["upstream_url"], "https://quay.lvm.local");
+        assert_eq!(empty_properties["migration"]["system"], "quay");
+        assert_eq!(
+            empty_properties["migration"]["source_path"],
+            "v2/demo/manifests/sig"
+        );
+        assert!(empty_properties["migration"]
+            .get("oci_config_created")
+            .is_none());
+
         let again =
             run_oci_metadata_backfill(&fx.pool, fx.state.storage_registry.clone(), &options)
                 .await
                 .expect("second backfill");
         assert_eq!(again.artifacts_updated, 0);
-        assert_eq!(again.artifacts_skipped_already_metadata, 1);
+        assert_eq!(again.artifacts_skipped_already_metadata, 2);
 
         arsenal_store::query("DELETE FROM repositories WHERE id = $1")
             .bind(fx.repo_id)

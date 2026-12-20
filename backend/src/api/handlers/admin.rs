@@ -3118,6 +3118,8 @@ fn render_source_metadata_backfill_status(
 /// Start the one-off backfill of source metadata onto already-imported OCI
 /// artifacts (created_at from OCI `config.created`, labels/annotations,
 /// migration metadata document and a `hosted` -> `migration` origin stamp).
+/// Readable manifests without OCI config metadata still get the migration
+/// document and origin stamp so repeated runs progress past them.
 /// Admin only; runs in the background and returns 202.
 #[utoipa::path(
     post,
