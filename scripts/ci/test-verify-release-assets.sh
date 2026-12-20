@@ -454,7 +454,7 @@ match_check() {  # <label> <pattern> <candidate> <should-match: y|n>
   fi
 }
 
-PAT="$(bash "$BUILDER" artifact-keeper/artifact-keeper release.yml refs/tags/v1.8.2)"
+PAT="$(bash "$BUILDER" IndentiaPlatform/arsenal release.yml refs/tags/v1.8.2)"
 SAN='https://github.com/IndentiaPlatform/arsenal/.github/workflows/release.yml@refs/tags/v1.8.2'
 match_check "accepts this workflow's own identity" "$PAT" "$SAN" y
 match_check "refuses another repository" "$PAT" \
@@ -471,7 +471,7 @@ match_check "refuses 'releaseXyml' (a dot must not be a wildcard)" "$PAT" \
 match_check "refuses 'v1X8X2' (a dot must not be a wildcard)" "$PAT" \
   'https://github.com/IndentiaPlatform/arsenal/.github/workflows/release.yml@refs/tags/v1X8X2' n
 match_check "refuses 'githubXcom' (a dot must not be a wildcard)" "$PAT" \
-  'https://githubXcom/artifact-keeper/artifact-keeper/.github/workflows/release.yml@refs/tags/v1.8.2' n
+  'https://githubXcom/IndentiaPlatform/arsenal/.github/workflows/release.yml@refs/tags/v1.8.2' n
 
 # The builder is also refused a vacuous call, so a caller that lost its ref
 # cannot end up publishing with a half-built pin.
