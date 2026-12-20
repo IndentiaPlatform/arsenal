@@ -5,7 +5,7 @@ use sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak, atomic::AtomicBool},
 };
 mod catalog;
 mod eval;
@@ -15,6 +15,47 @@ mod write;
 use catalog::*;
 #[cfg(test)]
 pub(crate) use write::DIRECT_REFERENCE_CHECKS;
+
+thread_local! {
+    /// The interrupt of the statement this thread runs ([`interruptible`]).
+    static INTERRUPT: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `flag` as this thread's interrupt: a statement it runs stops
+/// with SQLSTATE 57014 at its next (sub)query or filtered row once `flag` is
+/// set. A snapshot read runs on a blocking thread that outlives the request
+/// that started it; without this an abandoned read kept its read engine and a
+/// core until it finished, minutes later for a heavy correlated subquery.
+pub(crate) fn interruptible<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            INTERRUPT.with(|i| *i.borrow_mut() = None);
+        }
+    }
+    INTERRUPT.with(|i| *i.borrow_mut() = Some(flag));
+    let _clear = Clear;
+    f()
+}
+
+/// `Err` (SQLSTATE 57014) once this thread's statement was interrupted.
+fn check_interrupt() -> Result<()> {
+    let set = INTERRUPT.with(|i| {
+        i.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    if set {
+        Err(Error::fault(
+            "57014",
+            "canceling statement: the read was abandoned",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 type Data = Arc<Vec<Cell>>;
 /// Row id per unique-key value, per key of one table, with the rows it
 /// describes (see [`current`]).
@@ -465,5 +506,34 @@ impl Engine {
             Statement::Delete(d) => self.delete(d, ctx),
             _ => Err(invalid("unsupported registry operation")),
         }
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::*;
+
+    fn code(e: &Error) -> Option<String> {
+        e.as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string())
+    }
+
+    /// A statement run under a set interrupt stops with 57014 instead of
+    /// running to the end, and the interrupt covers only that closure.
+    #[test]
+    fn an_interrupted_statement_stops_with_57014() {
+        let mut engine = Engine::new(Events::default()).expect("engine");
+        let flag = Arc::new(AtomicBool::new(true));
+        let Err(err) = interruptible(flag, || engine.run("SELECT 1", vec![])) else {
+            panic!("an interrupted statement ran to the end");
+        };
+        assert_eq!(code(&err).as_deref(), Some("57014"));
+        assert!(
+            engine.run("SELECT 1", vec![]).is_ok(),
+            "the next statement runs"
+        );
+        let unset = Arc::new(AtomicBool::new(false));
+        assert!(interruptible(unset, || engine.run("SELECT 1", vec![])).is_ok());
     }
 }

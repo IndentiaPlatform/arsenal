@@ -135,6 +135,16 @@ struct Pool {
     readers: std::sync::Mutex<Vec<(Engine, Events)>>,
     reader_permits: Arc<Semaphore>,
 }
+/// Sets its flag when dropped: the interrupt of a snapshot read whose caller
+/// went away ([`crate::engine::interruptible`]).
+struct InterruptOnDrop(Arc<AtomicBool>);
+
+impl Drop for InterruptOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 pub struct StorePool(
     Arc<Pool>,
@@ -253,6 +263,10 @@ impl StorePool {
         let idle = self.0.readers.lock().unwrap().pop();
         let pool = Arc::clone(&self.0);
         let (sql, args) = (crate::plan::lower(sql), args.to_vec());
+        // Dropping this future (a request timeout, a closed connection)
+        // interrupts the statement, so its engine and core come back.
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let _interrupt_on_drop = InterruptOnDrop(Arc::clone(&abandoned));
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (mut engine, events) = match idle {
@@ -263,7 +277,7 @@ impl StorePool {
                 }
             };
             engine.state = state;
-            let result = engine.run(&sql, args);
+            let result = crate::engine::interruptible(abandoned, || engine.run(&sql, args));
             let pure = engine.state.dirty.is_empty() && events.lock().unwrap().is_empty();
             engine.abort();
             // Drop the shared tables, so a later write need not copy them.

@@ -135,6 +135,7 @@ fn unique(rows: &mut Vec<Data>) -> Result<()> {
 }
 impl Engine {
     pub(super) fn query(&mut self, q: &Query, outer: &Context) -> Result<Relation> {
+        check_interrupt()?;
         let mut prior = vec![];
         if let Some(with) = &q.with {
             for c in &with.cte_tables {
@@ -679,6 +680,7 @@ impl Engine {
         let names = headings(&shape, &s.projection)?;
         let mut filtered = vec![];
         for c in rows {
+            check_interrupt()?;
             if self.condition(&c, s.selection.as_ref())? {
                 filtered.push(c)
             }
