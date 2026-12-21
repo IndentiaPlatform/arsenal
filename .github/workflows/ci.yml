@@ -3513,8 +3513,9 @@ jobs:
     # The `ci` cook is cached by the Warm CI Image Cache job (see the build
     # step); a cold one is the ~35 min case; 90 stays as headroom
     # until hosted runs confirm the figure, since a cancellation at the
-    # ceiling wastes the whole build.
-    timeout-minutes: 90
+    # ceiling wastes the whole build. 150 on a self-hosted runner, whose
+    # first build with the kept builder state cooks cold beside a Rust job.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 150 || 90 }}
     needs: [changes, detect-changes]
     # Pushes and pull requests: backend image inputs (the `backend` filter),
     # or the `ci:image` label on a pull request. `!cancelled()` plus an
@@ -3551,12 +3552,21 @@ jobs:
       # top (Docker's memory-swap is RAM plus swap). Past 12 GiB the kernel
       # swaps the compiler's pages rather than the runner agent's, the same
       # job memory-cap.sh does for the Rust jobs (#6242).
+      # On a self-hosted runner, keep one named builder and its BuildKit
+      # state between jobs. The registry cache below is warmed by
+      # docker-publish.yml, which this fork does not run, so every build
+      # cooked the Rust dependency graph cold and ran into the 90-minute
+      # ceiling. That runner has no swap file to stretch 12 GiB either, so
+      # its builder gets 24 GiB. Hosted runners keep a throwaway builder.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         with:
+          name: ${{ runner.environment == 'self-hosted' && 'arsenal-ci-backend-image' || '' }}
+          keep-state: ${{ runner.environment == 'self-hosted' }}
+          cleanup: ${{ runner.environment != 'self-hosted' }}
           driver-opts: |
-            memory=12g
-            memory-swap=27g
+            memory=${{ runner.environment == 'self-hosted' && '24g' || '12g' }}
+            memory-swap=${{ runner.environment == 'self-hosted' && '28g' || '27g' }}
 
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
