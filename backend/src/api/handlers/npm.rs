@@ -7974,9 +7974,17 @@ fn respond_with_packument(value: serde_json::Value, want_abbreviated: bool) -> R
 
 /// Compute npm integrity field from a SHA256 hex digest.
 fn compute_npm_integrity(sha256_hex: &str) -> String {
-    let bytes: Vec<u8> = (0..sha256_hex.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(&sha256_hex[i..i + 2], 16).ok())
+    // Pairs of bytes, not `&str[i..i + 2]`: a stored checksum of odd length
+    // (or with a multi-byte character) panicked the request on the slice.
+    // A trailing odd digit is dropped, as an invalid pair always was.
+    let bytes: Vec<u8> = sha256_hex
+        .as_bytes()
+        .chunks_exact(2)
+        .filter_map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
         .collect();
     format!(
         "sha256-{}",
@@ -11569,6 +11577,17 @@ mod tests {
         let r1 = compute_npm_integrity(hex);
         let r2 = compute_npm_integrity(hex);
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn test_compute_npm_integrity_survives_a_malformed_checksum() {
+        // Odd length and a multi-byte character used to panic on the slice.
+        assert_eq!(
+            compute_npm_integrity("abcdef123"),
+            compute_npm_integrity("abcdef12")
+        );
+        assert_eq!(compute_npm_integrity("ab\u{e9}cd"), "sha256-q80=");
+        assert_eq!(compute_npm_integrity(""), "sha256-");
     }
 
     // -----------------------------------------------------------------------
