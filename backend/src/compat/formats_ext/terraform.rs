@@ -959,7 +959,15 @@ impl Ctx<'_> {
                 )
             }
             Route::Act { org, name, action } => {
-                let id = self.backend(&org, true).await?;
+                // Breaking someone else's lock is destructive: it needs
+                // `delete`, like deleting the workspace (REQ-ACCESS-107).
+                // Locking and unlocking your own lock need `write`.
+                let need = if action == Action::ForceUnlock {
+                    Need::Delete
+                } else {
+                    Need::Write
+                };
+                let id = self.backend_for(&org, Some(need)).await?;
                 let w = self.workspace(id, &org, &name).await?;
                 let body = read_all(request.into_body(), 1024 * 1024).await?;
                 let reason = serde_json::from_slice::<Value>(&body)
@@ -968,7 +976,7 @@ impl Ctx<'_> {
                 // M2 of the wave-core review: the lock is taken atomically
                 // (two clients never both hold it), and only its holder
                 // unlocks it; `force-unlock` breaks anyone's lock (the
-                // caller already holds write on the backend repository).
+                // caller holds delete on the backend repository, above).
                 let changed = match action {
                     Action::Lock => arsenal_store::query(
                         "UPDATE compat_terraform_workspaces SET locked = true, \
