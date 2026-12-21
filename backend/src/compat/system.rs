@@ -6,7 +6,9 @@
 //! - `GET /artifactory/api/system/version`: `{version, revision, addons[]}`.
 //!   The CLI gates client code paths on the major version, so the layer
 //!   reports a 7.x Artifactory version and carries the fork's own build in
-//!   `revision`.
+//!   `revision`. `instanceName` names the server that answered
+//!   (`ARSENAL_INSTANCE_NAME`, else the host name), so the web UI can show
+//!   which of several instances behind one proxy name it is talking to.
 //! - `GET /artifactory/api/security/encryptedPassword`: an opaque credential
 //!   that works as the caller's Basic password. It is an ordinary API token
 //!   of the fork (the auth layer accepts a token as the Basic password), but
@@ -205,7 +207,36 @@ fn version_body() -> Value {
         "addons": [],
         "license": "arsenal",
         "artifactKeeperVersion": crate::build_info::VERSION,
+        "instanceName": instance_name(),
     })
+}
+
+/// Environment variable that names this instance in the web UI.
+pub const INSTANCE_NAME_ENV: &str = "ARSENAL_INSTANCE_NAME";
+
+/// Longest instance name reported; a longer value is cut at a char boundary.
+const INSTANCE_NAME_MAX_CHARS: usize = 64;
+
+/// The name this server reports as `instanceName`: `ARSENAL_INSTANCE_NAME`
+/// when set to something non-blank, else the host name. Several instances can
+/// sit behind one proxy host name (for example one per site); the UI shows
+/// this name so a user can tell which one answered.
+pub fn instance_name() -> String {
+    pick_instance_name(
+        std::env::var(INSTANCE_NAME_ENV).ok().as_deref(),
+        super::nexus::system::status::hostname,
+    )
+}
+
+/// Pure core of [`instance_name`]: the configured name trimmed and capped, or
+/// the host name when the configured one is absent or blank.
+fn pick_instance_name(configured: Option<&str>, hostname: impl FnOnce() -> String) -> String {
+    let name = configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| hostname().trim().to_string());
+    name.chars().take(INSTANCE_NAME_MAX_CHARS).collect()
 }
 
 /// The encrypted password of a user: HMAC-SHA256 over the user id and the
@@ -360,6 +391,32 @@ mod tests {
         assert!(version.split('.').all(|p| p.parse::<u32>().is_ok()));
         assert!(body["revision"].is_string());
         assert!(body["addons"].is_array());
+        assert!(!body["instanceName"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn instance_name_prefers_the_configured_name_over_the_host_name() {
+        let host = || "ct106".to_string();
+        assert_eq!(pick_instance_name(Some("arsenal-htz"), host), "arsenal-htz");
+        assert_eq!(
+            pick_instance_name(Some("  arsenal-hl \n"), host),
+            "arsenal-hl"
+        );
+    }
+
+    #[test]
+    fn instance_name_falls_back_to_the_host_name_when_unset_or_blank() {
+        let host = || " arsenal-indentiadb ".to_string();
+        assert_eq!(pick_instance_name(None, host), "arsenal-indentiadb");
+        assert_eq!(pick_instance_name(Some("   "), host), "arsenal-indentiadb");
+    }
+
+    #[test]
+    fn instance_name_is_capped_at_64_chars_on_a_char_boundary() {
+        let long = "é".repeat(100);
+        let name = pick_instance_name(Some(&long), String::new);
+        assert_eq!(name.chars().count(), 64);
+        assert!(name.chars().all(|c| c == 'é'));
     }
 
     #[test]

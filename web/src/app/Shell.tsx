@@ -412,6 +412,8 @@ export function Shell() {
   setNativeRuntime(native);
   const isAdmin = me?.is_admin === true;
   const name = me?.display_name || me?.username || "—";
+  // Several instances can sit behind one proxy host name: show which one answered.
+  const instance = useQuery({ ...queries.version(), staleTime: Infinity, retry: false }).data?.instanceName;
   const { pathname } = useLocation();
   const [project] = useProjectScope();
   const navigate = useNavigate();
@@ -460,9 +462,9 @@ export function Shell() {
     setSetup(true);
   };
   useEffect(() => {
-    document.title = title + " · Arsenal";
+    document.title = title + " · Arsenal" + (instance ? ` (${instance})` : "");
     content.current?.scrollTo?.(0, 0);
-  }, [title, pathname]);
+  }, [title, pathname, instance]);
   useLayoutEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", dark);
@@ -486,6 +488,11 @@ export function Shell() {
         <Link to={withScope("/", project)}>
           <Brand />
         </Link>
+        {instance && (
+          <span className="ar-instance" title={"Server: " + instance}>
+            {instance}
+          </span>
+        )}
         <button
           className="ar-icon ar-fold"
           title={t("nav.sidebar")}
@@ -645,6 +652,7 @@ export function Shell() {
       </div>
       <footer className="ar-footer">
         <span>Arsenal v{__ARSENAL_VERSION__}</span>
+        {instance && <span>· {instance}</span>}
         <Attribution />
       </footer>
       {setup && <SetMeUpDialog onClose={() => setSetup(false)} />}

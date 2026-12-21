@@ -146,6 +146,18 @@ kbd {
 .ar-head > a:first-of-type {
   min-width: 187px;
 }
+.ar-instance {
+  max-width: 180px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
 .ar-icon,
 .ar-rail :is(a, button),
 .ar-avatar {
@@ -663,6 +675,9 @@ kbd {
   }
 }
 @media (max-width: 545px) {
+  .ar-head .ar-instance {
+    display: none;
+  }
   .ar-head {
     column-gap: 4px;
     padding-inline: 8px;
