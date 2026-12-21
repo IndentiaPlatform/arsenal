@@ -27,14 +27,14 @@
 //! `lastModified`), the info file with the revision property. Everything
 //! else (remote listings and trees, virtuals) stays with the native handler.
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use serde_json::{json, Value};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 
 use crate::api::handlers::proxy_helpers;
 use crate::api::SharedState;
@@ -44,7 +44,7 @@ use crate::models::repository::RepositoryFormat;
 
 use super::super::hooks::{self, FmtRepo};
 use super::super::index::{props, store};
-use super::super::lang::{content_uri, deploy_bytes, readable, stored, sub_request};
+use super::super::lang::{content_uri, deploy_body, deploy_bytes, readable, stored, sub_request};
 use super::super::urls;
 
 /// The property naming the commit of a revision info file.
@@ -735,7 +735,8 @@ impl Hosted<'_> {
     }
 
     async fn create(&self, request: Request) -> Response {
-        #[allow(clippy::disallowed_methods)] // a small JSON document
+        #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a repo-create JSON document, capped at 1 MiB (#1608)
         let body = axum::body::to_bytes(request.into_body(), 1 << 20)
             .await
             .unwrap_or_default();
@@ -765,7 +766,9 @@ impl Hosted<'_> {
     }
 
     async fn preupload(&self, request: Request, kind: Kind, id: &str, rev: &str) -> Response {
-        #[allow(clippy::disallowed_methods)] // a file list
+        #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a preupload file list (paths only, JSON), capped at 16 MiB; no file
+        // content (#1608)
         let body = axum::body::to_bytes(request.into_body(), 16 << 20)
             .await
             .unwrap_or_default();
@@ -955,7 +958,9 @@ impl Hosted<'_> {
 
     async fn lfs_batch(&self, request: Request, kind: Kind, id: &str) -> Response {
         let auth = request.headers().get(header::AUTHORIZATION).cloned();
-        #[allow(clippy::disallowed_methods)] // a small JSON document
+        #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: an LFS batch request (oids and sizes, JSON), capped at 16 MiB; no
+        // object content (#1608)
         let body = axum::body::to_bytes(request.into_body(), 16 << 20)
             .await
             .unwrap_or_default();
@@ -1009,23 +1014,22 @@ impl Hosted<'_> {
             return stored(request, &content_uri(&self.repo.key, &path)).await;
         }
         let headers = request.headers().clone();
-        #[allow(clippy::disallowed_methods)] // bounded by LFS_CAP
-        let Ok(bytes) = axum::body::to_bytes(request.into_body(), LFS_CAP).await
-        else {
+        let len = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if len.is_some_and(|n| n > LFS_CAP as u64) {
             return hub_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "BadRequest",
                 "Object too large",
             );
-        };
-        if hex::encode(Sha256::digest(&bytes)) != oid {
-            return hub_error(
-                StatusCode::BAD_REQUEST,
-                "BadRequest",
-                "The object does not match its oid",
-            );
         }
-        match deploy_bytes(&headers, &self.repo.key, &path, bytes).await {
+        // The object streams to the content deploy, which spools it and
+        // refuses it (`409`) unless its SHA-256 is the oid, before anything is
+        // stored: it is never held in memory (#1608).
+        let body = Body::new(http_body_util::Limited::new(request.into_body(), LFS_CAP));
+        match deploy_body(&headers, &self.repo.key, &path, body, len, Some(oid)).await {
             Ok(()) => StatusCode::OK.into_response(),
             Err(resp) => resp,
         }
@@ -1090,7 +1094,8 @@ pub fn paths_info(files: &[HubFile], wanted: &[String]) -> Value {
 /// The `paths` of a paths-info request: a form (`paths=` repeated) or a
 /// JSON `{"paths": [...]}` body.
 async fn paths_of(request: Request) -> Vec<String> {
-    #[allow(clippy::disallowed_methods)] // a small path list
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a paths-info path list (form or JSON), capped at 1 MiB (#1608)
     let body = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
@@ -1201,7 +1206,8 @@ pub fn whoami_doc(name: &str, email: &str) -> Value {
 /// `api/validate-yaml`: `{}` when the `content` front matter (or the whole
 /// content) parses as YAML, else `400` naming the error.
 async fn validate_yaml(request: Request) -> Response {
-    #[allow(clippy::disallowed_methods)] // a model card
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a validate-yaml request carrying a model card, capped at 4 MiB (#1608)
     let body = axum::body::to_bytes(request.into_body(), 4 << 20)
         .await
         .unwrap_or_default();

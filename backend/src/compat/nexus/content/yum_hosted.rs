@@ -548,6 +548,7 @@ async fn proxy_repomd(ctx: &Ctx<'_>, path: &str, head: bool, request: Request) -
         return resp;
     }
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: the upstream repomd.xml, capped at MAX_REPOMD (64 MiB) (#1608)
     let upstream = match axum::body::to_bytes(resp.into_body(), MAX_REPOMD).await {
         Ok(b) => b,
         Err(_) => return NexusError::html(StatusCode::BAD_GATEWAY).into_response(),

@@ -179,9 +179,9 @@ pub async fn rewrite_packument(response: Response, base: &str, repo: &str) -> Re
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    // A packument is JSON the native handler already built in memory; read it
-    // back under a cap to rewrite it.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a packument (JSON) the native handler built, capped at MAX_PACKUMENT
+    // (256 MiB) (#1608)
     let read = axum::body::to_bytes(body, MAX_PACKUMENT).await;
     let bytes = match read {
         Ok(b) => b,

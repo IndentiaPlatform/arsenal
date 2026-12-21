@@ -2,7 +2,7 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::{header, HeaderMap, Method};
+use axum::http::{header, HeaderMap, HeaderValue, Method};
 use axum::response::{IntoResponse, Response};
 
 use crate::compat::content;
@@ -72,6 +72,8 @@ pub(crate) fn safe_rest(rest: &str) -> bool {
 
 #[allow(clippy::disallowed_methods)] // listings and version lists are small
 pub(crate) async fn body_text(resp: Response) -> String {
+    // STREAMING-EXEMPT: listings, version lists and metadata documents (feeds, source.json,
+    // narinfo, storage-API JSON), capped at 8 MiB; never a package body (#1608)
     axum::body::to_bytes(resp.into_body(), 8 << 20)
         .await
         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -234,14 +236,35 @@ pub(crate) async fn deploy_bytes(
     path: &str,
     bytes: Bytes,
 ) -> Result<(), Response> {
+    let len = Some(bytes.len() as u64);
+    deploy_body(headers, key, path, Body::from(bytes), len, None).await
+}
+
+/// [`deploy_bytes`] for a body that streams through (`len` its declared
+/// length, if any). With `sha256`, the content deploy spools the body and
+/// refuses it (`409`) unless it has that digest, before anything is stored.
+pub(crate) async fn deploy_body(
+    headers: &HeaderMap,
+    key: &str,
+    path: &str,
+    body: Body,
+    len: Option<u64>,
+    sha256: Option<&str>,
+) -> Result<(), Response> {
     let Some(put) = sub_request(headers, &Method::PUT, &content_uri(key, path)) else {
         return Err(ArtifactoryError::bad_request("Invalid package path").into_response());
     };
     let (mut parts, _) = put.into_parts();
-    parts
-        .headers
-        .insert(header::CONTENT_LENGTH, bytes.len().into());
-    let deployed = selfupstream::oneshot(Request::from_parts(parts, Body::from(bytes)))
+    if let Some(len) = len {
+        parts.headers.insert(header::CONTENT_LENGTH, len.into());
+    }
+    if let Some(sum) = sha256 {
+        let Ok(sum) = HeaderValue::from_str(sum) else {
+            return Err(ArtifactoryError::bad_request("Invalid checksum").into_response());
+        };
+        parts.headers.insert("x-checksum-sha256", sum);
+    }
+    let deployed = selfupstream::oneshot(Request::from_parts(parts, body))
         .await
         .unwrap_or_else(|| ArtifactoryError::not_found("Not Found").into_response());
     if deployed.status().is_success() {

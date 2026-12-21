@@ -533,17 +533,29 @@ async fn native_file(
         return Response::from_parts(parts, body);
     }
     if !parts.headers.contains_key(header::CONTENT_LENGTH) {
-        // The length of a streamed file is only known once it is read.
-        #[allow(clippy::disallowed_methods)]
-        let len = axum::body::to_bytes(body, MAX_ZIP)
-            .await
-            .map(|b| b.len())
-            .unwrap_or(0);
+        // The length of a streamed file is only known once it is read: count
+        // it frame by frame, holding no more than one frame (#1608).
+        let len = streamed_len(body, MAX_ZIP).await.unwrap_or(0);
         parts
             .headers
             .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     }
     Response::from_parts(parts, Body::empty())
+}
+
+/// The length of `body`, read frame by frame and dropped as it goes; `None`
+/// when the body fails or runs past `max` bytes.
+async fn streamed_len(body: Body, max: usize) -> Option<usize> {
+    use futures::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut len = 0usize;
+    while let Some(chunk) = stream.next().await {
+        len += chunk.ok()?.len();
+        if len > max {
+            return None;
+        }
+    }
+    Some(len)
 }
 
 /// Records that `<escaped>/<file>` has been served: it is an asset now.
@@ -870,5 +882,18 @@ mod tests {
         );
         assert_eq!(g.attributes, Some(json!({})));
         assert!(crate::compat::nexus::content::pypi::is_sidecar(g.id));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_length_counts_every_frame_up_to_the_cap() {
+        let frames = futures::stream::iter(
+            ["ab", "cde", "f"].map(|s| Ok::<_, std::io::Error>(Bytes::from(s))),
+        );
+        assert_eq!(streamed_len(Body::from_stream(frames), 6).await, Some(6));
+        assert_eq!(streamed_len(Body::from("abcdef"), 5).await, None);
+        assert_eq!(streamed_len(Body::empty(), 0).await, Some(0));
+        let failing =
+            futures::stream::iter([Ok(Bytes::from("ab")), Err(std::io::Error::other("cut"))]);
+        assert_eq!(streamed_len(Body::from_stream(failing), 16).await, None);
     }
 }

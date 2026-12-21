@@ -220,6 +220,8 @@ pub(crate) async fn intercept(
 /// The parsed JSON body of a batch or verify request, or the `422`.
 async fn json_body(request: Request) -> Result<Value, Response> {
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: an LFS batch or verify request (JSON), capped at MAX_DOC (16 MiB); no
+    // object content (#1608)
     let body = axum::body::to_bytes(request.into_body(), MAX_DOC)
         .await
         .map_err(|_| {

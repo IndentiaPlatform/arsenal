@@ -420,6 +420,7 @@ async fn post(ctx: &Ctx<'_>, request: Request) -> Response {
 async fn as_json_error(refusal: Response) -> Response {
     let status = refusal.status();
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a refusal text, capped at 64 KiB (#1608)
     let text = axum::body::to_bytes(refusal.into_body(), 64 << 10)
         .await
         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -542,8 +543,8 @@ async fn member_index(
     if resp.status() != StatusCode::OK || resp.headers().contains_key(header::CONTENT_ENCODING) {
         return None;
     }
-    // An index the native handler rendered in memory.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a member's index.yaml the native handler rendered, capped at 64 MiB (#1608)
     let bytes = axum::body::to_bytes(resp.into_body(), 64 << 20)
         .await
         .ok()?;

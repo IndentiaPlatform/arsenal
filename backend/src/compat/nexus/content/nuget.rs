@@ -378,8 +378,9 @@ pub async fn rewrite_response(response: Response, base: &str, repo: &str) -> Res
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    // The native handler built these documents in memory; read back under a cap.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a NuGet JSON service document the native handler built, capped at
+    // MAX_DOCUMENT (64 MiB) (#1608)
     let bytes = match axum::body::to_bytes(body, MAX_DOCUMENT).await {
         Ok(b) => b,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),

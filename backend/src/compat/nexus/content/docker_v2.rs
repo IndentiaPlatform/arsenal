@@ -238,8 +238,8 @@ pub async fn translate_error(op: &Op, method: &Method, response: Response) -> Re
         return response;
     }
     let (parts, body) = response.into_parts();
-    // A small error document the native handler built in memory.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a registry error document, capped at ERROR_MAX (64 KiB) (#1608)
     let bytes = match axum::body::to_bytes(body, ERROR_MAX).await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
@@ -595,8 +595,8 @@ pub async fn check_manifest_blobs(
     request: Request,
 ) -> Result<Request, Response> {
     let (parts, body) = request.into_parts();
-    // A manifest, capped at MANIFEST_MAX.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a manifest PUT body, capped at MANIFEST_MAX (4 MiB); never a blob (#1608)
     let bytes: Bytes = match axum::body::to_bytes(body, MANIFEST_MAX).await {
         Ok(b) => b,
         Err(_) => {

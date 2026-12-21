@@ -343,8 +343,8 @@ async fn group_lines(
         if resp.status() != StatusCode::OK {
             continue;
         }
-        // An index file is a small document.
         #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a member's sparse-index file, capped at MAX_INDEX (16 MiB) (#1608)
         if let Ok(body) = axum::body::to_bytes(resp.into_body(), MAX_INDEX).await {
             per_member.push(lines_of(&body));
         }

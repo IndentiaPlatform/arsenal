@@ -616,7 +616,9 @@ pub async fn after_forward(
         return resp;
     };
     let (mut parts, body) = resp.into_parts();
-    #[allow(clippy::disallowed_methods)] // a package document, bounded
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: an upstream composer package document (JSON), capped at urls::BODY_CAP
+    // (32 MiB); over-cap is 502 (#1608)
     let Ok(bytes) = axum::body::to_bytes(body, super::super::urls::BODY_CAP).await
     else {
         return ArtifactoryError::new(

@@ -320,8 +320,8 @@ async fn member_page(
     if resp.status() != StatusCode::OK || resp.headers().contains_key(header::CONTENT_ENCODING) {
         return None;
     }
-    // A simple page is HTML the native handler built in memory.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a member's simple-index HTML page, capped at 64 MiB (#1608)
     let bytes = axum::body::to_bytes(resp.into_body(), 64 << 20)
         .await
         .ok()?;
@@ -742,8 +742,8 @@ async fn releases(state: &SharedState, repo: &Resolved) -> Vec<Release> {
 /// `POST /pypi`: the XML-RPC `search` over the hosted rows (of the
 /// repository, or of a group's hosted members).
 async fn xmlrpc(ctx: &Ctx<'_>, request: Request) -> Response {
-    // An XML-RPC call is a small document.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: an XML-RPC search call, capped at MAX_CALL (1 MiB) (#1608)
     let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_CALL).await
     else {
         return xml_response(fault("call too large"));

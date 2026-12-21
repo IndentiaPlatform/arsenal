@@ -494,6 +494,9 @@ async fn publish_parts(request: Request) -> Result<(Bytes, Option<Value>), Respo
                 archive = Some(part.bytes().await.map_err(|_| bad("Invalid multipart"))?)
             }
             Some("metadata") => {
+                // STREAMING-EXEMPT: the `metadata` part (release JSON), bounded by the multipart
+                // whole-stream limit MAX_ARCHIVE; the `source-archive` part above is not
+                // exempt (#1608)
                 let b = part.bytes().await.map_err(|_| bad("Invalid multipart"))?;
                 metadata =
                     Some(serde_json::from_slice(&b).map_err(|_| bad("Invalid release metadata"))?);

@@ -117,6 +117,27 @@ use std::path::{Path, PathBuf};
 /// advisories through `post_json_uncached_capped` instead of a hand-rolled
 /// capped `axum::body::to_bytes`, so npm.rs drops one exempt site.
 /// Phase progress: npm.rs 6 -> 5, total 33 -> 32.
+///
+/// Reconciliation (Arsenal compat layer): the Artifactory/Nexus compatibility
+/// layer under src/compat/ landed with its bounded buffer sites carrying a
+/// clippy `#[allow]` but no `STREAMING-EXEMPT` marker, so this gate failed on
+/// ~40 compat files. Each site was judged on its own:
+///   * 40 are metadata or control documents read under an enforced cap (an
+///     index.yaml, a packument, a maven-metadata.xml, a simple-index page, an
+///     LFS batch request, a JSON-RPC message, a refusal text, ...) and are now
+///     annotated with the cap they rely on, including the misc.rs simple-index
+///     read that was already annotated but never listed here: +40.
+///   * two artifact-body reads were converted instead of annotated: the
+///     HuggingFace LFS object PUT now streams to the content deploy, which
+///     verifies the oid as `X-Checksum-Sha256` while it spools, and the Nexus
+///     Go HEAD counts a module zip's length frame by frame.
+///   * the remaining compat reads buffer a whole package upload or download
+///     (hosted uploads, the npm publish document, the shared upload_bytes /
+///     upload_form helpers, ETag hashing of a blob or crate, the HuggingFace
+///     commit). They are artifact payloads, so they are deliberately NOT
+///     exempt and keep this gate red until they stream.
+///
+/// Net: 39 -> 79.
 const ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/handlers/conda/merge_gate.rs", 1),
     ("src/api/handlers/goproxy.rs", 1),
@@ -127,10 +148,39 @@ const ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/middleware/rate_limit.rs", 2),
     ("src/compat/access_tokens.rs", 1),
     ("src/compat/content/deploy.rs", 1),
+    ("src/compat/formats/cloud/agentplugins.rs", 1),
+    ("src/compat/formats/cloud/helm.rs", 1),
+    ("src/compat/formats/cloud/huggingface.rs", 5),
+    ("src/compat/formats/cloud/lfs.rs", 3),
+    ("src/compat/formats/jvm/virtual_repo.rs", 1),
+    ("src/compat/formats/lang/composer.rs", 1),
+    ("src/compat/formats/lang/mod.rs", 1),
+    ("src/compat/formats/lang/swift.rs", 1),
+    ("src/compat/formats/os/debian.rs", 1),
     ("src/compat/formats_ext/npm.rs", 1),
+    ("src/compat/later/mcp_registry.rs", 1),
+    ("src/compat/later/mcp_server.rs", 1),
+    ("src/compat/later/misc.rs", 1),
+    ("src/compat/nexus/content/cargo_hosted.rs", 1),
+    ("src/compat/nexus/content/conan_hosted.rs", 2),
+    ("src/compat/nexus/content/docker.rs", 1),
+    ("src/compat/nexus/content/docker_v2.rs", 2),
+    ("src/compat/nexus/content/gitlfs_hosted.rs", 1),
+    ("src/compat/nexus/content/helm.rs", 1),
+    ("src/compat/nexus/content/helm_hosted.rs", 2),
+    ("src/compat/nexus/content/maven.rs", 1),
+    ("src/compat/nexus/content/npm.rs", 1),
+    ("src/compat/nexus/content/npm_hosted.rs", 2),
+    ("src/compat/nexus/content/nuget.rs", 1),
+    ("src/compat/nexus/content/pypi.rs", 1),
+    ("src/compat/nexus/content/pypi_hosted.rs", 2),
+    ("src/compat/nexus/content/upload.rs", 1),
+    ("src/compat/nexus/content/yum_hosted.rs", 1),
+    ("src/compat/nexus/system/webhooks.rs", 1),
     ("src/compat/oci.rs", 1),
     ("src/compat/pypi.rs", 2),
     ("src/compat/repos/v2.rs", 1),
+    ("src/compat/workers/service/mod.rs", 1),
     ("src/main.rs", 1),
     ("src/services/artifactory_client.rs", 1),
     ("src/services/mcp_resolver.rs", 1),
@@ -489,8 +539,8 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
 
     let total: usize = actual_marks.values().sum();
     assert_eq!(
-        total, 39,
-        "expected 39 exempt sites after #1608 Phase 4b + #2491 reconciliation \
+        total, 79,
+        "expected 79 exempt sites after #1608 Phase 4b + #2491 reconciliation \
          + PF-005 (#2517) generic multipart streaming (repositories.rs -2) \
          + RPM curation-sync reconciliation (scheduler_service.rs +1) \
          + packument HTTP caching (#3052, npm.rs +1) \
@@ -503,7 +553,9 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
          + the Artifactory compat layer's capped metadata reads (compat/: token form, POM \
          check, PyPI index pages, OCI registry bodies through one capped helper, +5) \
          + the compat v1 delete report and npm version document reads (compat/repos/v2.rs, \
-         compat/formats_ext/npm.rs, +2); got {total}"
+         compat/formats_ext/npm.rs, +2) \
+         + the compat layer's capped metadata and control-document reads (Arsenal \
+         reconciliation, +40); got {total}"
     );
 }
 

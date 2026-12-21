@@ -1017,7 +1017,8 @@ async fn virtual_read(
 /// `snapshots/<tag>/`.
 async fn snapshot(state: &SharedState, repo: &FmtRepo, request: Request) -> Response {
     let headers = request.headers().clone();
-    #[allow(clippy::disallowed_methods)] // bounded
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a snapshot request (JSON), capped at MAX_SNAPSHOT_BODY (64 KiB) (#1608)
     let body = axum::body::to_bytes(request.into_body(), MAX_SNAPSHOT_BODY)
         .await
         .unwrap_or_default();
