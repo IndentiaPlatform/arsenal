@@ -66,8 +66,8 @@ impl PoolOptions {
     }
     pub fn connect_lazy(self, url: &str) -> Result<StorePool> {
         let tenant = std::env::var("ARSENAL_TENANT").unwrap_or_default();
-        let slot = test_slot_scope(|key| std::env::var(key).ok());
-        let remote = Remote::new(url, &tenant, self.scope.as_deref().or(slot.as_deref()));
+        let per_test = test_scope(|key| std::env::var(key).ok());
+        let remote = Remote::new(url, &tenant, self.scope.as_deref().or(per_test.as_deref()));
         let inner = Pool {
             permits: Arc::new(Semaphore::new(self.max as usize)),
             remote,
@@ -90,27 +90,33 @@ impl PoolOptions {
         Ok(pool)
     }
 }
-/// Opt-in: [`TEST_SLOT_SCOPE_ENV`] gives each concurrently running nextest
-/// test its own registry scope. The unit-test suite runs eight test processes
-/// against one IndentiaDB tenant. Every write in a tenant swaps the same head,
-/// so the processes kept invalidating each other's commits (40P01) and timing
-/// out on the pool, which failed hundreds of tests that each pass alone.
+/// Opt-in: [`TEST_SCOPE_ENV`] gives every nextest test attempt a registry
+/// scope of its own. A scope is one IndentiaDB revision history with one
+/// head, and the test suites shared the tenant's:
 ///
-/// nextest numbers the tests running at one time `NEXTEST_TEST_GLOBAL_SLOT`,
-/// and two tests never hold the same slot at once. A scope per slot (and per
-/// run) therefore never has two writers, while tests that run one after the
-/// other in a slot still share it, as they shared the tenant before. A child
-/// process (the `arsenal` binary an integration test starts) inherits the
-/// variables and lands in the same scope. A pool given an explicit
+/// - The unit suites run eight test processes at once. They kept
+///   invalidating each other's commits on the shared head (40P01) and timed
+///   out on the pool, which failed hundreds of tests that pass alone.
+/// - The integration suites run one test at a time. Each new process loads
+///   the whole history every earlier test wrote, so the fastest test took
+///   0.4 s at the start of the run and 11 s three hundred tests later.
+///
+/// With a scope per attempt (`NEXTEST_ATTEMPT_ID`, which names the run, the
+/// test binary and the test, plus `NEXTEST_ATTEMPT` for retries), no scope
+/// has two writers and every test starts on an empty head. A child process
+/// (the `arsenal` binary an integration test starts) inherits the variables
+/// and lands in the same scope. A pool given an explicit
 /// [`PoolOptions::isolated`] scope keeps it. Production never sets the
-/// variable, and outside nextest the slot variables are absent.
-pub const TEST_SLOT_SCOPE_ENV: &str = "ARSENAL_STORE_SCOPE_PER_TEST_SLOT";
+/// variable, and outside nextest the attempt variables are absent.
+pub const TEST_SCOPE_ENV: &str = "ARSENAL_STORE_SCOPE_PER_TEST";
 
-fn test_slot_scope(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    var(TEST_SLOT_SCOPE_ENV).filter(|v| !v.is_empty() && v != "0")?;
-    let run = var("NEXTEST_RUN_ID").filter(|v| !v.is_empty())?;
-    let slot = var("NEXTEST_TEST_GLOBAL_SLOT").filter(|v| !v.is_empty())?;
-    Some(format!("nextest/{run}/slot/{slot}"))
+fn test_scope(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    var(TEST_SCOPE_ENV).filter(|v| !v.is_empty() && v != "0")?;
+    let attempt = var("NEXTEST_ATTEMPT_ID").filter(|v| !v.is_empty())?;
+    let try_no = var("NEXTEST_ATTEMPT")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "1".into());
+    Some(format!("nextest/{attempt}/{try_no}"))
 }
 
 struct Pool {
@@ -733,7 +739,7 @@ mod conflict_backoff_tests {
 }
 
 #[cfg(test)]
-mod test_slot_scope_tests {
+mod test_scope_tests {
     use super::*;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -746,24 +752,28 @@ mod test_slot_scope_tests {
     }
 
     #[test]
-    fn a_slot_gets_its_own_scope_per_run_only_when_asked() {
+    fn each_test_attempt_gets_its_own_scope_only_when_asked() {
         let all = [
-            (TEST_SLOT_SCOPE_ENV, "1"),
-            ("NEXTEST_RUN_ID", "run-a"),
-            ("NEXTEST_TEST_GLOBAL_SLOT", "3"),
+            (TEST_SCOPE_ENV, "1"),
+            ("NEXTEST_ATTEMPT_ID", "run-a:arsenal-backend$api::t"),
+            ("NEXTEST_ATTEMPT", "2"),
         ];
         assert_eq!(
-            test_slot_scope(env(&all)).as_deref(),
-            Some("nextest/run-a/slot/3")
+            test_scope(env(&all)).as_deref(),
+            Some("nextest/run-a:arsenal-backend$api::t/2")
+        );
+        // A first attempt need not carry the counter.
+        assert_eq!(
+            test_scope(env(&all[..2])).as_deref(),
+            Some("nextest/run-a:arsenal-backend$api::t/1")
         );
         // Not asked for: production and plain `cargo test` keep the tenant.
-        assert_eq!(test_slot_scope(env(&all[1..])), None);
+        assert_eq!(test_scope(env(&all[1..])), None);
         for off in ["", "0"] {
-            let asked_off = [(TEST_SLOT_SCOPE_ENV, off), all[1], all[2]];
-            assert_eq!(test_slot_scope(env(&asked_off)), None);
+            let asked_off = [(TEST_SCOPE_ENV, off), all[1], all[2]];
+            assert_eq!(test_scope(env(&asked_off)), None);
         }
         // Asked for, but not under nextest: nothing to key a scope on.
-        assert_eq!(test_slot_scope(env(&all[..2])), None);
-        assert_eq!(test_slot_scope(env(&[all[0], all[2]])), None);
+        assert_eq!(test_scope(env(&[all[0], all[2]])), None);
     }
 }
