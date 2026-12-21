@@ -183,7 +183,19 @@ pub fn segments(path: &str) -> Vec<&str> {
         .and_then(|rest| rest.rsplit_once("/manifests/"))
     {
         Some((image, reference)) if !image.is_empty() && !reference.contains('/') => {
-            return image.split('/').chain([reference]).collect();
+            // A tag is a folder holding its manifest, as the Artifactory
+            // layout of the registry lists it (`<image>/<tag>/manifest.json`),
+            // so the browser finds files and bytes per tag. A manifest known
+            // only by digest (a platform image of a list) stays a file of the
+            // image: the layout has no folder for it.
+            let folders = image.split('/').chain([reference]);
+            return if reference.contains(':') {
+                folders.collect()
+            } else {
+                folders
+                    .chain([crate::compat::oci_storage::MANIFEST_FILE])
+                    .collect()
+            };
         }
         _ => path,
     };
@@ -446,7 +458,7 @@ mod tests {
     fn oci_manifests_show_as_image_and_tag() {
         assert_eq!(
             segments("v2/lvmit/app/manifests/1.0"),
-            ["lvmit", "app", "1.0"]
+            ["lvmit", "app", "1.0", "manifest.json"]
         );
         assert_eq!(
             segments("/v2/app/manifests/sha256:abc"),
@@ -518,7 +530,15 @@ mod tests {
             (image.name.as_str(), image.files, image.stored),
             ("x", 2, 2000)
         );
-        assert!(image.children.is_empty(), "tags are files, not folders");
+        // Every tag is a folder with its manifest, the way the layout lists it.
+        assert_eq!(
+            image
+                .children
+                .iter()
+                .map(|t| (t.name.as_str(), t.files, t.bytes))
+                .collect::<Vec<_>>(),
+            [("1", 1, 1000), ("2", 1, 1000)]
+        );
     }
 
     #[test]
