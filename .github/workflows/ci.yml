@@ -974,7 +974,8 @@ jobs:
     # Measured locally per leg: ~2 min instrumented lib-test compile at -j4
     # (20-core aarch64 host; a 4-vCPU hosted runner is slower), ~2-4 min of
     # tests, plus the instrumented dependency graph when the cache misses.
-    timeout-minutes: 60
+    # 100 on a self-hosted runner (vars.LINUX_RUNNER), which two jobs share.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1158,7 +1159,9 @@ jobs:
       # log, instead of running into the 60-minute job ceiling.
       - name: Build instrumented test binaries
         id: build
-        timeout-minutes: 30
+        # 50 on a self-hosted runner (vars.LINUX_RUNNER): two Rust jobs share
+        # its cores there, and the router leg ran past 30 under that load.
+        timeout-minutes: ${{ vars.LINUX_RUNNER && 50 || 30 }}
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
@@ -1299,7 +1302,9 @@ jobs:
     # The acceptance bar for staying on PRs is 35 min and 12 GiB peak RSS;
     # 60 is headroom for a cold rust-cache, since a cancellation at the
     # ceiling wastes the whole run.
-    timeout-minutes: 60
+    # On a self-hosted runner (vars.LINUX_RUNNER) two such jobs share one
+    # machine and its cores, so the ceilings stretch; hosted runners keep 60.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs — see check-rust.
     # `tests != 'false'` fails open: an empty output (the gate died) runs it.
