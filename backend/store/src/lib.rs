@@ -271,6 +271,45 @@ mod contract {
             assert_eq!(r.rows[0].get::<bool, _>(0), expected);
         }
     }
+    /// Separate pools behave like separate processes: each holds its own view
+    /// and races the others for the one IndentiaDB head. Every autocommit
+    /// insert must land, however often it loses that race on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
+    async fn durable_registry_concurrent_autocommit_writers() {
+        const WRITERS: usize = 16;
+        const ROWS: usize = 20;
+        let url = std::env::var("INDENTIADB_URL").unwrap();
+        let scope = uuid::Uuid::new_v4().to_string();
+        let opts = PoolOptions::new().isolated(&scope);
+        async fn users(opts: &PoolOptions, url: &str) -> i64 {
+            query_scalar("SELECT count(*) FROM users")
+                .fetch_one(&opts.clone().connect(url).await.unwrap())
+                .await
+                .unwrap()
+        }
+        let before = users(&opts, &url).await;
+        let mut writers = Vec::new();
+        for w in 0..WRITERS {
+            let pool = opts.clone().connect(&url).await.unwrap();
+            writers.push(tokio::spawn(async move {
+                for r in 0..ROWS {
+                    let name = format!("writer-{w}-{r}");
+                    query("INSERT INTO users (username,email) VALUES ($1,$2)")
+                        .bind(&name)
+                        .bind(format!("{name}@example.invalid"))
+                        .execute(&pool)
+                        .await
+                        .map_err(|e| format!("{name}: {e}"))?;
+                }
+                Ok::<_, String>(())
+            }));
+        }
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+        assert_eq!(users(&opts, &url).await - before, (WRITERS * ROWS) as i64);
+    }
     #[tokio::test]
     #[ignore = "requires an isolated IndentiaDB tenant"]
     async fn durable_registry_queue() {

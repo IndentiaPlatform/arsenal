@@ -66,7 +66,8 @@ impl PoolOptions {
     }
     pub fn connect_lazy(self, url: &str) -> Result<StorePool> {
         let tenant = std::env::var("ARSENAL_TENANT").unwrap_or_default();
-        let remote = Remote::new(url, &tenant, self.scope.as_deref());
+        let slot = test_slot_scope(|key| std::env::var(key).ok());
+        let remote = Remote::new(url, &tenant, self.scope.as_deref().or(slot.as_deref()));
         let inner = Pool {
             permits: Arc::new(Semaphore::new(self.max as usize)),
             remote,
@@ -89,6 +90,29 @@ impl PoolOptions {
         Ok(pool)
     }
 }
+/// Opt-in: [`TEST_SLOT_SCOPE_ENV`] gives each concurrently running nextest
+/// test its own registry scope. The unit-test suite runs eight test processes
+/// against one IndentiaDB tenant. Every write in a tenant swaps the same head,
+/// so the processes kept invalidating each other's commits (40P01) and timing
+/// out on the pool, which failed hundreds of tests that each pass alone.
+///
+/// nextest numbers the tests running at one time `NEXTEST_TEST_GLOBAL_SLOT`,
+/// and two tests never hold the same slot at once. A scope per slot (and per
+/// run) therefore never has two writers, while tests that run one after the
+/// other in a slot still share it, as they shared the tenant before. A child
+/// process (the `arsenal` binary an integration test starts) inherits the
+/// variables and lands in the same scope. A pool given an explicit
+/// [`PoolOptions::isolated`] scope keeps it. Production never sets the
+/// variable, and outside nextest the slot variables are absent.
+pub const TEST_SLOT_SCOPE_ENV: &str = "ARSENAL_STORE_SCOPE_PER_TEST_SLOT";
+
+fn test_slot_scope(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    var(TEST_SLOT_SCOPE_ENV).filter(|v| !v.is_empty() && v != "0")?;
+    let run = var("NEXTEST_RUN_ID").filter(|v| !v.is_empty())?;
+    let slot = var("NEXTEST_TEST_GLOBAL_SLOT").filter(|v| !v.is_empty())?;
+    Some(format!("nextest/{run}/slot/{slot}"))
+}
+
 struct Pool {
     options: PoolOptions,
     remote: Result<Remote>,
@@ -476,7 +500,9 @@ impl StoreConnection {
             v.db.readonly = self.read_only;
             return v.statement(&query, args).await;
         }
-        for attempt in 0..4 {
+        let started = std::time::Instant::now();
+        let mut attempt = 0;
+        loop {
             self.start().await?;
             let result = self
                 .view
@@ -492,16 +518,40 @@ impl StoreConnection {
                 Ok(()) => return result,
                 Err(e) => {
                     self.abort();
-                    if attempt == 3
-                        || e.as_database_error().and_then(|d| d.code()).as_deref() != Some("40P01")
+                    let wait = conflict_backoff(attempt, uuid::Uuid::new_v4().as_u128());
+                    if e.as_database_error().and_then(|d| d.code()).as_deref() != Some("40P01")
+                        || started.elapsed() + wait > CONFLICT_RETRY_BUDGET
                     {
                         return Err(e);
                     }
+                    // abort() released the view lock, so the writer that won
+                    // the swap is not blocked while this one waits.
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
                 }
             }
         }
-        unreachable!()
     }
+}
+/// How long an autocommit statement keeps replaying after it lost the race
+/// for the single IndentiaDB head. Every writer swaps the same head, so under
+/// concurrent load a statement can lose many times in a row; replaying it at
+/// once, at most four times, as the store used to, mostly collided with the
+/// same rivals again and gave up within milliseconds.
+const CONFLICT_RETRY_BUDGET: Duration = Duration::from_secs(10);
+const CONFLICT_BACKOFF_BASE: Duration = Duration::from_millis(5);
+const CONFLICT_BACKOFF_CAP: Duration = Duration::from_millis(250);
+
+/// Wait before replaying attempt `attempt + 1`: a uniformly random share of an
+/// exponentially growing, capped window ("full jitter"), so writers that
+/// collided once spread out instead of retrying in lockstep. `random` is any
+/// uniformly distributed value; it is a parameter so the bounds are testable.
+fn conflict_backoff(attempt: u32, random: u128) -> Duration {
+    let window = CONFLICT_BACKOFF_BASE
+        .saturating_mul(1 << attempt.min(16))
+        .min(CONFLICT_BACKOFF_CAP);
+    let micros = window.as_micros().max(1);
+    Duration::from_micros((random % (micros + 1)) as u64)
 }
 pub trait Connection {
     fn begin(&mut self)
@@ -647,5 +697,73 @@ impl Listener {
             _=tokio::time::sleep(Duration::from_millis(500))=>{drop(self.pool.snapshot().await?);}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod conflict_backoff_tests {
+    use super::*;
+
+    fn window(attempt: u32) -> Duration {
+        CONFLICT_BACKOFF_BASE
+            .saturating_mul(1 << attempt.min(16))
+            .min(CONFLICT_BACKOFF_CAP)
+    }
+
+    #[test]
+    fn backoff_stays_inside_a_window_that_doubles_up_to_the_cap() {
+        for attempt in [0, 1, 2, 5, 6, 16, 17, 100, u32::MAX] {
+            let window = window(attempt);
+            assert!(window <= CONFLICT_BACKOFF_CAP);
+            assert_eq!(conflict_backoff(attempt, 0), Duration::ZERO);
+            assert_eq!(conflict_backoff(attempt, window.as_micros()), window);
+            for random in [1, 7_919, u64::MAX as u128, u128::MAX] {
+                assert!(conflict_backoff(attempt, random) <= window);
+            }
+        }
+        assert_eq!(window(0), CONFLICT_BACKOFF_BASE);
+        assert_eq!(window(1), CONFLICT_BACKOFF_BASE * 2);
+        assert_eq!(window(u32::MAX), CONFLICT_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn the_budget_allows_dozens_of_replays_at_the_capped_wait() {
+        assert!(CONFLICT_RETRY_BUDGET >= CONFLICT_BACKOFF_CAP * 20);
+    }
+}
+
+#[cfg(test)]
+mod test_slot_scope_tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn a_slot_gets_its_own_scope_per_run_only_when_asked() {
+        let all = [
+            (TEST_SLOT_SCOPE_ENV, "1"),
+            ("NEXTEST_RUN_ID", "run-a"),
+            ("NEXTEST_TEST_GLOBAL_SLOT", "3"),
+        ];
+        assert_eq!(
+            test_slot_scope(env(&all)).as_deref(),
+            Some("nextest/run-a/slot/3")
+        );
+        // Not asked for: production and plain `cargo test` keep the tenant.
+        assert_eq!(test_slot_scope(env(&all[1..])), None);
+        for off in ["", "0"] {
+            let asked_off = [(TEST_SLOT_SCOPE_ENV, off), all[1], all[2]];
+            assert_eq!(test_slot_scope(env(&asked_off)), None);
+        }
+        // Asked for, but not under nextest: nothing to key a scope on.
+        assert_eq!(test_slot_scope(env(&all[..2])), None);
+        assert_eq!(test_slot_scope(env(&[all[0], all[2]])), None);
     }
 }

@@ -1198,6 +1198,10 @@ jobs:
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
           AK_TESTS_REQUIRE_DB: "1"
+          # One registry scope per nextest slot (arsenal-store
+          # `test_slot_scope`): eight test processes on one tenant head
+          # invalidated each other's commits (40P01) and timed out the pool.
+          ARSENAL_STORE_SCOPE_PER_TEST_SLOT: "1"
           # External-tool tests must not skip in the legs that install
           # their required tools.
           AK_TESTS_REQUIRE_SQUASHFS: ${{ matrix.shard == 'services-1' && '1' || '' }}
