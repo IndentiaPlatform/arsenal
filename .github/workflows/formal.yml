@@ -27,7 +27,7 @@ concurrency:
 jobs:
   lake-build:
     name: Lean models build with no warnings
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     env:
       # elan, the Lean toolchain manager. Pinned to a release and verified by

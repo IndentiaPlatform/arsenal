@@ -59,8 +59,12 @@ fetch_token() {
 
   case "$registry" in
     ghcr.io)
-      response=$(curl -sS --proto '=https' --max-time 30 \
-        -H "Authorization: Bearer ${GHCR_TOKEN:-}" \
+      # ghcr's token endpoint takes a GitHub token as Basic credentials (as
+      # `docker login ghcr.io` sends it); a Bearer header is ignored, which
+      # only went unnoticed while every image read here was public.
+      local ghcr_auth=()
+      [[ -n "${GHCR_TOKEN:-}" ]] && ghcr_auth=(-u "x-access-token:${GHCR_TOKEN}")
+      response=$(curl -sS --proto '=https' --max-time 30 ${ghcr_auth[@]+"${ghcr_auth[@]}"} \
         "https://ghcr.io/token?service=ghcr.io&scope=repository:${name}:pull" 2>/dev/null) || return 1
       ;;
     docker.io)
@@ -68,7 +72,7 @@ fetch_token() {
       if [[ -n "${DOCKERHUB_USERNAME:-}" && -n "${DOCKERHUB_TOKEN:-}" ]]; then
         auth=(-u "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}")
       fi
-      response=$(curl -sS --proto '=https' --max-time 30 "${auth[@]}" \
+      response=$(curl -sS --proto '=https' --max-time 30 ${auth[@]+"${auth[@]}"} \
         "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${name}:pull" 2>/dev/null) || return 1
       ;;
     *)

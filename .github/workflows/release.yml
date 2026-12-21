@@ -55,7 +55,7 @@ env:
 jobs:
   release-preflight:
     name: Release identity preflight
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # p100 ~0.2m over 29 runs (2026-08..2026-11). A sparse checkout and a few
     # git/grep assertions: 10 is a floor, not a multiple.
     timeout-minutes: 10
@@ -237,7 +237,7 @@ jobs:
 
   preflight-evidence:
     name: Require a green Release Preflight for this commit
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # p100 ~0.2m over 26 runs (2026-08..2026-11).
     timeout-minutes: 5
     permissions:
@@ -286,7 +286,7 @@ jobs:
   candidate-certified:
     name: Require a release-candidate certification for this commit
     needs: [release-preflight]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # p100 ~0.5m over 21 runs (2026-08..2026-11).
     timeout-minutes: 10
     permissions:
@@ -386,7 +386,7 @@ jobs:
   resolve-candidate-digest:
     name: Resolve candidate image digest
     needs: [release-preflight, preflight-evidence, candidate-certified]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # docker-publish's wall time is dominated by the amd64 backend image build
     # on the self-hosted runners: with a cold buildx cache it legitimately
     # takes 60-90 min (arm64 finishes in ~9 min on GitHub-native runners).
@@ -750,7 +750,7 @@ jobs:
           && fromJSON(github.run_attempt) > 1
           && needs.candidate-certified.outputs.certified != 'true'
           && needs.release-gate.result != 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # No samples: this runs only on a re-run attempt, and is one echo.
     # 5 is a floor.
     timeout-minutes: 5
@@ -1063,7 +1063,7 @@ jobs:
 
   verify-images-published:
     name: 🐳 Verify Required Images Published
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       packages: read
     # Runs on a green build-binaries by default. The old `startsWith(github.ref,
@@ -1280,7 +1280,7 @@ jobs:
 
   release:
     name: Create Release
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # p100 ~1.5m over 24 runs (2026-08..2026-11). Network-bound (asset download,
     # cosign keyless signing, attestations, ~20 asset uploads), so 15 is a
     # floor for a slow Sigstore or uploads API rather than 2-3x.
@@ -1616,7 +1616,7 @@ jobs:
 
   promote-floating-tags:
     name: 🏷️ Promote Floating Tags
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Deliberately after `release`: the rule docker-publish enforces on the
     # other side is "a floating tag may only name a version with a published
     # GitHub Release", so the release object has to exist before the dispatch
@@ -1886,7 +1886,7 @@ jobs:
 
   sync-openapi-spec:
     name: 📘 Sync OpenAPI spec to the API repo
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Only after the Release exists: the sync tags the API repo with this
     # version, and a tag there starts an SDK publish. Nothing should carry this
     # version downstream before the release it describes is public.
@@ -1976,7 +1976,7 @@ jobs:
 
   release-announce:
     name: 📣 Announce the release
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # After the Release exists: the announcement links to it, and the announce
     # workflow refuses a tag with no published Release.
     needs: [release]
@@ -2030,7 +2030,7 @@ jobs:
 
   ami-build:
     name: 🖥️ Build the AMI
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     needs: [release]
     # Stable tags only (see above): a prerelease tag is the one carrying `-`,
     # the same test the `release` job uses for `prerelease:`.

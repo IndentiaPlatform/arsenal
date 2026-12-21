@@ -145,9 +145,18 @@ def check(ok, msg):
 
 unit = job("test-backend-unit-shard")
 build = step(unit, "Build instrumented test binaries")
-check(re.search(r"^        timeout-minutes: (\d+)$", build, re.M) is not None
-      and int(re.search(r"^        timeout-minutes: (\d+)$", build, re.M).group(1)) <= 30,
-      "unit shards: the instrumented build step has its own timeout of at most 30 minutes")
+# A literal ceiling, or `${{ vars.LINUX_RUNNER && <self-hosted> || <hosted> }}`
+# when a self-hosted runner shares its cores between two Rust jobs.
+def step_timeouts(body):
+    m = re.search(r"^        timeout-minutes: (\d+)$", body, re.M)
+    if m:
+        return int(m.group(1)), int(m.group(1))
+    m = re.search(r"^        timeout-minutes: \$\{\{ vars\.LINUX_RUNNER && (\d+) \|\| (\d+) \}\}$", body, re.M)
+    return (int(m.group(2)), int(m.group(1))) if m else (None, None)
+
+hosted, self_hosted = step_timeouts(build)
+check(hosted is not None and hosted <= 30 and self_hosted <= 60,
+      "unit shards: the instrumented build step has its own timeout of at most 30 minutes (60 self-hosted)")
 check(build.count("scripts/ci/memory-cap.sh") >= 2,
       "unit shards: the lib and bins instrumented builds run under memory-cap.sh")
 check("Add swap" in unit and "memory-watch.sh start" in unit and "memory-watch.sh report" in unit,

@@ -73,7 +73,7 @@ permissions:
 jobs:
   preflight:
     name: Pre-tag readiness
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       # `inputs.ref || github.ref` rather than an input default: a
       # workflow_dispatch `default:` is a literal string, so `${{ github.ref }}`

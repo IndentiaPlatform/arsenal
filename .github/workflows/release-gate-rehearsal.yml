@@ -177,7 +177,7 @@ jobs:
     # first step below, where a missing value is a named error instead of a
     # confusing 404 from the registry.
     if: inputs.mode == 'release-gate'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -318,7 +318,7 @@ jobs:
   verify-published-attestations:
     name: Published-Attestation Gate (Rehearsal)
     if: inputs.mode == 'published-attestations'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     # The same read-only set `verify-published` runs with, for the same
     # reasons: contents for the checkout, packages for the ghcr manifest

@@ -139,7 +139,7 @@ jobs:
   # and failed listing. Independent of the arms below, like `tests`.
   changes:
     name: 🔍 Docs-Only Gate
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -442,7 +442,7 @@ jobs:
   # base) — not from attacker-influenced checkout content.
   release-bump:
     name: 🔍 Release-Bump Gate
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -583,7 +583,7 @@ jobs:
     # every merge. Hosted it has no sccache and a 4-vCPU / 16 GB VM; the
     # estimate is 10-15 min cold, and the rust-cache below is saved from
     # `main` so PR runs are warm.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # 30, not 20: a cold rust-cache is a full `cargo clippy` of the
     # dependency graph, and the job has been cancelled at 20 with every step
     # green, once inside the cache-save step itself (#3944). A cancellation
@@ -842,7 +842,7 @@ jobs:
   # change. It runs and may skip exactly when Check Rust does.
   windows-cross-check:
     name: 🪟 Windows Cross-Check
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Always cold (no rust-cache, see below): 6-11 minutes for the check,
     # plus at most 2 x 6 minutes of package download on a slow mirror and
     # about a minute to unpack. 40 leaves headroom over that ~24-minute
@@ -970,11 +970,12 @@ jobs:
   # skipped by design.
   test-backend-unit-shard:
     name: 🧪 Unit Tests (${{ matrix.shard }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Measured locally per leg: ~2 min instrumented lib-test compile at -j4
     # (20-core aarch64 host; a 4-vCPU hosted runner is slower), ~2-4 min of
     # tests, plus the instrumented dependency graph when the cache misses.
-    timeout-minutes: 60
+    # 100 on a self-hosted runner (vars.LINUX_RUNNER), which two jobs share.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1158,7 +1159,9 @@ jobs:
       # log, instead of running into the 60-minute job ceiling.
       - name: Build instrumented test binaries
         id: build
-        timeout-minutes: 30
+        # 50 on a self-hosted runner (vars.LINUX_RUNNER): two Rust jobs share
+        # its cores there, and the router leg ran past 30 under that load.
+        timeout-minutes: ${{ vars.LINUX_RUNNER && 50 || 30 }}
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
@@ -1293,13 +1296,15 @@ jobs:
   # false (see that job), and `rust`/`bump_only` skip it as before.
   test-backend-integration:
     name: 🧪 Backend Integration Tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Hosted estimate 25-35 min cold (the pool run was ~2 min of test-crate
     # compile and ~6 min of serial tests on a warm persistent target dir).
     # The acceptance bar for staying on PRs is 35 min and 12 GiB peak RSS;
     # 60 is headroom for a cold rust-cache, since a cancellation at the
     # ceiling wastes the whole run.
-    timeout-minutes: 60
+    # On a self-hosted runner (vars.LINUX_RUNNER) two such jobs share one
+    # machine and its cores, so the ceilings stretch; hosted runners keep 60.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs — see check-rust.
     # `tests != 'false'` fails open: an empty output (the gate died) runs it.
@@ -1783,7 +1788,7 @@ jobs:
   # CONTRACT_FILTER or the integration targets named below.
   workflow-contracts:
     name: 🧾 Workflow Contract Tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     needs: [changes, release-bump]
     if: ${{ !cancelled() && needs.changes.outputs.rust == 'false' && needs.changes.outputs.workflow_contracts != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1903,7 +1908,7 @@ jobs:
   # to run; any other skip, and every failure or cancellation, fails.
   test-backend-unit:
     name: 🧪 Backend Unit Tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     needs: [changes, release-bump, test-backend-unit-shard, test-backend-integration]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1930,7 +1935,7 @@ jobs:
 
   shell-tests:
     name: 🐚 Shell Tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     needs: changes
     # Skip on docs-only PRs — see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
@@ -2662,7 +2667,7 @@ jobs:
   # no branch-protection change is needed for it to block.
   version-pin-bump:
     name: 🔖 Version Pin Bump
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # PR-only: the question is whether THIS BRANCH moved a component's sources
     # without bumping its VERSION, which needs a base ref to diff against.
     if: ${{ github.event_name == 'pull_request' }}
@@ -2723,7 +2728,7 @@ jobs:
     name: 🐹 Go Floor Agreement
     needs: detect-changes
     if: ${{ !cancelled() && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2748,7 +2753,7 @@ jobs:
     name: 🐹 Scanner Adapter (Go)
     needs: changes
     if: ${{ needs.changes.outputs.scanner_adapter != 'false' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -2810,7 +2815,7 @@ jobs:
   # required context; CI Complete is.
   coverage-gates:
     name: 📊 Code Coverage
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # The unit-test legs only, not the `test-backend-unit` aggregate: the
     # integration suites contribute no coverage, and waiting for them would
@@ -3299,7 +3304,7 @@ jobs:
     # The in-cluster suites (e2e.yml, cache-correctness, concurrency, the
     # scheduled trivy scan) stay on ak-e2e-runners; scheduled-tests.yml's
     # nightly smoke moved here too, onto a prebuilt image (#4723).
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Depend on the required fast-CI gates as well as the image build so a
     # known-red Check Rust or unit-test run never launches smoke. Smoke only
     # runs when all three succeeded; if the backend image was skipped (no
@@ -3439,7 +3444,7 @@ jobs:
   # queue should spend its slots on the checks it waits for.
   detect-changes:
     name: 🔍 Detect Changes
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 8
     if: ${{ github.event_name != 'merge_group' }}
     permissions:
@@ -3498,7 +3503,7 @@ jobs:
     # (20260907) reports 145 GB with 86 GB free before any cleanup (same
     # release/1.10.x job), against a build that holds the cooked target
     # dir, the loaded image and a ~505 MB gzipped tarball.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # The release profile's cold-cook worst case (60-90 min on a hosted
     # runner, per the schedule note in docker-publish.yml) set this ceiling.
     # The `ci` cook is cached by the Warm CI Image Cache job (see the build
@@ -3642,7 +3647,7 @@ jobs:
   # rest of the container chain: CI Complete does not wait for it.
   warm-ci-image-cache:
     name: 🐳 Warm CI Image Cache
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     needs: [detect-changes]
     if: ${{ !cancelled() && github.repository == 'IndentiaPlatform/arsenal' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.backend == 'true' }}
@@ -3685,7 +3690,7 @@ jobs:
     # GitHub-hosted for the same reason as build-backend-image above; a
     # small UBI image (docker-publish.yml built it in ~1 min on ubuntu-24.04
     # before #4206) that needs no pool.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     needs: [changes, detect-changes]
     # Its own filter on every event (its Dockerfile and the one script the
@@ -3730,7 +3735,7 @@ jobs:
 
   security-audit:
     name: 🔒 Security Audit
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     needs: changes
     # Skip on docs-only PRs — see check-rust. (Docs-only PRs never change
@@ -3756,7 +3761,7 @@ jobs:
 
   ci-complete:
     name: ✅ CI Complete
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # Not smoke-e2e, build-backend-image or build-openscap-image: they are
     # advisory (see the container-chain note in the step below), and a
