@@ -245,6 +245,7 @@ expect "release notes, non-markdown"               "true false false false"  pul
 expect "docs/ non-markdown asset"                  "true false false false"  pull_request docs/audits/diagram.png
 expect "a shell gate no Rust job runs"             "true false false false"  pull_request scripts/ci/check-conflict-markers.sh scripts/ci/test-check-conflict-markers.sh
 expect "release scripts"                           "true false false false"  pull_request scripts/release/create-release-line.sh
+expect "the GitLab pipeline (arm64 images)"           "true false false false"  pull_request .gitlab-ci.yml scripts/ci/join-arch-images.sh
 expect "CI-only mix plus docs"                     "true false false false"  pull_request scripts/ci/test-foo.sh CHANGELOG.md docs/x.png
 expect "ci.yml itself (contract tests, #6115)"     "true false false false"  pull_request .github/workflows/ci.yml
 expect "another workflow (contract tests)"         "true false false false"  pull_request .github/workflows/docker-publish.yml
