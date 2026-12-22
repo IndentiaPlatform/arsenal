@@ -32,9 +32,9 @@ for details and the production checklist.
 > Community Edition** — this is no longer a time-limited trial, and no license
 > key is required. The bundled database is
 > `ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f`, pinned by commit so
-> every `docker compose up` runs the same build. The image is public, for
-> amd64 and arm64, and needs no login. Set `INDENTIADB_IMAGE` to use another build
-> or a mirror.
+> every `docker compose up` runs the same build, on amd64 and arm64. If the
+> package is not public for your account, run `docker login ghcr.io` first. Set
+> `INDENTIADB_IMAGE` to use another build or a mirror.
 
 ## Rust distribution highlights
 
