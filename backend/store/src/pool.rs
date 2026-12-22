@@ -217,6 +217,12 @@ impl StorePool {
                 #[cfg(feature = "test-support")]
                 waiters: std::sync::atomic::AtomicUsize::new(0),
                 events: self.0.events.clone(),
+                // Its own read engines and published state: a snapshot read
+                // checks the state against the IndentiaDB head, so a write
+                // through `self` is never missed.
+                published: std::sync::Mutex::new(None),
+                readers: std::sync::Mutex::new(vec![]),
+                reader_permits: Arc::new(Semaphore::new(READERS)),
             }),
             #[cfg(feature = "test-support")]
             None,
