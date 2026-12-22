@@ -54,9 +54,18 @@ docker compose up -d --no-build
 wait_ready
 
 echo "== sign in"
+sign_in() {
+  jq -n --arg p "$1" '{username: "admin", password: $p}' |
+    curl -fsSk "$base/api/v1/auth/login" -H 'Content-Type: application/json' -d @- | jq -er .access_token
+}
 password=$(docker compose exec -T backend head -n1 /data/storage/admin.password)
-token=$(jq -n --arg p "$password" '{username: "admin", password: $p}' |
-  curl -fsSk "$base/api/v1/auth/login" -H 'Content-Type: application/json' -d @- | jq -er .access_token)
+token=$(sign_in "$password")
+# The API stays locked until the generated password is replaced.
+new_password="Smoke-$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')-9"
+jq -n --arg c "$password" --arg n "$new_password" '{current_password: $c, new_password: $n}' |
+  curl -fsSk -H "Authorization: Bearer $token" "$base/api/v1/users/me/password" \
+    -H 'Content-Type: application/json' -o /dev/null -d @-
+token=$(sign_in "$new_password")
 auth=(-H "Authorization: Bearer $token")
 
 echo "== web UI"
