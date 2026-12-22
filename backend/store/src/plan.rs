@@ -457,6 +457,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bak_rpm_repodata_depth\(id\)","COALESCE((SELECT CAST(value AS INTEGER) FROM repository_config WHERE repository_id=repositories.id AND key='repodata_depth'),0)"),
  (r"(?i)\bak_rpm_repodata_depth\((\$\d+|[\w.]+)\)","COALESCE((SELECT CAST(value AS INTEGER) FROM repository_config WHERE repository_id=$1 AND key='repodata_depth'),0)"),
  (r"(?i)\bto_jsonb\(\s*(\$\d+|[\w.]+)::bool(?:ean)?\s*\)","json(CASE WHEN $1 IS NULL THEN 'null' WHEN $1 THEN 'true' ELSE 'false' END)"),
+ (r"(?i)(@\d+@\s*,\s*)(\$\d+)::jsonb\b","${1}json($2)"),
  (r"(?i)::\s*(?:double precision|character varying|timestamp with time zone|[a-z_][a-z0-9_]*)(?:\[\])?",""),
  (r"\$([0-9]+)","?${1}"),
  (r"(?i)\bFOR\s+(?:NO KEY UPDATE|UPDATE|KEY SHARE|SHARE)(?:\s+OF\s+[a-z0-9_,]+)?(?:\s+(?:SKIP LOCKED|NOWAIT))?\s*(?:;|$|\))"," )ENDLOCK"),
@@ -486,8 +487,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\b([\w.]+|lower\([\w.]+\))\s+LIKE\s+ANY\s*\((\?\d+|json_array\([^)]*\))\)","EXISTS(SELECT 1 FROM json_each($2) AS patterns WHERE $1 LIKE patterns.value)"),
  (r"(?i)=\s*ANY\s*\(([\w.]+)\)"," IN (SELECT value FROM json_each($1))"),
  (r"(?i)\bto_jsonb\s*\(","json_quote("),
- (r"(?i)\bjsonb_set\(([\w.]+),\s*(@\d+@),\s*(\?\d+|@\d+@)\s*\)","json_set($1,$2,json($3))"),
- (r"(?i)\bjsonb_set\s*\(","json_set("),
  (r"(?i)\barray_length\(([\w.?]+),\s*1\)","nullif(json_array_length($1),0)"),
  (r"(?i)\bcardinality\(","json_array_length("),
  (r"(?i)\b(select\s+(?:distinct\s+)?(?:\?\d+,\s*)?)unnest\((\?\d+)\)(\s*,\s*\?\d+)?\s+on conflict","${1}value$3 FROM json_each($2) WHERE true ON CONFLICT"),
@@ -519,7 +518,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bFROM information_schema.tables\b","FROM (SELECT name AS table_name, 'public' AS table_schema, 'BASE TABLE' AS table_type FROM registry_catalog WHERE type='table')"),
  (r"(?i)\bAT TIME ZONE @\d+@",""),
  (r"(?i)\bFROM unnest\(([\w.]+)\) (?:AS )?(\w+)","FROM (SELECT value AS $2 FROM json_each($1))"),
- (r"(?i)\bjson_set\(([\w.]+),\s*(@\d+@),","json_set($1,'$.'||replace(trim($2,'{}'),',','.'),"),
  (r"(?i)\b([\w.]+)\s*#>>\s*(@\d+@)","registry_json_path($1,$2)"),
  (r"(?i)\bsubstr\(trim\(([\w.]+),1,\s*(@\d+@)\),\s*length\((\?\d+)\)\)","substr(trim($1,$2),1,length($3))"),
  (r"(?i)\bFROM nexus_ldap_config ON CONFLICT","FROM nexus_ldap_config WHERE true ON CONFLICT"),
@@ -618,9 +616,6 @@ pub fn lower(sql: &str) -> String {
     SLOT.replace_all(&q, |c: &regex::Captures<'_>| {
         let literal = &literals[c[2].parse::<usize>().unwrap()];
         match c.get(1) {
-            // The matcher treats backslashes literally in LIKE. An
-            // explicit escape must be exactly one character there.
-            Some(_) if literal == "''" => String::new(),
             Some(prefix) => format!("{}{literal}", prefix.as_str()),
             None => literal.clone(),
         }

@@ -990,3 +990,182 @@ fn catalog_winner_is_independent_of_upload_order() {
         assert_eq!(winner.get::<i32, _>(1), 10);
     }
 }
+
+#[test]
+fn like_escapes_with_a_backslash_unless_told_otherwise() {
+    let mut v = View::new().unwrap();
+    let result = v
+        .run(
+            r"SELECT 'w/b_1.txt' LIKE $1, 'w/bx1.txt' LIKE $1, 'W/B_1.TXT' ILIKE $1,
+                     'b%1' LIKE 'b\%1', 'bx1' LIKE 'b\%1',
+                     'a\b' LIKE 'a\b' ESCAPE '', 'a\b' LIKE 'a\b', 'a!b' LIKE 'a!!b' ESCAPE '!',
+                     (SELECT bool_and('b_1' LIKE p) FROM unnest($2::text[]) p) IS NOT FALSE",
+            vec![
+                r"w/b\_1.txt".to_string().encode(),
+                vec![r"b\_1".to_string()].encode(),
+            ],
+        )
+        .unwrap();
+    for (i, expected) in [true, false, true, true, false, true, false, true, true]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(result.rows[0].get::<bool, _>(i), expected, "check {i}");
+    }
+}
+
+#[test]
+fn nested_json_fields_are_read_back_and_rewritten() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let id = package(&mut v, &repo, "servers/a/1/server.json").unwrap();
+    let doc = serde_json::json!({"ingest": {"unresolved": [{"error": "x"}], "at": "t"}});
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id,format,metadata) VALUES($1,'mcp',$2)",
+        vec![id.encode(), doc.encode()],
+    )
+    .unwrap();
+    let read = |v: &mut View| {
+        let row = v
+            .run(
+                "SELECT m.metadata->'ingest'->'unresolved', m.metadata->'ingest'->>'reResolveAttemptedAt' \
+                 FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id WHERE a.id = $1",
+                vec![id.encode()],
+            )
+            .unwrap()
+            .rows
+            .remove(0);
+        (
+            row.get::<Option<serde_json::Value>, _>(0),
+            row.get::<Option<String>, _>(1),
+        )
+    };
+    assert_eq!(
+        read(&mut v),
+        (Some(serde_json::json!([{"error": "x"}])), None)
+    );
+    for drop_ingest in [false, true] {
+        if drop_ingest {
+            v.run(
+                "UPDATE artifact_metadata SET metadata = CASE WHEN a.name = 'other' \
+                   THEN jsonb_set(jsonb_set(metadata, '{packages}', '[]'), '{ingest,unresolved}', '[]') \
+                   ELSE metadata - 'ingest' END \
+                 FROM artifacts a WHERE a.id = artifact_metadata.artifact_id AND a.repository_id = $1",
+                vec![repo.encode()],
+            )
+            .unwrap();
+            assert_eq!(read(&mut v), (None, None));
+        }
+        v.run(
+            "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{ingest}', \
+             COALESCE(metadata->'ingest', '{}'::jsonb) || jsonb_build_object( \
+               'unresolved', $2::jsonb, 'reResolveAttemptedAt', now()::text)) \
+             WHERE artifact_id = $1",
+            vec![id.encode(), serde_json::json!([{"error": "y"}]).encode()],
+        )
+        .unwrap();
+        let (unresolved, at) = read(&mut v);
+        assert_eq!(unresolved, Some(serde_json::json!([{"error": "y"}])));
+        assert!(at.is_some(), "without ingest: {drop_ingest}");
+    }
+}
+
+#[test]
+fn a_purged_mcp_version_is_a_duplicate_key() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "mcp");
+    let publish = |v: &mut View| {
+        v.run(
+            "INSERT INTO artifacts (repository_id,path,name,version,size_bytes,checksum_sha256,storage_key,content_type) \
+             VALUES($1,'servers/a/1/server.json','a','1',2,$2,'k','application/json')",
+            vec![repo.encode(), "b".repeat(64).encode()],
+        )
+    };
+    publish(&mut v).unwrap();
+    v.run("DELETE FROM artifacts", vec![]).unwrap();
+    let err = publish(&mut v).err().unwrap();
+    let fault = err.as_database_error().unwrap();
+    assert!(fault.is_unique_violation(), "{err}");
+    assert!(err.to_string().contains("duplicate key"), "{err}");
+}
+
+#[test]
+fn aql_build_rows_unfold_the_published_modules() {
+    let mut v = View::new().unwrap();
+    let body = serde_json::json!({"modules": [{
+        "artifacts": [{"sha256": "AA"}, {"name": "no checksum"}],
+        "dependencies": [{"sha1": "BB"}]
+    }]});
+    let sql = r#"SELECT name, number, sha256, owner, dep FROM ( SELECT b.name, b.build_number::text AS number, ba.checksum_sha256 AS sha256, b.created_by AS owner, false AS dep FROM builds b JOIN build_artifacts ba ON ba.build_id = b.id UNION SELECT c.name, c.number, lower(a->>'sha256'), c.created_by, false FROM compat_build_info c, jsonb_array_elements(CASE jsonb_typeof(c.body->'modules') WHEN 'array' THEN c.body->'modules' ELSE '[]'::jsonb END) m, jsonb_array_elements(CASE jsonb_typeof(m->'artifacts') WHEN 'array' THEN m->'artifacts' ELSE '[]'::jsonb END) a WHERE a->>'sha256' IS NOT NULL UNION SELECT c.name, c.number, lower(COALESCE(d->>'sha256', d->>'sha1')), c.created_by, true FROM compat_build_info c, jsonb_array_elements(CASE jsonb_typeof(c.body->'modules') WHEN 'array' THEN c.body->'modules' ELSE '[]'::jsonb END) m, jsonb_array_elements(CASE jsonb_typeof(m->'dependencies') WHEN 'array' THEN m->'dependencies' ELSE '[]'::jsonb END) d WHERE COALESCE(d->>'sha256', d->>'sha1') IS NOT NULL ) rows WHERE (SELECT bool_and(name LIKE p) FROM unnest($1::text[]) p) IS NOT FALSE"#
+        .replace(
+            "compat_build_info c",
+            "(SELECT 'b_1' AS name, '1' AS number, $2::jsonb AS body, NULL AS created_by) c",
+        );
+    let mut rows: Vec<(String, bool)> = v
+        .run(
+            &sql,
+            vec![vec![r"b\_%".to_string()].encode(), body.encode()],
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| (r.get(2), r.get(4)))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [("aa".to_string(), false), ("bb".to_string(), true)]);
+}
+
+#[test]
+fn jsonb_set_follows_the_path_and_keeps_documents() {
+    let mut v = View::new().unwrap();
+    let doc = serde_json::json!({"a": {"b": 1}, "list": [1, 2], "text": "plain"});
+    for (expr, want) in [
+        (
+            "jsonb_set($1, '{a,b}', '2')",
+            serde_json::json!({"a": {"b": 2}, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set(jsonb_set($1, '{list}', '[]'), '{a,c}', $2)",
+            serde_json::json!({"a": {"b": 1, "c": {"k": "v"}}, "list": [], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', COALESCE($1->'none', '{}'::jsonb) || jsonb_build_object('k', $2::jsonb))",
+            serde_json::json!({"a": {"k": {"k": "v"}}, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', $1->'text')",
+            serde_json::json!({"a": "plain", "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{list,-1}', to_jsonb('x'::text))",
+            serde_json::json!({"a": {"b": 1}, "list": [1, "x"], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', to_jsonb(true::boolean))",
+            serde_json::json!({"a": true, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', 'null'::jsonb)",
+            serde_json::json!({"a": null, "list": [1, 2], "text": "plain"}),
+        ),
+        // No parent, or a new key that may not be created: unchanged.
+        ("jsonb_set($1, '{none,b}', '2')", doc.clone()),
+        ("jsonb_set($1, '{new}', '2', false)", doc.clone()),
+    ] {
+        let got: serde_json::Value = v
+            .run(
+                &format!("SELECT {expr}, $2"),
+                vec![doc.encode(), serde_json::json!({"k": "v"}).encode()],
+            )
+            .unwrap_or_else(|e| panic!("{expr}: {e}"))
+            .rows[0]
+            .get(0);
+        assert_eq!(got, want, "{expr}");
+    }
+    let none: Option<serde_json::Value> = v
+        .run("SELECT jsonb_set($1, '{a}', NULL)", vec![doc.encode()])
+        .unwrap()
+        .rows[0]
+        .get(0);
+    assert_eq!(none, None);
+}

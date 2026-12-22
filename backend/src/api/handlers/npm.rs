@@ -6570,24 +6570,45 @@ struct NpmVersionToPublish {
 /// `version_data.dist`), and emitted in packuments so clients that verify
 /// `shasum` or expect a SHA-512 SRI get one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NpmServerDist {
+pub(crate) struct NpmServerDist {
     shasum: String,
     integrity: String,
 }
 
-impl NpmServerDist {
-    fn of(bytes: &[u8]) -> Self {
+/// Computes an [`NpmServerDist`] from a tarball that is read in pieces.
+#[derive(Default)]
+pub(crate) struct NpmDistHasher {
+    sha1: sha1::Sha1,
+    sha512: sha2::Sha512,
+}
+
+impl NpmDistHasher {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         use sha2::Digest as _;
-        Self {
-            shasum: hex::encode(sha1::Sha1::digest(bytes)),
+        self.sha1.update(bytes);
+        self.sha512.update(bytes);
+    }
+
+    pub(crate) fn finish(self) -> NpmServerDist {
+        use sha2::Digest as _;
+        NpmServerDist {
+            shasum: hex::encode(self.sha1.finalize()),
             integrity: format!(
                 "sha512-{}",
-                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+                base64::engine::general_purpose::STANDARD.encode(self.sha512.finalize())
             ),
         }
     }
+}
 
-    fn to_json(&self) -> serde_json::Value {
+impl NpmServerDist {
+    fn of(bytes: &[u8]) -> Self {
+        let mut hasher = NpmDistHasher::default();
+        hasher.update(bytes);
+        hasher.finish()
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({ "shasum": self.shasum, "integrity": self.integrity })
     }
 

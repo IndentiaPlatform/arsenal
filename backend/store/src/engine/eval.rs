@@ -306,10 +306,12 @@ impl Engine {
                 if v.null() || p.null() {
                     return Ok(Cell::Null);
                 }
-                let esc = escape_char
-                    .as_ref()
-                    .and_then(|v| v.value.clone().into_string())
-                    .and_then(|s| s.chars().next());
+                // A backslash escapes unless the statement says otherwise;
+                // `ESCAPE ''` turns escaping off.
+                let esc = match escape_char {
+                    None => Some('\\'),
+                    Some(v) => v.value.clone().into_string().and_then(|s| s.chars().next()),
+                };
                 (like(&v.text()?, &p.text()?, esc)? ^ negated).encode()
             }
             E::RLike {

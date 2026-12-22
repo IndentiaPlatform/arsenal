@@ -104,6 +104,15 @@ pub(super) fn headings(c: &Context, p: &[SelectItem]) -> Result<Names> {
     }
     Ok(Arc::new(names))
 }
+/// The table function that yields one row per array element.
+const ELEMENTS: &str = "jsonb_array_elements";
+/// A function that returns one unnamed column takes the table alias as the
+/// column's name: `unnest(xs) p` is read as `p`.
+fn name_element(rel: &mut Relation, alias: Option<&TableAlias>) {
+    if let Some(alias) = alias.filter(|a| a.columns.is_empty()) {
+        rel.names = Arc::new(vec![name(&alias.name)]);
+    }
+}
 fn rename(rel: &mut Relation, alias: &TableAlias) -> Result<()> {
     if !alias.columns.is_empty() {
         if alias.columns.len() != rel.names.len() {
@@ -296,7 +305,11 @@ impl Engine {
                         return Err(invalid("table argument"));
                     };
                     let value = self.eval(c, expr)?;
-                    self.table_fn(&key, value)?
+                    let mut rel = self.table_fn(&key, value)?;
+                    if key == ELEMENTS {
+                        name_element(&mut rel, alias.as_ref());
+                    }
+                    rel
                 } else if let Some(v) = self.ctes.get(&key) {
                     v.clone()
                 } else if key == "registry_catalog" {
@@ -332,6 +345,18 @@ impl Engine {
                     }
                 };
                 (key, alias, rel)
+            }
+            TableFactor::UNNEST {
+                array_exprs,
+                alias,
+                with_offset: false,
+                with_ordinality: false,
+                ..
+            } if array_exprs.len() == 1 => {
+                let value = self.eval(c, &array_exprs[0])?;
+                let mut elements = self.table_fn(ELEMENTS, value)?;
+                name_element(&mut elements, alias.as_ref());
+                ("unnest".into(), alias, elements)
             }
             _ => return Err(invalid(format!("unsupported relation {src}"))),
         };
@@ -378,6 +403,16 @@ impl Engine {
                     _ => {}
                 }
                 vec!["key", "value"]
+            }
+            ELEMENTS => {
+                match scalar::json_value(&v)? {
+                    serde_json::Value::Array(a) => {
+                        rows.extend(a.iter().map(|v| vec![scalar::json_cell(v)]))
+                    }
+                    _ if v.null() => {}
+                    _ => return Err(invalid("cannot extract elements from a scalar or object")),
+                }
+                vec!["value"]
             }
             "registry_columns" => {
                 if !v.null()
