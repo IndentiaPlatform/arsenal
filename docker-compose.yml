@@ -42,7 +42,7 @@ services:
   indentiadb:
     # Pinned to one IndentiaDB build by commit. Override with INDENTIADB_IMAGE,
     # for example to pull it from a mirror inside an air-gapped enclave.
-    image: ${INDENTIADB_IMAGE:-ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9}
+    image: ${INDENTIADB_IMAGE:-ghcr.io/indentiaplatform/indentiadb:07de0963669eafa89e2cd3d57d2b2bc798ac4ef3}
     container_name: arsenal-indentiadb
     environment:
       # Credentials for IndentiaDB's own admin interfaces. Arsenal does not use

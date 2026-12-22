@@ -3,13 +3,16 @@
 set -euo pipefail
 
 binary="${INDENTIADB_TEST_BINARY:-}"
+search_api=true
 if [[ -n "$binary" ]]; then
   if [[ ! -x "$binary" ]]; then
     echo "INDENTIADB_TEST_BINARY is not executable: $binary" >&2
     exit 1
   fi
 else
-  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9}"
+  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:07de0963669eafa89e2cd3d57d2b2bc798ac4ef3}"
+  # The Community Edition image has no search API (port 9200).
+  search_api=false
   binary="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/indentiagraph"
   container=""
   cleanup() {
@@ -47,7 +50,7 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  printf 'IG_BIN=%s\n' "$binary" >> "$GITHUB_ENV"
+  printf 'IG_BIN=%s\nINDENTIADB_TEST_SEARCH_API=%s\n' "$binary" "$search_api" >> "$GITHUB_ENV"
 else
   printf '%s\n' "$binary"
 fi

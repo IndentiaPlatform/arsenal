@@ -31,7 +31,7 @@ for details and the production checklist.
 > **IndentiaDB Community Edition.** Arsenal works with the free **IndentiaDB
 > Community Edition** — this is no longer a time-limited trial, and no license
 > key is required. The bundled database is
-> `ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9`, pinned by commit so
+> `ghcr.io/indentiaplatform/indentiadb:07de0963669eafa89e2cd3d57d2b2bc798ac4ef3`, pinned by commit so
 > every `docker compose up` runs the same build. If the package is not public
 > for your account, run `docker login ghcr.io` first. Set `INDENTIADB_IMAGE` to
 > use another build or a mirror.

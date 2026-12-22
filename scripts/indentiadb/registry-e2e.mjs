@@ -19,6 +19,14 @@ const withImport = ['--import', '--import-index'].includes(process.argv[2]);
 const withIndex = ['--with-index', '--import-index'].includes(process.argv[2]);
 if (process.argv[2] && !command && !withIndex && !withImport) throw Error('Unknown registry test mode');
 if (command && !command.length) throw Error('Expected a command after --with-engine');
+// IndentiaDB Community Edition has no search API. install-test-engine.sh says so
+// when it takes the engine from the Community image. The modes without the index
+// cover everything else, so an index run has nothing left to test there.
+if (withIndex && process.env.INDENTIADB_TEST_SEARCH_API === 'false') {
+  if (withImport) for await (const chunk of process.stdin) void chunk;
+  console.log('::notice title=Index run skipped::' + process.argv[2] + ' needs the search API, which IndentiaDB Community Edition does not have.');
+  process.exit(0);
+}
 const arsenal = resolve(process.env.ARSENAL_TEST_BIN || 'target/debug/arsenal');
 const work = await mkdtemp(join(tmpdir(), 'arsenal-store-'));
 const loopback = '127.0.0.1';
