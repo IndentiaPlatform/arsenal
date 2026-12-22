@@ -674,6 +674,7 @@ pub mod packages;
 pub mod pacman;
 pub mod peer;
 pub mod peer_instance_labels;
+pub mod peer_transfers;
 pub mod peers;
 pub mod permissions;
 pub mod plugins;
@@ -3335,6 +3336,8 @@ mod replication_peer_identity_gate_5455 {
         ("api/handlers/pypi.rs", 1),
         ("api/handlers/repositories.rs", 2),
         ("api/handlers/upload.rs", 1),
+        // Lists what a peer sends on the transfer board.
+        ("api/middleware/transfer_watch.rs", 1),
     ];
 
     /// `(file, fn)` of every replication exemption: each must decide through

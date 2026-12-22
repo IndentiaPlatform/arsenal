@@ -209,3 +209,4 @@ pub mod metrics_history;
 pub mod metrics_service;
 pub mod scheduler_service;
 pub mod sync_worker;
+pub mod transfer_board;

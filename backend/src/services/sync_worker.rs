@@ -15,6 +15,7 @@ use crate::services::cluster_work::{Claimed, WorkerIdentity};
 use crate::services::peer_transfer::{
     object_body, pacer_for, send_watched, sole_sender, Progress, BLOB_RECEIVED_HEADER,
 };
+use crate::services::transfer_board::{self, Direction, Subject, Watch, TRANSFER_HEADER};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
 use crate::storage::{StorageLocation, StorageRegistry};
 use arsenal_store::StorePool;
@@ -1487,6 +1488,9 @@ async fn execute_transfer(
     let bytes_len = file_bytes.len() as i64;
 
     // 3. PUT the artifact to the remote peer.
+    let subject = file_subject(task);
+    let describes = transfer_board::describe(&subject);
+    let watch = watch_sending(subject, bytes_len as u64);
     pacer_for(task.peer_instance_id)
         .admit(bytes_len as u64)
         .await;
@@ -1497,11 +1501,16 @@ async fn execute_transfer(
         .fold(client.put(&url), |req, (name, value)| {
             req.header(name, value)
         });
-    let result = request.body(file_bytes).send().await;
+    let result = request
+        .header(TRANSFER_HEADER, describes)
+        .body(file_bytes)
+        .send()
+        .await;
 
     match result {
         Ok(response) if response.status().is_success() => {
             // 4a. Success path.
+            watch.moved(bytes_len as u64);
             handle_transfer_success(db, task, bytes_len).await;
             tracing::info!(
                 "Synced artifact '{}' ({} bytes) to peer (task {})",
@@ -1857,11 +1866,14 @@ async fn execute_oci_transfer(
     };
     let mut total_bytes: i64 = 0;
     let mut already_held = 0usize;
+    let layers = plan.iter().filter(|item| !item.is_manifest).count();
+    let mut layer = 0usize;
     for item in &plan {
         let sent = if item.is_manifest {
             route.send_manifest(item).await
         } else {
-            route.send_blob(db, item).await
+            layer += 1;
+            route.send_blob(db, item, (layer, layers)).await
         };
         match sent {
             Ok(Some(bytes)) => total_bytes = total_bytes.saturating_add(bytes),
@@ -1884,6 +1896,27 @@ async fn execute_oci_transfer(
         task.id
     );
     Ok(())
+}
+
+/// `image:tag`, or `image@sha256:…` for an image without a tag.
+fn image_name(image: &str, reference: &str) -> String {
+    let separator = if reference.contains(':') { '@' } else { ':' };
+    format!("{image}{separator}{reference}")
+}
+
+/// A file as the transfer board lists it.
+fn file_subject(task: &TaskRow) -> Subject {
+    Subject {
+        peer_id: Some(task.peer_instance_id),
+        repository: task.repository_key.clone(),
+        name: task.artifact_path.clone(),
+        ..Subject::default()
+    }
+}
+
+/// List a transfer to a peer on the board of this process.
+fn watch_sending(subject: Subject, size: u64) -> Watch {
+    transfer_board::board().begin(Direction::Sending, subject, Some(size), 0)
 }
 
 /// Where the objects of one image go: the peer's replication routes, and the
@@ -1937,7 +1970,13 @@ impl OciPeerRoute<'_> {
     /// When the connection drops, the peer keeps what arrived. As long as each
     /// try gets further, the next one goes on from there at once, so a link
     /// that drops every few minutes still gets a large layer across.
-    async fn send_blob(&self, db: &StorePool, item: &OciTransferItem) -> OciSendResult {
+    /// `layer` is its place among the blobs of the image.
+    async fn send_blob(
+        &self,
+        db: &StorePool,
+        item: &OciTransferItem,
+        layer: (usize, usize),
+    ) -> OciSendResult {
         let url = build_oci_blob_replication_url(
             self.peer_endpoint,
             &self.task.repository_key,
@@ -1950,6 +1989,16 @@ impl OciPeerRoute<'_> {
         let object = format!("{}/{url}", self.task.peer_instance_id);
         let _sole = sole_sender(object, keep_alive_every, keep_alive).await;
         let mut sent = None;
+        let subject = Subject {
+            peer_id: Some(self.task.peer_instance_id),
+            repository: self.task.repository_key.clone(),
+            name: image_name(self.image, self.reference),
+            digest: Some(item.digest.clone()),
+            layer: Some(layer),
+            ..Subject::default()
+        };
+        let describes = transfer_board::describe(&subject);
+        let mut watch: Option<Arc<Watch>> = None;
         // Where the try that broke off began, and why it did.
         let mut broken: Option<(u64, String)> = None;
         loop {
@@ -1972,8 +2021,12 @@ impl OciPeerRoute<'_> {
                 );
             }
             sent.get_or_insert((size - from) as i64);
-            let progress = Progress::new();
-            let request = self.blob_request(&url, item, from, size, progress.clone());
+            let watch = watch.get_or_insert_with(|| Arc::new(watch_sending(subject.clone(), size)));
+            watch.resumed_at(from);
+            let progress = Progress::new(Some(watch.clone()));
+            let request = self
+                .blob_request(&url, item, from, size, progress.clone())
+                .header(TRANSFER_HEADER, &describes);
             let response = send_watched(request, &progress, keep_alive_every, keep_alive).await;
             if let Some(error) = progress.read_failure() {
                 return Err(self.unreadable(item, error));
@@ -2285,6 +2338,9 @@ async fn execute_chunked_transfer(
     // true HTTP Range GET rather than a full-object re-download.
     let chunk_ranges = compute_chunk_ranges(task.artifact_size, chunk_size);
     let mut bytes_transferred: i64 = 0;
+    let subject = file_subject(task);
+    let describes = transfer_board::describe(&subject);
+    let watch = watch_sending(subject, task.artifact_size.max(0) as u64);
 
     for (chunk_index, byte_offset, byte_length) in &chunk_ranges {
         // Read just this chunk from storage.
@@ -2325,12 +2381,14 @@ async fn execute_chunked_transfer(
             .header(REPLICATION_REQUEST_HEADER, REPLICATION_REQUEST_VALUE)
             .header("Content-Type", "application/octet-stream")
             .header("Content-Range", content_range)
+            .header(TRANSFER_HEADER, &describes)
             .body(chunk_data);
         let upload_result = send_chunk(db, task, request).await;
 
         match upload_result {
             Ok(resp) if resp.status().is_success() => {
                 bytes_transferred += *byte_length as i64;
+                watch.moved(*byte_length as u64);
                 // Keep the claim alive: a healthy multi-chunk transfer must
                 // not lapse mid-flight, while a crashed one expires within
                 // one TTL of its last completed chunk.

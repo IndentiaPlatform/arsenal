@@ -8,6 +8,7 @@
 //! ends a request only when no byte has moved for a while, however long the
 //! whole object takes.
 
+use super::transfer_board::Watch;
 use crate::storage::StorageBackend;
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -160,15 +161,18 @@ pub(crate) struct Progress {
     body_sent: AtomicBool,
     /// Why the object could not be read, when that is what ended the upload.
     read_failure: Mutex<Option<String>>,
+    /// The transfer this upload belongs to, on the board.
+    watch: Option<Arc<Watch>>,
 }
 
 impl Progress {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(watch: Option<Arc<Watch>>) -> Arc<Self> {
         Arc::new(Self {
             started: Instant::now(),
             moved_at_ms: AtomicU64::new(0),
             body_sent: AtomicBool::new(false),
             read_failure: Mutex::new(None),
+            watch,
         })
     }
 
@@ -265,6 +269,9 @@ pub(crate) fn object_body(
                 progress.moved();
                 pacer.admit(frame.len() as u64).await;
                 progress.moved();
+                if let Some(watch) = &progress.watch {
+                    watch.moved(frame.len() as u64);
+                }
                 yield frame;
             }
         }
@@ -410,7 +417,7 @@ mod tests {
             .unwrap();
         let storage: Arc<dyn StorageBackend> = Arc::new(storage);
         for from in [0, 5, size - 1] {
-            let progress = Progress::new();
+            let progress = Progress::new(None);
             let body = object_body(
                 storage.clone(),
                 "oci-blobs/x".to_string(),
@@ -431,7 +438,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn object_body_fails_when_the_object_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let progress = Progress::new();
+        let progress = Progress::new(None);
         let body = object_body(
             Arc::new(FilesystemStorage::new(dir.path().to_str().unwrap())),
             "oci-blobs/gone".to_string(),
@@ -448,7 +455,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_upload_is_ended_for_stalling_not_for_taking_long() {
-        let progress = Progress::new();
+        let progress = Progress::new(None);
         for _ in 0..100 {
             tokio::time::advance(STALL_TIMEOUT - Duration::from_secs(1)).await;
             assert_eq!(progress.verdict(), None);
@@ -475,7 +482,7 @@ mod tests {
         let beats = AtomicU64::new(0);
         let response = send_watched(
             reqwest::Client::new().put(server.uri()).body("x"),
-            &Progress::new(),
+            &Progress::new(None),
             Duration::from_secs(1),
             || async {
                 beats.fetch_add(1, Ordering::Relaxed);
