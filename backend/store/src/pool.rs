@@ -153,6 +153,30 @@ impl StorePool {
         )
     }
 
+    /// A second pool on the same registry view: the two take turns on one
+    /// lock, like clones of one pool, so neither can move the head under the
+    /// other's open transaction. It has its own HTTP client, connection
+    /// permits and `close()`, so it can live on another Tokio runtime than
+    /// `self` and outlast it.
+    pub fn sibling(&self, max_connections: u32) -> Result<Self> {
+        let max = max_connections.max(1);
+        let remote = self.remote()?.with_own_client()?;
+        Ok(Self(
+            Arc::new(Pool {
+                permits: Arc::new(Semaphore::new(max as usize)),
+                remote: Ok(remote),
+                options: self.0.options.clone().max_connections(max),
+                view: self.0.view.clone(),
+                closed: AtomicBool::new(false),
+                #[cfg(feature = "test-support")]
+                waiters: std::sync::atomic::AtomicUsize::new(0),
+                events: self.0.events.clone(),
+            }),
+            #[cfg(feature = "test-support")]
+            None,
+        ))
+    }
+
     pub async fn connect(url: &str) -> Result<Self> {
         PoolOptions::new().connect(url).await
     }
