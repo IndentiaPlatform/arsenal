@@ -2979,7 +2979,10 @@ impl AuthService {
                 // row insert and the parent's `superseded_by` link both run on
                 // the transaction, so the consume and the mint commit as one
                 // unit — a crash mid-rotation leaves the parent unconsumed.
-                let user = self.load_refreshable_user(token_data.claims.sub).await?;
+                // The user is read on the transaction: it holds the
+                // registry view, so a second connection would wait for it
+                // until the pool times out.
+                let user = Self::load_refreshable_user_in(&mut *tx, token_data.claims.sub).await?;
                 let tokens = self.generate_tokens_with_family_and_scope(
                     &user,
                     family_id,
@@ -3353,7 +3356,15 @@ impl AuthService {
     /// that needs longer exchanges a fresh CI assertion. Refusing here keeps
     /// that true even if a refresh JWT for such an account were ever exposed.
     async fn load_refreshable_user(&self, user_id: Uuid) -> Result<User> {
-        let user = self.load_active_user(user_id).await?;
+        Self::load_refreshable_user_in(&self.db, user_id).await
+    }
+
+    /// [`AuthService::load_refreshable_user`] on the caller's connection.
+    async fn load_refreshable_user_in<'e, E>(executor: E, user_id: Uuid) -> Result<User>
+    where
+        E: arsenal_store::GraphExecutor<'e>,
+    {
+        let user = Self::load_active_user_in(executor, user_id).await?;
         refuse_ci_session_refresh(user.auth_provider)?;
         Ok(user)
     }
@@ -3362,6 +3373,14 @@ impl AuthService {
     /// refresh flow and any other path that needs the "currently-active"
     /// view of a user.
     pub(crate) async fn load_active_user(&self, user_id: Uuid) -> Result<User> {
+        Self::load_active_user_in(&self.db, user_id).await
+    }
+
+    /// [`AuthService::load_active_user`] on the caller's connection.
+    async fn load_active_user_in<'e, E>(executor: E, user_id: Uuid) -> Result<User>
+    where
+        E: arsenal_store::GraphExecutor<'e>,
+    {
         arsenal_store::query_as!(
             User,
             r#"
@@ -3377,7 +3396,7 @@ impl AuthService {
             "#,
             user_id
         )
-        .fetch_optional(&self.db)
+        .fetch_optional(executor)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::Authentication("User not found".to_string()))

@@ -79,12 +79,15 @@ pub fn help_url() -> Option<String> {
 }
 
 /// Bytes the instance stores: the sum of every repository's usage ledger.
-pub async fn instance_used_bytes(db: &StorePool) -> Result<u64> {
+pub async fn instance_used_bytes<'e, E>(executor: E) -> Result<u64>
+where
+    E: arsenal_store::GraphExecutor<'e>,
+{
     let total: i64 = arsenal_store::query_scalar(
         "SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT \
            FROM repository_usage_ledger",
     )
-    .fetch_one(db)
+    .fetch_one(executor)
     .await?;
     Ok(u64::try_from(total).unwrap_or(0))
 }
@@ -153,12 +156,21 @@ pub fn observe(used: u64) {
 
 /// The instance-quota denial of a write that adds `additional_bytes`, or
 /// `None` when it fits (or adds nothing, or no quota is set).
-pub async fn instance_denial(db: &StorePool, additional_bytes: i64) -> Result<Option<QuotaDenial>> {
+///
+/// Inside an open transaction pass that transaction: it holds the registry
+/// view, so a second connection would wait for it until the pool times out.
+pub async fn instance_denial<'e, E>(
+    executor: E,
+    additional_bytes: i64,
+) -> Result<Option<QuotaDenial>>
+where
+    E: arsenal_store::GraphExecutor<'e>,
+{
     let quota = settings().quota_bytes;
     if quota == 0 || additional_bytes <= 0 {
         return Ok(None);
     }
-    let used = instance_used_bytes(db).await?;
+    let used = instance_used_bytes(executor).await?;
     observe(used);
     let additional = u64::try_from(additional_bytes).unwrap_or(0);
     Ok((used.saturating_add(additional) > quota).then(|| {

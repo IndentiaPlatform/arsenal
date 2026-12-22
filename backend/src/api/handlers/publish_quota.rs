@@ -293,7 +293,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "generic").await;
         arsenal_store::query("UPDATE repositories SET quota_bytes = 100 WHERE id = $1")
             .bind(repo_id)
             .execute(&pool)
@@ -322,6 +322,16 @@ mod tests {
             .await
             .expect_err("60 + 50 exceeds 100");
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        // The refusal names the repository. That lookup runs on the open
+        // transaction; on a second connection it would wait for this one until
+        // the pool timed out, and leave the name out (#38).
+        let mut tx = pool.begin().await.unwrap();
+        let denial = locked_quota_denial(&mut tx, &pool, repo_id, "b.bin", 50)
+            .await
+            .unwrap()
+            .expect("60 + 50 exceeds 100");
+        assert_eq!(denial.repository.as_deref(), Some(key.as_str()));
+        drop(tx);
         assert!(
             preflight_publish_quota(&pool, repo_id, PublishAt::Path("b.bin"), 50)
                 .await
