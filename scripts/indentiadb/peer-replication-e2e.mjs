@@ -139,7 +139,7 @@ async function startRelay(target) {
     request.on('data', chunk => {
       if (!entry) return;
       entry.bytes += chunk.length;
-      if (seen.cutNext === layer && entry.bytes > 2 * MIB) {
+      if (seen.cutNext === layer && entry.bytes > 12 * MIB) {
         seen.cutNext = null;
         entry.cut = true;
         request.destroy();
@@ -238,10 +238,16 @@ try {
       && await tagDigest(replica, 'images', 'app', 'latest') === first, 240);
   await verifyLayers(replica, 'images', 'app', v1);
   assert.equal(sent(base).filter(entry => entry.cut).length, 1, 'the cut transfer was not exercised');
-  // Both tags were replicated at the same time; each layer crossed once.
-  assert.equal(sent(base).filter(entry => !entry.cut).length, 1, 'two tags sent the shared layer twice');
+  // Both tags were replicated at the same time; each layer crossed once, and
+  // the cut one went on where it stopped.
+  const [begun, continued, ...again] = sent(base);
+  assert(begun.cut && continued && !again.length, 'two tags sent the shared layer twice');
+  const repeated = begun.bytes + continued.bytes - base.length;
+  assert(continued.bytes < base.length && repeated >= 0 && repeated < 2 * MIB,
+    'the cut layer was sent again: ' + begun.bytes + ' and then ' + continued.bytes + ' bytes');
   assert.equal(sent(v1[1]).length, 1, 'two tags sent the small layer twice');
-  console.log('Verified an existing image, both tags and its bytes after a dropped connection');
+  console.log('Verified an existing image, both tags and its bytes after a connection dropped at',
+    (begun.bytes / MIB).toFixed(1), 'of 20 MiB; the rest was', (continued.bytes / MIB).toFixed(1), 'MiB');
 
   // A moved tag, and a layer the replica already holds.
   const baseSends = sent(base).length;

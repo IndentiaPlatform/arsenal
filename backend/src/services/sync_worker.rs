@@ -12,7 +12,9 @@
 //! sent again.
 
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
-use crate::services::peer_transfer::{object_body, pacer_for, send_watched, sole_sender, Progress};
+use crate::services::peer_transfer::{
+    object_body, pacer_for, send_watched, sole_sender, Progress, BLOB_RECEIVED_HEADER,
+};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
 use crate::storage::{StorageLocation, StorageRegistry};
 use arsenal_store::StorePool;
@@ -1901,6 +1903,20 @@ struct OciPeerRoute<'a> {
 /// failed and who that is charged to.
 type OciSendResult = Result<Option<i64>, (String, FailureScope)>;
 
+/// What the peer has of one blob.
+enum PeerBlob {
+    Held,
+    /// Bytes an interrupted transfer left there, mostly none.
+    Received(u64),
+}
+
+/// Wait between two tries of one layer or chunk after the connection dropped.
+const RESUME_PAUSE: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(2)
+};
+
 impl OciPeerRoute<'_> {
     fn request(
         &self,
@@ -1917,6 +1933,10 @@ impl OciPeerRoute<'_> {
 
     /// Send one blob, unless the peer says it holds it. The body is streamed
     /// from storage, so a layer of any size costs a few megabytes of memory.
+    ///
+    /// When the connection drops, the peer keeps what arrived. As long as each
+    /// try gets further, the next one goes on from there at once, so a link
+    /// that drops every few minutes still gets a large layer across.
     async fn send_blob(&self, db: &StorePool, item: &OciTransferItem) -> OciSendResult {
         let url = build_oci_blob_replication_url(
             self.peer_endpoint,
@@ -1929,40 +1949,78 @@ impl OciPeerRoute<'_> {
         // The key names the peer, the repository and the layer.
         let object = format!("{}/{url}", self.task.peer_instance_id);
         let _sole = sole_sender(object, keep_alive_every, keep_alive).await;
-        if self.peer_holds_blob(&url, item.size).await {
-            return Ok(None);
+        let mut sent = None;
+        // Where the try that broke off began, and why it did.
+        let mut broken: Option<(u64, String)> = None;
+        loop {
+            let received = match self.peer_blob(&url, item.size).await {
+                PeerBlob::Held => return Ok(sent),
+                PeerBlob::Received(bytes) => bytes,
+            };
+            let size = self.stored_blob_size(item).await?;
+            // The peer stores the layer once a request ends, so one that has
+            // every byte is still sent the last.
+            let from = received.min(size.saturating_sub(1));
+            if let Some((began, error)) = broken.take() {
+                if from <= began {
+                    return Err((error, FailureScope::Peer));
+                }
+                tracing::info!(
+                    "Continuing blob {} at byte {from} of {size} (task {}): {error}",
+                    item.digest,
+                    self.task.id
+                );
+            }
+            sent.get_or_insert((size - from) as i64);
+            let progress = Progress::new();
+            let request = self.blob_request(&url, item, from, size, progress.clone());
+            let response = send_watched(request, &progress, keep_alive_every, keep_alive).await;
+            if let Some(error) = progress.read_failure() {
+                return Err(self.unreadable(item, error));
+            }
+            match response {
+                Ok(response) => {
+                    accept_oci_response(response).await?;
+                    return Ok(sent);
+                }
+                Err(e) => broken = Some((from, format!("{e} (blob {})", item.digest))),
+            }
+            // The peer has to notice too before it can say what it has.
+            tokio::time::sleep(RESUME_PAUSE).await;
         }
-        let size = self.stored_blob_size(item).await?;
-        let progress = Progress::new();
+    }
+
+    /// The upload of a blob from byte `from` on.
+    fn blob_request(
+        &self,
+        url: &str,
+        item: &OciTransferItem,
+        from: u64,
+        size: u64,
+        progress: Arc<Progress>,
+    ) -> reqwest::RequestBuilder {
         let body = object_body(
             self.storage.clone(),
             item.storage_key.clone(),
+            from,
             size,
             pacer_for(self.task.peer_instance_id),
-            progress.clone(),
+            progress,
         );
-        let request = self
-            .request(
-                reqwest::Method::PUT,
-                &url,
-                oci_blob_replication_headers(self.peer_api_key),
-            )
-            .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(reqwest::Body::wrap_stream(body));
-        let response = send_watched(request, &progress, keep_alive_every, keep_alive).await;
-        if let Some(error) = progress.read_failure() {
-            return Err(self.unreadable(item, error));
+        let mut headers = oci_blob_replication_headers(self.peer_api_key);
+        if from > 0 {
+            headers.push(("Content-Range", format!("bytes {from}-{}/{size}", size - 1)));
         }
-        let response =
-            response.map_err(|e| (format!("{e} (blob {})", item.digest), FailureScope::Peer))?;
-        accept_oci_response(response).await?;
-        Ok(Some(size as i64))
+        self.request(reqwest::Method::PUT, url, headers)
+            .header(reqwest::header::CONTENT_LENGTH, size - from)
+            .body(reqwest::Body::wrap_stream(body))
     }
 
     /// Whether the peer reports holding this blob, with the size recorded
-    /// here. Anything but a clear yes sends the blob: a peer from before the
-    /// question existed answers `405`, and a replay is harmless.
-    async fn peer_holds_blob(&self, url: &str, size: Option<i64>) -> bool {
+    /// here, or else how much of it. Anything but a clear yes sends the blob:
+    /// a peer from before the question existed answers `405`, and a replay is
+    /// harmless.
+    async fn peer_blob(&self, url: &str, size: Option<i64>) -> PeerBlob {
         let response = self
             .request(
                 reqwest::Method::HEAD,
@@ -1972,14 +2030,27 @@ impl OciPeerRoute<'_> {
             .send()
             .await;
         let Ok(response) = response else {
-            return false;
+            return PeerBlob::Received(0);
         };
-        let held = response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<i64>().ok());
-        response.status() == reqwest::StatusCode::OK && size.is_some() && held == size
+        let number = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        match response.status() {
+            reqwest::StatusCode::OK
+                if size
+                    .is_some_and(|size| number("content-length") == u64::try_from(size).ok()) =>
+            {
+                PeerBlob::Held
+            }
+            reqwest::StatusCode::NOT_FOUND => {
+                PeerBlob::Received(number(BLOB_RECEIVED_HEADER).unwrap_or(0))
+            }
+            _ => PeerBlob::Received(0),
+        }
     }
 
     /// The size of the object to send, from storage where the backend can say,
@@ -2248,15 +2319,14 @@ async fn execute_chunked_transfer(
         let chunk_upload_url = build_chunked_upload_chunk_url(peer_endpoint, &session_id);
         let content_range = build_content_range(*byte_offset, *byte_length, task.artifact_size);
 
-        let upload_result = client
+        let request = client
             .patch(&chunk_upload_url)
             .header("Authorization", format!("Bearer {}", peer_api_key))
             .header(REPLICATION_REQUEST_HEADER, REPLICATION_REQUEST_VALUE)
             .header("Content-Type", "application/octet-stream")
             .header("Content-Range", content_range)
-            .body(chunk_data)
-            .send()
-            .await;
+            .body(chunk_data);
+        let upload_result = send_chunk(db, task, request).await;
 
         match upload_result {
             Ok(resp) if resp.status().is_success() => {
@@ -2351,6 +2421,42 @@ async fn execute_chunked_transfer(
             Err(msg)
         }
     }
+}
+
+/// Tries per chunk before the upload session is given up.
+const CHUNK_ATTEMPTS: u32 = 5;
+
+/// Send one chunk, again when the connection drops or the peer is briefly out
+/// of order: giving up costs every chunk before it. The session confirms a
+/// chunk it already has, so sending one twice is harmless.
+async fn send_chunk(
+    db: &StorePool,
+    task: &Claimed<TaskRow>,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut attempt = 1;
+    loop {
+        let Some(this_try) = request.try_clone() else {
+            return request.send().await;
+        };
+        let result = this_try.send().await;
+        let passing = match &result {
+            Ok(response) => chunk_failure_may_pass(response.status()),
+            Err(_) => true,
+        };
+        if !passing || attempt >= CHUNK_ATTEMPTS {
+            return result;
+        }
+        tracing::debug!("Sending a chunk of task {} again ({attempt})", task.id);
+        extend_sync_task_claim(db, task, sync_task_claim_ttl_secs() as f64).await;
+        tokio::time::sleep(RESUME_PAUSE * 2u32.pow(attempt - 1)).await;
+        attempt += 1;
+    }
+}
+
+/// `409` is a chunk whose earlier request still runs on the peer.
+fn chunk_failure_may_pass(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 409 | 429 | 502 | 503 | 504)
 }
 
 /// Execute a delete task: tell the remote peer to remove an artifact.
@@ -7843,6 +7949,105 @@ mod tests {
                 assert_eq!(length, &body.len().to_string(), "{path}");
             }
             assert_eq!(bytes, sent.iter().map(|s| s.1.len() as i64).sum::<i64>());
+        }
+    }
+
+    /// The peer has part of a layer from a transfer that was cut off: the rest
+    /// is sent, and only that. One that has every byte gets the last again,
+    /// which makes it finish.
+    #[tokio::test]
+    async fn an_image_push_continues_a_layer_the_peer_has_part_of() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+        let size = "layer-one ".len() + 36;
+        for (received, from) in [(7, 7), (size, size - 1)] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let digests = make_image_task(&f, None).await;
+            let layer = digests[1].trim_start_matches("sha256:").to_string();
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("HEAD"))
+                .and(path_regex(format!("/oci/blobs/.*{layer}$")))
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .insert_header(BLOB_RECEIVED_HEADER, received.to_string()),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("HEAD"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(201))
+                .mount(&server)
+                .await;
+
+            let result = run_claimed_transfer(&f, &server).await;
+            let requests = server.received_requests().await.unwrap();
+            drop_image_rows(&f).await;
+            teardown_claim_fixture(&f).await;
+
+            assert!(result.is_ok(), "{result:?}");
+            let ranges: Vec<_> = requests
+                .iter()
+                .filter(|r| r.method.as_str() == "PUT")
+                .filter_map(|r| {
+                    let range = r.headers.get("content-range")?.to_str().unwrap();
+                    Some((r.url.path().ends_with(&layer), range, r.body.len()))
+                })
+                .collect();
+            let expected = format!("bytes {from}-{}/{size}", size - 1);
+            assert_eq!(ranges, vec![(true, expected.as_str(), size - from)]);
+        }
+    }
+
+    /// A chunk that fails in passing is sent again within the session; one the
+    /// peer refuses is not.
+    #[tokio::test]
+    async fn a_chunk_is_sent_again_only_when_that_can_help() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        for (status, failures, tries, succeeds) in
+            [(503, 2, 3, true), (503, 9, 5, false), (400, 9, 1, false)]
+        {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            store_fixture_artifact_5627(&f, true).await;
+            let server = wiremock::MockServer::start().await;
+            Mock::given(method("PATCH"))
+                .respond_with(ResponseTemplate::new(status))
+                .up_to_n_times(failures)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(201)
+                        .set_body_json(serde_json::json!({ "session_id": Uuid::new_v4() })),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(9)
+                .mount(&server)
+                .await;
+
+            let result = run_claimed_transfer(&f, &server).await;
+            let patches = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method.as_str() == "PATCH")
+                .count();
+            teardown_claim_fixture(&f).await;
+
+            assert_eq!(result.is_ok(), succeeds, "{status} x{failures}: {result:?}");
+            assert_eq!(patches, tries, "{status} x{failures}");
         }
     }
 

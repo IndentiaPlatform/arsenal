@@ -39,6 +39,7 @@ use crate::api::handlers::oci_blob_redirect;
 use crate::api::handlers::oci_digest::{
     compute_sha256, is_digest_reference, verify_digest_or_fall_through,
 };
+use crate::api::handlers::oci_replication_stage;
 use crate::api::handlers::proxy_helpers;
 use crate::api::handlers::queue_push_sync_tasks_for_upload;
 // The bearer challenge is built in the middleware half so this module and
@@ -73,7 +74,7 @@ struct OciErrorEntry {
     detail: Option<serde_json::Value>,
 }
 
-fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
     oci_error_detail(status, code, message, None)
 }
 
@@ -13654,7 +13655,8 @@ fn is_valid_replication_reference(reference: &str, digest: &str) -> bool {
 }
 
 /// Tell a replication peer whether this repository holds a blob, so it does
-/// not send a layer that is already here: `200` with the blob's size, or `404`.
+/// not send a layer that is already here: `200` with the blob's size, or `404`
+/// with the bytes an interrupted transfer left ([`oci_replication_stage`]).
 ///
 /// Images built on one base share their layers, so this is most of what a tag
 /// would otherwise transfer. The sender skips the blob on a `200`, so the
@@ -13682,9 +13684,9 @@ pub async fn replicated_oci_blob_held(
         Ok(row) => row,
         Err(e) => return oci_db_error(&e),
     };
-    let not_held = || StatusCode::NOT_FOUND.into_response();
+    let not_held = || oci_replication_stage::not_held(&state, repo.id, &digest);
     let Some((size_bytes, storage_key, collecting)) = row else {
-        return not_held();
+        return not_held().await;
     };
     if collecting {
         match arsenal_store::query(
@@ -13697,7 +13699,7 @@ pub async fn replicated_oci_blob_held(
         .await
         {
             Ok(done) if done.rows_affected() == 1 => {}
-            Ok(_) => return not_held(),
+            Ok(_) => return not_held().await,
             Err(e) => return oci_db_error(&e),
         }
     }
@@ -13709,7 +13711,7 @@ pub async fn replicated_oci_blob_held(
     // which repairs it.
     match storage.exists(&storage_key).await {
         Ok(true) => {}
-        Ok(false) => return not_held(),
+        Ok(false) => return not_held().await,
         Err(e) => {
             return oci_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -13750,7 +13752,8 @@ fn unheld_image_blobs(body: &[u8], held: &std::collections::HashMap<String, i64>
 /// The sender transfers a manifest's blob closure here, digest-addressed, as a
 /// body whose bytes must hash to `digest`. The write is content-addressed and
 /// idempotent: an already-present `oci_blobs` row for the digest is left in
-/// place, so replaying a partially-completed transfer is harmless. Blobs are
+/// place, so replaying a partially-completed transfer is harmless. A request
+/// with a `Content-Range` continues a transfer that was cut off. Blobs are
 /// always sent BEFORE the manifest so the peer never commits a manifest whose
 /// blobs are missing.
 pub async fn replicate_oci_blob(
@@ -13777,18 +13780,20 @@ pub async fn replicate_oci_blob(
         Err(resp) => return resp,
     };
 
-    // Stage the body (bounded by max_upload_size_bytes) while hashing it, then
-    // refuse a body that does not hash to the digest it claims.
-    let (staged, digests) = match proxy_helpers::stage_stream_content_addressed(
-        &state,
-        body.into_data_stream(),
-    )
-    .await
-    {
-        Ok(v) => v,
+    // Stage the body (bounded by max_upload_size_bytes), behind what an
+    // interrupted transfer left when the peer continues one, then refuse a
+    // layer that does not hash to the digest it claims.
+    let from = match oci_replication_stage::first_byte(&headers) {
+        Ok(from) => from,
         Err(resp) => return resp,
     };
-    if !digest.eq_ignore_ascii_case(&format!("sha256:{}", digests.sha256)) {
+    let body = body.into_data_stream();
+    let received = match oci_replication_stage::receive(&state, repo.id, &digest, from, body).await
+    {
+        Ok(received) => received,
+        Err(resp) => return resp,
+    };
+    if !digest.eq_ignore_ascii_case(&format!("sha256:{}", received.sha256)) {
         return oci_error(
             StatusCode::BAD_REQUEST,
             "DIGEST_INVALID",
@@ -13796,9 +13801,11 @@ pub async fn replicate_oci_blob(
         );
     }
 
-    let size_bytes = staged.size_bytes();
+    let size_bytes = received.staged.size_bytes();
     let storage_key = blob_storage_key(&digest);
-    if let Err(e) = storage.put_file(&storage_key, staged.path()).await {
+    if let Err(e) = storage.put_file(&storage_key, received.staged.path()).await {
+        // The bytes are good; the peer need not send them all again.
+        received.keep();
         return oci_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -53778,6 +53785,85 @@ mod oci_push_replication_4790_tests {
             .get(CONTENT_LENGTH)
             .map(|v| v.to_str().unwrap().to_string());
         (response.status(), size)
+    }
+
+    /// A transfer that is cut off goes on where it stopped: the peer hears how
+    /// much is here, sends the rest, and the layer is held. A range that does
+    /// not follow on what is here, or does not end the layer, is refused.
+    #[tokio::test]
+    async fn oci_replication_continues_a_layer_that_was_cut_off() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let layer = Uuid::new_v4().to_string().repeat(100).into_bytes();
+        let digest = format!("sha256:{}", sha256_hex(&layer));
+        let auth = || Some(tdh::make_auth(fx.user_id, &fx.username));
+        let send = |range: Option<String>, body: Body| {
+            let extra: Vec<_> = range
+                .iter()
+                .map(|r| ("content-range", r.as_str()))
+                .collect();
+            replicate_oci_blob(
+                State(fx.state.clone()),
+                Extension(auth()),
+                Path((fx.repo_key.clone(), digest.clone())),
+                replication_headers(&extra),
+                body,
+            )
+        };
+        let received = || async {
+            let response = replicated_oci_blob_held(
+                State(fx.state.clone()),
+                Extension(auth()),
+                Path((fx.repo_key.clone(), digest.clone())),
+                replication_headers(&[]),
+            )
+            .await;
+            let bytes = response
+                .headers()
+                .get(crate::services::peer_transfer::BLOB_RECEIVED_HEADER)
+                .map(|v| v.to_str().unwrap().to_string());
+            (response.status(), bytes)
+        };
+        let range = |from: usize, size: usize| Some(format!("bytes {from}-{}/{size}", size - 1));
+        let cut = Body::from_stream(futures::stream::iter([
+            Ok(Bytes::copy_from_slice(&layer[..1000])),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]));
+
+        let before = received().await;
+        let broken = send(None, cut).await.status();
+        let after_cut = received().await;
+        let gap = send(range(1001, layer.len()), Body::from(layer[1001..].to_vec()))
+            .await
+            .status();
+        let not_the_end = send(
+            Some("bytes 0-9/100".into()),
+            Body::from(layer[..10].to_vec()),
+        )
+        .await
+        .status();
+        let rest = send(range(1000, layer.len()), Body::from(layer[1000..].to_vec()))
+            .await
+            .status();
+        let held = received().await;
+        let storage = crate::storage::filesystem::FilesystemStorage::new(&fx.storage_dir);
+        let stored =
+            crate::storage::StorageBackend::get(&storage, &blob_storage_key(&digest)).await;
+        let _ = arsenal_store::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(before, (StatusCode::NOT_FOUND, Some("0".into())));
+        assert!(!broken.is_success());
+        assert_eq!(after_cut, (StatusCode::NOT_FOUND, Some("1000".into())));
+        assert_eq!(gap, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(not_the_end, StatusCode::BAD_REQUEST);
+        assert_eq!(rest, StatusCode::CREATED);
+        assert_eq!(held.0, StatusCode::OK);
+        assert!(stored.unwrap() == layer, "the parts join up");
     }
 
     /// A peer asks for a blob before sending it: held answers the size and

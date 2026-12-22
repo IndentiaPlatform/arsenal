@@ -18,6 +18,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+/// How many bytes of a layer the peer has from an interrupted transfer, on its
+/// "not held" answer. A peer from before this existed does not send it, and
+/// gets the whole layer.
+pub(crate) const BLOB_RECEIVED_HEADER: &str = "x-artifact-keeper-blob-received";
+
 /// Bytes read from storage per range request.
 const READ_PIECE_BYTES: u64 = 8 * 1024 * 1024;
 /// Range reads in flight for one object: the piece being sent and the next.
@@ -199,10 +204,11 @@ impl Progress {
     }
 }
 
-/// The `(offset, length)` ranges an object of `size` bytes is read in.
-fn read_ranges(size: u64, piece: u64) -> impl Iterator<Item = (u64, usize)> {
-    (0..size.div_ceil(piece)).map(move |i| {
-        let offset = i * piece;
+/// The `(offset, length)` ranges an object of `size` bytes is read in, from
+/// byte `from` on.
+fn read_ranges(from: u64, size: u64, piece: u64) -> impl Iterator<Item = (u64, usize)> {
+    (0..size.saturating_sub(from).div_ceil(piece)).map(move |i| {
+        let offset = from + i * piece;
         (offset, piece.min(size - offset) as usize)
     })
 }
@@ -230,17 +236,19 @@ async fn read_range(
     }
 }
 
-/// The bytes of a stored object as a request body: read in ranges, at most
-/// [`READ_AHEAD`] pieces in memory, sent no faster than `pacer` allows.
+/// The bytes of a stored object from `from` on as a request body: read in
+/// ranges, at most [`READ_AHEAD`] pieces in memory, sent no faster than `pacer`
+/// allows.
 pub(crate) fn object_body(
     storage: Arc<dyn StorageBackend>,
     key: String,
+    from: u64,
     size: u64,
     pacer: Arc<PeerPacer>,
     progress: Arc<Progress>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     async_stream::try_stream! {
-        let mut pieces = futures::stream::iter(read_ranges(size, READ_PIECE_BYTES))
+        let mut pieces = futures::stream::iter(read_ranges(from, size, READ_PIECE_BYTES))
             .map(|(offset, length)| {
                 let (storage, key) = (storage.clone(), key.clone());
                 async move { read_range(storage.as_ref(), &key, offset, length).await }
@@ -316,11 +324,14 @@ mod tests {
 
     #[test]
     fn read_ranges_cover_the_object_exactly_once() {
-        let ranges = |size, piece| read_ranges(size, piece).collect::<Vec<_>>();
-        assert!(ranges(0, 4).is_empty());
-        assert_eq!(ranges(3, 4), vec![(0, 3)]);
-        assert_eq!(ranges(8, 4), vec![(0, 4), (4, 4)]);
-        assert_eq!(ranges(9, 4), vec![(0, 4), (4, 4), (8, 1)]);
+        let ranges = |from, size| read_ranges(from, size, 4).collect::<Vec<_>>();
+        assert!(ranges(0, 0).is_empty());
+        assert_eq!(ranges(0, 3), vec![(0, 3)]);
+        assert_eq!(ranges(0, 8), vec![(0, 4), (4, 4)]);
+        assert_eq!(ranges(0, 9), vec![(0, 4), (4, 4), (8, 1)]);
+        assert_eq!(ranges(3, 9), vec![(3, 4), (7, 2)]);
+        assert_eq!(ranges(8, 9), vec![(8, 1)]);
+        assert!(ranges(9, 9).is_empty());
     }
 
     /// The second sender of an object waits for the first and keeps its claim
@@ -397,20 +408,24 @@ mod tests {
             .put("oci-blobs/x", Bytes::from(bytes.clone()))
             .await
             .unwrap();
-        let progress = Progress::new();
-        let body = object_body(
-            Arc::new(storage),
-            "oci-blobs/x".to_string(),
-            size as u64,
-            Arc::new(PeerPacer::new()),
-            progress.clone(),
-        );
+        let storage: Arc<dyn StorageBackend> = Arc::new(storage);
+        for from in [0, 5, size - 1] {
+            let progress = Progress::new();
+            let body = object_body(
+                storage.clone(),
+                "oci-blobs/x".to_string(),
+                from as u64,
+                size as u64,
+                Arc::new(PeerPacer::new()),
+                progress.clone(),
+            );
 
-        assert!(
-            collect(body).await.unwrap() == bytes,
-            "same bytes, in order"
-        );
-        assert!(progress.body_sent.load(Ordering::Relaxed));
+            assert!(
+                collect(body).await.unwrap() == bytes[from..],
+                "same bytes, in order, from {from}"
+            );
+            assert!(progress.body_sent.load(Ordering::Relaxed));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -420,6 +435,7 @@ mod tests {
         let body = object_body(
             Arc::new(FilesystemStorage::new(dir.path().to_str().unwrap())),
             "oci-blobs/gone".to_string(),
+            0,
             10,
             Arc::new(PeerPacer::new()),
             progress.clone(),

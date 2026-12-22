@@ -152,6 +152,13 @@ are sent.
   an upload ends only after five minutes without progress. The receiver
   stages each layer on its scratch disk first, so that disk needs room for the
   largest layer times `concurrent_transfers_limit` (default 5).
+- When the connection drops in the middle of a layer, the receiver keeps what
+  arrived and the sender goes on from there. A part that is never finished is
+  deleted after 24 hours. Both sides need this release. A reverse proxy in
+  front of the receiver must pass the body on as it arrives (nginx:
+  `proxy_request_buffering off`), or nothing has arrived when the link drops.
+  With several receiver replicas the part is only found when they share the
+  staging directory (`AK_UPLOAD_STAGING_DIR`); otherwise the layer starts over.
 - `PUT /api/v1/peers/{id}/network-profile` sets `max_bandwidth_bps`, a cap in
   **bits** per second on everything one instance sends to the peer (`0` removes
   it), `concurrent_transfers_limit`, and a daily `sync_window_start` /

@@ -667,6 +667,7 @@ pub mod npm;
 pub mod nuget;
 pub mod oci_blob_redirect;
 pub mod oci_digest;
+mod oci_replication_stage;
 pub mod oci_v2;
 pub mod package_analysis;
 pub mod packages;
