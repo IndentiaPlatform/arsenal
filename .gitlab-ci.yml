@@ -86,10 +86,15 @@ build-arm64:
         --digestfile "digest-$IMAGE" "$REPO:build-arm64-$CI_COMMIT_SHA"
     - cat "digest-$IMAGE"
   after_script:
-    # Keep the layers of the last builds, within the runner's disk.
+    # Keep the layers of the last builds. Buildah cannot prune down to a size, so
+    # above the limit the whole cache goes and the next build starts cold.
     - export TMPDIR=/cache/buildah/tmp
     - $BUILDAH rm --all >/dev/null || true
     - $BUILDAH prune --force --filter until=336h >/dev/null || true
+    - |
+      used="$(du -sm /cache/buildah | cut -f1)"
+      echo "layer cache: ${used} MB"
+      if [ "$used" -gt 45000 ]; then $BUILDAH rmi --all --force >/dev/null || true; fi
     - df -h /cache | tail -1
   # One name per image: the publish jobs receive the files of all builds.
   artifacts:
