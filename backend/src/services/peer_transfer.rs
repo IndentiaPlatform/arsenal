@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -99,6 +99,50 @@ pub(crate) fn pacer_for(peer_id: Uuid) -> Arc<PeerPacer> {
         .entry(peer_id)
         .or_insert_with(|| Arc::new(PeerPacer::new()))
         .clone()
+}
+
+// ── One sender per object ───────────────────────────────────────────────────
+
+/// Wait until no other transfer of this process is sending the object `key`
+/// names, and hold that place until the guard is dropped.
+///
+/// CI pushes one image under two tags at once (the commit and `latest`). Both
+/// tasks would ask the peer for the same layer, both hear "no", and both send
+/// it. With this the second asks after the first is done, and skips it.
+/// `keep_alive` runs every `keep_alive_every` during the wait, which lasts as
+/// long as the other transfer does.
+pub(crate) async fn sole_sender<F, Fut>(
+    key: String,
+    keep_alive_every: Duration,
+    keep_alive: F,
+) -> tokio::sync::OwnedMutexGuard<()>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    static SENDING: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let place = {
+        let mut sending = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        sending.retain(|_, place| place.strong_count() > 0);
+        match sending.get(&key).and_then(Weak::upgrade) {
+            Some(place) => place,
+            None => {
+                let place = Arc::new(tokio::sync::Mutex::new(()));
+                sending.insert(key, Arc::downgrade(&place));
+                place
+            }
+        }
+    };
+    let turn = place.lock_owned();
+    tokio::pin!(turn);
+    let every = keep_alive_every.max(Duration::from_secs(1));
+    loop {
+        match tokio::time::timeout(every, &mut turn).await {
+            Ok(guard) => return guard,
+            Err(_) => keep_alive().await,
+        }
+    }
 }
 
 // ── Object bodies ───────────────────────────────────────────────────────────
@@ -277,6 +321,33 @@ mod tests {
         assert_eq!(ranges(3, 4), vec![(0, 3)]);
         assert_eq!(ranges(8, 4), vec![(0, 4), (4, 4)]);
         assert_eq!(ranges(9, 4), vec![(0, 4), (4, 4), (8, 1)]);
+    }
+
+    /// The second sender of an object waits for the first and keeps its claim
+    /// alive meanwhile; another object is not held up.
+    #[tokio::test(start_paused = true)]
+    async fn one_object_has_one_sender_at_a_time() {
+        let every = Duration::from_secs(10);
+        let beats = AtomicU64::new(0);
+        let beat = || async {
+            beats.fetch_add(1, Ordering::Relaxed);
+        };
+        let key = || format!("{}/layer", Uuid::nil());
+        let first = sole_sender(key(), every, beat).await;
+        let other = sole_sender("another layer".into(), every, beat).await;
+        assert_eq!(beats.load(Ordering::Relaxed), 0);
+
+        let second = sole_sender(key(), every, beat);
+        tokio::pin!(second);
+        let waited = tokio::time::timeout(Duration::from_secs(35), &mut second).await;
+        assert!(waited.is_err(), "the first is still sending");
+        assert_eq!(beats.load(Ordering::Relaxed), 3);
+
+        drop(first);
+        let second = second.await;
+        drop((second, other));
+        sole_sender(key(), every, beat).await;
+        assert_eq!(beats.load(Ordering::Relaxed), 3);
     }
 
     #[test]

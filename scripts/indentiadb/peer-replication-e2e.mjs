@@ -84,6 +84,7 @@ async function startArsenal(role) {
       ENVIRONMENT: 'development', DISABLE_TELEMETRY: 'true', RUST_LOG: 'info',
       PEER_INSTANCE_NAME: role.toLowerCase(), PEER_API_KEY: secret(), PEER_PUBLIC_ENDPOINT: base,
       AK_SSRF_ALLOW_PRIVATE_CIDRS: lan,
+      SYNC_TASK_RETRY_BACKOFF_BASE_SECS: '2', SYNC_TASK_RETRY_BACKOFF_MAX_SECS: '5',
     },
   });
   await log.close();
@@ -120,7 +121,7 @@ async function startArsenal(role) {
 async function startRelay(target) {
   const seen = { layers: [], cutNext: null };
   const server = http.createServer((request, response) => {
-    const layer = request.method === 'PUT' && request.url.match(/\/oci\/blobs\/(sha256:[0-9a-f]{64})/)?.[1];
+    const layer = request.method === 'PUT' && decodeURIComponent(request.url).match(/\/oci\/blobs\/(sha256:[0-9a-f]{64})/)?.[1];
     const entry = layer && { digest: layer, bytes: 0, started: Date.now(), ended: null };
     if (entry) {
       assert.equal(request.headers[REPLICATION], 'true');
@@ -220,6 +221,8 @@ try {
   const first = await pushImage(source, 'images', 'app', ['v1', 'latest'], v1);
   await pushImage(source, 'images', 'unwanted', ['v1'], other);
 
+  // The link drops in the middle of the shared layer; replication recovers.
+  relay.seen.cutNext = digestOf(base);
   const policy = await source.json('/api/v1/sync-policies', { method: 'POST', body: {
     name: 'selected-images', replication_mode: 'mirror',
     repo_selector: { match_repos: [images.id] }, peer_selector: { match_peers: [peer.id] },
@@ -228,8 +231,6 @@ try {
   assert(policy.id);
   await source.call('/api/v1/sync-policies/evaluate', { method: 'POST' });
 
-  // The link drops in the middle of the shared layer; replication recovers.
-  relay.seen.cutNext = digestOf(base);
   await until('the peer to be online', async () =>
     (await source.json('/api/v1/peers/' + peer.id)).status === 'online', 120);
   await until('the first image on the replica', async () =>
@@ -237,6 +238,9 @@ try {
       && await tagDigest(replica, 'images', 'app', 'latest') === first, 240);
   await verifyLayers(replica, 'images', 'app', v1);
   assert.equal(sent(base).filter(entry => entry.cut).length, 1, 'the cut transfer was not exercised');
+  // Both tags were replicated at the same time; each layer crossed once.
+  assert.equal(sent(base).filter(entry => !entry.cut).length, 1, 'two tags sent the shared layer twice');
+  assert.equal(sent(v1[1]).length, 1, 'two tags sent the small layer twice');
   console.log('Verified an existing image, both tags and its bytes after a dropped connection');
 
   // A moved tag, and a layer the replica already holds.

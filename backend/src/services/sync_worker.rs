@@ -12,7 +12,7 @@
 //! sent again.
 
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
-use crate::services::peer_transfer::{object_body, pacer_for, send_watched, Progress};
+use crate::services::peer_transfer::{object_body, pacer_for, send_watched, sole_sender, Progress};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
 use crate::storage::{StorageLocation, StorageRegistry};
 use arsenal_store::StorePool;
@@ -1923,6 +1923,12 @@ impl OciPeerRoute<'_> {
             &self.task.repository_key,
             &item.digest,
         );
+        let ttl = sync_task_claim_ttl_secs();
+        let keep_alive_every = Duration::from_secs((ttl / 3).clamp(1, 60));
+        let keep_alive = || extend_sync_task_claim(db, self.task, ttl as f64);
+        // The key names the peer, the repository and the layer.
+        let object = format!("{}/{url}", self.task.peer_instance_id);
+        let _sole = sole_sender(object, keep_alive_every, keep_alive).await;
         if self.peer_holds_blob(&url, item.size).await {
             return Ok(None);
         }
@@ -1943,14 +1949,7 @@ impl OciPeerRoute<'_> {
             )
             .header(reqwest::header::CONTENT_LENGTH, size)
             .body(reqwest::Body::wrap_stream(body));
-        let ttl = sync_task_claim_ttl_secs();
-        let response = send_watched(
-            request,
-            &progress,
-            Duration::from_secs((ttl / 3).clamp(1, 60)),
-            || extend_sync_task_claim(db, self.task, ttl as f64),
-        )
-        .await;
+        let response = send_watched(request, &progress, keep_alive_every, keep_alive).await;
         if let Some(error) = progress.read_failure() {
             return Err(self.unreadable(item, error));
         }
