@@ -36,8 +36,10 @@ spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
       securityContext:
+        {{- if not .Values.openshift }}
         fsGroup: 1001
         fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -97,11 +99,7 @@ spec:
           resources:
             {{- toYaml .Values.database.embedded.resources | nindent 12 }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 1001
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- include "arsenal.containerSecurityContext" . | nindent 12 }}
         {{- end }}
         {{- if .Values.accountBootstrap.enabled }}
         - name: account-bootstrap
@@ -124,18 +122,24 @@ spec:
             - name: ARSENAL_ADMIN_LOGIN
               value: {{ .Values.accountBootstrap.username | quote }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 1001
+            {{- include "arsenal.containerSecurityContext" . | nindent 12 }}
+            {{- if not .Values.openshift }}
             runAsGroup: 1001
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- end }}
         {{- end }}
       {{- end }}
       containers:
         - name: backend
           image: {{ include "arsenal.backendImage" . | quote }}
           imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          {{- with .Values.dockerConnectors }}
+          ports:
+            {{- range . }}
+            - name: docker-{{ .port }}
+              containerPort: {{ .port }}
+              protocol: TCP
+            {{- end }}
+          {{- end }}
           env:
             - name: ARSENAL_RUNTIME
               value: {{ .Values.runtime | quote }}
@@ -148,6 +152,11 @@ spec:
               value: 127.0.0.1:8080
             - name: GRPC_BIND_IP
               value: 127.0.0.1
+            {{- if .Values.dockerConnectors }}
+            # The API stays on loopback; only the connectors listen for other Pods.
+            - name: NEXUS_CONNECTOR_BIND
+              value: 0.0.0.0
+            {{- end }}
             - name: STORAGE_BACKEND
               value: {{ .Values.backend.storageBackend | quote }}
             - name: STORAGE_PATH
@@ -177,6 +186,9 @@ spec:
             {{- if and (not $native) (hasPrefix "https://" $externalUrl) }}
             {{- $managed = concat $managed (list "ENVIRONMENT" "AK_ENFORCE_HTTPS") }}
             {{- end }}
+            {{- if .Values.dockerConnectors }}
+            {{- $managed = append $managed "NEXUS_CONNECTOR_BIND" }}
+            {{- end }}
             {{- include "arsenal.customEnv" (merge (dict "component" "backend" "managed" $managed) .Values.backend) | nindent 12 }}
           volumeMounts:
             - name: arsenal-data
@@ -203,11 +215,7 @@ spec:
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 1001
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- include "arsenal.containerSecurityContext" . | nindent 12 }}
         - name: web
           image: {{ include "arsenal.webImage" . | quote }}
           imagePullPolicy: {{ .Values.images.web.pullPolicy }}
@@ -243,12 +251,10 @@ spec:
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 1001
+            {{- include "arsenal.containerSecurityContext" . | nindent 12 }}
+            {{- if not .Values.openshift }}
             runAsGroup: 1001
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- end }}
         {{- if and $native .Values.worker.enabled }}
         - name: worker
           image: {{ include "arsenal.workerImage" . | quote }}
@@ -266,12 +272,10 @@ spec:
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
           securityContext:
-            runAsNonRoot: true
-            runAsUser: 1001
+            {{- include "arsenal.containerSecurityContext" . | nindent 12 }}
+            {{- if not .Values.openshift }}
             runAsGroup: 1001
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+            {{- end }}
         {{- end }}
       volumes:
         - name: arsenal-data

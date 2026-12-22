@@ -1,0 +1,126 @@
+{{- $p := .Values.provisioning }}
+{{- if $p.enabled }}
+{{- $name := printf "%s-provision" (include "arsenal.fullname" . | trunc 53 | trimSuffix "-") }}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "provisioning" "app.kubernetes.io/managed-by" .Release.Service }}
+{{- /* Secret name -> environment variable, so names such as upstream_auth/x stay out of the environment. */}}
+{{- $refs := dict }}
+{{- range $key, $ref := $p.secrets }}{{- $_ := set $refs $key $ref }}{{- end }}
+{{- range $p.peers }}{{- $_ := set $refs (printf "peer/%s" .name) .apiKeySecret }}{{- end }}
+{{- $secretEnv := dict }}
+{{- range $i, $key := keys $refs | sortAlpha }}{{- $_ := set $secretEnv $key (printf "PROVISION_SECRET_%d" $i) }}{{- end }}
+{{- $peers := list }}
+{{- range $p.peers }}{{- $peers = append $peers (omit . "apiKeySecret") }}{{- end }}
+{{- $settings := dict "dryRun" $p.dryRun "readyTimeoutSeconds" $p.readyTimeoutSeconds "secretEnv" $secretEnv "dockerConnectors" .Values.dockerConnectors "groups" $p.groups "permissions" $p.permissions "peers" $peers "syncPolicies" $p.syncPolicies "lifecyclePolicies" $p.lifecyclePolicies }}
+{{- if and $p.repositories $p.existingConfigMap.name }}
+{{- fail "Set provisioning.repositories or provisioning.existingConfigMap, not both" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+data:
+  provision.mjs: |
+    {{- .Files.Get "files/provision.mjs" | nindent 4 }}
+  settings.json: {{ $settings | toJson | quote }}
+  {{- if $p.repositories }}
+  repositories.json: {{ dict "schema_version" 1 "repositories" $p.repositories | toJson | quote }}
+  {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+  annotations:
+    # Argo CD runs these Helm hooks in its PostSync phase.
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ $p.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: provision
+          image: {{ include "arsenal.workerImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.worker.pullPolicy }}
+          command: ["node", "/provision/provision.mjs"]
+          env:
+            - name: ARSENAL_URL
+              value: {{ printf "http://%s:%v" (include "arsenal.fullname" .) .Values.service.port | quote }}
+            - name: PROVISION_SETTINGS
+              value: /provision/settings.json
+            {{- if $p.repositories }}
+            - name: PROVISION_DOCUMENT
+              value: /provision/repositories.json
+            {{- else if $p.existingConfigMap.name }}
+            - name: PROVISION_DOCUMENT
+              value: {{ printf "/repositories/%s" $p.existingConfigMap.key | quote }}
+            {{- end }}
+            {{- if $p.auth.tokenSecret.name }}
+            - name: ARSENAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  {{- toYaml $p.auth.tokenSecret | nindent 18 }}
+            {{- else }}
+            - name: ARSENAL_USERNAME
+              value: {{ $p.auth.username | quote }}
+            - name: ARSENAL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "provisioning.auth needs passwordSecret.name or tokenSecret.name" $p.auth.passwordSecret.name | quote }}
+                  key: {{ $p.auth.passwordSecret.key | quote }}
+            {{- end }}
+            {{- range $key, $variable := $secretEnv }}
+            {{- $ref := get $refs $key }}
+            - name: {{ $variable }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $ref.name | quote }}
+                  key: {{ $ref.key | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: provision
+              mountPath: /provision
+              readOnly: true
+            {{- if $p.existingConfigMap.name }}
+            - name: repositories
+              mountPath: /repositories
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml $p.resources | nindent 12 }}
+          securityContext:
+            {{- include "arsenal.containerSecurityContext" . | nindent 12 }}
+      volumes:
+        - name: provision
+          configMap:
+            name: {{ $name }}
+        {{- if $p.existingConfigMap.name }}
+        - name: repositories
+          configMap:
+            name: {{ $p.existingConfigMap.name | quote }}
+        {{- end }}
+{{- end }}

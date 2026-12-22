@@ -31,3 +31,5 @@ jobs:
             helm template arsenal "$chart" --namespace arsenal --values "$profile" >/dev/null
           done
           helm package "$chart" --destination "$RUNNER_TEMP"
+      - name: Test the provisioning script
+        run: node --test charts/arsenal/tests/provision.test.mjs

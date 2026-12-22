@@ -118,3 +118,61 @@ Arsenal origin that the scanner adapter can reach. Air-gapped installations
 should mirror and pin all images,
 including the Node.js worker image and the optional embedded IndentiaDB
 Community Edition image.
+
+The backend's default memory limit is 2 GiB. A registry with many artifacts
+needs more: set `backend.resources` from what the instance really uses.
+
+## OpenShift
+
+Set `openshift: true` to leave out the fixed UID, GID and fsGroup, so the
+`restricted-v2` SCC can assign its own. The containers keep their dropped
+capabilities and `allowPrivilegeEscalation: false`.
+
+## Docker connector ports
+
+`dockerConnectors` gives a local or virtual docker repository its own port, as
+Nexus does. The chart adds the ports to the Service, and the provisioning Job
+sets them on the repositories:
+
+```yaml
+dockerConnectors:
+  - {repository: docker-hosted, port: 5000, forceBasicAuth: true}
+  - {repository: docker-group, port: 8082, forceBasicAuth: true}
+```
+
+The connectors speak plain HTTP inside the cluster. Terminate TLS in front of
+them. Remote repositories are refused: put them in a virtual repository.
+
+## Configuration from the values
+
+With `provisioning.enabled=true` a post-install and post-upgrade hook Job
+configures the instance through its API. Argo CD runs it as a PostSync hook.
+[The provisioned example](examples/full-provisioned.yaml) shows every section.
+It needs the `full` runtime.
+
+| Value | Configures |
+| --- | --- |
+| `repositories`, or `existingConfigMap` with a whole export under `config.json` | Repositories, as in [configuration as code](../../docs/config-as-code.md) |
+| `secrets` | The Kubernetes Secret behind each `secret_ref` in the repositories |
+| `groups`, `permissions` | Groups and their rights on a repository |
+| `peers`, `syncPolicies` | Replication to other instances |
+| `lifecyclePolicies` | Cleanup policies |
+
+What to know before you use it:
+
+- It creates and updates. It never deletes, so remove a setting on the instance
+  as well as from the values.
+- A failed Job fails the Helm upgrade. The Job stays, so its log can be read.
+- `provisioning.dryRun=true` logs what would change and writes nothing. It fails
+  when a setting refers to a repository that does not exist yet.
+- Use `auth.tokenSecret` with an admin API token once the instance runs. A
+  password login counts toward the limit of 10 logins per user and address in 15
+  minutes. The Job waits when it hits that limit, which can outlast
+  `helm --timeout`.
+- A changed upstream password alone is not noticed, because the API never
+  returns the stored one. Change another field of that repository too, or set
+  the password through the API.
+- An existing peer's API key is not updated either. Delete the peer first.
+- Scan policies, curation rules, quality gates, users and SSO are not covered.
+  SSO and other instance settings go through `backend.extraEnv` and
+  `backend.secretEnv`.

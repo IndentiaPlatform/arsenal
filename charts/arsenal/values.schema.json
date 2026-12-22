@@ -38,6 +38,87 @@
         "secretEnv": {"$ref": "#/definitions/secretEnv"}
       }
     },
+    "openshift": {"type": "boolean"},
+    "dockerConnectors": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": ["repository", "port", "forceBasicAuth"],
+        "additionalProperties": false,
+        "properties": {
+          "repository": {"type": "string", "minLength": 1},
+          "port": {"type": "integer", "minimum": 1024, "maximum": 65535, "not": {"enum": [7001, 8080, 8081, 9090]}},
+          "forceBasicAuth": {"type": "boolean"}
+        }
+      }
+    },
+    "provisioning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "dryRun": {"type": "boolean"},
+        "readyTimeoutSeconds": {"type": "integer", "minimum": 1},
+        "backoffLimit": {"type": "integer", "minimum": 0},
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "username": {"type": "string", "minLength": 1},
+            "passwordSecret": {"$ref": "#/definitions/secretRef"},
+            "tokenSecret": {"$ref": "#/definitions/secretRef"}
+          }
+        },
+        "repositories": {"type": "array", "items": {"type": "object", "required": ["key", "name", "format", "repo_type"]}},
+        "existingConfigMap": {"$ref": "#/definitions/secretRef"},
+        "secrets": {
+          "type": "object",
+          "propertyNames": {"pattern": "^(upstream_auth|upstream_url|egress_proxy)/.+$"},
+          "additionalProperties": {"$ref": "#/definitions/secretRef"}
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "additionalProperties": false,
+            "properties": {"name": {"type": "string", "minLength": 1}, "description": {"type": "string"}}
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["group", "repository", "actions"],
+            "additionalProperties": false,
+            "properties": {
+              "group": {"type": "string", "minLength": 1},
+              "repository": {"type": "string", "minLength": 1},
+              "actions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+              "conditions": {"type": "object"}
+            }
+          }
+        },
+        "peers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "endpointUrl", "apiKeySecret"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "endpointUrl": {"type": "string", "pattern": "^https?://"},
+              "region": {"type": "string"},
+              "apiKeySecret": {"$ref": "#/definitions/secretRef"}
+            }
+          }
+        },
+        "syncPolicies": {"type": "array", "items": {"type": "object", "required": ["name"]}},
+        "lifecyclePolicies": {"type": "array", "items": {"type": "object", "required": ["name", "policy_type", "config"]}},
+        "resources": {"type": "object"}
+      }
+    },
     "worker": {
       "type": "object",
       "properties": {
@@ -63,6 +144,15 @@
     "persistence": {"$ref": "#/definitions/persistence"}
   },
   "allOf": [
+    {
+      "if": {"properties": {"runtime": {"const": "indentiadb"}}},
+      "then": {
+        "properties": {
+          "dockerConnectors": {"maxItems": 0},
+          "provisioning": {"properties": {"enabled": {"const": false}}}
+        }
+      }
+    },
     {
       "if": {"properties": {"runtime": {"const": "full"}}},
       "then": {
