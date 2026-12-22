@@ -299,7 +299,12 @@ impl StorePool {
     /// an event, or failed: the caller then runs it under the lock, so
     /// writes and errors behave exactly as before.
     async fn snapshot_read(&self, sql: &str, args: &[Cell]) -> Result<Option<Response>> {
-        let head = self.remote()?.head().await?;
+        // A head read beside a commit can fall between the removal of the old
+        // head and the arrival of the new one. Under the lock no commit of
+        // this process is in flight, so let the caller read there.
+        let Ok(head) = self.remote()?.head().await else {
+            return Ok(None);
+        };
         let published = self
             .0
             .published
