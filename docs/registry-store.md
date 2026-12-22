@@ -131,6 +131,7 @@ cargo build --locked -p arsenal-backend --bin arsenal
 cargo build --locked -p arsenal-store --bin arsenal-import
 node scripts/indentiadb/registry-e2e.mjs
 node scripts/indentiadb/registry-e2e.mjs --with-index
+node scripts/indentiadb/peer-replication-e2e.mjs
 cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 ```
 
@@ -139,6 +140,11 @@ schema, covering all 316 source tables. It imports 317 rows into a fresh
 graph, opens a new connection and compares all 2,892 source values, including
 binary columns, null booleans, arrays and normalized timestamps. The target
 has one additional table for migration history.
+
+`peer-replication-e2e.mjs` starts two engines and two registries and replicates
+container images from one to the other through a relay that cuts one transfer.
+Arsenal refuses loopback peers, so the relay listens on the machine's private
+IPv4 address for the duration of the run.
 
 The first API run keeps the optional search listener disabled. It creates
 five repositories through the API and uploads six files to the Maven, npm

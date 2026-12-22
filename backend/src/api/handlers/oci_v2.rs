@@ -13653,6 +13653,98 @@ fn is_valid_replication_reference(reference: &str, digest: &str) -> bool {
     reference == digest || is_valid_oci_tag(reference)
 }
 
+/// Tell a replication peer whether this repository holds a blob, so it does
+/// not send a layer that is already here: `200` with the blob's size, or `404`.
+///
+/// Images built on one base share their layers, so this is most of what a tag
+/// would otherwise transfer. The sender skips the blob on a `200`, so the
+/// answer also takes back a pending garbage collection of it, and
+/// [`replicate_oci_manifest`] refuses the manifest should the blob go anyway.
+pub async fn replicated_oci_blob_held(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<crate::api::middleware::auth::AuthExtension>>,
+    Path((key, digest)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let (_auth, repo) = match authorize_oci_replication_write(&state, auth, &headers, &key).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let row: Option<(i64, String, bool)> = match arsenal_store::query_as(
+        "SELECT size_bytes, storage_key, pending_delete_at IS NOT NULL FROM oci_blobs \
+         WHERE repository_id = $1 AND digest = $2",
+    )
+    .bind(repo.id)
+    .bind(&digest)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => return oci_db_error(&e),
+    };
+    let not_held = || StatusCode::NOT_FOUND.into_response();
+    let Some((size_bytes, storage_key, collecting)) = row else {
+        return not_held();
+    };
+    if collecting {
+        match arsenal_store::query(
+            "UPDATE oci_blobs SET pending_delete_at = NULL \
+             WHERE repository_id = $1 AND digest = $2",
+        )
+        .bind(repo.id)
+        .bind(&digest)
+        .execute(&state.db)
+        .await
+        {
+            Ok(done) if done.rows_affected() == 1 => {}
+            Ok(_) => return not_held(),
+            Err(e) => return oci_db_error(&e),
+        }
+    }
+    let storage = match state.storage_for_repo_or_500(&repo.storage_location()) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    // The row alone is not the blob: one whose object is gone is sent again,
+    // which repairs it.
+    match storage.exists(&storage_key).await {
+        Ok(true) => {}
+        Ok(false) => return not_held(),
+        Err(e) => {
+            return oci_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                &e.to_string(),
+            )
+        }
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Docker-Content-Digest", &digest)
+        .header(CONTENT_LENGTH, size_bytes.to_string())
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// The config and layer digests of an image manifest that `held` lacks. A
+/// layer that carries `urls` is fetched from there and is never pushed.
+fn unheld_image_blobs(body: &[u8], held: &std::collections::HashMap<String, i64>) -> Vec<String> {
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    image_descriptors(&manifest)
+        .into_iter()
+        .filter(|d| {
+            d.get("urls")
+                .and_then(|u| u.as_array())
+                .is_none_or(|u| u.is_empty())
+        })
+        .filter_map(|d| d.get("digest").and_then(|g| g.as_str()))
+        .filter(|digest| !held.contains_key(*digest))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Receive one image blob from a replication peer (#4790).
 ///
 /// The sender transfers a manifest's blob closure here, digest-addressed, as a
@@ -13704,15 +13796,9 @@ pub async fn replicate_oci_blob(
         );
     }
 
-    let bytes = match tokio::fs::read(staged.path()).await {
-        Ok(b) => b,
-        Err(e) => {
-            return oci_internal_error(crate::api::handlers::storage_err_message(&e));
-        }
-    };
-    let size_bytes = bytes.len() as i64;
+    let size_bytes = staged.size_bytes();
     let storage_key = blob_storage_key(&digest);
-    if let Err(e) = storage.put(&storage_key, Bytes::from(bytes)).await {
+    if let Err(e) = storage.put_file(&storage_key, staged.path()).await {
         return oci_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -13852,14 +13938,6 @@ pub async fn replicate_oci_manifest(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let manifest_key = manifest_storage_key(&digest);
-    if let Err(e) = storage.put(&manifest_key, body.clone()).await {
-        return oci_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            &e.to_string(),
-        );
-    }
 
     // The manifest row records the IMAGE size (config + layers), exactly as a
     // native push does (#3601): each descriptor counts the size of the blob
@@ -13868,7 +13946,19 @@ pub async fn replicate_oci_manifest(
     // blob it does not hold.
     let artifact_path = format!("v2/{}/manifests/{}", image, reference);
     let total_size: i64 = match held_descriptor_sizes(&state.db, repo.id, &body).await {
-        Ok(held) => resolved_image_size(&body, &held),
+        Ok(held) => {
+            // The sender skips a blob it was told is here. Should one have
+            // gone since, an image with a missing layer must not appear.
+            let unheld = unheld_image_blobs(&body, &held);
+            if !unheld.is_empty() {
+                return oci_error(
+                    StatusCode::BAD_REQUEST,
+                    "MANIFEST_BLOB_UNKNOWN",
+                    &format!("this repository does not hold {}", unheld.join(", ")),
+                );
+            }
+            resolved_image_size(&body, &held)
+        }
         Err(e) => {
             tracing::error!("manifest replication: reading held blob sizes failed: {e}");
             return oci_error(
@@ -13878,6 +13968,14 @@ pub async fn replicate_oci_manifest(
             );
         }
     };
+    let manifest_key = manifest_storage_key(&digest);
+    if let Err(e) = storage.put(&manifest_key, body.clone()).await {
+        return oci_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            &e.to_string(),
+        );
+    }
     let committed = commit_pushed_manifest(
         &state,
         PushedManifest {
@@ -53562,6 +53660,7 @@ mod oci_push_replication_4790_tests {
             digest: manifest_digest.clone(),
             storage_key: format!("oci-manifests/{manifest_digest}"),
             content_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+            size: None,
         };
         let plan =
             crate::services::sync_worker::build_oci_transfer_plan(&fx.pool, fx.repo_id, &top)
@@ -53604,6 +53703,33 @@ mod oci_push_replication_4790_tests {
             plan_shape, expected,
             "the transfer plan sends the config and layer blobs before the manifest"
         );
+        let sizes: std::collections::HashMap<_, _> =
+            plan.iter().map(|i| (i.digest.clone(), i.size)).collect();
+        assert_eq!(sizes[&layer_digest], Some(layer_body.len() as i64));
+        assert_eq!(sizes[&config_digest], Some(config_body.len() as i64));
+    }
+
+    #[test]
+    fn unheld_image_blobs_names_what_is_missing_but_not_foreign_layers() {
+        let body = serde_json::json!({
+            "config": { "digest": "sha256:c", "size": 1 },
+            "layers": [
+                { "digest": "sha256:held", "size": 1 },
+                { "digest": "sha256:gone", "size": 1, "urls": [] },
+                { "digest": "sha256:foreign", "size": 1, "urls": ["https://example.com/l"] },
+            ],
+        })
+        .to_string();
+        let held = [("sha256:c", 1), ("sha256:held", 1)]
+            .into_iter()
+            .map(|(d, s)| (d.to_string(), s))
+            .collect();
+        assert_eq!(
+            unheld_image_blobs(body.as_bytes(), &held),
+            vec!["sha256:gone".to_string()]
+        );
+        assert!(unheld_image_blobs(b"not json", &held).is_empty());
+        assert!(unheld_image_blobs(br#"{"manifests":[{"digest":"sha256:x"}]}"#, &held).is_empty());
     }
 
     fn replication_headers(extra: &[(&'static str, &str)]) -> HeaderMap {
@@ -53631,6 +53757,116 @@ mod oci_push_replication_4790_tests {
         )
         .await
         .status()
+    }
+
+    /// The status and announced size of the "do you hold this blob" question.
+    async fn blob_held_as(
+        fx: &tdh::Fixture,
+        auth: crate::api::middleware::auth::AuthExtension,
+        headers: HeaderMap,
+        digest: &str,
+    ) -> (StatusCode, Option<String>) {
+        let response = replicated_oci_blob_held(
+            State(fx.state.clone()),
+            Extension(Some(auth)),
+            Path((fx.repo_key.clone(), digest.to_string())),
+            headers,
+        )
+        .await;
+        let size = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .map(|v| v.to_str().unwrap().to_string());
+        (response.status(), size)
+    }
+
+    /// A peer asks for a blob before sending it: held answers the size and
+    /// takes back a pending collection; a row whose object is gone is not
+    /// held, so the peer repairs it; a manifest naming a blob that is not here
+    /// is refused and leaves no tag.
+    #[tokio::test]
+    async fn oci_replication_reports_held_blobs_and_refuses_an_incomplete_image() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let writer = || tdh::make_auth(fx.user_id, &fx.username);
+        let config_body = b"held-config";
+        let layer_body = b"held-layer";
+        let config_digest = format!("sha256:{}", sha256_hex(config_body));
+        let layer_digest = format!("sha256:{}", sha256_hex(layer_body));
+        let marked = || async {
+            arsenal_store::query_scalar::<_, bool>(
+                "SELECT pending_delete_at IS NOT NULL FROM oci_blobs \
+                 WHERE repository_id = $1 AND digest = $2",
+            )
+            .bind(fx.repo_id)
+            .bind(&config_digest)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap()
+        };
+
+        let before = blob_held_as(&fx, writer(), replication_headers(&[]), &config_digest).await;
+        let sent = replicate_blob_as(
+            &fx,
+            writer(),
+            replication_headers(&[]),
+            &config_digest,
+            config_body,
+        )
+        .await;
+        arsenal_store::query(
+            "UPDATE oci_blobs SET pending_delete_at = NOW() WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let marked_before = marked().await;
+        let held = blob_held_as(&fx, writer(), replication_headers(&[]), &config_digest).await;
+        let marked_after = marked().await;
+        let without_header = blob_held_as(&fx, writer(), HeaderMap::new(), &config_digest).await;
+
+        let manifest = make_image_manifest(
+            &config_digest,
+            config_body.len() as i64,
+            &[&layer_digest],
+            &[layer_body.len() as i64],
+        );
+        let incomplete = replicate_manifest_as(&fx, writer(), "myimage", "v1", &manifest).await;
+        let tags: i64 =
+            arsenal_store::query_scalar("SELECT COUNT(*) FROM oci_tags WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+
+        let storage = fx
+            .state
+            .storage_for_repo(&fx.repo_info("local", None).storage_location())
+            .unwrap();
+        storage
+            .delete(&blob_storage_key(&config_digest))
+            .await
+            .unwrap();
+        let object_gone =
+            blob_held_as(&fx, writer(), replication_headers(&[]), &config_digest).await;
+
+        cleanup_oci_rows(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(before.0, StatusCode::NOT_FOUND);
+        assert_eq!(sent, StatusCode::CREATED);
+        assert_eq!(
+            held,
+            (StatusCode::OK, Some(config_body.len().to_string())),
+            "a held blob answers its size"
+        );
+        assert_eq!((marked_before, marked_after), (true, false));
+        assert_eq!(without_header.0, StatusCode::FORBIDDEN);
+        assert_eq!(incomplete, StatusCode::BAD_REQUEST);
+        assert_eq!(tags, 0, "an incomplete image gets no tag");
+        assert_eq!(object_gone.0, StatusCode::NOT_FOUND);
     }
 
     async fn replicate_manifest_as(

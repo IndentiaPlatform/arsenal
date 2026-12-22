@@ -7,14 +7,18 @@
 //! For artifacts larger than `SYNC_CHUNKED_THRESHOLD_BYTES`, the worker creates
 //! a resumable upload session on the remote peer instead of sending the full
 //! file in a single HTTP request. This prevents timeouts and memory exhaustion
-//! when syncing large Docker images, ML models, etc.
+//! when syncing large ML models, etc. Image layers are streamed from storage
+//! (see [`super::peer_transfer`]), and a layer the peer already holds is not
+//! sent again.
 
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
+use crate::services::peer_transfer::{object_body, pacer_for, send_watched, Progress};
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
 use crate::storage::{StorageLocation, StorageRegistry};
 use arsenal_store::StorePool;
 use chrono::{NaiveTime, Timelike, Utc};
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio::time::{interval, Duration};
 use uuid::Uuid;
 
@@ -259,6 +263,17 @@ pub(crate) struct PeerTickPlan {
 }
 
 impl PeerTickPlan {
+    /// The pass a finished transfer asks for between two ticks: hand the freed
+    /// slot to the next task, if the last tick was allowed to dispatch.
+    pub(crate) fn for_freed_slot(dispatch: bool) -> Self {
+        Self {
+            heartbeat: false,
+            stale_check: false,
+            dispatch,
+            mirror_schedule: false,
+        }
+    }
+
     /// `heartbeat_interval_ticks` is `None` when probes are disabled. While
     /// scheduled upstream jobs are paused (#5288) no transfer is dispatched:
     /// pending tasks stay queued and resume on the first tick after the
@@ -283,6 +298,10 @@ impl PeerTickPlan {
         }
     }
 }
+
+/// How long a dispatch between ticks waits after a transfer finished, so
+/// transfers that finish together share one claim query.
+const FREED_SLOT_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// Ticks between checks of the `mirror` replication schedules (#5342): one
 /// minute, the resolution of a 5-field cron expression.
@@ -424,16 +443,32 @@ pub async fn spawn_sync_worker(db: StorePool, storage_registry: Arc<StorageRegis
         );
 
         let mut pause = UpstreamPauseGate::new(upstream_pause::PEER_SYNC_JOB);
+        // Signalled by every finished transfer. Dispatching only on the tick
+        // would hold a peer to one batch per ten seconds, however small the
+        // artifacts are.
+        let slot_freed = Arc::new(Notify::new());
+        let mut may_dispatch = false;
 
         loop {
-            tick.tick().await;
-            tick_count += 1;
-            let plan = PeerTickPlan::for_tick(
-                tick_count,
-                peer_heartbeat_enabled.then_some(peer_heartbeat_interval_ticks),
-                stale_interval_ticks,
-                pause.skip_tick(&db).await,
-            );
+            let on_tick = tokio::select! {
+                biased;
+                _ = tick.tick() => true,
+                _ = slot_freed.notified() => false,
+            };
+            let plan = if on_tick {
+                tick_count += 1;
+                let plan = PeerTickPlan::for_tick(
+                    tick_count,
+                    peer_heartbeat_enabled.then_some(peer_heartbeat_interval_ticks),
+                    stale_interval_ticks,
+                    pause.skip_tick(&db).await,
+                );
+                may_dispatch = plan.dispatch;
+                plan
+            } else {
+                tokio::time::sleep(FREED_SLOT_DEBOUNCE).await;
+                PeerTickPlan::for_freed_slot(may_dispatch)
+            };
 
             if plan.heartbeat {
                 run_peer_heartbeat_probes(
@@ -455,6 +490,7 @@ pub async fn spawn_sync_worker(db: StorePool, storage_registry: Arc<StorageRegis
                     Ok(n) => tracing::debug!("Swept {n} sync task(s) of removed artifacts"),
                     Err(e) => tracing::warn!("{e}"),
                 }
+                publish_sync_backlog(&db).await;
             }
 
             // Queue due `mirror` passes before dispatch so their tasks go
@@ -462,15 +498,61 @@ pub async fn spawn_sync_worker(db: StorePool, storage_registry: Arc<StorageRegis
             run_mirror_schedule(&db, plan, Utc::now()).await;
 
             if plan.dispatch {
-                if let Err(e) =
-                    process_pending_tasks(&db, &client, storage_registry.clone(), retry_policy)
-                        .await
+                if let Err(e) = process_pending_tasks(
+                    &db,
+                    &client,
+                    storage_registry.clone(),
+                    retry_policy,
+                    &slot_freed,
+                    on_tick,
+                )
+                .await
                 {
                     tracing::error!("Sync worker error: {e}");
                 }
             }
         }
     });
+}
+
+/// Export each peer's backlog as `ak_peer_sync_tasks{peer, status}`. `failed`
+/// counts the tasks that are out of retries: nothing sends those again until
+/// their artifact changes or a whole-repository pass runs. Best-effort.
+async fn publish_sync_backlog(db: &StorePool) {
+    let rows: Vec<(String, i64, i64, i64)> = match arsenal_store::query_as(
+        r#"
+        SELECT p.name,
+               COUNT(CASE WHEN st.status = 'pending' THEN 1 END)::BIGINT,
+               COUNT(CASE WHEN st.status = 'in_progress' THEN 1 END)::BIGINT,
+               COUNT(CASE WHEN st.status = 'failed'
+                           AND st.retry_count >= st.max_retries THEN 1 END)::BIGINT
+        FROM peer_instances p
+        LEFT JOIN sync_tasks st
+          ON st.peer_instance_id = p.id
+         AND st.status IN ('pending', 'in_progress', 'failed')
+        WHERE p.is_local = false
+        GROUP BY p.name
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("Failed to read the peer sync backlog: {e}");
+            return;
+        }
+    };
+    for (peer, pending, in_progress, failed) in rows {
+        for (status, count) in [
+            ("pending", pending),
+            ("in_progress", in_progress),
+            ("failed", failed),
+        ] {
+            metrics::gauge!("ak_peer_sync_tasks", "peer" => peer.clone(), "status" => status)
+                .set(count as f64);
+        }
+    }
 }
 
 /// Rows one [`sweep_orphaned_sync_tasks`] pass removes at most.
@@ -709,6 +791,7 @@ struct PeerRow {
     sync_window_timezone: Option<String>,
     concurrent_transfers_limit: Option<i32>,
     active_transfers: i32,
+    max_bandwidth_bps: Option<i64>,
 }
 
 /// Lightweight projection used by active peer heartbeat probes.
@@ -751,89 +834,6 @@ struct TaskRow {
     replication_filter: Option<serde_json::Value>,
     retry_count: i32,
     max_retries: i32,
-}
-
-// ── Scored peer selection ────────────────────────────────────────────────────
-
-/// Resolve the best peer endpoint for a sync task using scored peer selection.
-///
-/// If the local peer instance is known and scored peers are available for the
-/// artifact, returns the highest-scoring peer's endpoint URL and API key.
-/// Otherwise returns `None`, signalling the caller to use the task's default peer.
-/// Pick the best peer from a list of scored peers.
-///
-/// Returns the peer with the highest score, or `None` if the list is empty.
-fn pick_best_peer(
-    scored: &[crate::services::peer_service::ScoredPeer],
-) -> Option<&crate::services::peer_service::ScoredPeer> {
-    scored.iter().max_by(|a, b| {
-        a.score
-            .partial_cmp(&b.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
-}
-
-async fn resolve_scored_peer(
-    db: &StorePool,
-    local_peer_id: Option<Uuid>,
-    artifact_id: Uuid,
-    default_peer_name: &str,
-) -> Option<(String, String)> {
-    let local_id = local_peer_id?;
-
-    let peer_service = crate::services::peer_service::PeerService::new(db.clone());
-    let scored = match peer_service
-        .get_scored_peers_for_artifact(local_id, artifact_id)
-        .await
-    {
-        Ok(peers) => peers,
-        Err(e) => {
-            tracing::warn!(
-                "Scored peer lookup failed for artifact {}, falling back to default peer '{}': {e}",
-                artifact_id,
-                default_peer_name,
-            );
-            return None;
-        }
-    };
-
-    // Pick the peer with the highest score.
-    let best = pick_best_peer(&scored)?;
-
-    // Look up the API key for the scored peer.
-    let api_key: Option<String> =
-        arsenal_store::query_scalar("SELECT api_key FROM peer_instances WHERE id = $1")
-            .bind(best.node_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
-
-    let api_key = api_key?;
-
-    tracing::debug!(
-        "Scored peer selection for artifact {}: chose peer {} (score={:.2}, latency={:?}ms, chunks={}) over default peer '{}'",
-        artifact_id,
-        best.node_id,
-        best.score,
-        best.latency_ms,
-        best.available_chunks,
-        default_peer_name,
-    );
-
-    Some((best.endpoint_url.clone(), api_key))
-}
-
-/// Look up the local peer instance ID.
-///
-/// Returns `None` if no local instance is configured (single-node deployments).
-/// The result is cached for the lifetime of a single `process_pending_tasks` tick.
-async fn get_local_peer_id(db: &StorePool) -> Option<Uuid> {
-    arsenal_store::query_scalar("SELECT id FROM peer_instances WHERE is_local = true LIMIT 1")
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
 }
 
 // ── Cluster-wide task claims (RowClaimedQueue) ──────────────────────────────
@@ -1143,18 +1143,20 @@ async fn extend_sync_task_claim(db: &StorePool, task: &Claimed<TaskRow>, claim_t
 // ── Core logic ──────────────────────────────────────────────────────────────
 
 /// Process all eligible peers and their pending sync tasks.
+///
+/// `on_tick` is false for the passes a finished transfer triggers (it signals
+/// `slot_freed`). Those only claim new work: recovering lapsed claims and
+/// retrying failed tasks wait for the tick, which also spaces the retries.
 async fn process_pending_tasks(
     db: &StorePool,
     client: &reqwest::Client,
     storage_registry: Arc<StorageRegistry>,
     retry_policy: SyncRetryPolicy,
+    slot_freed: &Arc<Notify>,
+    on_tick: bool,
 ) -> Result<(), String> {
-    // Reset in_progress tasks whose claim lapsed (owner crashed or lost its
-    // DB connection mid-transfer) so they become claimable again.
-    match recover_expired_sync_task_claims(db).await {
-        Ok(0) => {}
-        Ok(n) => tracing::info!("Recovered {} sync task(s) with expired claims", n),
-        Err(e) => tracing::warn!("{e}"),
+    if on_tick {
+        recover_and_retry_tasks(db, retry_policy).await?;
     }
 
     // Fetch non-local peers that are online or syncing and not in backoff.
@@ -1163,7 +1165,7 @@ async fn process_pending_tasks(
         SELECT
             id, name, endpoint_url, api_key,
             sync_window_start, sync_window_end, sync_window_timezone,
-            concurrent_transfers_limit, active_transfers
+            concurrent_transfers_limit, active_transfers, max_bandwidth_bps
         FROM peer_instances
         WHERE is_local = false
           AND status IN ('online', 'syncing')
@@ -1178,56 +1180,11 @@ async fn process_pending_tasks(
         return Ok(());
     }
 
-    // Resolve the local peer instance ID once per tick. This is used for scored
-    // peer selection and is None on single-node deployments.
-    let local_peer_id = get_local_peer_id(db).await;
-
-    // Reset retriable failed tasks for peers that have recovered (backoff expired).
-    // This runs once per tick for all recovered peers in a single query.
-    let retried = arsenal_store::query(
-        r#"
-        UPDATE sync_tasks
-        SET status = 'pending', error_message = NULL, started_at = NULL, completed_at = NULL,
-            claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
-        WHERE status = 'failed'
-          AND retry_count < GREATEST(max_retries, $1)
-          AND (
-              EXISTS (
-                  SELECT 1
-                  FROM artifacts a
-                  WHERE a.id = sync_tasks.artifact_id
-                    AND (sync_tasks.task_type = 'delete' OR a.is_deleted = false)
-              )
-              -- #5624: a delete that outlived its artifact row.
-              OR (
-                  sync_tasks.task_type = 'delete'
-                  AND sync_tasks.artifact_id IS NULL
-                  AND sync_tasks.target_path IS NOT NULL
-              )
-          )
-          AND peer_instance_id = ANY(
-              SELECT id FROM peer_instances
-              WHERE is_local = false
-                AND status IN ('online', 'syncing')
-                AND (backoff_until IS NULL OR backoff_until <= NOW())
-          )
-        "#,
-    )
-    .bind(retry_policy.max_retries)
-    .execute(db)
-    .await
-    .map_err(|e| format!("Failed to reset retriable tasks: {e}"))?;
-
-    if retried.rows_affected() > 0 {
-        tracing::info!(
-            "Reset {} failed sync task(s) for retry after peer recovery",
-            retried.rows_affected()
-        );
-    }
-
     let now = Utc::now();
 
     for peer in &peers {
+        pacer_for(peer.id).set_limit(peer.max_bandwidth_bps);
+
         // ── Sync window check ───────────────────────────────────────────
         if let (Some(start), Some(end)) = (peer.sync_window_start, peer.sync_window_end) {
             let tz_name = peer.sync_window_timezone.as_deref().unwrap_or("UTC");
@@ -1314,17 +1271,11 @@ async fn process_pending_tasks(
                 continue;
             }
 
-            // Attempt scored peer selection: if a better-scoring peer is available
-            // for this artifact, use its endpoint instead of the task's default.
-            let scored = match task.artifact_id {
-                Some(artifact_id) => {
-                    resolve_scored_peer(db, local_peer_id, artifact_id, &peer.name).await
-                }
-                None => None,
-            };
-            let (peer_endpoint, peer_api_key) =
-                scored.unwrap_or_else(|| (peer.endpoint_url.clone(), peer.api_key.clone()));
-
+            // The bytes go to the peer the task names, never to a "better" one:
+            // the task records that THIS peer holds the artifact.
+            let peer_endpoint = peer.endpoint_url.clone();
+            let peer_api_key = peer.api_key.clone();
+            let slot_freed = slot_freed.clone();
             let db = db.clone();
             let client = client.clone();
             let peer_name = peer.name.clone();
@@ -1348,8 +1299,69 @@ async fn process_pending_tasks(
                         peer_name
                     );
                 }
+                slot_freed.notify_one();
             });
         }
+    }
+
+    Ok(())
+}
+
+/// Make tasks claimable again: those whose claim lapsed, and those that failed
+/// on a peer that has since recovered.
+async fn recover_and_retry_tasks(
+    db: &StorePool,
+    retry_policy: SyncRetryPolicy,
+) -> Result<(), String> {
+    // Reset in_progress tasks whose claim lapsed (owner crashed or lost its
+    // DB connection mid-transfer) so they become claimable again.
+    match recover_expired_sync_task_claims(db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("Recovered {} sync task(s) with expired claims", n),
+        Err(e) => tracing::warn!("{e}"),
+    }
+
+    // Reset retriable failed tasks for peers that have recovered (backoff expired).
+    // This runs once per tick for all recovered peers in a single query.
+    let retried = arsenal_store::query(
+        r#"
+        UPDATE sync_tasks
+        SET status = 'pending', error_message = NULL, started_at = NULL, completed_at = NULL,
+            claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
+        WHERE status = 'failed'
+          AND retry_count < GREATEST(max_retries, $1)
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM artifacts a
+                  WHERE a.id = sync_tasks.artifact_id
+                    AND (sync_tasks.task_type = 'delete' OR a.is_deleted = false)
+              )
+              -- #5624: a delete that outlived its artifact row.
+              OR (
+                  sync_tasks.task_type = 'delete'
+                  AND sync_tasks.artifact_id IS NULL
+                  AND sync_tasks.target_path IS NOT NULL
+              )
+          )
+          AND peer_instance_id = ANY(
+              SELECT id FROM peer_instances
+              WHERE is_local = false
+                AND status IN ('online', 'syncing')
+                AND (backoff_until IS NULL OR backoff_until <= NOW())
+          )
+        "#,
+    )
+    .bind(retry_policy.max_retries)
+    .execute(db)
+    .await
+    .map_err(|e| format!("Failed to reset retriable tasks: {e}"))?;
+
+    if retried.rows_affected() > 0 {
+        tracing::info!(
+            "Reset {} failed sync task(s) for retry after peer recovery",
+            retried.rows_affected()
+        );
     }
 
     Ok(())
@@ -1463,15 +1475,19 @@ async fn execute_transfer(
     let file_bytes = match read_artifact_from_storage(&storage_registry, task).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            handle_transfer_failure(db, task, &format!("Storage read error: {e}"), retry_policy)
+            let msg = format!("Storage read error: {e}");
+            handle_transfer_failure_scoped(db, task, &msg, retry_policy, FailureScope::Source)
                 .await;
-            return Err(format!("Storage read error: {e}"));
+            return Err(msg);
         }
     };
 
     let bytes_len = file_bytes.len() as i64;
 
     // 3. PUT the artifact to the remote peer.
+    pacer_for(task.peer_instance_id)
+        .admit(bytes_len as u64)
+        .await;
     let url = build_transfer_url_for_task(peer_endpoint, task);
 
     let request = replication_put_headers(task, peer_api_key)
@@ -1629,6 +1645,9 @@ pub(crate) struct OciTransferItem {
     pub(crate) storage_key: String,
     /// Media type; only meaningful for a manifest.
     pub(crate) content_type: String,
+    /// Size of a blob as `oci_blobs` records it; `None` for a manifest, or for
+    /// a blob this repository has no row for.
+    pub(crate) size: Option<i64>,
 }
 
 /// Build the ordered transfer plan for a manifest: every blob BEFORE the
@@ -1675,13 +1694,31 @@ pub(crate) async fn build_oci_transfer_plan(
             .map_err(|e| format!("Failed to read manifest blob refs: {e}"))?;
             blob_digests.sort();
             blob_digests.dedup();
+            let held: Vec<(String, i64, String)> = arsenal_store::query_as(
+                "SELECT digest, size_bytes, storage_key FROM oci_blobs \
+                 WHERE repository_id = $1 AND digest = ANY($2)",
+            )
+            .bind(repo_id)
+            .bind(&blob_digests)
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("Failed to read blob rows: {e}"))?;
+            let mut held: std::collections::HashMap<String, (i64, String)> = held
+                .into_iter()
+                .map(|(digest, size, key)| (digest, (size, key)))
+                .collect();
             for blob_digest in blob_digests {
                 if seen.insert(blob_digest.clone()) {
+                    let (size, storage_key) = match held.remove(&blob_digest) {
+                        Some((size, key)) => (Some(size), key),
+                        None => (None, format!("{OCI_BLOB_KEY_PREFIX}{blob_digest}")),
+                    };
                     plan.push(OciTransferItem {
                         is_manifest: false,
-                        storage_key: format!("{OCI_BLOB_KEY_PREFIX}{blob_digest}"),
+                        storage_key,
                         digest: blob_digest,
                         content_type: "application/octet-stream".to_string(),
+                        size,
                     });
                 }
             }
@@ -1710,6 +1747,7 @@ pub(crate) async fn build_oci_transfer_plan(
                         .unwrap_or_else(|| {
                             "application/vnd.oci.image.manifest.v1+json".to_string()
                         }),
+                    size: None,
                 };
                 walk(db, repo_id, child_item.clone(), depth + 1, plan, seen).await?;
                 // The child manifest is committed only after its own blobs.
@@ -1727,6 +1765,7 @@ pub(crate) async fn build_oci_transfer_plan(
         digest: top.digest.clone(),
         storage_key: top.storage_key.clone(),
         content_type: top.content_type.clone(),
+        size: None,
     });
     Ok(plan)
 }
@@ -1770,7 +1809,8 @@ async fn execute_oci_transfer(
                 "OCI manifest task has an unparseable path: {}",
                 task.artifact_path
             );
-            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            handle_transfer_failure_scoped(db, task, &msg, retry_policy, FailureScope::Source)
+                .await;
             return Err(msg);
         }
     };
@@ -1781,7 +1821,7 @@ async fn execute_oci_transfer(
     let storage = match storage_for_task(storage_registry, task) {
         Ok(s) => s,
         Err(e) => {
-            handle_transfer_failure(db, task, &e, retry_policy).await;
+            handle_transfer_failure_scoped(db, task, &e, retry_policy, FailureScope::Source).await;
             return Err(e);
         }
     };
@@ -1790,6 +1830,7 @@ async fn execute_oci_transfer(
         digest: manifest_digest,
         storage_key: task.storage_key.clone(),
         content_type: task.content_type.clone(),
+        size: None,
     };
     // A push is only claimed while its artifact row exists, so it always
     // carries the repository id; only an orphaned delete may lack one.
@@ -1797,76 +1838,34 @@ async fn execute_oci_transfer(
     let plan = match build_oci_transfer_plan(db, repository_id, &top).await {
         Ok(plan) => plan,
         Err(e) => {
-            handle_transfer_failure(db, task, &e, retry_policy).await;
+            handle_transfer_failure_scoped(db, task, &e, retry_policy, FailureScope::Source).await;
             return Err(e);
         }
     };
 
+    let route = OciPeerRoute {
+        client,
+        storage,
+        task,
+        peer_endpoint,
+        peer_api_key,
+        image,
+        reference,
+        top_digest: &top.digest,
+    };
     let mut total_bytes: i64 = 0;
+    let mut already_held = 0usize;
     for item in &plan {
-        let bytes = match storage.get(&item.storage_key).await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                let msg = format!(
-                    "Storage read error for {} ({}): {e}",
-                    item.digest, item.storage_key
-                );
-                handle_transfer_failure(db, task, &msg, retry_policy).await;
-                return Err(msg);
-            }
-        };
-        total_bytes = total_bytes.saturating_add(bytes.len() as i64);
-        let (url, headers) = if item.is_manifest {
-            // Only the top-level manifest carries the client's tag; a child
-            // manifest transferred by digest is sent with its digest as the
-            // reference, mirroring a native by-digest push (which records a
-            // digest-shaped tag) and never letting a child claim the top tag.
-            let item_reference = if item.digest == top.digest {
-                reference
-            } else {
-                item.digest.as_str()
-            };
-            (
-                build_oci_manifest_replication_url(
-                    peer_endpoint,
-                    &task.repository_key,
-                    &item.digest,
-                ),
-                oci_manifest_replication_headers(
-                    task,
-                    peer_api_key,
-                    image,
-                    item_reference,
-                    &item.content_type,
-                ),
-            )
+        let sent = if item.is_manifest {
+            route.send_manifest(item).await
         } else {
-            (
-                build_oci_blob_replication_url(peer_endpoint, &task.repository_key, &item.digest),
-                oci_blob_replication_headers(peer_api_key),
-            )
+            route.send_blob(db, item).await
         };
-        let request = headers
-            .into_iter()
-            .fold(client.put(&url), |req, (name, value)| {
-                req.header(name, value)
-            });
-        match request.body(bytes).send().await {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => {
-                let status = response.status();
-                let body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| unreadable_response_body());
-                let msg =
-                    format_peer_response_failure("Remote peer returned", status.as_u16(), &body);
-                handle_transfer_failure(db, task, &msg, retry_policy).await;
-                return Err(msg);
-            }
-            Err(e) => {
-                let msg = format!("HTTP request failed: {e}");
-                handle_transfer_failure(db, task, &msg, retry_policy).await;
+        match sent {
+            Ok(Some(bytes)) => total_bytes = total_bytes.saturating_add(bytes),
+            Ok(None) => already_held += 1,
+            Err((msg, scope)) => {
+                handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
                 return Err(msg);
             }
         }
@@ -1874,14 +1873,202 @@ async fn execute_oci_transfer(
 
     handle_transfer_success(db, task, total_bytes).await;
     tracing::info!(
-        "Replicated OCI image '{}:{}' ({} objects, {} bytes) to peer (task {})",
+        "Replicated OCI image '{}:{}' ({} objects, {} already on the peer, {} bytes) to peer (task {})",
         image,
         reference,
         plan.len(),
+        already_held,
         total_bytes,
         task.id
     );
     Ok(())
+}
+
+/// Where the objects of one image go: the peer's replication routes, and the
+/// image and reference its manifest is committed under.
+struct OciPeerRoute<'a> {
+    client: &'a reqwest::Client,
+    storage: Arc<dyn crate::storage::StorageBackend>,
+    task: &'a Claimed<TaskRow>,
+    peer_endpoint: &'a str,
+    peer_api_key: &'a str,
+    image: &'a str,
+    reference: &'a str,
+    top_digest: &'a str,
+}
+
+/// Bytes sent for one object (`None`: the peer already holds it), or why it
+/// failed and who that is charged to.
+type OciSendResult = Result<Option<i64>, (String, FailureScope)>;
+
+impl OciPeerRoute<'_> {
+    fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        headers: Vec<(&'static str, String)>,
+    ) -> reqwest::RequestBuilder {
+        headers
+            .into_iter()
+            .fold(self.client.request(method, url), |req, (name, value)| {
+                req.header(name, value)
+            })
+    }
+
+    /// Send one blob, unless the peer says it holds it. The body is streamed
+    /// from storage, so a layer of any size costs a few megabytes of memory.
+    async fn send_blob(&self, db: &StorePool, item: &OciTransferItem) -> OciSendResult {
+        let url = build_oci_blob_replication_url(
+            self.peer_endpoint,
+            &self.task.repository_key,
+            &item.digest,
+        );
+        if self.peer_holds_blob(&url, item.size).await {
+            return Ok(None);
+        }
+        let size = self.stored_blob_size(item).await?;
+        let progress = Progress::new();
+        let body = object_body(
+            self.storage.clone(),
+            item.storage_key.clone(),
+            size,
+            pacer_for(self.task.peer_instance_id),
+            progress.clone(),
+        );
+        let request = self
+            .request(
+                reqwest::Method::PUT,
+                &url,
+                oci_blob_replication_headers(self.peer_api_key),
+            )
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(reqwest::Body::wrap_stream(body));
+        let ttl = sync_task_claim_ttl_secs();
+        let response = send_watched(
+            request,
+            &progress,
+            Duration::from_secs((ttl / 3).clamp(1, 60)),
+            || extend_sync_task_claim(db, self.task, ttl as f64),
+        )
+        .await;
+        if let Some(error) = progress.read_failure() {
+            return Err(self.unreadable(item, error));
+        }
+        let response =
+            response.map_err(|e| (format!("{e} (blob {})", item.digest), FailureScope::Peer))?;
+        accept_oci_response(response).await?;
+        Ok(Some(size as i64))
+    }
+
+    /// Whether the peer reports holding this blob, with the size recorded
+    /// here. Anything but a clear yes sends the blob: a peer from before the
+    /// question existed answers `405`, and a replay is harmless.
+    async fn peer_holds_blob(&self, url: &str, size: Option<i64>) -> bool {
+        let response = self
+            .request(
+                reqwest::Method::HEAD,
+                url,
+                oci_blob_replication_headers(self.peer_api_key),
+            )
+            .send()
+            .await;
+        let Ok(response) = response else {
+            return false;
+        };
+        let held = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
+        response.status() == reqwest::StatusCode::OK && size.is_some() && held == size
+    }
+
+    /// The size of the object to send, from storage where the backend can say,
+    /// else from the blob's row.
+    async fn stored_blob_size(
+        &self,
+        item: &OciTransferItem,
+    ) -> Result<u64, (String, FailureScope)> {
+        match self.storage.stored_size(&item.storage_key).await {
+            Ok(Some(size)) => Ok(size),
+            Ok(None) => item
+                .size
+                .and_then(|size| u64::try_from(size).ok())
+                .ok_or_else(|| {
+                    let msg = format!("No size is recorded for blob {}", item.digest);
+                    (msg, FailureScope::Source)
+                }),
+            Err(e) => Err(self.unreadable(item, e)),
+        }
+    }
+
+    fn unreadable(
+        &self,
+        item: &OciTransferItem,
+        error: impl std::fmt::Display,
+    ) -> (String, FailureScope) {
+        (
+            format!(
+                "Storage read error for {} ({}): {error}",
+                item.digest, item.storage_key
+            ),
+            FailureScope::Source,
+        )
+    }
+
+    /// Send one manifest. Only the top-level manifest carries the client's
+    /// tag; a child manifest transferred by digest is sent with its digest as
+    /// the reference, mirroring a native by-digest push (which records a
+    /// digest-shaped tag) and never letting a child claim the top tag.
+    async fn send_manifest(&self, item: &OciTransferItem) -> OciSendResult {
+        let bytes = self
+            .storage
+            .get(&item.storage_key)
+            .await
+            .map_err(|e| self.unreadable(item, e))?;
+        let sent = bytes.len() as i64;
+        let reference = if item.digest == self.top_digest {
+            self.reference
+        } else {
+            item.digest.as_str()
+        };
+        let url = build_oci_manifest_replication_url(
+            self.peer_endpoint,
+            &self.task.repository_key,
+            &item.digest,
+        );
+        let headers = oci_manifest_replication_headers(
+            self.task,
+            self.peer_api_key,
+            self.image,
+            reference,
+            &item.content_type,
+        );
+        let response = self
+            .request(reqwest::Method::PUT, &url, headers)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| (format!("HTTP request failed: {e}"), FailureScope::Peer))?;
+        accept_oci_response(response).await?;
+        Ok(Some(sent))
+    }
+}
+
+/// `Ok` for a success answer, else the failure and its scope.
+async fn accept_oci_response(response: reqwest::Response) -> Result<(), (String, FailureScope)> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = response
+        .text()
+        .await
+        .unwrap_or_else(|_| unreadable_response_body());
+    Err((
+        format_peer_response_failure("Remote peer returned", status.as_u16(), &body),
+        failure_scope_for_peer_response(status.as_u16(), &body),
+    ))
 }
 
 /// Build the URL to replicate one blob to a peer.
@@ -1975,7 +2162,7 @@ async fn execute_chunked_transfer(
     let init_url = build_chunked_upload_session_url(peer_endpoint);
     let init_body = build_chunked_upload_session_body(task, chunk_size);
 
-    let init_response = client
+    let init_response = match client
         .post(&init_url)
         .header("Authorization", format!("Bearer {}", peer_api_key))
         .header(REPLICATION_REQUEST_HEADER, REPLICATION_REQUEST_VALUE)
@@ -1983,7 +2170,14 @@ async fn execute_chunked_transfer(
         .json(&init_body)
         .send()
         .await
-        .map_err(|e| format!("Failed to init chunked upload: {e}"))?;
+    {
+        Ok(response) => response,
+        Err(e) => {
+            let msg = format!("Failed to init chunked upload: {e}");
+            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            return Err(msg);
+        }
+    };
 
     if !init_response.status().is_success() {
         let status = init_response.status();
@@ -1993,7 +2187,8 @@ async fn execute_chunked_transfer(
             .unwrap_or_else(|_| unreadable_response_body());
         let msg =
             format_peer_response_failure("Chunked upload init returned", status.as_u16(), &body);
-        handle_transfer_failure(db, task, &msg, retry_policy).await;
+        let scope = failure_scope_for_peer_response(status.as_u16(), &body);
+        handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
         return Err(msg);
     }
 
@@ -2039,10 +2234,14 @@ async fn execute_chunked_transfer(
                 );
                 cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id)
                     .await;
-                handle_transfer_failure(db, task, &msg, retry_policy).await;
+                handle_transfer_failure_scoped(db, task, &msg, retry_policy, FailureScope::Source)
+                    .await;
                 return Err(msg);
             }
         };
+        pacer_for(task.peer_instance_id)
+            .admit(chunk_data.len() as u64)
+            .await;
 
         // Upload the chunk to the peer's resumable upload session. The
         // Content-Range header lets the receiver write it at the correct
@@ -2457,6 +2656,11 @@ pub(crate) enum FailureScope {
     /// retry of the same row cannot change (checksum mismatch, immutable path
     /// already occupied). Fail the task without spending the peer's backoff.
     Item,
+    /// This instance could not deliver what the task names: its own storage
+    /// did not return the bytes, or the peer lost a blob it was relied on to
+    /// hold. Another attempt may succeed, and the peer is not to blame: one
+    /// unreadable layer must not stop every other delivery to it.
+    Source,
 }
 
 /// Classify a non-success peer response (#4921).
@@ -2474,6 +2678,9 @@ pub(crate) enum FailureScope {
 /// every other delivery to it.
 pub(crate) fn failure_scope_for_peer_response(status: u16, body: &str) -> FailureScope {
     let body = body.to_ascii_lowercase();
+    if status == 400 && body.contains("manifest_blob_unknown") {
+        return FailureScope::Source;
+    }
     let item = match status {
         400 | 409 => {
             body.contains("checksum mismatch")
@@ -2751,7 +2958,8 @@ async fn handle_transfer_failure(
 
 /// [`handle_transfer_failure`] with an explicit [`FailureScope`].
 ///
-/// An [`FailureScope::Item`] failure marks the task permanently failed (the
+/// A [`FailureScope::Source`] failure is retried on the next ticks and leaves
+/// the peer alone. An [`FailureScope::Item`] failure marks the task permanently failed (the
 /// peer-recovery reset skips it; a later change to the artifact row re-arms
 /// it through `rearm_if_superseded` or a fresh queue) and leaves the peer's
 /// `consecutive_failures` and `backoff_until` alone, so the peer's other
@@ -2764,7 +2972,9 @@ async fn handle_transfer_failure_scoped(
     scope: FailureScope,
 ) {
     let decision = match scope {
-        FailureScope::Peer => evaluate_task_failure(task.retry_count, task.max_retries),
+        FailureScope::Peer | FailureScope::Source => {
+            evaluate_task_failure(task.retry_count, task.max_retries)
+        }
         FailureScope::Item => RetryDecision::PermanentlyFailed {
             total_attempts: (task.retry_count + 1).max(task.max_retries),
         },
@@ -2812,12 +3022,16 @@ async fn handle_transfer_failure_scoped(
         }
     }
 
-    if scope == FailureScope::Item {
+    if scope != FailureScope::Peer {
         tracing::warn!(
-            "Sync task {} rejected by the peer for artifact '{}'; not retrying it and \
-             not backing off the peer: {}",
+            "Sync task {} for artifact '{}' {}; not backing off the peer: {}",
             task.id,
             task.artifact_path,
+            match (scope, decision.is_retriable()) {
+                (FailureScope::Item, _) => "was rejected by the peer and is not retried",
+                (_, true) => "could not be delivered from here and is retried",
+                (_, false) => "could not be delivered from here and is out of retries",
+            },
             error_message
         );
         let _ = arsenal_store::query(
@@ -4796,256 +5010,6 @@ mod tests {
         let observed_zero = stale_check_interval_ticks();
         std::env::remove_var("PEER_STALE_CHECK_INTERVAL_TICKS");
         assert_eq!(observed_zero, STALE_CHECK_INTERVAL_TICKS);
-    }
-
-    // ── pick_best_peer ────────────────────────────────────────────────────
-
-    #[test]
-    fn test_pick_best_peer_returns_highest_score() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let peers = vec![
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://peer1".to_string(),
-                latency_ms: Some(100),
-                bandwidth_estimate_bps: Some(1_000_000),
-                available_chunks: 5,
-                score: 50.0,
-            },
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://peer2".to_string(),
-                latency_ms: Some(50),
-                bandwidth_estimate_bps: Some(2_000_000),
-                available_chunks: 10,
-                score: 200.0,
-            },
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://peer3".to_string(),
-                latency_ms: Some(200),
-                bandwidth_estimate_bps: Some(500_000),
-                available_chunks: 3,
-                score: 7.5,
-            },
-        ];
-
-        let best = pick_best_peer(&peers).unwrap();
-        assert_eq!(best.endpoint_url, "http://peer2");
-        assert!((best.score - 200.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_pick_best_peer_empty_returns_none() {
-        let peers: Vec<crate::services::peer_service::ScoredPeer> = vec![];
-        assert!(pick_best_peer(&peers).is_none());
-    }
-
-    #[test]
-    fn test_pick_best_peer_single_peer() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let peers = vec![ScoredPeer {
-            node_id: Uuid::new_v4(),
-            endpoint_url: "http://only-peer".to_string(),
-            latency_ms: Some(100),
-            bandwidth_estimate_bps: Some(1_000_000),
-            available_chunks: 1,
-            score: 10.0,
-        }];
-
-        let best = pick_best_peer(&peers).unwrap();
-        assert_eq!(best.endpoint_url, "http://only-peer");
-    }
-
-    #[test]
-    fn test_pick_best_peer_equal_scores() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let peers = vec![
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://peer-a".to_string(),
-                latency_ms: Some(100),
-                bandwidth_estimate_bps: Some(1_000_000),
-                available_chunks: 5,
-                score: 42.0,
-            },
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://peer-b".to_string(),
-                latency_ms: Some(80),
-                bandwidth_estimate_bps: Some(2_000_000),
-                available_chunks: 3,
-                score: 42.0,
-            },
-        ];
-
-        let best = pick_best_peer(&peers);
-        assert!(
-            best.is_some(),
-            "must return a peer when both have equal scores"
-        );
-        assert!((best.unwrap().score - 42.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_pick_best_peer_nan_score() {
-        use crate::services::peer_service::ScoredPeer;
-
-        // A peer with a valid score should be preferred over one with NaN.
-        // Because partial_cmp returns None for NaN comparisons and the
-        // implementation falls back to Ordering::Equal, we place the valid
-        // peer first so that NaN does not shadow it via the tie-breaking
-        // behaviour of max_by (which returns the later element on Equal).
-        let peers = vec![
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://valid".to_string(),
-                latency_ms: Some(50),
-                bandwidth_estimate_bps: Some(1_000_000),
-                available_chunks: 5,
-                score: 100.0,
-            },
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://nan-peer".to_string(),
-                latency_ms: Some(200),
-                bandwidth_estimate_bps: Some(500_000),
-                available_chunks: 1,
-                score: f64::NAN,
-            },
-        ];
-
-        // When NaN is last and compared with Equal fallback, max_by picks the
-        // later element. Verify we get *some* result regardless.
-        let best = pick_best_peer(&peers);
-        assert!(
-            best.is_some(),
-            "must return a peer even when NaN is present"
-        );
-
-        // With NaN first and valid second, the valid peer should win since
-        // NaN vs valid yields Equal and max_by keeps the later (valid) one.
-        let peers_reversed = vec![
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://nan-peer".to_string(),
-                latency_ms: Some(200),
-                bandwidth_estimate_bps: Some(500_000),
-                available_chunks: 1,
-                score: f64::NAN,
-            },
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://valid".to_string(),
-                latency_ms: Some(50),
-                bandwidth_estimate_bps: Some(1_000_000),
-                available_chunks: 5,
-                score: 100.0,
-            },
-        ];
-
-        let best2 = pick_best_peer(&peers_reversed).unwrap();
-        assert_eq!(
-            best2.endpoint_url, "http://valid",
-            "valid peer should win when NaN peer precedes it"
-        );
-    }
-
-    #[test]
-    fn test_pick_best_peer_zero_score() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let peers = vec![ScoredPeer {
-            node_id: Uuid::new_v4(),
-            endpoint_url: "http://zero-score".to_string(),
-            latency_ms: Some(300),
-            bandwidth_estimate_bps: Some(100_000),
-            available_chunks: 0,
-            score: 0.0,
-        }];
-
-        let best = pick_best_peer(&peers).unwrap();
-        assert_eq!(best.endpoint_url, "http://zero-score");
-        assert!((best.score - 0.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_pick_best_peer_negative_score() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let peers = vec![
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://negative".to_string(),
-                latency_ms: Some(500),
-                bandwidth_estimate_bps: Some(100_000),
-                available_chunks: 1,
-                score: -10.0,
-            },
-            ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: "http://positive".to_string(),
-                latency_ms: Some(50),
-                bandwidth_estimate_bps: Some(5_000_000),
-                available_chunks: 8,
-                score: 25.0,
-            },
-        ];
-
-        let best = pick_best_peer(&peers).unwrap();
-        assert_eq!(best.endpoint_url, "http://positive");
-        assert!((best.score - 25.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_pick_best_peer_large_list() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let scores = [1.0, 99.5, 33.0, 78.2, 12.0, 55.5, 200.0, 44.4, 88.8, 5.0];
-        let peers: Vec<ScoredPeer> = scores
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| ScoredPeer {
-                node_id: Uuid::new_v4(),
-                endpoint_url: format!("http://peer-{i}"),
-                latency_ms: Some((i as i32 + 1) * 10),
-                bandwidth_estimate_bps: Some(1_000_000),
-                available_chunks: i as i32,
-                score: s,
-            })
-            .collect();
-
-        assert_eq!(peers.len(), 10);
-
-        let best = pick_best_peer(&peers).unwrap();
-        assert_eq!(best.endpoint_url, "http://peer-6");
-        assert!((best.score - 200.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_pick_best_peer_preserves_all_fields() {
-        use crate::services::peer_service::ScoredPeer;
-
-        let node_id = Uuid::new_v4();
-        let peers = vec![ScoredPeer {
-            node_id,
-            endpoint_url: "http://full-check".to_string(),
-            latency_ms: Some(77),
-            bandwidth_estimate_bps: Some(3_500_000),
-            available_chunks: 42,
-            score: 99.9,
-        }];
-
-        let best = pick_best_peer(&peers).unwrap();
-        assert_eq!(best.node_id, node_id);
-        assert_eq!(best.endpoint_url, "http://full-check");
-        assert_eq!(best.latency_ms, Some(77));
-        assert_eq!(best.bandwidth_estimate_bps, Some(3_500_000));
-        assert_eq!(best.available_chunks, 42);
-        assert!((best.score - 99.9).abs() < f64::EPSILON);
     }
 
     // ── constants ────────────────────────────────────────────────────────
@@ -7674,5 +7638,344 @@ mod tests {
             "the purged X1's delete goes out first, then X2's push"
         );
         assert_eq!(push_state.0, "completed");
+    }
+
+    #[test]
+    fn a_freed_slot_only_dispatches() {
+        for dispatch in [true, false] {
+            assert_eq!(
+                PeerTickPlan::for_freed_slot(dispatch),
+                PeerTickPlan {
+                    heartbeat: false,
+                    stale_check: false,
+                    dispatch,
+                    mirror_schedule: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_blob_the_peer_lost_is_sent_again_and_not_held_against_it() {
+        assert_eq!(
+            failure_scope_for_peer_response(
+                400,
+                r#"{"errors":[{"code":"MANIFEST_BLOB_UNKNOWN"}]}"#
+            ),
+            FailureScope::Source
+        );
+    }
+
+    /// The claim fixture's artifact as an image with two layers, each stored
+    /// unless named in `lost`. Returns the image's `(config, layer1, layer2)`
+    /// digests.
+    async fn make_image_task(f: &ClaimFixture, lost: Option<usize>) -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        let digest_of = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let storage_path: String =
+            arsenal_store::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+                .bind(f.repo_id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let fs = crate::storage::filesystem::FilesystemStorage::new(&storage_path);
+        let tag = Uuid::new_v4();
+        let blobs: Vec<Vec<u8>> = ["config", "layer-one", "layer-two"]
+            .iter()
+            .map(|n| format!("{n} {tag}").into_bytes())
+            .collect();
+        let digests: Vec<String> = blobs.iter().map(|b| digest_of(b)).collect();
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "config": { "digest": digests[0], "size": blobs[0].len() },
+            "layers": [
+                { "digest": digests[1], "size": blobs[1].len() },
+                { "digest": digests[2], "size": blobs[2].len() },
+            ],
+        })
+        .to_string();
+        let manifest_digest = digest_of(manifest.as_bytes());
+        for (i, (bytes, digest)) in blobs.iter().zip(&digests).enumerate() {
+            let key = format!("oci-blobs/{digest}");
+            if lost != Some(i) {
+                crate::storage::StorageBackend::put(&fs, &key, Bytes::from(bytes.clone()))
+                    .await
+                    .unwrap();
+            }
+            arsenal_store::query(
+                "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(f.repo_id)
+            .bind(digest)
+            .bind(bytes.len() as i64)
+            .bind(&key)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            arsenal_store::query(
+                "INSERT INTO manifest_blob_refs \
+                     (repository_id, manifest_digest, blob_digest, kind) \
+                 VALUES ($1, $2, $3, 'layer')",
+            )
+            .bind(f.repo_id)
+            .bind(&manifest_digest)
+            .bind(digest)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        let manifest_key = format!("oci-manifests/{manifest_digest}");
+        crate::storage::StorageBackend::put(&fs, &manifest_key, Bytes::from(manifest))
+            .await
+            .unwrap();
+        arsenal_store::query(
+            "UPDATE artifacts SET path = $2, storage_key = $3, checksum_sha256 = $4 \
+             WHERE id = (SELECT artifact_id FROM sync_tasks WHERE id = $1)",
+        )
+        .bind(f.task_ids[0])
+        .bind(format!("v2/app-{tag}/manifests/latest"))
+        .bind(&manifest_key)
+        .bind(manifest_digest.trim_start_matches("sha256:"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        digests
+    }
+
+    async fn drop_image_rows(f: &ClaimFixture) {
+        for table in ["manifest_blob_refs", "oci_blobs"] {
+            let sql = format!("DELETE FROM {table} WHERE repository_id = $1");
+            let _ = arsenal_store::query(arsenal_store::AssertSqlSafe(sql))
+                .bind(f.repo_id)
+                .execute(&f.pool)
+                .await;
+        }
+    }
+
+    /// A peer that takes every PUT and answers the "do you hold this" question
+    /// with `held` for `(digest, size)`, `otherwise` for the rest.
+    async fn image_peer(held: Option<(&str, usize)>, otherwise: u16) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        if let Some((digest, size)) = held {
+            Mock::given(method("HEAD"))
+                .and(path_regex(format!(
+                    "/oci/blobs/.*{}$",
+                    digest.trim_start_matches("sha256:")
+                )))
+                .respond_with(
+                    ResponseTemplate::new(200).insert_header("content-length", size.to_string()),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(otherwise))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// `(path, body, content-length header)` of every PUT, in order.
+    async fn sent_objects(server: &wiremock::MockServer) -> Vec<(String, Vec<u8>, String)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| {
+                let length = r
+                    .headers
+                    .get("content-length")
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .unwrap_or_default();
+                (r.url.path().to_string(), r.body.clone(), length)
+            })
+            .collect()
+    }
+
+    /// Only the layers the peer lacks are sent, with their real length, and
+    /// the manifest goes last. A peer that does not know the question (405)
+    /// gets everything, as before.
+    #[tokio::test]
+    async fn an_image_push_skips_layers_the_peer_holds() {
+        for (peer_knows, expected) in [(true, 3), (false, 4)] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let digests = make_image_task(&f, None).await;
+            let size = "layer-one ".len() + 36;
+            let server = if peer_knows {
+                image_peer(Some((&digests[1], size)), 404).await
+            } else {
+                image_peer(None, 405).await
+            };
+
+            let result = run_claimed_transfer(&f, &server).await;
+            let outcome = push_outcome_5627(&f).await;
+            let sent = sent_objects(&server).await;
+            let bytes: i64 = arsenal_store::query_scalar(
+                "SELECT bytes_transferred FROM sync_tasks WHERE id = $1",
+            )
+            .bind(f.task_ids[0])
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            drop_image_rows(&f).await;
+            teardown_claim_fixture(&f).await;
+
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(outcome.0, "completed");
+            assert_eq!(sent.len(), expected, "{sent:?}");
+            let skipped = digests[1].trim_start_matches("sha256:");
+            assert_eq!(
+                sent.iter().any(|(path, ..)| path.ends_with(skipped)),
+                !peer_knows
+            );
+            assert!(sent.last().unwrap().0.contains("/oci/manifests/"));
+            for (path, body, length) in &sent {
+                assert_eq!(length, &body.len().to_string(), "{path}");
+            }
+            assert_eq!(bytes, sent.iter().map(|s| s.1.len() as i64).sum::<i64>());
+        }
+    }
+
+    /// A layer missing from this instance's own storage fails the one image.
+    /// It is retried, and the peer keeps receiving everything else.
+    #[tokio::test]
+    async fn an_unreadable_layer_does_not_back_off_the_peer() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let digests = make_image_task(&f, Some(2)).await;
+        let server = image_peer(None, 404).await;
+
+        let result = run_claimed_transfer(&f, &server).await;
+        let outcome = push_outcome_5627(&f).await;
+        let backoff: bool = arsenal_store::query_scalar(
+            "SELECT backoff_until IS NOT NULL FROM peer_instances WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let sent = sent_objects(&server).await;
+        drop_image_rows(&f).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.unwrap_err().contains(&digests[2]));
+        assert_eq!((outcome.0.as_str(), outcome.1), ("failed", 1));
+        assert_eq!(outcome.3, 0, "no failure is charged to the peer");
+        assert!(!backoff);
+        assert!(
+            !sent
+                .iter()
+                .any(|(path, ..)| path.contains("/oci/manifests/")),
+            "no manifest without its layers"
+        );
+    }
+
+    /// A peer that cannot be reached for the upload session fails the task and
+    /// frees its slot, instead of leaving it claimed until the lease runs out.
+    #[tokio::test]
+    async fn an_unreachable_peer_fails_a_chunked_push_at_once() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        store_fixture_artifact_5627(&f, true).await;
+        let claimed = claim_all(&f, 5, 5, "worker-unreachable", 60.0).await;
+        let registry = Arc::new(StorageRegistry::new(
+            HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        let result = execute_transfer(
+            &f.pool,
+            &reqwest::Client::new(),
+            registry,
+            &claimed[0],
+            "http://127.0.0.1:1",
+            "peer-key",
+            fast_retry_policy(),
+        )
+        .await;
+        let outcome = push_outcome_5627(&f).await;
+        let active: i32 = arsenal_store::query_scalar(
+            "SELECT active_transfers FROM peer_instances WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_err());
+        assert_eq!((outcome.0.as_str(), outcome.1), ("failed", 1));
+        assert_eq!(active, 0);
+    }
+
+    /// A dispatch sends to the peer the task names, reports the freed slot,
+    /// and retries failed tasks on the tick only.
+    #[tokio::test]
+    async fn dispatch_reports_freed_slots_and_retries_on_the_tick_only() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        store_fixture_artifact_5627(&f, false).await;
+        let server = image_peer(None, 404).await;
+        arsenal_store::query(
+            "UPDATE peer_instances SET endpoint_url = $2, status = 'online' WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .bind(server.uri())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        arsenal_store::query(
+            "UPDATE sync_tasks SET status = 'failed', retry_count = 1 WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let registry = Arc::new(StorageRegistry::new(
+            HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        let freed = Arc::new(Notify::new());
+        let dispatch = |on_tick| {
+            let (pool, registry, freed) = (f.pool.clone(), registry.clone(), freed.clone());
+            async move {
+                process_pending_tasks(
+                    &pool,
+                    &reqwest::Client::new(),
+                    registry,
+                    fast_retry_policy(),
+                    &freed,
+                    on_tick,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        dispatch(false).await;
+        let between_ticks = push_outcome_5627(&f).await.0;
+        dispatch(true).await;
+        let signalled = tokio::time::timeout(Duration::from_secs(20), freed.notified()).await;
+        let after_tick = push_outcome_5627(&f).await.0;
+        publish_sync_backlog(&f.pool).await;
+        let sent = sent_objects(&server).await.len();
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(between_ticks, "failed");
+        assert!(signalled.is_ok(), "a finished transfer frees its slot");
+        assert_eq!((after_tick.as_str(), sent), ("completed", 1));
     }
 }

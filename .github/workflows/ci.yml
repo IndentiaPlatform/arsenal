@@ -1611,6 +1611,7 @@ jobs:
           cargo build --locked -p arsenal-store --bin arsenal-import
           node scripts/indentiadb/registry-e2e.mjs
           node scripts/indentiadb/registry-e2e.mjs --with-index
+          node scripts/indentiadb/peer-replication-e2e.mjs
           cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 
       # The Tier 2 suites assert instance-wide aggregates (e.g. the scan

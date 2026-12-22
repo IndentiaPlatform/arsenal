@@ -107,6 +107,8 @@ pub struct ScoredPeerResponse {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct NetworkProfileBody {
+    /// Cap on what one instance sends to this peer, in bits per second, over
+    /// all its transfers together. `0` removes the cap.
     pub max_bandwidth_bps: Option<i64>,
     pub sync_window_start: Option<String>,
     pub sync_window_end: Option<String>,
