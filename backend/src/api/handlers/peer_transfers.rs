@@ -238,7 +238,7 @@ async fn transfer_tasks(db: &StorePool, query: &TransferTasksQuery) -> Result<Ve
         TaskState::Failed => ("failed", "st.completed_at DESC"),
         TaskState::Completed => ("completed", "st.completed_at DESC"),
     };
-    arsenal_store::query_as(&format!(
+    arsenal_store::query_as(format!(
         r#"
         SELECT st.id, st.peer_instance_id AS peer_id, p.name AS peer_name, st.task_type,
                COALESCE(r.key, st.target_repository_key) AS repository,
