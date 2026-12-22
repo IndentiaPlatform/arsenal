@@ -1,0 +1,86 @@
+# arm64 images of Arsenal, built on the arm64 GitLab runner (tag arm64-m2) and
+# pushed to ghcr.io. GitHub Actions builds amd64 (.github/workflows/
+# publish-images.yml, with the repository variable ARM64_BUILDER=gitlab).
+# scripts/ci/join-arch-images.sh joins both into one image per commit, so this
+# project must hold the same commits as GitHub.
+#
+# Needs the protected CI/CD variables GHCR_USERNAME and GHCR_TOKEN (a token with
+# write:packages for ghcr.io/indentiaplatform).
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+
+stages: [build]
+
+image-arm64:
+  stage: build
+  image: docker:29-cli
+  tags: [arm64-m2]
+  timeout: 4h
+  # A half-finished publish leaves one architecture without its partner.
+  interruptible: false
+  resource_group: arsenal-images-arm64
+  parallel:
+    matrix:
+      - IMAGE: [web, registry-worker, openscap, backend]
+  variables:
+    GIT_DEPTH: "1"
+    REPO: ghcr.io/indentiaplatform/arsenal-$IMAGE
+    # The backend link peaks near 18 GB; more parallel rustc jobs add to that.
+    CARGO_BUILD_JOBS: "6"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_COMMIT_TAG
+    - changes: &image-inputs
+        - backend/**/*
+        - web/**/*
+        - docker/**/*
+        - registry/**/*
+        - docs/indentiadb.md
+        - docs/model-hub.md
+        - LICENSE*
+        - NOTICE
+        - THIRD_PARTY_NOTICES
+        - Cargo.toml
+        - Cargo.lock
+        - rust-toolchain.toml
+        - .github/workflows/publish-images.yml
+        - .gitlab-ci.yml
+  before_script:
+    - apk add --no-cache bash
+    - test "$(uname -m)" = aarch64
+    # The job's own login file, so the token does not stay on the runner.
+    - export DOCKER_CONFIG="$(mktemp -d)"
+    - printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+  script:
+    - |
+      docker buildx build . \
+        --file "docker/Dockerfile.$IMAGE" \
+        --platform linux/arm64 \
+        --provenance=false \
+        --build-arg "GIT_SHA=$CI_COMMIT_SHA" \
+        --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+        --label "org.opencontainers.image.source=https://github.com/IndentiaPlatform/arsenal" \
+        --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        --label "org.opencontainers.image.created=$CI_JOB_STARTED_AT" \
+        --tag "$REPO:build-arm64-$CI_COMMIT_SHA" \
+        --metadata-file build.json \
+        --push
+    - digest="$(sed -n 's/.*"containerimage.digest":[[:space:]]*"\(sha256:[0-9a-f]*\)".*/\1/p' build.json | head -n1)"
+    - tags="sha-$(printf '%.7s' "$CI_COMMIT_SHA")"
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        version="${CI_COMMIT_TAG#v}"
+        tags="$tags $version"
+        # A prerelease such as 1.2.3-rc.1 does not move the 1.2 tag.
+        case "$version" in *-*) ;; *) tags="$tags ${version%.*}" ;; esac
+      else
+        tags="$tags latest"
+      fi
+    - bash scripts/ci/join-arch-images.sh "$REPO" arm64 "$digest" "$CI_COMMIT_SHA" $tags
+  after_script:
+    - docker image prune -f >/dev/null || true
+    # Keep the layer cache for the next build, within the runner's disk.
+    - docker builder prune -f --keep-storage 40GB || true
