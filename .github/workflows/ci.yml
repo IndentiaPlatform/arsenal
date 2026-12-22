@@ -366,7 +366,7 @@ jobs:
                 code=true
                 rust=true
                 ;;
-              .github/release-notes/*|scripts/ci/*.sh|scripts/release/*|docs/*)
+              .github/release-notes/*|scripts/ci/*.sh|scripts/release/*|docs/*|.gitlab-ci.yml)
                 code=true
                 ;;
               # Workflow files (ci.yml included): no Rust job builds or runs
