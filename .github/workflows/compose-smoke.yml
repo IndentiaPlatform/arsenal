@@ -1,0 +1,56 @@
+name: Compose Smoke
+
+# Proves that a fresh clone starts with `docker compose up` from the published
+# images, as the README promises: every tag exists, can be pulled and works
+# together. It runs on amd64 only; there is no arm64 runner for it.
+
+on:
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - .github/workflows/compose-smoke.yml
+      - scripts/ci/compose-smoke.sh
+  workflow_run:
+    workflows: [Publish Images]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      arsenal_version:
+        description: Arsenal image tag (default latest)
+        default: ''
+      indentiadb_image:
+        description: IndentiaDB image (default the one docker-compose.yml pins)
+        default: ''
+
+# The compose file fixes container names and ports: one stack per host.
+concurrency:
+  group: compose-smoke
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  smoke:
+    name: docker compose up (amd64)
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Start Arsenal and use it
+        env:
+          ARSENAL_VERSION: ${{ inputs.arsenal_version }}
+          INDENTIADB_IMAGE: ${{ inputs.indentiadb_image }}
+        run: bash scripts/ci/compose-smoke.sh
