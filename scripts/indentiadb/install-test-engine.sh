@@ -10,7 +10,7 @@ if [[ -n "$binary" ]]; then
     exit 1
   fi
 else
-  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:07de0963669eafa89e2cd3d57d2b2bc798ac4ef3}"
+  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f}"
   # The Community Edition image has no search API (port 9200).
   search_api=false
   binary="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/indentiagraph"
