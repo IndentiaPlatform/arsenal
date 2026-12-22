@@ -14,6 +14,7 @@ import { groupPackages, packageIndexPage } from "./packages";
 import { keyHandlers, resetKeyState } from "./keys";
 import { logHandlers, resetLogState } from "./logs";
 import { monitoringHandlers, resetMonitoringState } from "./monitoring";
+import { resetTransfersState, transfersHandlers } from "./transfers";
 import { applyMaintenancePatch, maintenanceHandlers, maintenanceXml, resetMaintenanceState } from "./maintenance";
 import { cleanupHandlers, resetCleanupState } from "./cleanup";
 import { resetWebhookState, webhookHandlers } from "./webhooks";
@@ -439,6 +440,7 @@ export function resetMockState(signedIn = true, refreshable = false) {
   resetKeyState();
   resetLogState();
   resetMonitoringState();
+  resetTransfersState();
   resetMaintenanceState();
   resetCleanupState();
   state.signedIn = signedIn;
@@ -3174,6 +3176,7 @@ export const handlers = [
   ...logHandlers(() => state.isAdmin),
   // Service status and storage monitoring (task 9.7). backend pending: readiness, router health, storageinfo/calculate.
   ...monitoringHandlers(() => state.isAdmin),
+  ...transfersHandlers(() => state.isAdmin),
   // Maintenance, backups and system import/export (task 9.8). backend pending: storage gc/optimize/prune, export/import system.
   ...maintenanceHandlers(
     () => state.isAdmin,

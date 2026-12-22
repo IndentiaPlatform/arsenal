@@ -68,7 +68,7 @@ curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories" \
 curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories/<repo-uuid>/sync" \
   -H "Authorization: Bearer $LOW_ADMIN_TOKEN"
 
-# Watch the queue.
+# Watch the queue. In the web app: Administration > Transfers.
 curl "$LOW/api/v1/peers/<peer-id>/sync/tasks" -H "Authorization: Bearer $LOW_ADMIN_TOKEN"
 ```
 

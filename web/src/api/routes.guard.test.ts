@@ -49,7 +49,7 @@ const CALL_LITERAL = /"((?:GET|PUT|POST|DELETE|PATCH) \/[^"\s]*)"/g;
 // Keep the runtime probe intact. For new, explicitly identified modules only,
 // verify the HTTP method and template against Axum source until the next probe.
 const registrations = [
-  ...["security", "sbom", "curation", "sso_admin", "repositories"].map((file) => "api/handlers/" + file),
+  ...["security", "sbom", "curation", "sso_admin", "repositories", "peer_transfers"].map((file) => "api/handlers/" + file),
   ...["policies", "watches", "ignore_rules", "violations", "reports"].map((file) => "compat/xray/" + file),
 ];
 const mounts: Record<string, string> = {
@@ -58,6 +58,7 @@ const mounts: Record<string, string> = {
   sbom: "/api/v1/sbom",
   curation: "/api/v1/curation",
   repositories: "/api/v1/repositories",
+  peer_transfers: "/api/v1/peers",
 };
 /** Axum path parameters (`{id}`, `{*rest}`; `:id`, `*rest` before axum 0.8) as `:p`. */
 const template = (path: string) => path.replace(/\{\*?\w+\}|[:*]\w+/g, ":p");

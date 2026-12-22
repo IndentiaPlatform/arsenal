@@ -72,6 +72,12 @@ export const NAV_SECTIONS: NavSection[] = [
       { id: "admin-cleanup", to: "/admin/cleanup", key: "nav.admin.cleanup" },
       { id: "admin-monitoring", to: "/admin/monitoring", key: "nav.admin.monitoring" },
       { id: "admin-dashboard", to: "/admin/monitoring/dashboard", key: "nav.admin.dashboard", requires: ["GET /api/v1/admin/metrics/summary"] },
+      {
+        id: "admin-transfers",
+        to: "/admin/monitoring/transfers",
+        key: "nav.admin.transfers",
+        requires: ["GET /api/v1/peers/transfers", "GET /api/v1/peers/transfers/tasks"],
+      },
       { id: "admin-services", to: "/admin/monitoring/services", key: "nav.admin.services" },
       { id: "admin-storage", to: "/admin/monitoring/storage", key: "nav.admin.storage" },
       {
