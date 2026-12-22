@@ -37,6 +37,19 @@ fn target(f: &TableFactor) -> Result<(String, String)> {
             .unwrap_or_else(|| name(n)),
     ))
 }
+/// The value a column keeps. `'epoch'` is PostgreSQL's name for the zero
+/// timestamp; as text it would sort after every real one.
+fn stored(table: &str, field: &str, value: Cell) -> Cell {
+    if matches!(&value, Cell::Text(s) if s == "epoch")
+        && crate::archive::SCHEMA
+            .get(table)
+            .and_then(|t| t.get(field))
+            .is_some_and(|ty| ty == "timestamptz")
+    {
+        return chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.encode();
+    }
+    value
+}
 fn index_key(s: &str) -> String {
     s.to_lowercase()
         .chars()
@@ -440,7 +453,7 @@ impl Engine {
                 self.fresh(t)?
             };
             for (&pos, v) in cols.iter().zip(data.iter()) {
-                Arc::make_mut(&mut b.row)[pos] = v.clone()
+                Arc::make_mut(&mut b.row)[pos] = stored(t, &names[pos], v.clone())
             }
             if view.is_some() {
                 self.fire(t, "INSTEAD OF", "INSERT", None, Some(&b), &[])?;
@@ -492,14 +505,28 @@ impl Engine {
         let mut next = old.clone();
         let mut changed = vec![];
         for a in assignments {
-            let AssignmentTarget::ColumnName(k) = &a.target else {
-                return Err(invalid("tuple assignment"));
+            let (targets, values) = match &a.target {
+                AssignmentTarget::ColumnName(k) => {
+                    (std::slice::from_ref(k), vec![self.eval(c, &a.value)?])
+                }
+                AssignmentTarget::Tuple(ks) => {
+                    let row = self.tuple(c, &a.value)?;
+                    (
+                        ks.as_slice(),
+                        row.unwrap_or_else(|| vec![Cell::Null; ks.len()]),
+                    )
+                }
             };
-            let k = name(k);
-            let field = k.rsplit('.').next().unwrap();
-            let i = position(&old.names, field)?;
-            Arc::make_mut(&mut next.row)[i] = self.eval(c, &a.value)?;
-            changed.push(field.to_string());
+            if targets.len() != values.len() {
+                return Err(invalid("tuple arity"));
+            }
+            for (k, value) in targets.iter().zip(values) {
+                let k = name(k);
+                let field = k.rsplit('.').next().unwrap();
+                let i = position(&old.names, field)?;
+                Arc::make_mut(&mut next.row)[i] = stored(t, field, value);
+                changed.push(field.to_string());
+            }
         }
         self.replace(t, old, &next, &changed)?;
         Ok(next)
@@ -638,6 +665,16 @@ impl Engine {
                 .collect()
         };
 
+        // With a FROM list, RETURNING may name its columns as well.
+        let joined = !from.is_empty()
+            && u.returning.as_ref().is_some_and(|p| {
+                p.iter().all(|i| {
+                    matches!(
+                        i,
+                        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    )
+                })
+            });
         if let Some(p) = &u.returning {
             result.names = read::headings(
                 &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
@@ -652,7 +689,14 @@ impl Engine {
             for ctx in self.join_tables(&c, from)?.1 {
                 if self.condition(&ctx, u.selection.as_ref())? {
                     let next = self.assign(&t, &old, &ctx, &u.assignments)?;
-                    self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    if joined && let Some(p) = &u.returning {
+                        let mut ctx = ctx;
+                        ctx.bindings.push(next);
+                        result.changes += 1;
+                        result.rows.push(self.project(&ctx, p)?);
+                    } else {
+                        self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    }
                     break;
                 }
             }

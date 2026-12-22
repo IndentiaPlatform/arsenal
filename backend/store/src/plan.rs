@@ -460,7 +460,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)::\s*(?:double precision|character varying|timestamp with time zone|[a-z_][a-z0-9_]*)(?:\[\])?",""),
  (r"\$([0-9]+)","?${1}"),
  (r"(?i)\bFOR\s+(?:NO KEY UPDATE|UPDATE|KEY SHARE|SHARE)(?:\s+OF\s+[a-z0-9_,]+)?(?:\s+(?:SKIP LOCKED|NOWAIT))?\s*(?:;|$|\))"," )ENDLOCK"),
- (r"(?i)\b(?:now|clock_timestamp|transaction_timestamp)\(\)\s*([-+])\s*(?:interval\s+)?(@\d+@)","strftime('%Y-%m-%dT%H:%M:%f000Z','now','$1'||$2)"),
  (r"(?i)\b(?:now|clock_timestamp|transaction_timestamp)\(\)","clock_time()"),
  (r"(?i)\bILIKE\b","LIKE"),
  (r"(?i)\b(?:btrim|jsonb_array_length|jsonb_typeof|char_length|jsonb_build_object|jsonb_build_array|jsonb_agg|array_agg|bool_or|bool_and|registry_event)\s*\(","FUNC("),
@@ -481,7 +480,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"\s+~\s+"," REGEXP "),
  (r"(?i)\bOFFSET\s+(\?\d+)\s+LIMIT\s+(\?\d+)","LIMIT $2 OFFSET $1"),
  (r"(?i)\b(clock_time\(\)|current_date|[a-z_]\w*(?:\.\w+)?)\s*([-+])\s*make_interval\(\s*(secs|mins|hours|days|weeks)\s*=>\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)","registry_shift($1,$2($4),'$3')"),
- (r"(?i)\bEXTRACT\s*\(\s*EPOCH\s+FROM\s+\(\s*([\w.?]+|clock_time\(\))\s*-\s*([\w.?]+|clock_time\(\))\s*\)\s*\)","((julianday($1)-julianday($2))*86400.0)"),
  (r"(?i)\b([\w.]+)\s+\?\s*(@\d+@|\?\d+)","json_has($1,$2)"),
  (r"(?i)\b([\w.]+|lower\([\w.]+\))\s+LIKE\s+ANY\s*\((\?\d+|json_array\([^)]*\))\)","EXISTS(SELECT 1 FROM json_each($2) AS patterns WHERE $1 LIKE patterns.value)"),
  (r"(?i)=\s*ANY\s*\(([\w.]+)\)"," IN (SELECT value FROM json_each($1))"),
@@ -501,7 +499,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bEXTRACT\s*\(\s*EPOCH\s+FROM\s+clock_time\(\)\s*-\s*(MIN\(\w+\)|[\w.]+)\s*\)","(unixepoch('now')-unixepoch($1))"),
  (r"(?i)\b(UPDATE|DELETE FROM)\s+([a-z_]\w*)\s+([a-z]\w*)\s+(SET|WHERE|USING)\b","$1 $2 AS $3 $4"),
  (r"(?is)\bclock_time\(\)\s*([-+])\s*\(\s*(\?\d+|CASE\s+WHEN\s+[^()]+?\s+END)\s*\|\|\s*(@\d+@)\s*\)","strftime('%Y-%m-%dT%H:%M:%f000Z','now','$1'||($2)||$3)"),
- (r"(?i)\bclock_time\(\)\s*-\s*\((\?\d+)\s*\*\s*interval\s+@\d+@\)","registry_shift(clock_time(),-($1),'secs')"),
  (r"(?i)clock_time\(\)\s*-\s*([\w.]+)\s*>=\s*make_interval\(days\s*=>\s*(\?\d+)\)","$1 <= registry_shift(clock_time(),-($2),'days')"),
  (r"(?i)!=\s*ALL\s*\((\?\d+)\)"," NOT IN (SELECT value FROM json_each($1))"),
  (r"(?i)\bposition\s*\((@\d+@|\?\d+)\s+in\s+([\w.]+|substr\([^)]+\))\)","instr($2,$1)"),
@@ -584,6 +581,12 @@ pub fn lower(sql: &str) -> String {
             q = s;
         }
     }
+    // Digit grouping (`999_999`), which the parser does not know.
+    static GROUPED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{1,3}(?:_\d{3})+\b").unwrap());
+    let q = GROUPED
+        .replace_all(&q, |c: &regex::Captures<'_>| c[0].replace('_', ""))
+        .into_owned();
     let q = mutation(distinct(unnest(q)));
     static TARGET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)\bON\s+CONFLICT\s*\((.+?)\)\s*(?:WHERE\s+(.+?)\s+)?DO\b").unwrap()
