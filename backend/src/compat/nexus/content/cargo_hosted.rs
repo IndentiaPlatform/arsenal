@@ -33,6 +33,7 @@ use crate::api::SharedState;
 use crate::compat::nexus::error::NexusError;
 use crate::compat::nexus::repos::formats::NexusType;
 use crate::compat::nexus::repos::handlers::{self, Resolved};
+use crate::compat::spool;
 
 use super::nuget::repo_base;
 
@@ -425,7 +426,7 @@ pub async fn finish_read(method: &Method, path: &str, response: Response) -> Res
     if *method == Method::HEAD {
         return Response::from_parts(parts, body);
     }
-    // Read whole for its sha1 only when its length is known and bounded.
+    // Held for its sha1 only when its length is known and bounded.
     let small = parts
         .headers
         .get(header::CONTENT_LENGTH)
@@ -435,8 +436,7 @@ pub async fn finish_read(method: &Method, path: &str, response: Response) -> Res
     if !small {
         return Response::from_parts(parts, body);
     }
-    #[allow(clippy::disallowed_methods)]
-    let bytes = match axum::body::to_bytes(body, MAX_CRATE).await {
+    let bytes = match spool::hold(body, MAX_CRATE).await {
         Ok(b) => b,
         Err(_) => return NexusError::html(StatusCode::INTERNAL_SERVER_ERROR).into_response(),
     };
@@ -448,7 +448,7 @@ pub async fn finish_read(method: &Method, path: &str, response: Response) -> Res
     parts
         .headers
         .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-    Response::from_parts(parts, Body::from(bytes))
+    Response::from_parts(parts, spool::body(bytes))
 }
 
 #[cfg(test)]

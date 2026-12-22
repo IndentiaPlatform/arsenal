@@ -43,6 +43,7 @@ use crate::compat::formats::hooks::{self, FmtRepo, FormatHooks};
 use crate::compat::formats::index::{props, store};
 use crate::compat::formats::lang::{content_uri, deploy_bytes, stored};
 use crate::compat::formats::{authz, keypairs};
+use crate::compat::spool;
 use crate::formats::debian::DebianHandler;
 use crate::models::repository::RepositoryType;
 
@@ -818,7 +819,7 @@ async fn build_remote(state: &SharedState, repo: &FmtRepo) -> Result<(), String>
     Ok(())
 }
 
-/// Buffer a remote's package answer to read its control file, then hand
+/// Hold a remote's package answer on disk to read its control file, then hand
 /// the same bytes on.
 async fn remote_read(
     state: &SharedState,
@@ -836,13 +837,11 @@ async fn remote_read(
         return response;
     }
     let (parts, body) = response.into_parts();
-    #[allow(clippy::disallowed_methods)] // bounded by the Content-Length check
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_REMOTE_PACKAGE as usize).await
-    else {
+    let Ok(bytes) = spool::hold(body, MAX_REMOTE_PACKAGE as usize).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     record_cached(state, repo, path, &bytes).await;
-    Response::from_parts(parts, Body::from(bytes))
+    Response::from_parts(parts, spool::body(bytes))
 }
 
 // --------------------------------------------------------------- virtual ----

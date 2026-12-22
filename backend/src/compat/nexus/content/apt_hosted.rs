@@ -502,14 +502,9 @@ async fn upload(ctx: &Ctx<'_>, request: Request) -> Response {
         return NexusError::html(StatusCode::UNAUTHORIZED).into_response();
     };
     let (parts, body) = request.into_parts();
-    // The package is read whole to take its control file.
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(body, MAX_DEB).await {
+    let body = match super::held(body, MAX_DEB).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let bytes = body.clone();
     let parsed = tokio::task::spawn_blocking(move || Deb::read(&bytes))

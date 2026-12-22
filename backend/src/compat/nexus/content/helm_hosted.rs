@@ -37,6 +37,7 @@ use crate::compat::nexus::auth::{NexusPrincipal, NexusUser};
 use crate::compat::nexus::error::NexusError;
 use crate::compat::nexus::repos::formats::NexusType;
 use crate::compat::nexus::repos::handlers::{self, Resolved};
+use crate::compat::spool;
 use crate::formats::helm::{ChartYaml, HelmHandler, HelmIndex, IndexEntry};
 
 use super::assets::AssetRow;
@@ -117,12 +118,7 @@ fn not_found() -> Response {
 }
 
 async fn read_body(body: Body) -> Result<Bytes, Response> {
-    // A chart is read whole to see its Chart.yaml before the native upload.
-    #[allow(clippy::disallowed_methods)]
-    let read = axum::body::to_bytes(body, MAX_UPLOAD).await;
-    read.map_err(|_| {
-        NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large").into_response()
-    })
+    super::held(body, MAX_UPLOAD).await
 }
 
 /// The Chart.yaml of a chart archive, `None` when the bytes are no chart.
@@ -189,24 +185,25 @@ async fn delete_ids(ctx: &Ctx<'_>, ids: &[Uuid]) -> Result<(), Response> {
     super::assets::delete_rows(ctx.state, ctx.repo, &NexusUser(user.clone()), ids).await
 }
 
-/// The multipart body the native upload takes: `chart` and maybe `prov`.
-fn form(boundary: &str, chart: &(String, Bytes), prov: Option<&(String, Bytes)>) -> Bytes {
-    let mut out = Vec::new();
+/// The multipart body the native upload takes, in pieces: `chart` and maybe
+/// `prov`.
+fn form(boundary: &str, chart: &(String, Bytes), prov: Option<&(String, Bytes)>) -> Vec<Bytes> {
+    let mut out: Vec<Bytes> = Vec::new();
     for (field, (file, bytes)) in std::iter::once(("chart", chart)).chain(prov.map(|p| ("prov", p)))
     {
-        out.extend_from_slice(
+        out.push(
             format!(
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{}\"\r\n\
                  Content-Type: application/octet-stream\r\n\r\n",
                 file.replace(['"', '\r', '\n'], "_")
             )
-            .as_bytes(),
+            .into(),
         );
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(b"\r\n");
+        out.push(bytes.clone());
+        out.push(Bytes::from_static(b"\r\n"));
     }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    Bytes::from(out)
+    out.push(format!("--{boundary}--\r\n").into());
+    out
 }
 
 /// Sends `chart` (and `prov`) to the native upload; `Ok` when stored.
@@ -217,12 +214,12 @@ async fn native_upload(
     prov: Option<&(String, Bytes)>,
 ) -> Result<(), Response> {
     let boundary = format!("nexus-helm-{}", Uuid::new_v4().simple());
-    let body = form(&boundary, chart, prov);
+    let body = spool::body_of(form(&boundary, chart, prov));
     let uri = format!(
         "/helm/{}/api/charts",
         urlencoding::encode(&ctx.repo.repo.key)
     );
-    let mut req = super::npm::request_like(parts, Method::POST, &uri, body)?;
+    let mut req = super::npm::request_with(parts, Method::POST, &uri, body)?;
     let ct = format!("multipart/form-data; boundary={boundary}");
     if let Ok(v) = HeaderValue::from_str(&ct) {
         req.headers_mut().insert(header::CONTENT_TYPE, v);
@@ -353,16 +350,15 @@ async fn put_prov(ctx: &Ctx<'_>, chart_name: &str, body: Bytes) -> Response {
 
 /// The `chart` and `prov` parts of a multipart form.
 async fn read_form(content_type: &str, body: Bytes) -> Option<HashMap<String, (String, Bytes)>> {
-    let boundary = multer::parse_boundary(content_type).ok()?;
-    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
+    let max = body.len();
+    let mut mp = spool::multipart(content_type, body)?;
     let mut out = HashMap::new();
     loop {
         match mp.next_field().await {
             Ok(Some(field)) => {
                 let name = field.name().unwrap_or("").to_string();
                 let file = field.file_name().unwrap_or("").to_string();
-                let bytes = field.bytes().await.ok()?;
+                let bytes = spool::hold_stream(field, max).await.ok()?;
                 out.entry(name).or_insert((file, bytes));
             }
             Ok(None) => return Some(out),
@@ -997,6 +993,7 @@ mod tests {
             &("a-1.tgz".into(), Bytes::from_static(b"C")),
             Some(&("a-1.tgz.prov".into(), Bytes::from_static(b"P"))),
         );
+        let body = body.concat();
         let s = String::from_utf8_lossy(&body);
         assert!(s.contains("name=\"chart\"; filename=\"a-1.tgz\""));
         assert!(s.contains("name=\"prov\"; filename=\"a-1.tgz.prov\""));

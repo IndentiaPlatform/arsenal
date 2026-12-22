@@ -320,14 +320,9 @@ async fn put(ctx: &Ctx<'_>, module: Option<&str>, version: &str, request: Reques
         return NexusError::html(StatusCode::UNAUTHORIZED).into_response();
     };
     let (parts, body) = request.into_parts();
-    // The zip is read whole to take its go.mod.
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(body, MAX_ZIP).await {
+    let body = match super::held(body, MAX_ZIP).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     if !valid_version(version) {
         return bad_request(&format!("Invalid module version: {version}"));

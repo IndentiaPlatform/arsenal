@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use crate::compat::content;
 use crate::compat::error::ArtifactoryError;
 use crate::compat::formats::{authz, selfupstream};
+use crate::compat::spool;
 
 pub mod bazel;
 pub mod cargo;
@@ -131,13 +132,11 @@ pub(crate) async fn upload_part(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let too_large = || ArtifactoryError::bad_request("Package too large").into_response();
     if !content_type.contains("multipart/form-data") {
-        #[allow(clippy::disallowed_methods)] // bounded by `max`
-        return axum::body::to_bytes(request.into_body(), max)
+        return spool::hold(request.into_body(), max)
             .await
             .map(|b| (None, b))
-            .map_err(|_| too_large());
+            .map_err(refused);
     }
     let invalid = || ArtifactoryError::bad_request("Invalid multipart body").into_response();
     let boundary = multer::parse_boundary(&content_type).map_err(|_| invalid())?;
@@ -150,8 +149,9 @@ pub(crate) async fn upload_part(
         if field.is_none_or(|f| part.name() == Some(f)) {
             let file_name = part.file_name().map(str::to_string);
             let base64 = is_base64(part.headers());
-            let bytes = part.bytes().await.map_err(|_| too_large())?;
-            return decode_part(base64, bytes)
+            let bytes = spool::hold_stream(part, max).await.map_err(refused)?;
+            return decoded(base64, bytes)
+                .await
                 .map(|b| (file_name, b))
                 .ok_or_else(invalid);
         }
@@ -183,14 +183,33 @@ pub(crate) async fn upload_form(request: Request, max: usize) -> Result<Vec<Form
         let name = part.name().unwrap_or_default().to_string();
         let file_name = part.file_name().map(str::to_string);
         let base64 = is_base64(part.headers());
-        let bytes = part
-            .bytes()
-            .await
-            .map_err(|_| ArtifactoryError::bad_request("Package too large").into_response())?;
-        let bytes = decode_part(base64, bytes).ok_or_else(invalid)?;
+        let bytes = spool::hold_stream(part, max).await.map_err(refused)?;
+        let bytes = decoded(base64, bytes).await.ok_or_else(invalid)?;
         parts.push((name, file_name, bytes));
     }
     Ok(parts)
+}
+
+/// The answer to an upload that could not be held.
+fn refused(e: spool::SpoolError) -> Response {
+    match e {
+        spool::SpoolError::Disk(e) => {
+            ArtifactoryError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                .into_response()
+        }
+        _ => ArtifactoryError::bad_request("Package too large").into_response(),
+    }
+}
+
+/// [`decode_part`] off the async threads.
+async fn decoded(base64: bool, bytes: Bytes) -> Option<Bytes> {
+    if !base64 {
+        return Some(bytes);
+    }
+    tokio::task::spawn_blocking(move || decode_part(base64, bytes))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn is_base64(headers: &HeaderMap) -> bool {
@@ -203,19 +222,10 @@ fn is_base64(headers: &HeaderMap) -> bool {
 /// The bytes of a part, base64-decoded (line breaks ignored) when its
 /// transfer encoding says so. `None` for invalid base64.
 pub(crate) fn decode_part(base64: bool, bytes: Bytes) -> Option<Bytes> {
-    use base64::Engine as _;
     if !base64 {
         return Some(bytes);
     }
-    let compact: Vec<u8> = bytes
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(compact)
-        .ok()
-        .map(Bytes::from)
+    spool::decode_base64(spool::Compact(&bytes[..]))
 }
 
 /// `/artifactory/<key>/<path>` with every path segment percent-encoded.
@@ -237,7 +247,7 @@ pub(crate) async fn deploy_bytes(
     bytes: Bytes,
 ) -> Result<(), Response> {
     let len = Some(bytes.len() as u64);
-    deploy_body(headers, key, path, Body::from(bytes), len, None).await
+    deploy_body(headers, key, path, spool::body(bytes), len, None).await
 }
 
 /// [`deploy_bytes`] for a body that streams through (`len` its declared

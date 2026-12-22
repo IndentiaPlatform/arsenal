@@ -27,6 +27,7 @@ use crate::api::SharedState;
 use crate::compat::content::deploy::Declared;
 use crate::compat::formats::hooks::{self, FmtRepo, FormatHooks};
 use crate::compat::formats::index::store;
+use crate::compat::spool;
 
 use super::{deploy_bytes, readable, sub_request, upstream};
 use crate::compat::formats::selfupstream;
@@ -460,6 +461,19 @@ async fn identifiers(state: &SharedState, repo: &FmtRepo, url: &str) -> Response
     }
 }
 
+/// The answer to an archive that could not be held: `text`, or a server
+/// error when the disk refused it.
+fn held_refusal(e: spool::SpoolError, text: &str) -> Response {
+    match e {
+        spool::SpoolError::Disk(e) => problem(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            &e.to_string(),
+        ),
+        _ => problem(StatusCode::BAD_REQUEST, "Bad Request", text),
+    }
+}
+
 /// The parts of a publish: the source archive and the optional metadata.
 async fn publish_parts(request: Request) -> Result<(Bytes, Option<Value>), Response> {
     let content_type = request
@@ -470,10 +484,9 @@ async fn publish_parts(request: Request) -> Result<(Bytes, Option<Value>), Respo
         .to_string();
     let bad = |m: &str| problem(StatusCode::BAD_REQUEST, "Bad Request", m);
     if !content_type.contains("multipart/form-data") {
-        #[allow(clippy::disallowed_methods)] // bounded by MAX_ARCHIVE
-        let bytes = axum::body::to_bytes(request.into_body(), MAX_ARCHIVE)
+        let bytes = spool::hold(request.into_body(), MAX_ARCHIVE)
             .await
-            .map_err(|_| bad("Source archive too large"))?;
+            .map_err(|e| held_refusal(e, "Source archive too large"))?;
         return Ok((bytes, None));
     }
     let boundary = multer::parse_boundary(&content_type).map_err(|_| bad("Invalid multipart"))?;
@@ -491,12 +504,16 @@ async fn publish_parts(request: Request) -> Result<(Bytes, Option<Value>), Respo
     {
         match part.name() {
             Some("source-archive") => {
-                archive = Some(part.bytes().await.map_err(|_| bad("Invalid multipart"))?)
+                archive = Some(
+                    spool::hold_stream(part, MAX_ARCHIVE)
+                        .await
+                        .map_err(|e| held_refusal(e, "Invalid multipart"))?,
+                )
             }
             Some("metadata") => {
                 // STREAMING-EXEMPT: the `metadata` part (release JSON), bounded by the multipart
-                // whole-stream limit MAX_ARCHIVE; the `source-archive` part above is not
-                // exempt (#1608)
+                // whole-stream limit MAX_ARCHIVE; the `source-archive` part above is held
+                // on disk (#1608)
                 let b = part.bytes().await.map_err(|_| bad("Invalid multipart"))?;
                 metadata =
                     Some(serde_json::from_slice(&b).map_err(|_| bad("Invalid release metadata"))?);

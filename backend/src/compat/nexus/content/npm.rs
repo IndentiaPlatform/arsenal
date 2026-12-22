@@ -23,6 +23,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::compat::spool;
+
 /// The text of a refused `latest` dist-tag change.
 pub const LATEST_REFUSED: &str = "Unable to update latest tag";
 
@@ -94,11 +96,14 @@ pub fn latest_tag_put(mount: &str, name: &str, version: &str) -> (String, Bytes)
 /// Reads a publish request's body whole (capped), for a possible second send.
 pub async fn hold_body(request: Request) -> Result<(axum::http::request::Parts, Bytes), Response> {
     let (parts, body) = request.into_parts();
-    // A publish document is JSON the native handler reads whole as well.
-    #[allow(clippy::disallowed_methods)]
-    let read = axum::body::to_bytes(body, MAX_PUBLISH).await;
-    read.map(|b| (parts, b))
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())
+    match spool::hold(body, MAX_PUBLISH).await {
+        Ok(b) => Ok((parts, b)),
+        Err(spool::SpoolError::Disk(e)) => {
+            tracing::error!(error = %e, "an npm publish could not be written to temporary storage");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(_) => Err(StatusCode::PAYLOAD_TOO_LARGE.into_response()),
+    }
 }
 
 /// A native request at `uri` with `parts`' headers (authentication) and the
@@ -110,7 +115,17 @@ pub fn request_like(
     uri: &str,
     body: Bytes,
 ) -> Result<Request, Response> {
-    let mut req = Request::new(Body::from(body));
+    request_with(parts, method, uri, spool::body(body))
+}
+
+/// [`request_like`] for a body that is not one run of bytes.
+pub fn request_with(
+    parts: &axum::http::request::Parts,
+    method: Method,
+    uri: &str,
+    body: Body,
+) -> Result<Request, Response> {
+    let mut req = Request::new(body);
     *req.method_mut() = method;
     *req.uri_mut() = parts.uri.path().parse().unwrap_or_default();
     *req.version_mut() = parts.version;

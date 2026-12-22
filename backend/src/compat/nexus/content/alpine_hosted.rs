@@ -17,7 +17,7 @@
 use std::io::Read;
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::Request,
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
@@ -286,13 +286,9 @@ async fn upload(ctx: &Ctx<'_>, path: &str, request: Request) -> Response {
         return NexusError::html(StatusCode::UNAUTHORIZED).into_response();
     };
     let user_id = user.user_id;
-    #[allow(clippy::disallowed_methods)]
-    let body: Bytes = match axum::body::to_bytes(request.into_body(), MAX_PACKAGE).await {
+    let body = match super::held(request.into_body(), MAX_PACKAGE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let existed = match row(&ctx.state.db, ctx.repo.repo.id, path).await {
         Ok(r) => r.is_some(),

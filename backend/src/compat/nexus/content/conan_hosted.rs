@@ -530,13 +530,9 @@ async fn v1_upload(ctx: &Ctx<'_>, file: &str, request: Request) -> Response {
     ) {
         return refusal;
     }
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(request.into_body(), MAX_V1_FILE).await {
+    let body = match super::held(request.into_body(), MAX_V1_FILE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let segs: Vec<&str> = file.split('/').collect();
     let stored = StoredFile {

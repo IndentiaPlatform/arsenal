@@ -131,11 +131,12 @@ use std::path::{Path, PathBuf};
 ///     HuggingFace LFS object PUT now streams to the content deploy, which
 ///     verifies the oid as `X-Checksum-Sha256` while it spools, and the Nexus
 ///     Go HEAD counts a module zip's length frame by frame.
-///   * the remaining compat reads buffer a whole package upload or download
+///   * the remaining compat reads held a whole package upload or download
 ///     (hosted uploads, the npm publish document, the shared upload_bytes /
 ///     upload_form helpers, ETag hashing of a blob or crate, the HuggingFace
-///     commit). They are artifact payloads, so they are deliberately NOT
-///     exempt and keep this gate red until they stream.
+///     commit). They were artifact payloads and were converted: they go
+///     through `compat::spool`, which keeps at most a few MiB on the heap and
+///     the rest in an unlinked temporary file.
 ///
 /// Net: 39 -> 79.
 const ALLOWLIST: &[(&str, usize)] = &[

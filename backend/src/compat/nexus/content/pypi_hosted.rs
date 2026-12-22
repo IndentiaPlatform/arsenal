@@ -36,6 +36,7 @@ use crate::api::SharedState;
 use crate::compat::nexus::error::NexusError;
 use crate::compat::nexus::repos::formats::NexusType;
 use crate::compat::nexus::repos::handlers::{self, Resolved};
+use crate::compat::spool;
 
 use super::pypi::{self, Read};
 use super::pypi_index::{self as index, FileEntry, Form};
@@ -389,9 +390,7 @@ struct UploadForm {
 }
 
 async fn read_form(content_type: &str, body: Bytes) -> Option<UploadForm> {
-    let boundary = multer::parse_boundary(content_type).ok()?;
-    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
+    let mut mp = spool::multipart(content_type, body)?;
     let mut form = UploadForm::default();
     while let Ok(Some(field)) = mp.next_field().await {
         let name = field.name().unwrap_or("").to_string();
@@ -426,12 +425,9 @@ pub fn form_metadata(fields: &HashMap<String, String>) -> Value {
 /// The twine upload (`POST /` of a hosted repository).
 async fn upload(ctx: &Ctx<'_>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    // The upload is read whole to see its form before the native upload.
-    #[allow(clippy::disallowed_methods)]
-    let Ok(body) = axum::body::to_bytes(body, MAX_UPLOAD).await
-    else {
-        return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-            .into_response();
+    let body = match super::held(body, MAX_UPLOAD).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
     };
     let content_type = parts
         .headers

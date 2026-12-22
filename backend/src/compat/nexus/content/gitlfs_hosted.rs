@@ -18,7 +18,7 @@
 //! - Every other `info/lfs/...` route → `404 {"message":"Not Found"}`.
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::Request,
     http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -302,13 +302,9 @@ async fn upload(ctx: &Ctx<'_>, oid: &str, request: Request) -> Response {
     ) {
         return refusal;
     }
-    #[allow(clippy::disallowed_methods)]
-    let body: Bytes = match axum::body::to_bytes(request.into_body(), MAX_OBJECT).await {
+    let body = match super::held(request.into_body(), MAX_OBJECT).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let name = format!("/{oid}");
     let stored = StoredFile {
