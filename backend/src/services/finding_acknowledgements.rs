@@ -1353,8 +1353,7 @@ impl FindingAcknowledgementService {
             // On this transaction: it holds the registry view, so a second
             // connection would wait for it. The savepoint keeps one failed row
             // from undoing the others.
-            let mut savepoint = tx
-                .begin()
+            let mut savepoint = arsenal_store::Connection::begin(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
             match AuditService::log_in(&mut *savepoint, entry).await {
