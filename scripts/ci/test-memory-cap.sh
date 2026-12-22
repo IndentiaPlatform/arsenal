@@ -167,8 +167,21 @@ check("scripts/ci/memory-cap.sh" in clippy, "check-rust: clippy runs under memor
 
 img = job("build-backend-image")
 check("Add swap" in img, "build-backend-image: adds swap before the build")
-check(re.search(r'driver-opts:[^\n]*\n(?:\s+[^\n]*\n)*?\s+memory=\d+[mg]', img) is not None
-      and re.search(r"memory-swap=\d+[mg]", img) is not None,
+def sizes(body, key):
+    """The sizes `key=` sets in a driver-opts line: a literal (12g), or
+    each `&& '...'` / `|| '...'` alternative of a `${{ ... }}` expression (self-hosted vs
+    hosted). Line-anchored, so a miss costs one pass, not a backtrack."""
+    m = re.search(r"^\s+%s=(\d+[mg]|\$\{\{[^}\n]*\}\})$" % re.escape(key), body, re.M)
+    if m is None:
+        return []
+    if not m.group(1).startswith("$"):
+        return [m.group(1)]
+    return re.findall(r"(?:&&|\|\|)\s*'([^']*)'", m.group(1))
+
+buildx = step(img, "Set up Docker Buildx")
+mem, swap = sizes(buildx, "memory"), sizes(buildx, "memory-swap")
+check(bool(mem) and bool(swap)
+      and all(re.fullmatch(r"\d+[mg]", v) for v in mem + swap),
       "build-backend-image: buildkitd has a memory limit with swap allowed")
 sys.exit(1 if bad else 0)
 PY

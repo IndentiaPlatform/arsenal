@@ -1198,10 +1198,10 @@ jobs:
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
           AK_TESTS_REQUIRE_DB: "1"
-          # One registry scope per nextest slot (arsenal-store
-          # `test_slot_scope`): eight test processes on one tenant head
-          # invalidated each other's commits (40P01) and timed out the pool.
-          ARSENAL_STORE_SCOPE_PER_TEST_SLOT: "1"
+          # One registry scope per test attempt (arsenal-store `test_scope`):
+          # eight test processes on one tenant head invalidated each other's
+          # commits (40P01) and timed out the pool.
+          ARSENAL_STORE_SCOPE_PER_TEST: "1"
           # External-tool tests must not skip in the legs that install
           # their required tools.
           AK_TESTS_REQUIRE_SQUASHFS: ${{ matrix.shard == 'services-1' && '1' || '' }}
@@ -1636,6 +1636,10 @@ jobs:
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
           AK_TESTS_REQUIRE_DB: "1"
+          # One registry scope per test attempt (arsenal-store `test_scope`):
+          # on the shared tenant each test replayed every earlier test's
+          # revisions at start-up, from 0.4 s at the top of the run to 11 s.
+          ARSENAL_STORE_SCOPE_PER_TEST: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
           rm -f target/nextest/ci/junit.xml
@@ -1717,6 +1721,10 @@ jobs:
         shell: node scripts/indentiadb/registry-e2e.mjs --with-engine bash -eo pipefail {0}
         env:
           AK_TESTS_REQUIRE_DB: "1"
+          # One registry scope per test attempt (arsenal-store `test_scope`):
+          # on the shared tenant each test replayed every earlier test's
+          # revisions at start-up, from 0.4 s at the top of the run to 11 s.
+          ARSENAL_STORE_SCOPE_PER_TEST: "1"
           JWT_SECRET: ci-coverage-secret-at-least-32-bytes-long-for-tests
         run: |
           rm -f target/nextest/ci/junit.xml
@@ -3513,8 +3521,9 @@ jobs:
     # The `ci` cook is cached by the Warm CI Image Cache job (see the build
     # step); a cold one is the ~35 min case; 90 stays as headroom
     # until hosted runs confirm the figure, since a cancellation at the
-    # ceiling wastes the whole build.
-    timeout-minutes: 90
+    # ceiling wastes the whole build. 150 on a self-hosted runner, whose
+    # first build with the kept builder state cooks cold beside a Rust job.
+    timeout-minutes: ${{ vars.LINUX_RUNNER && 150 || 90 }}
     needs: [changes, detect-changes]
     # Pushes and pull requests: backend image inputs (the `backend` filter),
     # or the `ci:image` label on a pull request. `!cancelled()` plus an
@@ -3551,12 +3560,21 @@ jobs:
       # top (Docker's memory-swap is RAM plus swap). Past 12 GiB the kernel
       # swaps the compiler's pages rather than the runner agent's, the same
       # job memory-cap.sh does for the Rust jobs (#6242).
+      # On a self-hosted runner, keep one named builder and its BuildKit
+      # state between jobs. The registry cache below is warmed by
+      # docker-publish.yml, which this fork does not run, so every build
+      # cooked the Rust dependency graph cold and ran into the 90-minute
+      # ceiling. That runner has no swap file to stretch 12 GiB either, so
+      # its builder gets 24 GiB. Hosted runners keep a throwaway builder.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         with:
+          name: ${{ runner.environment == 'self-hosted' && 'arsenal-ci-backend-image' || '' }}
+          keep-state: ${{ runner.environment == 'self-hosted' }}
+          cleanup: ${{ runner.environment != 'self-hosted' }}
           driver-opts: |
-            memory=12g
-            memory-swap=27g
+            memory=${{ runner.environment == 'self-hosted' && '24g' || '12g' }}
+            memory-swap=${{ runner.environment == 'self-hosted' && '28g' || '27g' }}
 
       - name: Build backend image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -3610,7 +3628,7 @@ jobs:
             CARGO_PROFILE=ci
 
       - name: Verify backend image contains the server
-        run: docker run --rm arsenal-backend:pr-test --version
+        run: docker run --rm arsenal-backend:pr-test arsenal --version
 
       - name: Image size
         run: |

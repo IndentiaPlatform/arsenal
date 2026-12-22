@@ -60,15 +60,26 @@ impl Remote {
             graph.push_str(&format!("/test/{}", hash(name)))
         }
         Ok(Self {
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| unavailable())?,
+            client: Self::client()?,
             url: endpoint.as_str().trim_end_matches('/').into(),
             token,
             graph,
+        })
+    }
+    fn client() -> Result<Client> {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| unavailable())
+    }
+    /// The same registry over new connections. A client's idle connections
+    /// belong to the runtime that opened them.
+    pub(crate) fn with_own_client(&self) -> Result<Self> {
+        Ok(Self {
+            client: Self::client()?,
+            ..self.clone()
         })
     }
     async fn post(&self, path: &str, q: String) -> Result<Value> {

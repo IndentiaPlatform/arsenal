@@ -84,14 +84,19 @@ pub async fn try_pool_with(max_connections: u32) -> Option<StorePool> {
             .connect(&url)
             .await,
     )?;
-    ensure_download_event_dispatch(&url);
+    ensure_download_event_dispatch(&pool);
     Some(pool)
 }
 
 /// The dispatcher is global, but each async test drops its runtime and may
 /// close its own pool. Keep the workers and their connection alive together
-/// for the lifetime of this test process, on the shared test tenant only.
-fn ensure_download_event_dispatch(url: &str) {
+/// for the lifetime of this test process.
+///
+/// The workers write on a sibling of the test's pool, as production runs them
+/// on the server's own pool. On an independent pool they were a second writer:
+/// the statistics of a download moved the registry head while the test's next
+/// publish was in flight, and that publish failed with a lock conflict.
+fn ensure_download_event_dispatch(test_pool: &StorePool) {
     use crate::services::download_event_dispatch::{
         dispatch_installed, start_download_event_dispatch,
     };
@@ -106,10 +111,7 @@ fn ensure_download_event_dispatch(url: &str) {
             .expect("create download event runtime");
         {
             let _guard = runtime.enter();
-            let pool = arsenal_store::PoolOptions::new()
-                .max_connections(2)
-                .connect_lazy(url)
-                .expect("create download event pool");
+            let pool = test_pool.sibling(2).expect("create download event pool");
             start_download_event_dispatch(pool, tokio_util::sync::CancellationToken::new());
             assert!(dispatch_installed(), "download dispatcher unavailable");
         }
