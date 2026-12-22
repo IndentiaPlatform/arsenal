@@ -3628,7 +3628,7 @@ jobs:
             CARGO_PROFILE=ci
 
       - name: Verify backend image contains the server
-        run: docker run --rm arsenal-backend:pr-test --version
+        run: docker run --rm arsenal-backend:pr-test arsenal --version
 
       - name: Image size
         run: |
