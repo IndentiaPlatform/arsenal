@@ -19,10 +19,13 @@ const withImport = ['--import', '--import-index'].includes(process.argv[2]);
 const withIndex = ['--with-index', '--import-index'].includes(process.argv[2]);
 if (process.argv[2] && !command && !withIndex && !withImport) throw Error('Unknown registry test mode');
 if (command && !command.length) throw Error('Expected a command after --with-engine');
-// IndentiaDB Community Edition has no search API. install-test-engine.sh says so
-// when it takes the engine from the Community image. The modes without the index
-// cover everything else, so an index run has nothing left to test there.
-if (withIndex && process.env.INDENTIADB_TEST_SEARCH_API === 'false') {
+// IndentiaDB Community Edition has no search API, no SurrealDB engine and no
+// tenant scope, and refuses to start when one of them is configured.
+// install-test-engine.sh sets this when it takes the engine from the Community
+// image. The modes without the index cover everything else, so an index run has
+// nothing left to test there.
+const community = process.env.INDENTIADB_TEST_EDITION === 'community';
+if (withIndex && community) {
   if (withImport) for await (const chunk of process.stdin) void chunk;
   console.log('::notice title=Index run skipped::' + process.argv[2] + ' needs the search API, which IndentiaDB Community Edition does not have.');
   process.exit(0);
@@ -78,7 +81,8 @@ async function wait(c, probe) {
 async function startEngine() {
   const searchArgs = withIndex ? ['--es-port', String(ports[2]), '--es-bind-address', loopback] : [];
   const db = await start(engine,['serve','--config', filename('config.toml'),'--bind-address',loopback,'--port',String(ports[0]),...searchArgs],{
-    SURREALDB_URL: 'surrealkv://'+filename('kv'), IG_RDF_WAL_DIR:filename('wal'), RUST_LOG:'warn'
+    ...(community ? {} : {SURREALDB_URL: 'surrealkv://'+filename('kv')}),
+    IG_RDF_WAL_DIR:filename('wal'), RUST_LOG:'warn'
   }, 'engine');
   await wait(db, async()=> (await fetch(ig+'/health',{headers:{authorization:'Bearer '+token}})).ok);
   return db;
@@ -232,7 +236,7 @@ try {
     '[authentication]','enabled=true','allow_anonymous=false',
     '[[authentication.service_tokens]]','enabled=true','subject="registry-test"','roles=["writer"]',
     'token_file='+JSON.stringify(filename('token')),'tenant='+JSON.stringify(tenant),
-    '[acl]','require_tenant_scope=true','default_access="allow_all"'
+    ...(community ? [] : ['[acl]','require_tenant_scope=true','default_access="allow_all"'])
   ].join('\n'));
   await writeFile(filename('config.toml'),[
     '[server]','bind_address="127.0.0.1"','port='+ports[0],'[cluster]','enabled=false',

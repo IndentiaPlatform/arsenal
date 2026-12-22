@@ -3,7 +3,7 @@
 set -euo pipefail
 
 binary="${INDENTIADB_TEST_BINARY:-}"
-search_api=true
+edition=enterprise
 if [[ -n "$binary" ]]; then
   if [[ ! -x "$binary" ]]; then
     echo "INDENTIADB_TEST_BINARY is not executable: $binary" >&2
@@ -11,8 +11,8 @@ if [[ -n "$binary" ]]; then
   fi
 else
   image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f}"
-  # The Community Edition image has no search API (port 9200).
-  search_api=false
+  # The image is the Community Edition; registry-e2e.mjs configures it as such.
+  edition=community
   binary="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/indentiagraph"
   container=""
   cleanup() {
@@ -50,7 +50,7 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  printf 'IG_BIN=%s\nINDENTIADB_TEST_SEARCH_API=%s\n' "$binary" "$search_api" >> "$GITHUB_ENV"
+  printf 'IG_BIN=%s\nINDENTIADB_TEST_EDITION=%s\n' "$binary" "$edition" >> "$GITHUB_ENV"
 else
   printf '%s\n' "$binary"
 fi

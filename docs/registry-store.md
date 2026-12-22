@@ -136,8 +136,9 @@ cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapt
 ```
 
 The index runs need the search API on port 9200, which IndentiaDB Community
-Edition does not have. Set `INDENTIADB_TEST_SEARCH_API=false` to skip them when
-`IG_BIN` is a Community build.
+Edition does not have. Set `INDENTIADB_TEST_EDITION=community` when `IG_BIN` is a
+Community build: the harness then skips the index runs and leaves out the
+settings that edition refuses.
 
 The durable registry suite includes a synthetic snapshot from the final source
 schema, covering all 316 source tables. It imports 317 rows into a fresh
