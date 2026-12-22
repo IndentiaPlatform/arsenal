@@ -64,7 +64,7 @@ jobs:
 
   setup-pki:
     name: 🔐 Setup PKI
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -285,7 +285,7 @@ jobs:
 
   e2e-complete:
     name: ✅ E2E Complete
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     needs: [native-client-tests, stress-tests, failure-tests]
     if: always()
     steps:

@@ -92,7 +92,8 @@ impl PoolOptions {
     }
     pub fn connect_lazy(self, url: &str) -> Result<StorePool> {
         let tenant = std::env::var("ARSENAL_TENANT").unwrap_or_default();
-        let remote = Remote::new(url, &tenant, self.scope.as_deref());
+        let per_test = test_scope(|key| std::env::var(key).ok());
+        let remote = Remote::new(url, &tenant, self.scope.as_deref().or(per_test.as_deref()));
         let inner = Pool {
             permits: Arc::new(Semaphore::new(self.max as usize)),
             remote,
@@ -118,6 +119,35 @@ impl PoolOptions {
         Ok(pool)
     }
 }
+/// Opt-in: [`TEST_SCOPE_ENV`] gives every nextest test attempt a registry
+/// scope of its own. A scope is one IndentiaDB revision history with one
+/// head, and the test suites shared the tenant's:
+///
+/// - The unit suites run eight test processes at once. They kept
+///   invalidating each other's commits on the shared head (40P01) and timed
+///   out on the pool, which failed hundreds of tests that pass alone.
+/// - The integration suites run one test at a time. Each new process loads
+///   the whole history every earlier test wrote, so the fastest test took
+///   0.4 s at the start of the run and 11 s three hundred tests later.
+///
+/// With a scope per attempt (`NEXTEST_ATTEMPT_ID`, which names the run, the
+/// test binary and the test, plus `NEXTEST_ATTEMPT` for retries), no scope
+/// has two writers and every test starts on an empty head. A child process
+/// (the `arsenal` binary an integration test starts) inherits the variables
+/// and lands in the same scope. A pool given an explicit
+/// [`PoolOptions::isolated`] scope keeps it. Production never sets the
+/// variable, and outside nextest the attempt variables are absent.
+pub const TEST_SCOPE_ENV: &str = "ARSENAL_STORE_SCOPE_PER_TEST";
+
+fn test_scope(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    var(TEST_SCOPE_ENV).filter(|v| !v.is_empty() && v != "0")?;
+    let attempt = var("NEXTEST_ATTEMPT_ID").filter(|v| !v.is_empty())?;
+    let try_no = var("NEXTEST_ATTEMPT")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "1".into());
+    Some(format!("nextest/{attempt}/{try_no}"))
+}
+
 struct Pool {
     options: PoolOptions,
     remote: Result<Remote>,
@@ -167,6 +197,30 @@ impl StorePool {
                 reads,
             )),
         )
+    }
+
+    /// A second pool on the same registry view: the two take turns on one
+    /// lock, like clones of one pool, so neither can move the head under the
+    /// other's open transaction. It has its own HTTP client, connection
+    /// permits and `close()`, so it can live on another Tokio runtime than
+    /// `self` and outlast it.
+    pub fn sibling(&self, max_connections: u32) -> Result<Self> {
+        let max = max_connections.max(1);
+        let remote = self.remote()?.with_own_client()?;
+        Ok(Self(
+            Arc::new(Pool {
+                permits: Arc::new(Semaphore::new(max as usize)),
+                remote: Ok(remote),
+                options: self.0.options.clone().max_connections(max),
+                view: self.0.view.clone(),
+                closed: AtomicBool::new(false),
+                #[cfg(feature = "test-support")]
+                waiters: std::sync::atomic::AtomicUsize::new(0),
+                events: self.0.events.clone(),
+            }),
+            #[cfg(feature = "test-support")]
+            None,
+        ))
     }
 
     pub async fn connect(url: &str) -> Result<Self> {
@@ -603,7 +657,9 @@ impl StoreConnection {
         {
             return Ok(response);
         }
-        for attempt in 0..4 {
+        let started = std::time::Instant::now();
+        let mut attempt = 0;
+        loop {
             self.start().await?;
             let result = self
                 .view
@@ -619,16 +675,40 @@ impl StoreConnection {
                 Ok(()) => return result,
                 Err(e) => {
                     self.abort();
-                    if attempt == 3
-                        || e.as_database_error().and_then(|d| d.code()).as_deref() != Some("40P01")
+                    let wait = conflict_backoff(attempt, uuid::Uuid::new_v4().as_u128());
+                    if e.as_database_error().and_then(|d| d.code()).as_deref() != Some("40P01")
+                        || started.elapsed() + wait > CONFLICT_RETRY_BUDGET
                     {
                         return Err(e);
                     }
+                    // abort() released the view lock, so the writer that won
+                    // the swap is not blocked while this one waits.
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
                 }
             }
         }
-        unreachable!()
     }
+}
+/// How long an autocommit statement keeps replaying after it lost the race
+/// for the single IndentiaDB head. Every writer swaps the same head, so under
+/// concurrent load a statement can lose many times in a row; replaying it at
+/// once, at most four times, as the store used to, mostly collided with the
+/// same rivals again and gave up within milliseconds.
+const CONFLICT_RETRY_BUDGET: Duration = Duration::from_secs(10);
+const CONFLICT_BACKOFF_BASE: Duration = Duration::from_millis(5);
+const CONFLICT_BACKOFF_CAP: Duration = Duration::from_millis(250);
+
+/// Wait before replaying attempt `attempt + 1`: a uniformly random share of an
+/// exponentially growing, capped window ("full jitter"), so writers that
+/// collided once spread out instead of retrying in lockstep. `random` is any
+/// uniformly distributed value; it is a parameter so the bounds are testable.
+fn conflict_backoff(attempt: u32, random: u128) -> Duration {
+    let window = CONFLICT_BACKOFF_BASE
+        .saturating_mul(1 << attempt.min(16))
+        .min(CONFLICT_BACKOFF_CAP);
+    let micros = window.as_micros().max(1);
+    Duration::from_micros((random % (micros + 1)) as u64)
 }
 pub trait Connection {
     fn begin(&mut self)
@@ -803,5 +883,77 @@ mod tests {
         ] {
             assert!(!is_query(sql), "{sql}");
         }
+    }
+}
+
+#[cfg(test)]
+mod conflict_backoff_tests {
+    use super::*;
+
+    fn window(attempt: u32) -> Duration {
+        CONFLICT_BACKOFF_BASE
+            .saturating_mul(1 << attempt.min(16))
+            .min(CONFLICT_BACKOFF_CAP)
+    }
+
+    #[test]
+    fn backoff_stays_inside_a_window_that_doubles_up_to_the_cap() {
+        for attempt in [0, 1, 2, 5, 6, 16, 17, 100, u32::MAX] {
+            let window = window(attempt);
+            assert!(window <= CONFLICT_BACKOFF_CAP);
+            assert_eq!(conflict_backoff(attempt, 0), Duration::ZERO);
+            assert_eq!(conflict_backoff(attempt, window.as_micros()), window);
+            for random in [1, 7_919, u64::MAX as u128, u128::MAX] {
+                assert!(conflict_backoff(attempt, random) <= window);
+            }
+        }
+        assert_eq!(window(0), CONFLICT_BACKOFF_BASE);
+        assert_eq!(window(1), CONFLICT_BACKOFF_BASE * 2);
+        assert_eq!(window(u32::MAX), CONFLICT_BACKOFF_CAP);
+    }
+
+    #[test]
+    fn the_budget_allows_dozens_of_replays_at_the_capped_wait() {
+        assert!(CONFLICT_RETRY_BUDGET >= CONFLICT_BACKOFF_CAP * 20);
+    }
+}
+
+#[cfg(test)]
+mod test_scope_tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn each_test_attempt_gets_its_own_scope_only_when_asked() {
+        let all = [
+            (TEST_SCOPE_ENV, "1"),
+            ("NEXTEST_ATTEMPT_ID", "run-a:arsenal-backend$api::t"),
+            ("NEXTEST_ATTEMPT", "2"),
+        ];
+        assert_eq!(
+            test_scope(env(&all)).as_deref(),
+            Some("nextest/run-a:arsenal-backend$api::t/2")
+        );
+        // A first attempt need not carry the counter.
+        assert_eq!(
+            test_scope(env(&all[..2])).as_deref(),
+            Some("nextest/run-a:arsenal-backend$api::t/1")
+        );
+        // Not asked for: production and plain `cargo test` keep the tenant.
+        assert_eq!(test_scope(env(&all[1..])), None);
+        for off in ["", "0"] {
+            let asked_off = [(TEST_SCOPE_ENV, off), all[1], all[2]];
+            assert_eq!(test_scope(env(&asked_off)), None);
+        }
+        // Asked for, but not under nextest: nothing to key a scope on.
+        assert_eq!(test_scope(env(&[all[0], all[2]])), None);
     }
 }

@@ -6,6 +6,9 @@
 
 An enterprise-grade, open-source artifact registry supporting **45+ package formats**. Built with Rust.
 
+One product for what JFrog, Nexus, Harbor, Quay and MatrixHub each do in part. See
+[how Arsenal compares](#how-arsenal-compares).
+
 Arsenal works with the free **IndentiaDB Community Edition** (no longer a trial; no license key required).
 
 ## Try it in five minutes
@@ -46,6 +49,174 @@ for details and the production checklist.
 - **Multi-Auth** - JWT, OpenID Connect, LDAP, SAML 2.0, and API token support
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
 - **Artifact Signing** - GPG and RSA signing integrated into Debian, RPM, Alpine, Pacman, and Conda handlers
+
+## How Arsenal compares
+
+Arsenal brings together what you would otherwise run JFrog, Nexus, Harbor, Quay
+and MatrixHub for: packages, containers and AI models behind one sign-in, one
+policy engine and one storage layer.
+
+**Arsenal has the broadest coverage of the six.** It includes 97 of the 106 features and
+formats below without a paid edition. Next are JFrog with 26 (84 with paid editions)
+and Nexus with 40 (54). Harbor has 32, Quay 28 and MatrixHub 13; they focus on
+containers or models. We chose the rows, so check the ones that matter to you.
+
+✅ included · 💲 paid edition or add-on · 🟡 partly · 🚧 being built · — not available, or not found in the vendor's documentation
+
+### Features
+
+| Feature | Arsenal | JFrog | Nexus | Harbor | Quay | MatrixHub |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: |
+| **Product** | | | | | | |
+| Full product is open source under Apache-2.0 | ✅ | — | — | ✅ | ✅ | ✅ |
+| No paid edition needed for any feature it has | ✅ | — | — | ✅ | ✅ | ✅ |
+| Packages, containers and AI models in one product | ✅ | 💲 | 🟡 | — | — | — |
+| Speaks the Artifactory REST API | ✅ | ✅ | — | — | — | — |
+| Speaks the Nexus REST API | ✅ | — | ✅ | — | — | — |
+| Speaks the Harbor REST API | 🚧 | — | — | ✅ | — | — |
+| **Repositories** | | | | | | |
+| Hosted repositories | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Proxy with cache for upstream registries | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Virtual (group) repositories | ✅ | ✅ | ✅ | — | — | — |
+| Repository configuration export and import with a dry run | ✅ | 🟡 | — | — | — | — |
+| Sealed, cache-only mode for air-gapped sites | ✅ | 🟡 | 🟡 | — | — | — |
+| Trash or restore of deleted content | ✅ | ✅ | 💲 | — | ✅ | — |
+| Retention and cleanup policies | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Garbage collection | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Storage quotas | ✅ | ✅ | 🟡 | ✅ | ✅ | — |
+| Custom formats through sandboxed WASM plugins | ✅ | — | — | — | — | — |
+| **Containers** | | | | | | |
+| Docker and OCI images | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| OCI referrers API | ✅ | ✅ | — | ✅ | ✅ | — |
+| A port per Docker repository, as in Nexus | ✅ | 🟡 | ✅ | — | — | — |
+| Tag immutability rules | 🚧 | — | — | ✅ | ✅ | — |
+| Block pulls of unsigned images | 🚧 | — | — | ✅ | — | — |
+| Peer-to-peer preheat | 🟡 | 💲 | — | ✅ | — | — |
+| Image builds on the server | 🟡 | — | — | — | ✅ | — |
+| Incus and LXC images | ✅ | — | — | — | — | — |
+| **AI and agents** | | | | | | |
+| Hugging Face proxy | ✅ | 💲 | ✅ | — | — | ✅ |
+| Host your own models | ✅ | 💲 | — | — | — | ✅ |
+| Datasets with a viewer [1] | ✅ | — | — | — | — | — |
+| Git access to model repositories [1] | ✅ | — | — | — | — | ✅ |
+| Ollama and LM Studio endpoints [1] | ✅ | — | — | — | — | — |
+| Scan model files for unsafe pickle code | ✅ | 💲 | — | — | — | — |
+| MCP server registry | ✅ | 💲 | — | — | — | — |
+| Coding-agent plugin repositories | ✅ | 💲 | — | — | — | — |
+| **Security and supply chain** | | | | | | |
+| Vulnerability scanning | ✅ | 💲 | 💲 | ✅ | ✅ | — |
+| Block downloads by policy | ✅ | 💲 | 💲 | ✅ | — | — |
+| License policies | ✅ | 💲 | 💲 | — | — | — |
+| SBOM generation | ✅ | 💲 | 💲 | ✅ | — | — |
+| Quarantine | ✅ | 💲 | 💲 | — | — | — |
+| Hold back packages that are too new | ✅ | 💲 | 💲 | — | — | — |
+| Typosquat detection | ✅ | 💲 | 💲 | — | — | — |
+| OpenSCAP compliance scans | ✅ | — | — | — | — | — |
+| Xray-compatible policies, watches and reports | ✅ | 💲 | — | — | — | — |
+| Promotion between stages | ✅ | 💲 | 💲 | — | — | — |
+| Build info | ✅ | ✅ | — | — | — | — |
+| Knowledge graph of applications, images and suppliers | ✅ | — | — | — | — | — |
+| **Access** | | | | | | |
+| Roles and permissions | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LDAP | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| OpenID Connect sign-in | ✅ | 💲 | — | ✅ | ✅ | — |
+| SAML 2.0 | ✅ | 💲 | 💲 | — | — | — |
+| SCIM provisioning | ✅ | 💲 | — | — | — | — |
+| Built-in two-factor sign-in | ✅ | ✅ | — | — | — | — |
+| Secretless CI sign-in with OIDC | ✅ | ✅ | — | — | ✅ | — |
+| Service or robot accounts | ✅ | ✅ | 💲 | ✅ | ✅ | ✅ |
+| Audit log | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| **Operations** | | | | | | |
+| Replication between sites | ✅ | 💲 | 💲 | ✅ | ✅ | ✅ |
+| Push replication to other vendors' registries | 🚧 | — | — | ✅ | — | — |
+| High availability, more than one active node | 🚧 | 💲 | 💲 | ✅ | ✅ | — |
+| System-wide read-only mode | 🚧 | — | ✅ | ✅ | ✅ | — |
+| S3 object storage | ✅ | 💲 | ✅ | ✅ | ✅ | 🟡 |
+| Google and Azure object storage | ✅ | 💲 | 💲 | ✅ | ✅ | — |
+| Webhooks | ✅ | 💲 | ✅ | ✅ | ✅ | — |
+| Prometheus metrics | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Query language (AQL) | ✅ | 💲 | — | — | — | — |
+| Import from Artifactory and Nexus | ✅ | 🟡 | — | — | — | — |
+| Helm chart | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ |
+
+[1] In the native runtime (`ARSENAL_RUNTIME=indentiadb`). The other rows describe the default runtime.
+
+### Package formats
+
+| Format | Arsenal | JFrog | Nexus | Harbor | Quay | MatrixHub |
+| --- | :-: | :-: | :-: | :-: | :-: | :-: |
+| Docker, OCI | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Helm (chart repository) | ✅ | ✅ | ✅ | — | — | — |
+| Helm (OCI) | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| Maven, Gradle | ✅ | ✅ | ✅ | — | — | — |
+| sbt, Ivy | ✅ | ✅ | 🟡 | — | — | — |
+| npm, Yarn, pnpm | ✅ | 💲 | ✅ | — | — | — |
+| PyPI, Poetry | ✅ | 💲 | ✅ | — | — | — |
+| NuGet | ✅ | 💲 | ✅ | — | — | — |
+| Go | ✅ | 💲 | ✅ | — | — | — |
+| Cargo | ✅ | 💲 | ✅ | — | — | — |
+| RubyGems | ✅ | 💲 | ✅ | — | — | — |
+| Composer | ✅ | 💲 | ✅ | — | — | — |
+| Conan | ✅ | ✅ | ✅ | — | — | — |
+| Conda | ✅ | 💲 | ✅ | — | — | — |
+| CRAN | ✅ | 💲 | ✅ | — | — | — |
+| Pub | ✅ | 💲 | ✅ | — | — | — |
+| Swift | ✅ | 💲 | ✅ | — | — | — |
+| CocoaPods | ✅ | 💲 | 🟡 | — | — | — |
+| Hex | ✅ | 💲 | — | — | — | — |
+| LuaRocks | ✅ | 💲 | — | — | — | — |
+| CPAN | — | 💲 | — | — | — | — |
+| Debian | ✅ | 💲 | ✅ | — | — | — |
+| RPM | ✅ | 💲 | ✅ | — | — | — |
+| Alpine | ✅ | 💲 | ✅ | — | — | — |
+| Pacman | ✅ | — | — | — | — | — |
+| Opkg | ✅ | 💲 | — | — | — | — |
+| Nix | ✅ | 💲 | — | — | — | — |
+| Terraform, OpenTofu | ✅ | 💲 | ✅ | — | — | — |
+| Ansible | ✅ | 💲 | ✅ | — | — | — |
+| Chef | ✅ | 💲 | — | — | — | — |
+| Puppet | ✅ | 💲 | — | — | — | — |
+| Vagrant | ✅ | 💲 | — | — | — | — |
+| Bazel modules | ✅ | 💲 | — | — | — | — |
+| Protobuf (Buf registry) | ✅ | — | — | — | — | — |
+| Git LFS | ✅ | 💲 | ✅ | — | — | ✅ |
+| Eclipse p2 | ✅ | 💲 | 🟡 | — | — | — |
+| VS Code extensions | ✅ | 💲 | — | — | — | — |
+| JetBrains plugins | ✅ | 💲 | — | — | — | — |
+| Hugging Face models | ✅ | 💲 | 🟡 | — | — | ✅ |
+| NVIDIA NIM | ✅ | 💲 | — | — | — | — |
+| MCP servers | ✅ | 💲 | — | — | — | — |
+| Generic files | ✅ | ✅ | ✅ | — | — | — |
+
+### Only in Arsenal
+
+Of these six, only Arsenal has:
+
+- Custom formats through sandboxed WASM plugins
+- Incus and LXC images
+- Datasets with a viewer
+- Ollama and LM Studio endpoints
+- OpenSCAP compliance scans
+- Knowledge graph of applications, images and suppliers
+
+### Where another product is ahead today
+
+- **Harbor** has tag immutability, enforced image signatures, replication to other vendors' registries and
+  a mature high-availability setup. Arsenal is building all four, plus the Harbor API.
+- **Quay** builds images from a Dockerfile on a Git push, and runs active on several sites with replicated storage.
+- **JFrog** has multi-node clusters, bidirectional federation and commercial support with an SLA.
+- **Nexus Pro** has a supported high-availability setup.
+
+### Sources
+
+Checked on 22 December 2026. JFrog and Nexus rows follow the self-managed editions. Vendors change their
+editions, so check their pages before you decide. Corrections are welcome as an issue.
+
+- JFrog: [feature comparison matrix](https://docs.jfrog.com/installation/docs/feature-comparison-matrix-for-self-mangaged-jpds), [package types](https://docs.jfrog.com/artifactory/docs/supported-package-types)
+- Nexus: [feature matrix](https://help.sonatype.com/en/nexus-repository-feature-matrix.html), [formats](https://help.sonatype.com/en/formats.html)
+- Harbor: [README](https://github.com/goharbor/harbor#features), [documentation](https://goharbor.io/docs/)
+- Quay: [README](https://github.com/quay/quay#readme), [configuration schema](https://github.com/quay/quay/blob/master/util/config/schema.py)
+- MatrixHub: [overview](https://matrixhub.ai/docs/overview/), [roadmap](https://github.com/matrixhub-ai/matrixhub/blob/main/ROADMAP.md)
 
 ## Web workspace
 
@@ -923,6 +1094,6 @@ Apache-2.0.
 Built with Rust.
 
 "JFrog", "Artifactory" and "Xray" are trademarks of JFrog Ltd. "Sonatype" and "Nexus" are trademarks
-of Sonatype, Inc. "Red Hat" and "Quay" are trademarks of Red Hat, Inc. "MatrixHub" refers to the
-MatrixHub project. Arsenal is not affiliated with, endorsed by, or supported by any of these
+of Sonatype, Inc. "Red Hat" and "Quay" are trademarks of Red Hat, Inc. "Harbor" and "MatrixHub" refer to
+the CNCF projects of those names. Arsenal is not affiliated with, endorsed by, or supported by any of these
 projects or vendors; product names are used solely to describe interoperability.

@@ -7,6 +7,10 @@ runs:
   using: composite
   steps:
     - name: Free runner disk
+      # A self-hosted runner keeps its disk between jobs and runs several at
+      # once on one Docker daemon: pruning every image there would pull images
+      # out from under a concurrent job, and the trees below do not exist.
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: |
         # A private repository's ubuntu-24.04 runner has a 72 GB root disk

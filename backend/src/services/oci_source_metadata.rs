@@ -601,14 +601,14 @@ struct CandidateRow {
     properties: Option<Value>,
 }
 
-/// id, path, checksum_sha256, storage_key, origin and metadata properties of one manifest row.
-type ManifestRow = (Uuid, String, String, String, Option<Value>, Option<Value>);
+/// `(id, path, checksum_sha256, storage_key, origin, properties)` as read.
+type CandidateTuple = (Uuid, String, String, String, Option<Value>, Option<Value>);
 
 async fn rows_for_repository(
     db: &StorePool,
     repository_id: Uuid,
 ) -> arsenal_store::Result<Vec<CandidateRow>> {
-    let rows: Vec<ManifestRow> = arsenal_store::query_as(
+    let rows: Vec<CandidateTuple> = arsenal_store::query_as(
         "SELECT a.id, a.path, a.checksum_sha256, a.storage_key, a.origin, am.properties \
          FROM artifacts a \
          LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \

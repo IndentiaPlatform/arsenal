@@ -20,6 +20,12 @@ name: Publish Images
 # runner (a GitHub larger runner label or a self-hosted label); without them
 # the legs skip with a notice, and docker compose builds the backend from the
 # checkout instead.
+#
+# The other legs and the manifest job run on GitHub-hosted runners unless a
+# repository variable names a self-hosted label instead: LINUX_RUNNER for the
+# amd64 legs and the manifest job (the same variable ci.yml reads), and
+# ARM64_RUNNER for the arm64 legs. PUBLISH_CARGO_BUILD_JOBS raises the
+# backend's parallel rustc jobs (default 4) on a runner with memory to spare.
 
 on:
   push:
@@ -57,7 +63,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.image }} (${{ matrix.arch }})
-    runs-on: ${{ matrix.image == 'backend' && vars[matrix.backend-runner-var] || matrix.runner }}
+    runs-on: ${{ matrix.image == 'backend' && vars[matrix.backend-runner-var] || vars[matrix.runner-var] || matrix.runner }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -70,9 +76,11 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            runner-var: LINUX_RUNNER
             backend-runner-var: ARSENAL_BACKEND_RUNNER_AMD64
           - arch: arm64
             runner: ubuntu-24.04-arm
+            runner-var: ARM64_RUNNER
             backend-runner-var: ARSENAL_BACKEND_RUNNER_ARM64
           - image: backend
             dockerfile: docker/Dockerfile.backend
@@ -147,7 +155,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             GIT_SHA=${{ github.sha }}
-            CARGO_BUILD_JOBS=4
+            CARGO_BUILD_JOBS=${{ vars.PUBLISH_CARGO_BUILD_JOBS || 4 }}
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
@@ -169,7 +177,7 @@ jobs:
   manifest:
     name: ${{ matrix.image }} manifest
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: write

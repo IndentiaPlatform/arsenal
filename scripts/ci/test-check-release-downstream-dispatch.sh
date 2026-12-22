@@ -139,7 +139,8 @@ mutate "$d" ami-build.yml "s.replace('          RELEASE_TAG: \${{ github.event.r
 check "a release-payload field interpolated into a run script is refused" 1 "$d" "github.event.release.*"
 
 d="$(fresh)"
-mutate "$d" release-announce.yml "s.replace('    runs-on: ubuntu-latest\n', \"    if: github.event_name == 'release'\n    runs-on: ubuntu-latest\n\", 1)"
+# Insert the gate above the job's runs-on line, whatever runner it names.
+mutate "$d" release-announce.yml "re.sub(r'(?m)^(    runs-on: )', lambda m: \"    if: github.event_name == 'release'\n\" + m.group(1), s, count=1)"
 check "a downstream job gated on the release event is refused" 1 "$d" "gated on \`github.event_name == 'release'\`"
 
 d="$(fresh)"
