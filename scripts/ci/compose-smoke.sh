@@ -82,7 +82,10 @@ curl -fsSk "${auth[@]}" -o "$work/down" "$download"
 cmp "$work/up" "$work/down"
 
 echo "== restart and read it back"
-docker compose restart --timeout 20
+# Not `docker compose restart`: the backend shares IndentiaDB's network
+# namespace and cannot restart while that container is still stopped.
+docker compose down --timeout 20
+docker compose up -d --no-build
 wait_ready
 curl -fsSk "${auth[@]}" -o "$work/again" "$download"
 cmp "$work/up" "$work/again"
