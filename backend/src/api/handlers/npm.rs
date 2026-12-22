@@ -7979,7 +7979,9 @@ fn compute_npm_integrity(sha256_hex: &str) -> String {
     // A trailing odd digit is dropped, as an invalid pair always was.
     let bytes: Vec<u8> = sha256_hex
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .filter_map(|pair| {
             std::str::from_utf8(pair)
                 .ok()
