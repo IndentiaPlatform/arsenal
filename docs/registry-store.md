@@ -55,7 +55,8 @@ timeout during publication can leave the outcome unknown. Check the actual
 record before retrying a non-idempotent operation.
 
 Quick search can run against the authorized projection without a separate
-index. For installations using IndentiaDB's optional search API, configure
+index; the bundled IndentiaDB Community Edition works this way. For
+installations using the search API of IndentiaDB Enterprise, configure
 `INDENTIADB_SEARCH_URL` and a dedicated prefix, then rebuild that index from
 the migrated catalog. Supply chain reports use separately published inventory
 revisions. Importing registry metadata does not infer a production deployment
@@ -134,6 +135,11 @@ node scripts/indentiadb/registry-e2e.mjs --with-index
 node scripts/indentiadb/peer-replication-e2e.mjs
 cargo test --locked -p arsenal-store --lib full_import_e2e -- --ignored --nocapture
 ```
+
+The index runs need the search API on port 9200, which IndentiaDB Community
+Edition does not have. Set `INDENTIADB_TEST_EDITION=community` when `IG_BIN` is a
+Community build: the harness then skips the index runs and leaves out the
+settings that edition refuses.
 
 The durable registry suite includes a synthetic snapshot from the final source
 schema, covering all 316 source tables. It imports 317 rows into a fresh
