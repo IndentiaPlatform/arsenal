@@ -81,7 +81,7 @@ jobs:
   # builds on caches no release can read.
   require-main:
     name: Require a dispatch on main
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Refuse a dispatch that is not on main

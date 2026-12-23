@@ -115,6 +115,11 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         events.lock().unwrap().push((ctx.get(0)?, ctx.get(1)?));
         Ok(1)
     })?;
+    // Timestamps are UTC text, so the day is the part before the `T`.
+    c.add("registry_date", 1, |c| {
+        Ok(c.get::<Option<String>>(0)?
+            .map(|s| s.chars().take(10).collect::<String>()))
+    })?;
     c.add("datetime_utc", 1, |ctx| {
         let s = ctx.get::<String>(0)?;
         if s == "+24:00:00" {
@@ -420,7 +425,12 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         Ok(path
             .trim_matches(['{', '}'])
             .split(',')
-            .try_fold(&value, |v, k| v.get(k))
+            .try_fold(&value, |v, k| match v {
+                serde_json::Value::Array(items) => {
+                    k.parse::<usize>().ok().and_then(|i| items.get(i))
+                }
+                _ => v.get(k),
+            })
             .filter(|v| !v.is_null())
             .map(|v| {
                 v.as_str()
@@ -457,10 +467,11 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bak_rpm_repodata_depth\(id\)","COALESCE((SELECT CAST(value AS INTEGER) FROM repository_config WHERE repository_id=repositories.id AND key='repodata_depth'),0)"),
  (r"(?i)\bak_rpm_repodata_depth\((\$\d+|[\w.]+)\)","COALESCE((SELECT CAST(value AS INTEGER) FROM repository_config WHERE repository_id=$1 AND key='repodata_depth'),0)"),
  (r"(?i)\bto_jsonb\(\s*(\$\d+|[\w.]+)::bool(?:ean)?\s*\)","json(CASE WHEN $1 IS NULL THEN 'null' WHEN $1 THEN 'true' ELSE 'false' END)"),
+ (r"(?i)(@\d+@\s*,\s*)(\$\d+)::jsonb\b","${1}json($2)"),
+ (r"(?i)(\([^()]*\)|[\w.]+)::\s*date\b","registry_date($1)"),
  (r"(?i)::\s*(?:double precision|character varying|timestamp with time zone|[a-z_][a-z0-9_]*)(?:\[\])?",""),
  (r"\$([0-9]+)","?${1}"),
  (r"(?i)\bFOR\s+(?:NO KEY UPDATE|UPDATE|KEY SHARE|SHARE)(?:\s+OF\s+[a-z0-9_,]+)?(?:\s+(?:SKIP LOCKED|NOWAIT))?\s*(?:;|$|\))"," )ENDLOCK"),
- (r"(?i)\b(?:now|clock_timestamp|transaction_timestamp)\(\)\s*([-+])\s*(?:interval\s+)?(@\d+@)","strftime('%Y-%m-%dT%H:%M:%f000Z','now','$1'||$2)"),
  (r"(?i)\b(?:now|clock_timestamp|transaction_timestamp)\(\)","clock_time()"),
  (r"(?i)\bILIKE\b","LIKE"),
  (r"(?i)\b(?:btrim|jsonb_array_length|jsonb_typeof|char_length|jsonb_build_object|jsonb_build_array|jsonb_agg|array_agg|bool_or|bool_and|registry_event)\s*\(","FUNC("),
@@ -481,13 +492,10 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"\s+~\s+"," REGEXP "),
  (r"(?i)\bOFFSET\s+(\?\d+)\s+LIMIT\s+(\?\d+)","LIMIT $2 OFFSET $1"),
  (r"(?i)\b(clock_time\(\)|current_date|[a-z_]\w*(?:\.\w+)?)\s*([-+])\s*make_interval\(\s*(secs|mins|hours|days|weeks)\s*=>\s*((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)","registry_shift($1,$2($4),'$3')"),
- (r"(?i)\bEXTRACT\s*\(\s*EPOCH\s+FROM\s+\(\s*([\w.?]+|clock_time\(\))\s*-\s*([\w.?]+|clock_time\(\))\s*\)\s*\)","((julianday($1)-julianday($2))*86400.0)"),
  (r"(?i)\b([\w.]+)\s+\?\s*(@\d+@|\?\d+)","json_has($1,$2)"),
  (r"(?i)\b([\w.]+|lower\([\w.]+\))\s+LIKE\s+ANY\s*\((\?\d+|json_array\([^)]*\))\)","EXISTS(SELECT 1 FROM json_each($2) AS patterns WHERE $1 LIKE patterns.value)"),
  (r"(?i)=\s*ANY\s*\(([\w.]+)\)"," IN (SELECT value FROM json_each($1))"),
  (r"(?i)\bto_jsonb\s*\(","json_quote("),
- (r"(?i)\bjsonb_set\(([\w.]+),\s*(@\d+@),\s*(\?\d+|@\d+@)\s*\)","json_set($1,$2,json($3))"),
- (r"(?i)\bjsonb_set\s*\(","json_set("),
  (r"(?i)\barray_length\(([\w.?]+),\s*1\)","nullif(json_array_length($1),0)"),
  (r"(?i)\bcardinality\(","json_array_length("),
  (r"(?i)\b(select\s+(?:distinct\s+)?(?:\?\d+,\s*)?)unnest\((\?\d+)\)(\s*,\s*\?\d+)?\s+on conflict","${1}value$3 FROM json_each($2) WHERE true ON CONFLICT"),
@@ -501,7 +509,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bEXTRACT\s*\(\s*EPOCH\s+FROM\s+clock_time\(\)\s*-\s*(MIN\(\w+\)|[\w.]+)\s*\)","(unixepoch('now')-unixepoch($1))"),
  (r"(?i)\b(UPDATE|DELETE FROM)\s+([a-z_]\w*)\s+([a-z]\w*)\s+(SET|WHERE|USING)\b","$1 $2 AS $3 $4"),
  (r"(?is)\bclock_time\(\)\s*([-+])\s*\(\s*(\?\d+|CASE\s+WHEN\s+[^()]+?\s+END)\s*\|\|\s*(@\d+@)\s*\)","strftime('%Y-%m-%dT%H:%M:%f000Z','now','$1'||($2)||$3)"),
- (r"(?i)\bclock_time\(\)\s*-\s*\((\?\d+)\s*\*\s*interval\s+@\d+@\)","registry_shift(clock_time(),-($1),'secs')"),
  (r"(?i)clock_time\(\)\s*-\s*([\w.]+)\s*>=\s*make_interval\(days\s*=>\s*(\?\d+)\)","$1 <= registry_shift(clock_time(),-($2),'days')"),
  (r"(?i)!=\s*ALL\s*\((\?\d+)\)"," NOT IN (SELECT value FROM json_each($1))"),
  (r"(?i)\bposition\s*\((@\d+@|\?\d+)\s+in\s+([\w.]+|substr\([^)]+\))\)","instr($2,$1)"),
@@ -519,7 +526,6 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bFROM information_schema.tables\b","FROM (SELECT name AS table_name, 'public' AS table_schema, 'BASE TABLE' AS table_type FROM registry_catalog WHERE type='table')"),
  (r"(?i)\bAT TIME ZONE @\d+@",""),
  (r"(?i)\bFROM unnest\(([\w.]+)\) (?:AS )?(\w+)","FROM (SELECT value AS $2 FROM json_each($1))"),
- (r"(?i)\bjson_set\(([\w.]+),\s*(@\d+@),","json_set($1,'$.'||replace(trim($2,'{}'),',','.'),"),
  (r"(?i)\b([\w.]+)\s*#>>\s*(@\d+@)","registry_json_path($1,$2)"),
  (r"(?i)\bsubstr\(trim\(([\w.]+),1,\s*(@\d+@)\),\s*length\((\?\d+)\)\)","substr(trim($1,$2),1,length($3))"),
  (r"(?i)\bFROM nexus_ldap_config ON CONFLICT","FROM nexus_ldap_config WHERE true ON CONFLICT"),
@@ -531,7 +537,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\btrim\(leading\s+(@\d+@)\s+from\s+([\w.]+)\)","ltrim($2,$1)"),
  (r"(?i)\bsubstring\(([\w.]+)\s+from\s+(@\d+@)\)","registry_match($1,$2)"),
  (r"(?i)\bRIGHT\(([\w.]+),\s*length\((\?\d+)\)\)","substr($1,-length($2))"),
- (r"(?i)\barray\s*\(\s*SELECT\s+(DISTINCT\s+)?([\w.]+)\s+FROM\b","(SELECT json_group_array($1$2) FROM"),
+ (r"(?i)\barray\s*\(\s*SELECT\s+(DISTINCT\s+)?([\w.]+)\s+FROM\b","ARRAY("),
  (r"(?i)\bjson_group_array\(([\w.]+)\s+ORDER BY\s+([\w.]+)\s+DESC\)\)\[1\]","json_group_array($1 ORDER BY $2 DESC))->>0"),
  (r"(?i)\bFROM\s+unnest\((\?\d+),\s*(\?\d+)\)\s+ON CONFLICT","FROM (SELECT a.value,b.value FROM json_each($1) a JOIN json_each($2) b USING(key)) WHERE TRUE ON CONFLICT"),
 ].into_iter().map(|(r,s)|(Regex::new(r).unwrap(),s)).collect()
@@ -573,6 +579,8 @@ pub fn lower(sql: &str) -> String {
                     }
                 })
                 .into_owned();
+        } else if *template == "ARRAY(" {
+            q = array(q, r);
         } else if template.ends_with("ENDLOCK") {
             q = r
                 .replace_all(
@@ -584,6 +592,12 @@ pub fn lower(sql: &str) -> String {
             q = s;
         }
     }
+    // Digit grouping (`999_999`), which the parser does not know.
+    static GROUPED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\d{1,3}(?:_\d{3})+\b").unwrap());
+    let q = GROUPED
+        .replace_all(&q, |c: &regex::Captures<'_>| c[0].replace('_', ""))
+        .into_owned();
     let q = mutation(distinct(unnest(q)));
     static TARGET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?is)\bON\s+CONFLICT\s*\((.+?)\)\s*(?:WHERE\s+(.+?)\s+)?DO\b").unwrap()
@@ -618,9 +632,6 @@ pub fn lower(sql: &str) -> String {
     SLOT.replace_all(&q, |c: &regex::Captures<'_>| {
         let literal = &literals[c[2].parse::<usize>().unwrap()];
         match c.get(1) {
-            // The matcher treats backslashes literally in LIKE. An
-            // explicit escape must be exactly one character there.
-            Some(_) if literal == "''" => String::new(),
             Some(prefix) => format!("{}{literal}", prefix.as_str()),
             None => literal.clone(),
         }
@@ -715,6 +726,34 @@ fn boundary(text: &str, keywords: &[&str]) -> usize {
         }
     }
     text.len()
+}
+// `ARRAY(SELECT x FROM ... ORDER BY ... LIMIT ...)`: the order and the page apply
+// to the rows, so they go in the aggregate or in a query below it. Beside an
+// aggregate they would sort and cut its single result row.
+fn array(mut q: String, start: &Regex) -> String {
+    while let Some(c) = start.captures(&q) {
+        let m = c.get(0).unwrap();
+        let distinct = c.get(1).map_or("", |d| d.as_str());
+        let item = &c[2];
+        let rest = &q[m.end()..];
+        let rest = &rest[..boundary(rest, &[])];
+        let from = &rest[..boundary(rest, &["ORDER", "LIMIT", "OFFSET"])];
+        let tail = &rest[from.len()..];
+        let order = &tail[..boundary(tail, &["LIMIT", "OFFSET"])];
+        let replacement = if order.len() < tail.len() {
+            format!(
+                "(SELECT json_group_array(item) FROM \
+                 (SELECT {distinct}{item} AS item FROM{from}{tail}) AS items"
+            )
+        } else if order.is_empty() {
+            format!("(SELECT json_group_array({distinct}{item}) FROM{from}")
+        } else {
+            format!("(SELECT json_group_array({distinct}{item} {order}) FROM{from}")
+        };
+        let end = m.end() + rest.len();
+        q.replace_range(m.start()..end, &replacement);
+    }
+    q
 }
 fn distinct(mut q: String) -> String {
     static START: LazyLock<Regex> =

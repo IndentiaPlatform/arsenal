@@ -27,24 +27,27 @@
 //! `lastModified`), the info file with the revision property. Everything
 //! else (remote listings and trees, virtuals) stays with the native handler.
 
-use axum::body::Bytes;
+use std::borrow::Cow;
+
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 
 use crate::api::handlers::proxy_helpers;
 use crate::api::SharedState;
 use crate::compat::content::deploy::Properties;
 use crate::compat::error::ArtifactoryError;
+use crate::compat::spool;
 use crate::models::repository::RepositoryFormat;
 
 use super::super::hooks::{self, FmtRepo};
 use super::super::index::{props, store};
-use super::super::lang::{content_uri, deploy_bytes, readable, stored, sub_request};
+use super::super::lang::{content_uri, deploy_body, deploy_bytes, readable, stored, sub_request};
 use super::super::urls;
 
 /// The property naming the commit of a revision info file.
@@ -386,7 +389,7 @@ pub fn upstream_revision(doc: &Value) -> Option<(String, i64)> {
 /// One line of a commit payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
-    File { path: String, content: Vec<u8> },
+    File { path: String, content: Bytes },
     LfsFile { path: String, oid: String },
     Delete(String),
 }
@@ -395,8 +398,41 @@ fn valid_file(path: &str) -> bool {
     !path.is_empty() && path.split('/').all(valid_segment)
 }
 
+/// A commit line whose values are still JSON text in the payload: a file's
+/// content is most of it and is decoded without a copy in between.
+#[derive(Deserialize)]
+struct RawLine<'a> {
+    #[serde(borrow, default)]
+    key: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    value: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOperation<'a> {
+    #[serde(borrow, default)]
+    path: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    encoding: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    oid: Option<&'a RawValue>,
+}
+
+/// The string `raw` holds, borrowed when it has no escapes; `None` when it
+/// is absent or no string.
+fn raw_text<'a>(raw: Option<&'a RawValue>) -> Option<Cow<'a, str>> {
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+    serde_json::from_str::<Text<'a>>(raw?.get())
+        .ok()
+        .map(|t| t.0)
+}
+
 /// The operations of an NDJSON commit payload (header and unknown keys are
-/// ignored). `Err` names the first bad line.
+/// ignored). `Err` names the first bad line. Blocking: file contents are
+/// decoded, large ones to disk.
 pub fn commit_lines(body: &[u8]) -> Result<Vec<Line>, String> {
     let mut out = Vec::new();
     for (n, raw) in body.split(|b| *b == b'\n').enumerate() {
@@ -404,30 +440,31 @@ pub fn commit_lines(body: &[u8]) -> Result<Vec<Line>, String> {
             continue;
         }
         let bad = |why: &str| format!("Invalid commit line {}: {why}", n + 1);
-        let v: Value = serde_json::from_slice(raw).map_err(|e| bad(&e.to_string()))?;
-        let key = v.get("key").and_then(Value::as_str).unwrap_or_default();
-        let value = v.get("value").cloned().unwrap_or_default();
-        let path = value
-            .get("path")
-            .and_then(Value::as_str)
-            .map(|p| p.trim_start_matches('/').to_string());
-        match key {
+        let line: RawLine = serde_json::from_slice(raw).map_err(|e| bad(&e.to_string()))?;
+        let value: RawOperation = line
+            .value
+            .and_then(|v| serde_json::from_str(v.get()).ok())
+            .unwrap_or_default();
+        let path = || {
+            raw_text(value.path)
+                .map(|p| p.trim_start_matches('/').to_string())
+                .filter(|p| valid_file(p))
+                .ok_or_else(|| bad("path"))
+        };
+        match raw_text(line.key).as_deref().unwrap_or_default() {
             "file" => {
-                let path = path.filter(|p| valid_file(p)).ok_or_else(|| bad("path"))?;
-                let content = value.get("content").and_then(Value::as_str).unwrap_or("");
-                let content = match value.get("encoding").and_then(Value::as_str) {
-                    Some("base64") => base64::engine::general_purpose::STANDARD
-                        .decode(content.trim())
-                        .map_err(|_| bad("content is not base64"))?,
-                    _ => content.as_bytes().to_vec(),
+                let path = path()?;
+                let content = raw_text(value.content).unwrap_or_default();
+                let content = match raw_text(value.encoding).as_deref() {
+                    Some("base64") => spool::decode_base64(content.trim().as_bytes())
+                        .ok_or_else(|| bad("content is not base64"))?,
+                    _ => Bytes::from(content.into_owned()),
                 };
                 out.push(Line::File { path, content });
             }
             "lfsFile" => {
-                let path = path.filter(|p| valid_file(p)).ok_or_else(|| bad("path"))?;
-                let oid = value
-                    .get("oid")
-                    .and_then(Value::as_str)
+                let path = path()?;
+                let oid = raw_text(value.oid)
                     .filter(|o| valid_oid(o))
                     .ok_or_else(|| bad("oid"))?;
                 out.push(Line::LfsFile {
@@ -435,10 +472,7 @@ pub fn commit_lines(body: &[u8]) -> Result<Vec<Line>, String> {
                     oid: oid.to_ascii_lowercase(),
                 });
             }
-            "deletedFile" => {
-                let path = path.filter(|p| valid_file(p)).ok_or_else(|| bad("path"))?;
-                out.push(Line::Delete(path));
-            }
+            "deletedFile" => out.push(Line::Delete(path()?)),
             _ => {}
         }
     }
@@ -735,7 +769,8 @@ impl Hosted<'_> {
     }
 
     async fn create(&self, request: Request) -> Response {
-        #[allow(clippy::disallowed_methods)] // a small JSON document
+        #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a repo-create JSON document, capped at 1 MiB (#1608)
         let body = axum::body::to_bytes(request.into_body(), 1 << 20)
             .await
             .unwrap_or_default();
@@ -765,7 +800,9 @@ impl Hosted<'_> {
     }
 
     async fn preupload(&self, request: Request, kind: Kind, id: &str, rev: &str) -> Response {
-        #[allow(clippy::disallowed_methods)] // a file list
+        #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a preupload file list (paths only, JSON), capped at 16 MiB; no file
+        // content (#1608)
         let body = axum::body::to_bytes(request.into_body(), 16 << 20)
             .await
             .unwrap_or_default();
@@ -795,18 +832,21 @@ impl Hosted<'_> {
 
     async fn commit(&self, request: Request, kind: Kind, id: &str, rev: &str) -> Response {
         let headers = request.headers().clone();
-        #[allow(clippy::disallowed_methods)] // bounded by COMMIT_CAP
-        let Ok(body) = axum::body::to_bytes(request.into_body(), COMMIT_CAP).await
-        else {
-            return hub_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "BadRequest",
-                "Commit too large",
-            );
+        let body = match spool::hold(request.into_body(), COMMIT_CAP).await {
+            Ok(b) => b,
+            Err(spool::SpoolError::Disk(e)) => return internal(e),
+            Err(_) => {
+                return hub_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "BadRequest",
+                    "Commit too large",
+                )
+            }
         };
-        let lines = match commit_lines(&body) {
-            Ok(l) => l,
-            Err(e) => return hub_error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+        let lines = match tokio::task::spawn_blocking(move || commit_lines(&body)).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => return hub_error(StatusCode::BAD_REQUEST, "BadRequest", &e),
+            Err(e) => return internal(e),
         };
         let current = match self.current(kind, id, rev).await {
             Ok(c) => c,
@@ -820,23 +860,19 @@ impl Hosted<'_> {
         for line in lines {
             let result = match line {
                 Line::File { path, content } => {
-                    deploy_bytes(
-                        &headers,
-                        key,
-                        &file_path(kind, &folder, &path),
-                        content.into(),
-                    )
-                    .await
+                    deploy_bytes(&headers, key, &file_path(kind, &folder, &path), content).await
                 }
                 Line::LfsFile { path, oid } => {
                     let staged = lfs_path(kind, id, &oid);
-                    match store::read(self.state, key, &staged).await {
-                        Ok(Some(bytes)) => {
-                            let r = deploy_bytes(
+                    match store::open(self.state, key, &staged).await {
+                        Ok(Some((len, stream))) => {
+                            let r = deploy_body(
                                 &headers,
                                 key,
                                 &file_path(kind, &folder, &path),
-                                bytes,
+                                Body::from_stream(stream),
+                                Some(len),
+                                None,
                             )
                             .await;
                             if r.is_ok() {
@@ -955,7 +991,9 @@ impl Hosted<'_> {
 
     async fn lfs_batch(&self, request: Request, kind: Kind, id: &str) -> Response {
         let auth = request.headers().get(header::AUTHORIZATION).cloned();
-        #[allow(clippy::disallowed_methods)] // a small JSON document
+        #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: an LFS batch request (oids and sizes, JSON), capped at 16 MiB; no
+        // object content (#1608)
         let body = axum::body::to_bytes(request.into_body(), 16 << 20)
             .await
             .unwrap_or_default();
@@ -1009,23 +1047,22 @@ impl Hosted<'_> {
             return stored(request, &content_uri(&self.repo.key, &path)).await;
         }
         let headers = request.headers().clone();
-        #[allow(clippy::disallowed_methods)] // bounded by LFS_CAP
-        let Ok(bytes) = axum::body::to_bytes(request.into_body(), LFS_CAP).await
-        else {
+        let len = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if len.is_some_and(|n| n > LFS_CAP as u64) {
             return hub_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "BadRequest",
                 "Object too large",
             );
-        };
-        if hex::encode(Sha256::digest(&bytes)) != oid {
-            return hub_error(
-                StatusCode::BAD_REQUEST,
-                "BadRequest",
-                "The object does not match its oid",
-            );
         }
-        match deploy_bytes(&headers, &self.repo.key, &path, bytes).await {
+        // The object streams to the content deploy, which spools it and
+        // refuses it (`409`) unless its SHA-256 is the oid, before anything is
+        // stored: it is never held in memory (#1608).
+        let body = Body::new(http_body_util::Limited::new(request.into_body(), LFS_CAP));
+        match deploy_body(&headers, &self.repo.key, &path, body, len, Some(oid)).await {
             Ok(()) => StatusCode::OK.into_response(),
             Err(resp) => resp,
         }
@@ -1090,7 +1127,8 @@ pub fn paths_info(files: &[HubFile], wanted: &[String]) -> Value {
 /// The `paths` of a paths-info request: a form (`paths=` repeated) or a
 /// JSON `{"paths": [...]}` body.
 async fn paths_of(request: Request) -> Vec<String> {
-    #[allow(clippy::disallowed_methods)] // a small path list
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a paths-info path list (form or JSON), capped at 1 MiB (#1608)
     let body = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
@@ -1201,7 +1239,8 @@ pub fn whoami_doc(name: &str, email: &str) -> Value {
 /// `api/validate-yaml`: `{}` when the `content` front matter (or the whole
 /// content) parses as YAML, else `400` naming the error.
 async fn validate_yaml(request: Request) -> Response {
-    #[allow(clippy::disallowed_methods)] // a model card
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a validate-yaml request carrying a model card, capped at 4 MiB (#1608)
     let body = axum::body::to_bytes(request.into_body(), 4 << 20)
         .await
         .unwrap_or_default();
@@ -1613,7 +1652,7 @@ mod tests {
             vec![
                 Line::File {
                     path: "a/b.txt".into(),
-                    content: b"hi".to_vec()
+                    content: Bytes::from_static(b"hi")
                 },
                 Line::LfsFile {
                     path: "w.bin".into(),

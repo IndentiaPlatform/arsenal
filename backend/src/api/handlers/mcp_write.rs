@@ -1229,7 +1229,10 @@ async fn purge_impl(
     .map_err(internal)?;
     let mut trashed = Vec::with_capacity(bundles.len() + 1);
     for id in std::iter::once(row.artifact_id).chain(bundles) {
-        let artifact = artifacts.prepare_delete(id).await.map_err(internal)?;
+        let artifact = artifacts
+            .prepare_delete_in_tx(&mut tx, id)
+            .await
+            .map_err(internal)?;
         artifacts
             .commit_delete_in_tx(&mut tx, id)
             .await

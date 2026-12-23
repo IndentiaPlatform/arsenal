@@ -237,6 +237,13 @@ fn carries_database_error_text(message: &str) -> bool {
         "error in Any driver mapping",
         "attempted to call begin_with at non-zero transaction depth",
         "got unexpected connection status after attempting to begin transaction",
+        // `arsenal_store::Error`'s renderings without a sqlx counterpart.
+        "store protocol: ",
+        "store worker crashed",
+        "configuration failure: ",
+        "transaction rejected",
+        "invalid savepoint",
+        "database driver error: ",
     ];
     MARKERS.iter().any(|m| message.contains(m)) || renders_type_not_found(message)
 }
@@ -52698,7 +52705,7 @@ mod oci_v2_resolution_db_error_leak_3761 {
             assert_eq!(
                 parsed["errors"][0]["message"].as_str(),
                 Some(crate::api::handlers::db_err_message(
-                    &arsenal_store::Error::PoolTimedOut
+                    &arsenal_store::Error::Io(std::io::Error::other("refused"))
                 )),
                 "{label}: the message must be the shared sanitiser's, not the \
                  driver's: {body}"

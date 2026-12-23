@@ -63,11 +63,34 @@ pub mod yum_meta;
 
 pub use dispatch::routes;
 
-use axum::{routing::get, Extension, Router};
+use axum::{
+    body::{Body, Bytes},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+    Extension, Router,
+};
 
 use crate::api::SharedState;
+use crate::compat::spool;
 
 const V1: &str = "/service/rest/v1";
+
+/// An uploaded package of at most `max` bytes, held on disk
+/// ([`crate::compat::spool`]) for the handler to look inside; the refusal
+/// when it cannot be.
+pub(super) async fn held(body: Body, max: usize) -> Result<Bytes, Response> {
+    use crate::compat::nexus::error::NexusError;
+    spool::hold(body, max).await.map_err(|e| match e {
+        spool::SpoolError::TooLarge | spool::SpoolError::Read => {
+            NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large").into_response()
+        }
+        spool::SpoolError::Disk(e) => {
+            tracing::error!(error = %e, "an upload could not be written to temporary storage");
+            NexusError::html(StatusCode::INTERNAL_SERVER_ERROR).into_response()
+        }
+    })
+}
 
 /// `/v1/assets`, `/v1/components`, `/v1/search*` (N3.2) (the upload writes through the content
 /// dispatcher, hence `native`) and the upload specs (N3.1).

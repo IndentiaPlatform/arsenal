@@ -197,7 +197,8 @@ pub async fn serve(
 /// repository does not hold, `200` without one for a stored object.
 async fn legacy(state: &SharedState, repo: &FmtRepo, af: &str, request: Request) -> Response {
     let headers = request.headers().clone();
-    #[allow(clippy::disallowed_methods)] // a small JSON document
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a legacy LFS object request (oid and size, JSON), capped at 1 MiB (#1608)
     let body: Bytes = match axum::body::to_bytes(request.into_body(), 1 << 20).await {
         Ok(b) => b,
         Err(_) => return lfs_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large"),
@@ -262,7 +263,9 @@ async fn verify(state: &SharedState, repo: &FmtRepo, oid: &str, headers: &Header
 
 async fn batch(state: &SharedState, repo: &FmtRepo, af: &str, request: Request) -> Response {
     let headers = request.headers().clone();
-    #[allow(clippy::disallowed_methods)] // a small JSON document
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: an LFS batch request (oids and sizes, JSON), capped at 16 MiB; no object
+    // content (#1608)
     let body: Bytes = match axum::body::to_bytes(request.into_body(), 16 << 20).await {
         Ok(b) => b,
         Err(_) => return lfs_error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large"),
@@ -449,7 +452,8 @@ pub async fn after_forward(
         return resp;
     }
     let (parts, body) = resp.into_parts();
-    #[allow(clippy::disallowed_methods)] // a lock list
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a native LFS lock list (JSON), capped at 16 MiB (#1608)
     let Ok(bytes) = axum::body::to_bytes(body, 16 << 20).await
     else {
         return lfs_error(StatusCode::INTERNAL_SERVER_ERROR, "Unreadable lock list");

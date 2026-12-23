@@ -601,8 +601,7 @@ struct CandidateRow {
     properties: Option<Value>,
 }
 
-/// One manifest artifact as read from the store: id, path, sha256, storage
-/// key, origin and metadata properties.
+/// `(id, path, checksum_sha256, storage_key, origin, properties)` as read.
 type CandidateTuple = (Uuid, String, String, String, Option<Value>, Option<Value>);
 
 async fn rows_for_repository(

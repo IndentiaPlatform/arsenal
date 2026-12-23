@@ -990,3 +990,728 @@ fn catalog_winner_is_independent_of_upload_order() {
         assert_eq!(winner.get::<i32, _>(1), 10);
     }
 }
+
+#[test]
+fn like_escapes_with_a_backslash_unless_told_otherwise() {
+    let mut v = View::new().unwrap();
+    let result = v
+        .run(
+            r"SELECT 'w/b_1.txt' LIKE $1, 'w/bx1.txt' LIKE $1, 'W/B_1.TXT' ILIKE $1,
+                     'b%1' LIKE 'b\%1', 'bx1' LIKE 'b\%1',
+                     'a\b' LIKE 'a\b' ESCAPE '', 'a\b' LIKE 'a\b', 'a!b' LIKE 'a!!b' ESCAPE '!',
+                     (SELECT bool_and('b_1' LIKE p) FROM unnest($2::text[]) p) IS NOT FALSE",
+            vec![
+                r"w/b\_1.txt".to_string().encode(),
+                vec![r"b\_1".to_string()].encode(),
+            ],
+        )
+        .unwrap();
+    for (i, expected) in [true, false, true, true, false, true, false, true, true]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(result.rows[0].get::<bool, _>(i), expected, "check {i}");
+    }
+}
+
+#[test]
+fn nested_json_fields_are_read_back_and_rewritten() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let id = package(&mut v, &repo, "servers/a/1/server.json").unwrap();
+    let doc = serde_json::json!({"ingest": {"unresolved": [{"error": "x"}], "at": "t"}});
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id,format,metadata) VALUES($1,'mcp',$2)",
+        vec![id.encode(), doc.encode()],
+    )
+    .unwrap();
+    let read = |v: &mut View| {
+        let row = v
+            .run(
+                "SELECT m.metadata->'ingest'->'unresolved', m.metadata->'ingest'->>'reResolveAttemptedAt' \
+                 FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id WHERE a.id = $1",
+                vec![id.encode()],
+            )
+            .unwrap()
+            .rows
+            .remove(0);
+        (
+            row.get::<Option<serde_json::Value>, _>(0),
+            row.get::<Option<String>, _>(1),
+        )
+    };
+    assert_eq!(
+        read(&mut v),
+        (Some(serde_json::json!([{"error": "x"}])), None)
+    );
+    for drop_ingest in [false, true] {
+        if drop_ingest {
+            v.run(
+                "UPDATE artifact_metadata SET metadata = CASE WHEN a.name = 'other' \
+                   THEN jsonb_set(jsonb_set(metadata, '{packages}', '[]'), '{ingest,unresolved}', '[]') \
+                   ELSE metadata - 'ingest' END \
+                 FROM artifacts a WHERE a.id = artifact_metadata.artifact_id AND a.repository_id = $1",
+                vec![repo.encode()],
+            )
+            .unwrap();
+            assert_eq!(read(&mut v), (None, None));
+        }
+        v.run(
+            "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{ingest}', \
+             COALESCE(metadata->'ingest', '{}'::jsonb) || jsonb_build_object( \
+               'unresolved', $2::jsonb, 'reResolveAttemptedAt', now()::text)) \
+             WHERE artifact_id = $1",
+            vec![id.encode(), serde_json::json!([{"error": "y"}]).encode()],
+        )
+        .unwrap();
+        let (unresolved, at) = read(&mut v);
+        assert_eq!(unresolved, Some(serde_json::json!([{"error": "y"}])));
+        assert!(at.is_some(), "without ingest: {drop_ingest}");
+    }
+}
+
+#[test]
+fn a_purged_mcp_version_is_a_duplicate_key() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "mcp");
+    let publish = |v: &mut View| {
+        v.run(
+            "INSERT INTO artifacts (repository_id,path,name,version,size_bytes,checksum_sha256,storage_key,content_type) \
+             VALUES($1,'servers/a/1/server.json','a','1',2,$2,'k','application/json')",
+            vec![repo.encode(), "b".repeat(64).encode()],
+        )
+    };
+    publish(&mut v).unwrap();
+    v.run("DELETE FROM artifacts", vec![]).unwrap();
+    let err = publish(&mut v).err().unwrap();
+    let fault = err.as_database_error().unwrap();
+    assert!(fault.is_unique_violation(), "{err}");
+    assert!(err.to_string().contains("duplicate key"), "{err}");
+}
+
+#[test]
+fn aql_build_rows_unfold_the_published_modules() {
+    let mut v = View::new().unwrap();
+    let body = serde_json::json!({"modules": [{
+        "artifacts": [{"sha256": "AA"}, {"name": "no checksum"}],
+        "dependencies": [{"sha1": "BB"}]
+    }]});
+    let sql = r#"SELECT name, number, sha256, owner, dep FROM ( SELECT b.name, b.build_number::text AS number, ba.checksum_sha256 AS sha256, b.created_by AS owner, false AS dep FROM builds b JOIN build_artifacts ba ON ba.build_id = b.id UNION SELECT c.name, c.number, lower(a->>'sha256'), c.created_by, false FROM compat_build_info c, jsonb_array_elements(CASE jsonb_typeof(c.body->'modules') WHEN 'array' THEN c.body->'modules' ELSE '[]'::jsonb END) m, jsonb_array_elements(CASE jsonb_typeof(m->'artifacts') WHEN 'array' THEN m->'artifacts' ELSE '[]'::jsonb END) a WHERE a->>'sha256' IS NOT NULL UNION SELECT c.name, c.number, lower(COALESCE(d->>'sha256', d->>'sha1')), c.created_by, true FROM compat_build_info c, jsonb_array_elements(CASE jsonb_typeof(c.body->'modules') WHEN 'array' THEN c.body->'modules' ELSE '[]'::jsonb END) m, jsonb_array_elements(CASE jsonb_typeof(m->'dependencies') WHEN 'array' THEN m->'dependencies' ELSE '[]'::jsonb END) d WHERE COALESCE(d->>'sha256', d->>'sha1') IS NOT NULL ) rows WHERE (SELECT bool_and(name LIKE p) FROM unnest($1::text[]) p) IS NOT FALSE"#
+        .replace(
+            "compat_build_info c",
+            "(SELECT 'b_1' AS name, '1' AS number, $2::jsonb AS body, NULL AS created_by) c",
+        );
+    let mut rows: Vec<(String, bool)> = v
+        .run(
+            &sql,
+            vec![vec![r"b\_%".to_string()].encode(), body.encode()],
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| (r.get(2), r.get(4)))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [("aa".to_string(), false), ("bb".to_string(), true)]);
+}
+
+#[test]
+fn jsonb_set_follows_the_path_and_keeps_documents() {
+    let mut v = View::new().unwrap();
+    let doc = serde_json::json!({"a": {"b": 1}, "list": [1, 2], "text": "plain"});
+    for (expr, want) in [
+        (
+            "jsonb_set($1, '{a,b}', '2')",
+            serde_json::json!({"a": {"b": 2}, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set(jsonb_set($1, '{list}', '[]'), '{a,c}', $2)",
+            serde_json::json!({"a": {"b": 1, "c": {"k": "v"}}, "list": [], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', COALESCE($1->'none', '{}'::jsonb) || jsonb_build_object('k', $2::jsonb))",
+            serde_json::json!({"a": {"k": {"k": "v"}}, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', $1->'text')",
+            serde_json::json!({"a": "plain", "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{list,-1}', to_jsonb('x'::text))",
+            serde_json::json!({"a": {"b": 1}, "list": [1, "x"], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', to_jsonb(true::boolean))",
+            serde_json::json!({"a": true, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', 'null'::jsonb)",
+            serde_json::json!({"a": null, "list": [1, 2], "text": "plain"}),
+        ),
+        // No parent, or a new key that may not be created: unchanged.
+        ("jsonb_set($1, '{none,b}', '2')", doc.clone()),
+        ("jsonb_set($1, '{new}', '2', false)", doc.clone()),
+    ] {
+        let got: serde_json::Value = v
+            .run(
+                &format!("SELECT {expr}, $2"),
+                vec![doc.encode(), serde_json::json!({"k": "v"}).encode()],
+            )
+            .unwrap_or_else(|e| panic!("{expr}: {e}"))
+            .rows[0]
+            .get(0);
+        assert_eq!(got, want, "{expr}");
+    }
+    let none: Option<serde_json::Value> = v
+        .run("SELECT jsonb_set($1, '{a}', NULL)", vec![doc.encode()])
+        .unwrap()
+        .rows[0]
+        .get(0);
+    assert_eq!(none, None);
+}
+
+#[test]
+fn a_unique_violation_is_reported_in_postgres_words() {
+    let mut v = View::new().unwrap();
+    repository(&mut v, "docker");
+    let err = v
+        .run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('Other','pkg','local','npm','/data','private')", vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "error returned from database: duplicate key value violates unique constraint \"repositories_key_key\""
+    );
+    assert_eq!(
+        err.as_database_error().unwrap().constraint(),
+        Some("repositories_key_key")
+    );
+}
+
+/// The lease is set by a rule on `recorded_at`. A claim that got the old lease
+/// back could never release it, so uploads of that content were refused.
+#[test]
+fn returning_shows_what_the_tables_own_rules_changed() {
+    let mut v = View::new().unwrap();
+    let mut lease = |sql: &str, args| -> chrono::DateTime<chrono::Utc> {
+        v.run(sql, args).unwrap().rows[0].get(0)
+    };
+    let first = lease(
+        "INSERT INTO oci_gc_candidates (storage_key, storage_backend, recorded_at) \
+         VALUES ('k','filesystem', NOW() - INTERVAL '3 days') RETURNING leased_at",
+        vec![],
+    );
+    let claimed = lease(
+        "UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = 'k' RETURNING leased_at",
+        vec![],
+    );
+    assert!(claimed > first);
+    let released = v
+        .run(
+            "UPDATE oci_gc_candidates SET leased_at = NULL WHERE leased_at = $1",
+            vec![claimed.encode()],
+        )
+        .unwrap();
+    assert_eq!(released.changes, 1);
+}
+
+#[test]
+fn timestamps_in_an_array_equal_stored_timestamps() {
+    let mut v = View::new().unwrap();
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    v.run(
+        "INSERT INTO compat_build_info (name, number, started, body) VALUES ('b','7',$1,'{}')",
+        vec![at.encode()],
+    )
+    .unwrap();
+    let moved = v
+        .run(
+            "UPDATE compat_build_info SET name = 'c' WHERE (number, started) IN \
+             (SELECT * FROM unnest($1::text[], $2::timestamptz[])) RETURNING number",
+            vec![vec!["7".to_string()].encode(), vec![at].encode()],
+        )
+        .unwrap();
+    assert_eq!(moved.rows.len(), 1);
+    let stale = v
+        .run(
+            "SELECT count(*) FROM compat_build_info i CROSS JOIN \
+             (SELECT * FROM unnest($1::text[], $2::timestamptz[]) AS b(kind, built_at)) b \
+             WHERE i.started < b.built_at",
+            vec![vec!["x".to_string()].encode(), vec![at].encode()],
+        )
+        .unwrap();
+    assert_eq!(stale.rows[0].get::<i64, _>(0), 0);
+}
+
+#[test]
+fn an_array_column_and_a_json_argument_nest_as_documents() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "pacman");
+    let id = package(&mut v, &repo, "p.pkg").unwrap();
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+         SELECT id, 'pacman', jsonb_build_object('parts', $2::jsonb) FROM artifacts WHERE id = $1",
+        vec![
+            id.encode(),
+            serde_json::json!([{"storageKey": "g"}]).encode(),
+        ],
+    )
+    .unwrap();
+    v.run(
+        "INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)",
+        vec![id.encode(), vec!["usr/".to_string()].encode()],
+    )
+    .unwrap();
+    let row = v
+        .run(
+            "SELECT am.metadata || jsonb_build_object('files', to_jsonb(fl.files)), \
+                    am.metadata->'parts' @> jsonb_build_array(jsonb_build_object('storageKey', am.k)) \
+             FROM (SELECT artifact_id, metadata, 'g' AS k FROM artifact_metadata) am \
+             JOIN pacman_file_lists fl ON fl.artifact_id = am.artifact_id",
+            vec![],
+        );
+    let joined = v
+        .run(
+            "SELECT am.metadata || jsonb_build_object('files', to_jsonb(fl.files)) \
+             FROM artifact_metadata am JOIN pacman_file_lists fl ON fl.artifact_id = am.artifact_id",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        joined.rows[0].get::<serde_json::Value, _>(0),
+        serde_json::json!({"parts": [{"storageKey": "g"}], "files": ["usr/"]})
+    );
+    assert!(row.unwrap().rows[0].get::<bool, _>(1));
+}
+
+#[test]
+fn bytes_can_be_written_as_a_hex_literal() {
+    let mut v = View::new().unwrap();
+    v.run(
+        "INSERT INTO signing_keys (name, key_type, public_key_pem, private_key_enc, algorithm) \
+         VALUES ('k','rsa','pem','\\x0102','rsa2048')",
+        vec![],
+    )
+    .unwrap();
+    let read = |v: &mut View| -> Vec<u8> {
+        v.run("SELECT private_key_enc FROM signing_keys", vec![])
+            .unwrap()
+            .rows[0]
+            .get(0)
+    };
+    assert_eq!(read(&mut v), [1, 2]);
+    v.run(
+        "UPDATE signing_keys SET private_key_enc = '\\x00'::bytea",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(read(&mut v), [0]);
+}
+
+#[test]
+fn text_with_a_nul_is_refused() {
+    let mut v = View::new().unwrap();
+    let err = v.run("SELECT $1", vec!["a\0b".encode()]).err().unwrap();
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("22021")
+    );
+}
+
+/// Two repositories share one object: a fresh row of one protects the bytes
+/// from a sweep of the other's aged row.
+#[test]
+fn a_fresh_sibling_row_keeps_its_object() {
+    let mut v = View::new().unwrap();
+    let a = repository(&mut v, "docker");
+    let b: String = v
+        .run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('B','b','local','docker','/data','private') RETURNING id", vec![])
+        .unwrap()
+        .rows[0]
+        .get(0);
+    v.run(
+        "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at) \
+         VALUES ($1, $3, NOW() - INTERVAL '48 hours'), ($2, $3, NOW())",
+        vec![a.clone().encode(), b.encode(), "k".encode()],
+    )
+    .unwrap();
+    let gc = include_str!("../../src/services/storage_gc_service.rs");
+    let shared = gc
+        .split_once("const CLEANUP_KEY_SHARED_LIVENESS_SQL: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#")
+        .unwrap()
+        .0;
+    let done = v
+        .run(
+            &format!(
+                "UPDATE oci_upload_cleanup_keys SET pending_delete_at = NOW() WHERE repository_id = $1{shared}"
+            ),
+            vec![a.encode()],
+        )
+        .unwrap();
+    assert_eq!(done.changes, 0);
+}
+
+#[test]
+fn intervals_scale_add_and_subtract_like_postgres() {
+    let mut v = View::new().unwrap();
+    let mut value = |sql: &str, args: Vec<Cell>| v.run(sql, args).unwrap().rows[0].data[0].clone();
+    let at = |s: &str| s.encode();
+    let base = "2026-03-01T12:00:00.000000Z";
+    for (expr, want) in [
+        ("$1 - INTERVAL '1 day'", "2026-02-28T12:00:00.000000Z"),
+        (
+            "$1 + interval '5 minutes 5 seconds'",
+            "2026-03-01T12:05:05.000000Z",
+        ),
+        (
+            "$1 - interval '1 minute' * 3",
+            "2026-03-01T11:57:00.000000Z",
+        ),
+        (
+            "$1 - (3 * INTERVAL '1 second')",
+            "2026-03-01T11:59:57.000000Z",
+        ),
+        (
+            "$1 - INTERVAL '1 day' + make_interval(secs => 2.5)",
+            "2026-02-28T12:00:02.500000Z",
+        ),
+        (
+            "COALESCE($1, now() + interval '9 seconds') + interval '3600 seconds'",
+            "2026-03-01T13:00:00.000000Z",
+        ),
+    ] {
+        assert_eq!(
+            value(&format!("SELECT {expr}"), vec![base.encode()]),
+            at(want),
+            "{expr}"
+        );
+    }
+    // An interval sent as a text parameter.
+    assert_eq!(
+        value(
+            "SELECT $1::timestamptz - $2::interval",
+            vec![base.encode(), "2 days".encode()]
+        ),
+        at("2026-02-27T12:00:00.000000Z")
+    );
+    let secs = value(
+        "SELECT EXTRACT(EPOCH FROM ($1::timestamptz - $2::timestamptz))::bigint",
+        vec![base.encode(), "2026-03-01T11:00:00.000001Z".encode()],
+    );
+    assert_eq!(i64::decode(&secs).unwrap(), 3600);
+    assert_eq!(
+        i64::decode(&value(
+            "SELECT FLOOR(EXTRACT(EPOCH FROM GREATEST($1, $2)) * 1000)::BIGINT",
+            vec![base.encode(), "2026-03-01T12:00:00.123999Z".encode()],
+        ))
+        .unwrap(),
+        1_772_366_400_123
+    );
+    // now() - interval, scaled: this used to multiply the timestamp's text.
+    let ago = value("SELECT now() - interval '1 minute' * $1", vec![2.encode()]);
+    let ago = chrono::DateTime::<chrono::Utc>::decode(&ago).unwrap();
+    assert!((118..=122).contains(&(chrono::Utc::now() - ago).num_seconds()));
+    assert!(v.run("SELECT now() - interval '1 month'", vec![]).is_err());
+}
+
+#[test]
+fn now_is_fixed_within_a_statement() {
+    let mut v = View::new().unwrap();
+    v.run(
+        "INSERT INTO users (username,email) VALUES ('a','a'),('b','b'),('c','c')",
+        vec![],
+    )
+    .unwrap();
+    let r = v
+        .run(
+            "SELECT count(DISTINCT created_at) FROM users WHERE username IN ('a','b','c')",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<i64, _>(0), 1);
+}
+
+#[test]
+fn row_values_compare_assign_and_slice() {
+    let mut v = View::new().unwrap();
+    let mut value = |sql: &str, args: Vec<Cell>| v.run(sql, args).unwrap().rows[0].data[0].clone();
+    for (sql, want) in [
+        ("SELECT (SELECT 1, NULL) IS DISTINCT FROM (1, NULL)", false),
+        ("SELECT (SELECT 1, 2) IS DISTINCT FROM (1, NULL)", true),
+        ("SELECT (1, 2) IS NOT DISTINCT FROM (1, 2)", true),
+        (
+            "SELECT (SELECT 1, 2 WHERE false) IS NOT DISTINCT FROM (NULL, NULL)",
+            true,
+        ),
+    ] {
+        assert_eq!(bool::decode(&value(sql, vec![])).unwrap(), want, "{sql}");
+    }
+    let list = || r#"["a","b","c"]"#.encode();
+    assert_eq!(
+        value("SELECT (COALESCE($1, '[]'))[1:2]", vec![list()]),
+        r#"["a","b"]"#.encode()
+    );
+    assert_eq!(value("SELECT ($1)[2]", vec![list()]), "b".encode());
+    assert_eq!(
+        value("SELECT concat_ws('|', 'a', NULL, 'b')", vec![]),
+        "a|b".encode()
+    );
+    assert_eq!(value("SELECT 999_999", vec![]), 999_999.encode());
+    assert_eq!(
+        value(
+            "SELECT $1::jsonb - 'files'",
+            vec![r#"{"a":1,"files":[2]}"#.encode()]
+        ),
+        r#"{"a":1}"#.encode()
+    );
+
+    let repo = repository(&mut v, "rpm");
+    v.run(
+        "UPDATE repositories SET (name, description) = (SELECT 'n', 'd') WHERE id = $1",
+        vec![repo.encode()],
+    )
+    .unwrap();
+    let r = v
+        .run(
+            "SELECT name, description FROM repositories WHERE id = $1",
+            vec![repo.encode()],
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0].get::<String, _>(0) + &r.rows[0].get::<String, _>(1),
+        "nd"
+    );
+}
+
+#[test]
+fn update_returning_reads_the_joined_table() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "docker");
+    let id = package(&mut v, &repo, "one.bin").unwrap();
+    let r = v
+        .run(
+            "WITH candidate AS (SELECT a.id FROM artifacts a FOR UPDATE OF a SKIP LOCKED) \
+             UPDATE artifacts u SET name = 'claimed' FROM candidate, repositories r \
+             WHERE u.id = candidate.id AND r.id = u.repository_id \
+             RETURNING u.id, u.name, r.key, r.storage_path",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(r.changes, 1);
+    let row = &r.rows[0];
+    assert_eq!(row.get::<String, _>(0), id);
+    assert_eq!(row.get::<String, _>(1), "claimed");
+    assert_eq!(row.get::<String, _>(2), "pkg");
+    assert_eq!(row.get::<String, _>(3), "/data");
+}
+
+#[test]
+fn recursive_terms_keep_the_column_names_of_the_first() {
+    let mut v = View::new().unwrap();
+    let r = v
+        .run(
+            "WITH RECURSIVE t AS (SELECT $1::int AS n UNION SELECT t.n + 1 FROM t WHERE t.n < 4) \
+             SELECT count(*), max(x.n) FROM t x",
+            vec![1.encode()],
+        )
+        .unwrap();
+    assert_eq!(
+        (r.rows[0].get::<i64, _>(0), r.rows[0].get::<i64, _>(1)),
+        (4, 4)
+    );
+}
+
+#[test]
+fn epoch_is_the_zero_timestamp_in_a_timestamp_column() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "rpm");
+    v.run("INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) VALUES ($1, 'x', 'epoch')", vec![repo.encode()]).unwrap();
+    let r = v
+        .run(
+            "SELECT dirty_since FROM rpm_repodata_roots WHERE root = 'x' AND dirty_since < now()",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0]
+            .get::<chrono::DateTime<chrono::Utc>, _>(0)
+            .timestamp(),
+        0
+    );
+}
+
+#[test]
+fn json_text_follows_postgres_for_booleans_and_list_positions() {
+    let mut v = View::new().unwrap();
+    let doc = r#"{"list":[{"sha":"abc"}],"on":true,"off":false}"#;
+    let r = v
+        .run(
+            "SELECT d #>> '{list,0,sha}', d ->> 'on', \
+             (d ->> 'on')::boolean, COALESCE((d ->> 'off')::boolean, true), \
+             d ->> 'on' = 'true' FROM (SELECT $1::jsonb AS d) t",
+            vec![doc.encode()],
+        )
+        .unwrap();
+    let row = &r.rows[0];
+    assert_eq!(row.get::<Option<String>, _>(0).as_deref(), Some("abc"));
+    assert_eq!(row.get::<String, _>(1), "true");
+    assert!(row.get::<bool, _>(2));
+    assert!(!row.get::<bool, _>(3));
+    assert!(row.get::<bool, _>(4));
+}
+
+#[test]
+fn a_bare_date_is_midnight_in_a_timestamp_column() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "rpm");
+    v.run("INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) VALUES ($1, 'x', '1999-01-01')", vec![repo.encode()]).unwrap();
+    let r = v
+        .run("SELECT dirty_since FROM rpm_repodata_roots", vec![])
+        .unwrap();
+    let at: chrono::DateTime<chrono::Utc> = r.rows[0].get(0);
+    assert_eq!(at.to_rfc3339(), "1999-01-01T00:00:00+00:00");
+}
+
+#[test]
+fn a_recorded_origin_cannot_be_cleared() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let id = package(&mut v, &repo, "a.bin").unwrap();
+    for origin in ["NULL", "'{\"kind\":\"proxy\"}'"] {
+        let r = v.run(
+            &format!("UPDATE artifacts SET origin = {origin} WHERE id = $1"),
+            vec![id.encode()],
+        );
+        assert!(r.is_err(), "{origin}");
+    }
+}
+
+#[test]
+fn a_date_cast_keeps_the_day() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    package(&mut v, &repo, "a.bin").unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let r = v
+        .run(
+            "SELECT created_at::date, (created_at AT TIME ZONE 'UTC')::date FROM artifacts \
+             WHERE created_at::DATE BETWEEN $1 AND $1",
+            vec![today.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0].get::<chrono::NaiveDate, _>(0), today);
+    assert_eq!(r.rows[0].get::<chrono::NaiveDate, _>(1), today);
+}
+
+#[test]
+fn a_join_counts_only_rows_with_a_partner() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "maven");
+    let jar = package(&mut v, &repo, "g/a/1/a-1.jar").unwrap();
+    package(&mut v, &repo, "g/a/1/a-1.jar.sha1").unwrap();
+    package(&mut v, &repo, "g/a/maven-metadata.xml").unwrap();
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'maven', '{}')",
+        vec![jar.encode()],
+    )
+    .unwrap();
+    let r = v
+        .run(
+            "SELECT COUNT(*) FROM artifacts a \
+             JOIN artifact_metadata am ON am.artifact_id = a.id \
+             WHERE a.repository_id = $1 \
+               AND (a.path LIKE '%.sha1' OR a.path LIKE '%maven-metadata.xml')",
+            vec![repo.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<i64, _>(0), 0);
+}
+
+#[test]
+fn a_grant_without_actions_is_an_empty_list_however_it_was_written() {
+    let mut v = View::new().unwrap();
+    let grant = "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
+                 VALUES ('user', $1, 'repository', $2, ";
+    let id = || uuid::Uuid::new_v4().encode();
+    v.run(&format!("{grant}'{{}}')"), vec![id(), id()]).unwrap();
+    v.run(
+        &format!("{grant}$3)"),
+        vec![id(), id(), Vec::<String>::new().encode()],
+    )
+    .unwrap();
+    v.run(&format!("{grant}'{{read}}')"), vec![id(), id()])
+        .unwrap();
+    let mut count = |filter: &str| {
+        v.run(
+            &format!("SELECT COUNT(*) FROM permissions p WHERE {filter}"),
+            vec![],
+        )
+        .unwrap()
+        .rows[0]
+            .get::<i64, _>(0)
+    };
+    assert_eq!(count("p.actions <> '{}'"), 1);
+    assert_eq!(count("actions = '{}'"), 2);
+    assert_eq!(count("p.actions = '{read}'"), 1);
+    assert_eq!(count("p.conditions = '{}'::jsonb"), 3);
+}
+
+#[test]
+fn an_array_subquery_is_sorted_and_paged_by_row() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    for path in ["c", "a", "d", "b"] {
+        package(&mut v, &repo, path).unwrap();
+    }
+    let r = v
+        .run(
+            "WITH m AS (SELECT path FROM artifacts WHERE repository_id = $1) \
+             SELECT (SELECT COUNT(*) FROM m), \
+                    ARRAY(SELECT path FROM m ORDER BY path LIMIT $2 OFFSET $3), \
+                    ARRAY(SELECT path FROM m ORDER BY path DESC), \
+                    ARRAY(SELECT path FROM m ORDER BY path LIMIT 5 OFFSET 9)",
+            vec![repo.encode(), 2_i64.encode(), 1_i64.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<i64, _>(0), 4);
+    assert_eq!(r.rows[0].get::<Vec<String>, _>(1), ["b", "c"]);
+    assert_eq!(r.rows[0].get::<Vec<String>, _>(2), ["d", "c", "b", "a"]);
+    assert!(r.rows[0].get::<Vec<String>, _>(3).is_empty());
+
+    let r = v
+        .run(
+            "SELECT ARRAY(SELECT a.path::text FROM artifacts a \
+                          WHERE a.repository_id = r.id ORDER BY a.path) AS paths \
+             FROM repositories r WHERE r.id = $1",
+            vec![repo.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<Vec<String>, _>(0), ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn a_hashed_conflict_target_finds_the_live_decision() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let carry = "INSERT INTO finding_acknowledgements (lineage_id, repository_id, checksum_sha256, \
+                     finding_class, advisory_key, component_key, component_version_key, \
+                     max_severity_rank, reason, created_via) \
+                 VALUES ($2, $1, 'c0', 'vulnerability', 'CVE-1', 'lodash', '4', 3, 'ok', 'promotion') \
+                 ON CONFLICT (\
+                     COALESCE(repository_id, '00000000-0000-0000-0000-000000000000'::uuid), \
+                     checksum_sha256, finding_class, md5(advisory_key), md5(component_key), \
+                     md5(component_version_key)) WHERE revoked_at IS NULL \
+                 DO NOTHING RETURNING id";
+    let mut run = || {
+        v.run(carry, vec![repo.encode(), uuid::Uuid::new_v4().encode()])
+            .unwrap()
+            .rows
+            .len()
+    };
+    assert_eq!(run(), 1);
+    assert_eq!(run(), 0);
+}

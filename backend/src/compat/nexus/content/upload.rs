@@ -379,8 +379,8 @@ async fn as_upload_error(resp: Response) -> Response {
         return resp;
     }
     let (parts, body) = resp.into_parts();
-    // A short refusal text from the dispatcher, read with a 1 MiB cap.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a refusal text from the dispatcher, capped at 1 MiB (#1608)
     let read = axum::body::to_bytes(body, 1 << 20).await;
     match read {
         Ok(b) if !b.is_empty() => {

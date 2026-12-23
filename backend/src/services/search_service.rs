@@ -1635,13 +1635,13 @@ mod tests {
     }
 
     #[test]
-    fn test_search_vector_match_is_balanced_and_uses_english_config() {
-        // Balanced parens (it is spliced into a larger WHERE) and the same
-        // 'english' text-search config the stored column was built with.
+    fn test_search_vector_match_is_balanced_and_uses_the_store_matcher() {
+        // Balanced parens (it is spliced into a larger WHERE), and the store's
+        // own matcher: there is no tsvector column to query any more.
         let opens = SEARCH_VECTOR_MATCH.matches('(').count();
         let closes = SEARCH_VECTOR_MATCH.matches(')').count();
         assert_eq!(opens, closes, "unbalanced parens: {SEARCH_VECTOR_MATCH}");
-        assert!(SEARCH_VECTOR_MATCH.contains("'english'"));
+        assert!(SEARCH_VECTOR_MATCH.contains("registry_matches("));
     }
 
     #[test]

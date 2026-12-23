@@ -6570,24 +6570,45 @@ struct NpmVersionToPublish {
 /// `version_data.dist`), and emitted in packuments so clients that verify
 /// `shasum` or expect a SHA-512 SRI get one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NpmServerDist {
+pub(crate) struct NpmServerDist {
     shasum: String,
     integrity: String,
 }
 
-impl NpmServerDist {
-    fn of(bytes: &[u8]) -> Self {
+/// Computes an [`NpmServerDist`] from a tarball that is read in pieces.
+#[derive(Default)]
+pub(crate) struct NpmDistHasher {
+    sha1: sha1::Sha1,
+    sha512: sha2::Sha512,
+}
+
+impl NpmDistHasher {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         use sha2::Digest as _;
-        Self {
-            shasum: hex::encode(sha1::Sha1::digest(bytes)),
+        self.sha1.update(bytes);
+        self.sha512.update(bytes);
+    }
+
+    pub(crate) fn finish(self) -> NpmServerDist {
+        use sha2::Digest as _;
+        NpmServerDist {
+            shasum: hex::encode(self.sha1.finalize()),
             integrity: format!(
                 "sha512-{}",
-                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+                base64::engine::general_purpose::STANDARD.encode(self.sha512.finalize())
             ),
         }
     }
+}
 
-    fn to_json(&self) -> serde_json::Value {
+impl NpmServerDist {
+    fn of(bytes: &[u8]) -> Self {
+        let mut hasher = NpmDistHasher::default();
+        hasher.update(bytes);
+        hasher.finish()
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({ "shasum": self.shasum, "integrity": self.integrity })
     }
 
@@ -7974,9 +7995,19 @@ fn respond_with_packument(value: serde_json::Value, want_abbreviated: bool) -> R
 
 /// Compute npm integrity field from a SHA256 hex digest.
 fn compute_npm_integrity(sha256_hex: &str) -> String {
-    let bytes: Vec<u8> = (0..sha256_hex.len())
-        .step_by(2)
-        .filter_map(|i| u8::from_str_radix(&sha256_hex[i..i + 2], 16).ok())
+    // Pairs of bytes, not `&str[i..i + 2]`: a stored checksum of odd length
+    // (or with a multi-byte character) panicked the request on the slice.
+    // A trailing odd digit is dropped, as an invalid pair always was.
+    let bytes: Vec<u8> = sha256_hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
         .collect();
     format!(
         "sha256-{}",
@@ -11569,6 +11600,17 @@ mod tests {
         let r1 = compute_npm_integrity(hex);
         let r2 = compute_npm_integrity(hex);
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn test_compute_npm_integrity_survives_a_malformed_checksum() {
+        // Odd length and a multi-byte character used to panic on the slice.
+        assert_eq!(
+            compute_npm_integrity("abcdef123"),
+            compute_npm_integrity("abcdef12")
+        );
+        assert_eq!(compute_npm_integrity("ab\u{e9}cd"), "sha256-q80=");
+        assert_eq!(compute_npm_integrity(""), "sha256-");
     }
 
     // -----------------------------------------------------------------------
@@ -25062,7 +25104,7 @@ mod publish_race_5399_tests {
         let b64 = base64::engine::general_purpose::STANDARD;
         assert_eq!(
             integrity,
-            format!("sha256-{}", b64.encode(sha2::Sha256::digest(&served))),
+            format!("sha512-{}", b64.encode(sha2::Sha512::digest(&served))),
             "served tarball matches the advertised dist.integrity"
         );
         assert_eq!(

@@ -212,9 +212,9 @@ async fn group_metadata(
         if resp.status() != StatusCode::OK {
             continue;
         }
-        // A metadata document is small XML the native handler built or
-        // stored; read it back under a cap to merge it.
         #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a member's maven-metadata.xml, capped at MAX_METADATA (16 MiB), read to
+        // merge it (#1608)
         if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), MAX_METADATA).await {
             docs.push(bytes.to_vec());
         }
