@@ -74,16 +74,34 @@ fn violation(key: &Key) -> Error {
         ),
     )
 }
-/// A text literal written to a `bytea` column holds hex digits after `\x`.
+/// The value a column keeps of a text: PostgreSQL's literal forms become the
+/// form the store compares and reads back.
 fn column_value(table: &str, field: &str, v: Cell) -> Result<Cell> {
     let Cell::Text(s) = &v else { return Ok(v) };
-    if crate::archive::SCHEMA[table].get(field).map(String::as_str) != Some("bytea") {
+    let Some(ty) = crate::archive::SCHEMA.get(table).and_then(|t| t.get(field)) else {
         return Ok(v);
-    }
-    Ok(Cell::Blob(match s.strip_prefix("\\x") {
-        Some(digits) => hex::decode(digits).map_err(invalid)?,
-        None => s.clone().into_bytes(),
-    }))
+    };
+    Ok(match ty.as_str() {
+        // The name of the zero timestamp would sort after every real one.
+        "timestamptz" if s == "epoch" => chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.encode(),
+        "bytea" => Cell::Blob(match s.strip_prefix("\\x") {
+            Some(digits) => hex::decode(digits).map_err(invalid)?,
+            None => s.clone().into_bytes(),
+        }),
+        // A plain array literal such as `{read,write}`.
+        "_text" | "_varchar"
+            if s.starts_with('{') && s.ends_with('}') && !s.contains(['"', '\\']) =>
+        {
+            s[1..s.len() - 1]
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+                .encode()
+        }
+        _ => v,
+    })
 }
 impl Engine {
     fn check_row(&mut self, table: &str, b: &Binding) -> Result<()> {
@@ -506,14 +524,28 @@ impl Engine {
         let mut next = old.clone();
         let mut changed = vec![];
         for a in assignments {
-            let AssignmentTarget::ColumnName(k) = &a.target else {
-                return Err(invalid("tuple assignment"));
+            let (targets, values) = match &a.target {
+                AssignmentTarget::ColumnName(k) => {
+                    (std::slice::from_ref(k), vec![self.eval(c, &a.value)?])
+                }
+                AssignmentTarget::Tuple(ks) => {
+                    let row = self.tuple(c, &a.value)?;
+                    (
+                        ks.as_slice(),
+                        row.unwrap_or_else(|| vec![Cell::Null; ks.len()]),
+                    )
+                }
             };
-            let k = name(k);
-            let field = k.rsplit('.').next().unwrap();
-            let i = position(&old.names, field)?;
-            Arc::make_mut(&mut next.row)[i] = column_value(t, field, self.eval(c, &a.value)?)?;
-            changed.push(field.to_string());
+            if targets.len() != values.len() {
+                return Err(invalid("tuple arity"));
+            }
+            for (k, value) in targets.iter().zip(values) {
+                let k = name(k);
+                let field = k.rsplit('.').next().unwrap();
+                let i = position(&old.names, field)?;
+                Arc::make_mut(&mut next.row)[i] = column_value(t, field, value)?;
+                changed.push(field.to_string());
+            }
         }
         self.replace(t, old, &next, &changed)?;
         self.settled(t, next)
@@ -662,6 +694,16 @@ impl Engine {
                 .collect()
         };
 
+        // With a FROM list, RETURNING may name its columns as well.
+        let joined = !from.is_empty()
+            && u.returning.as_ref().is_some_and(|p| {
+                p.iter().all(|i| {
+                    matches!(
+                        i,
+                        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    )
+                })
+            });
         if let Some(p) = &u.returning {
             result.names = read::headings(
                 &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
@@ -676,7 +718,14 @@ impl Engine {
             for ctx in self.join_tables(&c, from)?.1 {
                 if self.condition(&ctx, u.selection.as_ref())? {
                     let next = self.assign(&t, &old, &ctx, &u.assignments)?;
-                    self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    if joined && let Some(p) = &u.returning {
+                        let mut ctx = ctx;
+                        ctx.bindings.push(next);
+                        result.changes += 1;
+                        result.rows.push(self.project(&ctx, p)?);
+                    } else {
+                        self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    }
                     break;
                 }
             }

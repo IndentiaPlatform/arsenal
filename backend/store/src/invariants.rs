@@ -1353,3 +1353,192 @@ fn a_fresh_sibling_row_keeps_its_object() {
         .unwrap();
     assert_eq!(done.changes, 0);
 }
+
+#[test]
+fn intervals_scale_add_and_subtract_like_postgres() {
+    let mut v = View::new().unwrap();
+    let mut value = |sql: &str, args: Vec<Cell>| v.run(sql, args).unwrap().rows[0].data[0].clone();
+    let at = |s: &str| s.encode();
+    let base = "2026-03-01T12:00:00.000000Z";
+    for (expr, want) in [
+        ("$1 - INTERVAL '1 day'", "2026-02-28T12:00:00.000000Z"),
+        (
+            "$1 + interval '5 minutes 5 seconds'",
+            "2026-03-01T12:05:05.000000Z",
+        ),
+        (
+            "$1 - interval '1 minute' * 3",
+            "2026-03-01T11:57:00.000000Z",
+        ),
+        (
+            "$1 - (3 * INTERVAL '1 second')",
+            "2026-03-01T11:59:57.000000Z",
+        ),
+        (
+            "$1 - INTERVAL '1 day' + make_interval(secs => 2.5)",
+            "2026-02-28T12:00:02.500000Z",
+        ),
+        (
+            "COALESCE($1, now() + interval '9 seconds') + interval '3600 seconds'",
+            "2026-03-01T13:00:00.000000Z",
+        ),
+    ] {
+        assert_eq!(
+            value(&format!("SELECT {expr}"), vec![base.encode()]),
+            at(want),
+            "{expr}"
+        );
+    }
+    // An interval sent as a text parameter.
+    assert_eq!(
+        value(
+            "SELECT $1::timestamptz - $2::interval",
+            vec![base.encode(), "2 days".encode()]
+        ),
+        at("2026-02-27T12:00:00.000000Z")
+    );
+    let secs = value(
+        "SELECT EXTRACT(EPOCH FROM ($1::timestamptz - $2::timestamptz))::bigint",
+        vec![base.encode(), "2026-03-01T11:00:00.000001Z".encode()],
+    );
+    assert_eq!(i64::decode(&secs).unwrap(), 3600);
+    assert_eq!(
+        i64::decode(&value(
+            "SELECT FLOOR(EXTRACT(EPOCH FROM GREATEST($1, $2)) * 1000)::BIGINT",
+            vec![base.encode(), "2026-03-01T12:00:00.123999Z".encode()],
+        ))
+        .unwrap(),
+        1_772_366_400_123
+    );
+    // now() - interval, scaled: this used to multiply the timestamp's text.
+    let ago = value("SELECT now() - interval '1 minute' * $1", vec![2.encode()]);
+    let ago = chrono::DateTime::<chrono::Utc>::decode(&ago).unwrap();
+    assert!((118..=122).contains(&(chrono::Utc::now() - ago).num_seconds()));
+    assert!(v.run("SELECT now() - interval '1 month'", vec![]).is_err());
+}
+
+#[test]
+fn now_is_fixed_within_a_statement() {
+    let mut v = View::new().unwrap();
+    v.run(
+        "INSERT INTO users (username,email) VALUES ('a','a'),('b','b'),('c','c')",
+        vec![],
+    )
+    .unwrap();
+    let r = v
+        .run(
+            "SELECT count(DISTINCT created_at) FROM users WHERE username IN ('a','b','c')",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<i64, _>(0), 1);
+}
+
+#[test]
+fn row_values_compare_assign_and_slice() {
+    let mut v = View::new().unwrap();
+    let mut value = |sql: &str, args: Vec<Cell>| v.run(sql, args).unwrap().rows[0].data[0].clone();
+    for (sql, want) in [
+        ("SELECT (SELECT 1, NULL) IS DISTINCT FROM (1, NULL)", false),
+        ("SELECT (SELECT 1, 2) IS DISTINCT FROM (1, NULL)", true),
+        ("SELECT (1, 2) IS NOT DISTINCT FROM (1, 2)", true),
+        (
+            "SELECT (SELECT 1, 2 WHERE false) IS NOT DISTINCT FROM (NULL, NULL)",
+            true,
+        ),
+    ] {
+        assert_eq!(bool::decode(&value(sql, vec![])).unwrap(), want, "{sql}");
+    }
+    let list = || r#"["a","b","c"]"#.encode();
+    assert_eq!(
+        value("SELECT (COALESCE($1, '[]'))[1:2]", vec![list()]),
+        r#"["a","b"]"#.encode()
+    );
+    assert_eq!(value("SELECT ($1)[2]", vec![list()]), "b".encode());
+    assert_eq!(
+        value("SELECT concat_ws('|', 'a', NULL, 'b')", vec![]),
+        "a|b".encode()
+    );
+    assert_eq!(value("SELECT 999_999", vec![]), 999_999.encode());
+    assert_eq!(
+        value(
+            "SELECT $1::jsonb - 'files'",
+            vec![r#"{"a":1,"files":[2]}"#.encode()]
+        ),
+        r#"{"a":1}"#.encode()
+    );
+
+    let repo = repository(&mut v, "rpm");
+    v.run(
+        "UPDATE repositories SET (name, description) = (SELECT 'n', 'd') WHERE id = $1",
+        vec![repo.encode()],
+    )
+    .unwrap();
+    let r = v
+        .run(
+            "SELECT name, description FROM repositories WHERE id = $1",
+            vec![repo.encode()],
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0].get::<String, _>(0) + &r.rows[0].get::<String, _>(1),
+        "nd"
+    );
+}
+
+#[test]
+fn update_returning_reads_the_joined_table() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "docker");
+    let id = package(&mut v, &repo, "one.bin").unwrap();
+    let r = v
+        .run(
+            "WITH candidate AS (SELECT a.id FROM artifacts a FOR UPDATE OF a SKIP LOCKED) \
+             UPDATE artifacts u SET name = 'claimed' FROM candidate, repositories r \
+             WHERE u.id = candidate.id AND r.id = u.repository_id \
+             RETURNING u.id, u.name, r.key, r.storage_path",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(r.changes, 1);
+    let row = &r.rows[0];
+    assert_eq!(row.get::<String, _>(0), id);
+    assert_eq!(row.get::<String, _>(1), "claimed");
+    assert_eq!(row.get::<String, _>(2), "pkg");
+    assert_eq!(row.get::<String, _>(3), "/data");
+}
+
+#[test]
+fn recursive_terms_keep_the_column_names_of_the_first() {
+    let mut v = View::new().unwrap();
+    let r = v
+        .run(
+            "WITH RECURSIVE t AS (SELECT $1::int AS n UNION SELECT t.n + 1 FROM t WHERE t.n < 4) \
+             SELECT count(*), max(x.n) FROM t x",
+            vec![1.encode()],
+        )
+        .unwrap();
+    assert_eq!(
+        (r.rows[0].get::<i64, _>(0), r.rows[0].get::<i64, _>(1)),
+        (4, 4)
+    );
+}
+
+#[test]
+fn epoch_is_the_zero_timestamp_in_a_timestamp_column() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "rpm");
+    v.run("INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) VALUES ($1, 'x', 'epoch')", vec![repo.encode()]).unwrap();
+    let r = v
+        .run(
+            "SELECT dirty_since FROM rpm_repodata_roots WHERE root = 'x' AND dirty_since < now()",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows[0]
+            .get::<chrono::DateTime<chrono::Utc>, _>(0)
+            .timestamp(),
+        0
+    );
+}

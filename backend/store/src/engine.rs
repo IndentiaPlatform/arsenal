@@ -222,6 +222,9 @@ pub(crate) struct Engine {
     keys: HashMap<String, KeyMaps>,
     active: Vec<String>,
     inserted: bool,
+    /// `now()` for the running statement. PostgreSQL fixes it, so rows written
+    /// by one statement share a timestamp and their order falls to the next key.
+    now: Option<Cell>,
     pub replay: bool,
     pub readonly: bool,
     #[cfg(feature = "test-support")]
@@ -253,6 +256,7 @@ impl Engine {
             keys: HashMap::new(),
             active: vec![],
             inserted: false,
+            now: None,
             replay: true,
             readonly: false,
             #[cfg(feature = "test-support")]
@@ -397,6 +401,7 @@ impl Engine {
         let before = self.state.clone();
         let events = self.events.lock().unwrap().len();
         self.args = args;
+        self.now = Some(chrono::Utc::now().encode());
         let result = self.statement(&stmt, &Context::default()).and_then(|r| {
             if self.state.deferred {
                 self.verify(false)?;
@@ -405,6 +410,7 @@ impl Engine {
             Ok(r)
         });
         self.args.clear();
+        self.now = None;
         self.keys.clear();
         self.ctes.clear();
         self.active.clear();

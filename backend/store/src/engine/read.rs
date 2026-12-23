@@ -169,6 +169,11 @@ impl Engine {
                         self.ctes.insert(k.clone(), frontier);
                         frontier = self.set(right, outer, &[])?;
                         rename(&mut frontier, &c.alias)?;
+                        // The non-recursive term names the columns.
+                        if frontier.names.len() != value.names.len() {
+                            return Err(invalid("recursive term arity"));
+                        }
+                        frontier.names = value.names.clone();
                         if *set_quantifier != SetQuantifier::All {
                             unique(&mut frontier.rows)?;
                             frontier.rows.retain(|row| !value.rows.contains(row));
