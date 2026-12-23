@@ -39,6 +39,7 @@ use crate::compat::nexus::auth::{NexusPrincipal, NexusUser};
 use crate::compat::nexus::error::NexusError;
 use crate::compat::nexus::repos::formats::NexusType;
 use crate::compat::nexus::repos::handlers::{self, Resolved};
+use crate::compat::spool;
 
 use super::nuget_hosted::{store_bytes, StoredFile};
 
@@ -212,7 +213,7 @@ fn with_version(mut resp: Response) -> Response {
 
 fn bytes_answer(status: StatusCode, body: Bytes, ct: &'static str) -> Response {
     let len = body.len();
-    let mut resp = Response::new(Body::from(body));
+    let mut resp = Response::new(spool::body(body));
     *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -320,19 +321,6 @@ pub(crate) async fn intercept(
 
 // ---------------------------------------------------------------- publish ----
 
-/// The `source-archive` part of a multipart form.
-async fn source_archive(content_type: &str, body: Bytes) -> Option<Bytes> {
-    let boundary = multer::parse_boundary(content_type).ok()?;
-    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
-    loop {
-        let field = mp.next_field().await.ok()??;
-        if field.name() == Some("source-archive") {
-            return field.bytes().await.ok();
-        }
-    }
-}
-
 fn user_of(principal: &NexusPrincipal) -> Option<NexusUser> {
     principal.user().cloned().map(NexusUser)
 }
@@ -347,15 +335,11 @@ async fn publish(ctx: &Ctx<'_>, pkg: &Package, version: &str, request: Request) 
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(request.into_body(), MAX_ARCHIVE).await {
+    let body = match super::held(request.into_body(), MAX_ARCHIVE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
-    let Some(archive) = source_archive(&content_type, body).await else {
+    let Some(archive) = spool::form_file(&content_type, body, "source-archive").await else {
         return problem(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
@@ -714,10 +698,17 @@ mod tests {
         let body = "--XX\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nno\r\n\
                     --XX\r\nContent-Disposition: form-data; name=\"source-archive\"; filename=\"a.zip\"\r\n\
                     Content-Type: application/zip\r\n\r\nZIPDATA\r\n--XX--\r\n";
-        let got = source_archive("multipart/form-data; boundary=XX", Bytes::from(body)).await;
+        let got = spool::form_file(
+            "multipart/form-data; boundary=XX",
+            Bytes::from(body),
+            "source-archive",
+        )
+        .await;
         assert_eq!(got.as_deref(), Some(&b"ZIPDATA"[..]));
-        assert!(source_archive("text/plain", Bytes::from(body))
-            .await
-            .is_none());
+        assert!(
+            spool::form_file("text/plain", Bytes::from(body), "source-archive")
+                .await
+                .is_none()
+        );
     }
 }

@@ -164,6 +164,11 @@ pub(super) fn binary(a: Cell, op: &Op, b: Cell) -> Result<Cell> {
                 .encode()
         }
         Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::Modulo => {
+            if matches!(op, Op::Plus | Op::Minus)
+                && let Some(value) = scalar::temporal(&a, &b, *op == Op::Minus)
+            {
+                return value;
+            }
             if let (Cell::Integer(x), Cell::Integer(y)) = (&a, &b) {
                 let value = match op {
                     Op::Plus => x.checked_add(*y),
@@ -313,6 +318,23 @@ impl Engine {
                 let v = self.eval(c, x)?;
                 ((!v.null() && !v.truth()) ^ matches!(e, E::IsNotFalse(_))).encode()
             }
+            E::IsDistinctFrom(a, b) | E::IsNotDistinctFrom(a, b)
+                if matches!(a.as_ref(), E::Tuple(_)) || matches!(b.as_ref(), E::Tuple(_)) =>
+            {
+                let (x, y) = (self.tuple(c, a)?, self.tuple(c, b)?);
+                // A row subquery without a row is a row of NULLs.
+                let n = x.as_ref().or(y.as_ref()).map_or(0, Vec::len);
+                let (x, y) = (
+                    x.unwrap_or_else(|| vec![Cell::Null; n]),
+                    y.unwrap_or_else(|| vec![Cell::Null; n]),
+                );
+                if x.len() != y.len() {
+                    return Err(invalid("tuple arity"));
+                }
+                (x.iter().zip(&y).all(|(x, y)| x.cmp_value(y).is_eq())
+                    ^ matches!(e, E::IsDistinctFrom(..)))
+                .encode()
+            }
             E::IsDistinctFrom(a, b) | E::IsNotDistinctFrom(a, b) => {
                 (self.eval(c, a)?.cmp_value(&self.eval(c, b)?).is_eq()
                     ^ matches!(e, E::IsDistinctFrom(..)))
@@ -354,6 +376,9 @@ impl Engine {
                 let b = self.eval(c, right)?;
                 if matches!(op, Op::Minus | Op::StringConcat) && scalar::document(c, left) {
                     scalar::modify(&v, &b, *op == Op::Minus)?
+                } else if matches!(op, Op::Eq | Op::NotEq) {
+                    let [v, b] = scalar::comparable(c, [(left, v), (right, b)]);
+                    binary(v, op, b)?
                 } else {
                     binary(v, op, b)?
                 }
@@ -394,10 +419,12 @@ impl Engine {
                 if v.null() || p.null() {
                     return Ok(Cell::Null);
                 }
-                let esc = escape_char
-                    .as_ref()
-                    .and_then(|v| v.value.clone().into_string())
-                    .and_then(|s| s.chars().next());
+                // A backslash escapes unless the statement says otherwise;
+                // `ESCAPE ''` turns escaping off.
+                let esc = match escape_char {
+                    None => Some('\\'),
+                    Some(v) => v.value.clone().into_string().and_then(|s| s.chars().next()),
+                };
                 (like(&v.text()?, &p.text()?, esc)? ^ negated).encode()
             }
             E::RLike {
@@ -547,11 +574,123 @@ impl Engine {
                 scalar::substr(&vs)?
             }
             E::Function(f) => self.function(c, f)?,
+            E::Interval(i) => {
+                let v = self.eval(c, &i.value)?;
+                if v.null() {
+                    return Ok(v);
+                }
+                match &i.leading_field {
+                    None => scalar::interval(&v.text()?)?.encode(),
+                    Some(unit) if i.last_field.is_none() => (v.number()?
+                        * scalar::unit_secs(&unit.to_string())
+                            .ok_or_else(|| invalid(format!("interval unit {unit}")))?)
+                    .encode(),
+                    _ => return Err(invalid(format!("unsupported expression {e}"))),
+                }
+            }
+            E::Extract { field, expr, .. } => {
+                let v = self.eval(c, expr)?;
+                if v.null() {
+                    return Ok(v);
+                }
+                match field {
+                    DateTimeField::Epoch => scalar::epoch(&v)?.encode(),
+                    _ => return Err(invalid(format!("unsupported expression {e}"))),
+                }
+            }
+            E::Floor { expr, .. } | E::Ceil { expr, .. } => {
+                let v = self.eval(c, expr)?;
+                if v.null() || matches!(v, Cell::Integer(_)) {
+                    return Ok(v);
+                }
+                let (n, near) = (v.number()?, v.number()?.round());
+                // PostgreSQL computes this in decimal. A timestamp in
+                // milliseconds is exact to 0.001 there and to 0.00025 in a
+                // double, so a value this close to an integer is that integer.
+                if (n - near).abs() < 4e-4 {
+                    near
+                } else if matches!(e, E::Floor { .. }) {
+                    n.floor()
+                } else {
+                    n.ceil()
+                }
+                .encode()
+            }
+            E::CompoundFieldAccess { root, access_chain } => {
+                let mut v = self.eval(c, root)?;
+                for access in access_chain {
+                    v = match access {
+                        AccessExpr::Subscript(Subscript::Index { index }) => {
+                            let at = self.eval(c, index)?;
+                            let one = scalar::slice(&v, Some(at.clone()), Some(at))?;
+                            scalar::extract(&one, &0.encode(), false)?
+                        }
+                        AccessExpr::Subscript(Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride: None,
+                        }) => {
+                            let from = lower_bound.as_ref().map(|e| self.eval(c, e)).transpose()?;
+                            let to = upper_bound.as_ref().map(|e| self.eval(c, e)).transpose()?;
+                            scalar::slice(&v, from, to)?
+                        }
+                        _ => return Err(invalid(format!("unsupported expression {e}"))),
+                    };
+                }
+                v
+            }
             _ => return Err(invalid(format!("unsupported expression {e}"))),
         })
     }
+    /// The columns of a row value: `(a, b)`, or the first row of a subquery
+    /// (`None` when it has no rows).
+    pub(super) fn tuple(&mut self, c: &Context, e: &Expr) -> Result<Option<Vec<Cell>>> {
+        match e {
+            Expr::Tuple(es) => self.values(c, es).map(Some),
+            Expr::Subquery(q) => Ok(self
+                .query(q, c)?
+                .rows
+                .into_iter()
+                .next()
+                .map(Arc::unwrap_or_clone)),
+            _ => Err(invalid(format!("row value {e}"))),
+        }
+    }
+    /// `make_interval(days => 1, secs => $2)`, in seconds.
+    fn make_interval(&mut self, c: &Context, f: &Function) -> Result<Cell> {
+        let FunctionArguments::List(l) = &f.args else {
+            return Err(invalid("interval arguments"));
+        };
+        let mut total = 0.;
+        for a in &l.args {
+            let FunctionArg::Named {
+                name: unit,
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } = a
+            else {
+                return Err(invalid("interval arguments"));
+            };
+            let v = self.eval(c, e)?;
+            if v.null() {
+                return Ok(v);
+            }
+            total += v.number()?
+                * scalar::unit_secs(&unit.value)
+                    .ok_or_else(|| invalid(format!("interval unit {unit}")))?;
+        }
+        Ok(total.encode())
+    }
     fn function(&mut self, c: &Context, f: &Function) -> Result<Cell> {
         let key = name(&f.name);
+        if key == "make_interval" {
+            return self.make_interval(c, f);
+        }
+        if key == "clock_time"
+            && let Some(now) = &self.now
+        {
+            return Ok(now.clone());
+        }
         let input = args(f)?;
         if f.over.is_some() {
             return c
@@ -601,6 +740,10 @@ impl Engine {
             if let Some(count) = self.counters.get(&key) {
                 return Ok((count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).encode());
             }
+        }
+        // `to_jsonb` of a document or an array column is that document.
+        if key == "json_quote" && !vs[0].null() && scalar::document(c, input[0]) {
+            return Ok(scalar::json_value(&vs[0])?.to_string().encode());
         }
         scalar::apply(&key, &vs, &input)
     }

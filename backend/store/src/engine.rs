@@ -248,16 +248,17 @@ impl Context {
         }
     }
     fn resolve(&self, from: Option<&str>, field: &str) -> Result<Cell> {
-        for b in self.bindings.iter().rev() {
-            if let Some(alias) = from
-                && !b.alias.eq_ignore_ascii_case(alias)
-                && !CAT
-                    .tables
-                    .get(alias)
-                    .is_some_and(|t| Arc::ptr_eq(&t.fields, &b.names))
-            {
-                continue;
-            }
+        // An alias hides the table name, so in `FROM t ... (SELECT ... FROM t s
+        // WHERE s.id <> t.id)` the name `t` is the outer row. A table name
+        // finds an aliased row only when nothing goes by that name.
+        let named = |b: &&Binding| from.is_none_or(|a| b.alias.eq_ignore_ascii_case(a));
+        let base = from
+            .and_then(|a| CAT.tables.get(a))
+            .map(|table| &table.fields);
+        let aliased = |b: &&Binding| base.is_some_and(|fields| Arc::ptr_eq(fields, &b.names));
+        for b in (self.bindings.iter().rev().filter(named))
+            .chain(self.bindings.iter().rev().filter(aliased))
+        {
             if field.eq_ignore_ascii_case("rowid") && b.id.is_some() {
                 return Ok(b.id.encode());
             }
@@ -285,6 +286,9 @@ pub(crate) struct Engine {
     eq_index: EqIndex,
     active: Vec<String>,
     inserted: bool,
+    /// `now()` for the running statement. PostgreSQL fixes it, so rows written
+    /// by one statement share a timestamp and their order falls to the next key.
+    now: Option<Cell>,
     pub replay: bool,
     pub readonly: bool,
     #[cfg(feature = "test-support")]
@@ -318,6 +322,7 @@ impl Engine {
             eq_index: HashMap::new(),
             active: vec![],
             inserted: false,
+            now: None,
             replay: true,
             readonly: false,
             #[cfg(feature = "test-support")]
@@ -441,6 +446,16 @@ impl Engine {
                 changes: 0,
             });
         }
+        // PostgreSQL has no NUL in text. Callers rely on the refusal.
+        if args
+            .iter()
+            .any(|v| matches!(v, Cell::Text(s) if s.contains('\0')))
+        {
+            return Err(Error::fault(
+                "22021",
+                "invalid byte sequence for encoding \"UTF8\": 0x00",
+            ));
+        }
         let stmt = one(sql)?;
         let n = Self::arity(&stmt);
         if n != args.len() {
@@ -453,6 +468,7 @@ impl Engine {
         let before = self.state.clone();
         let events = self.events.lock().unwrap().len();
         self.args = args;
+        self.now = Some(chrono::Utc::now().encode());
         let result = self.statement(&stmt, &Context::default()).and_then(|r| {
             if self.state.deferred {
                 self.verify_statement(&before)?;
@@ -462,6 +478,7 @@ impl Engine {
         });
         self.args.clear();
         self.members.clear();
+        self.now = None;
         self.ctes.clear();
         self.active.clear();
         match result {

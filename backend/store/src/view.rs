@@ -426,7 +426,8 @@ mod tests {
 
     fn is_fk_failure(e: &Error) -> bool {
         e.to_string().contains(
-            "FOREIGN KEY constraint failed: compat_permission_principals.compat_permission_targets",
+            "on table \"compat_permission_principals\" violates foreign key constraint \
+             (no such row in \"compat_permission_targets\")",
         )
     }
 
@@ -994,7 +995,7 @@ mod tests {
             .err()
             .expect("refused");
         assert!(
-            e.to_string().contains("nexus_blob_stores.name_lower"),
+            e.to_string().contains("nexus_blob_stores_name_lower_key"),
             "{e}"
         );
         // The target's row, updated onto another row's name_lower: refused.
@@ -1002,7 +1003,7 @@ mod tests {
             .err()
             .expect("refused");
         assert!(
-            e.to_string().contains("nexus_blob_stores.name_lower"),
+            e.to_string().contains("nexus_blob_stores_name_lower_key"),
             "{e}"
         );
         assert_eq!(path(&mut v, "Default"), vec!["/c".to_string()]);
@@ -1085,7 +1086,7 @@ mod tests {
             .unwrap();
         assert!(
             e.to_string()
-                .contains("FOREIGN KEY constraint failed: signing_keys.signing_keys"),
+                .contains("update or delete on table \"signing_keys\" violates foreign key"),
             "{e}"
         );
         assert_eq!(keys(&mut v), ["a", "b", "c"]);

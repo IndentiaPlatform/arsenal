@@ -29,7 +29,7 @@ pub(super) fn json_value(v: &Cell) -> Result<Json> {
     }
 }
 pub(super) fn arg(v: &Cell, e: &Expr) -> Result<Json> {
-    if matches!(e,Expr::Function(f) if matches!(name(&f.name).as_str(),"json"|"json_object"|"json_array"|"json_patch"|"json_set"|"json_quote"|"json_group_array"|"json_group_object"))
+    if matches!(e,Expr::Function(f) if matches!(name(&f.name).as_str(),"json"|"json_object"|"json_array"|"json_patch"|"json_set"|"jsonb_set"|"json_quote"|"json_group_array"|"json_group_object"))
         || matches!(
             e,
             Expr::BinaryOp {
@@ -42,6 +42,57 @@ pub(super) fn arg(v: &Cell, e: &Expr) -> Result<Json> {
     } else {
         Ok(raw(v))
     }
+}
+/// A `jsonb` argument. A string taken out of a document with `->` has lost its
+/// quotes, so text that does not parse there is that string.
+fn document_value(v: &Cell, e: &Expr) -> Result<Json> {
+    let mut inner = e;
+    while let Expr::Nested(e) = inner {
+        inner = e;
+    }
+    match inner {
+        Expr::BinaryOp {
+            op: BinaryOperator::Arrow,
+            ..
+        } => Ok(json_value(v).unwrap_or_else(|_| raw(v))),
+        _ => json_value(v),
+    }
+}
+/// Sets the value at `keys`. As in Postgres, a path whose parent does not
+/// exist leaves the document as it is, and `create` decides whether the last
+/// key may be new.
+fn set_path<'a>(
+    mut node: &mut Json,
+    keys: impl Iterator<Item = &'a str>,
+    value: Json,
+    create: bool,
+) {
+    let mut keys = keys.peekable();
+    while let Some(key) = keys.next() {
+        let last = keys.peek().is_none();
+        let next = match node {
+            Json::Object(map) => {
+                if last && create && !map.contains_key(key) {
+                    map.insert(key.into(), Json::Null);
+                }
+                map.get_mut(key)
+            }
+            Json::Array(items) => {
+                let Ok(at) = key.parse::<i64>() else { return };
+                let len = items.len() as i64;
+                let at = if at < 0 { at + len } else { at };
+                if last && create && !(0..len).contains(&at) {
+                    let end = if at < 0 { 0 } else { items.len() };
+                    return items.insert(end, value);
+                }
+                usize::try_from(at).ok().and_then(|at| items.get_mut(at))
+            }
+            _ => None,
+        };
+        let Some(next) = next else { return };
+        node = next;
+    }
+    *node = value;
 }
 pub(super) fn project(b: &Binding) -> Result<Json> {
     let t = CAT
@@ -98,6 +149,8 @@ pub(super) fn extract(x: &Cell, key: &Cell, json: bool) -> Result<Cell> {
     let v = json_value(x)?;
     Ok(match path(&v, key)? {
         Some(v) if json => v.to_string().encode(),
+        // `->>` gives text, and PostgreSQL spells a boolean out in it.
+        Some(Json::Bool(b)) => b.to_string().encode(),
         Some(v) => json_cell(v),
         None => Cell::Null,
     })
@@ -168,6 +221,151 @@ fn shift(t: DateTime<Utc>, s: &str) -> Result<DateTime<Utc>> {
     t.checked_add_signed(chrono::Duration::microseconds((n * scale * 1e6) as i64))
         .ok_or_else(|| invalid("time overflow"))
 }
+/// The length in seconds of an interval such as `15 minutes`,
+/// `5 minutes 5 seconds`, `01:30:00` or `0`. An interval is a `Real` number
+/// of seconds everywhere in the engine, so it scales, adds and compares as
+/// one. Months have no fixed length and are refused.
+pub(super) fn interval(s: &str) -> Result<f64> {
+    let bad = || invalid(format!("interval '{s}'"));
+    let clock = |text: &str| -> Option<f64> {
+        let (sign, text) = match text.strip_prefix('-') {
+            Some(rest) => (-1., rest),
+            None => (1., text.trim_start_matches('+')),
+        };
+        let parts = text.split(':').collect::<Vec<_>>();
+        if !(2..=3).contains(&parts.len()) {
+            return None;
+        }
+        let mut total = 0.;
+        for (part, scale) in parts.iter().zip([3600., 60., 1.]) {
+            total += part.parse::<f64>().ok()? * scale;
+        }
+        Some(sign * total)
+    };
+    let mut words = s.split_whitespace().peekable();
+    if words.peek().is_none() {
+        return Err(bad());
+    }
+    let mut total = 0.;
+    while let Some(word) = words.next() {
+        if let Some(secs) = clock(word) {
+            total += secs;
+            continue;
+        }
+        let n = word.parse::<f64>().map_err(|_| bad())?;
+        let Some(unit) = words.next() else {
+            total += n;
+            break;
+        };
+        total += n * unit_secs(unit).ok_or_else(bad)?;
+    }
+    if total.is_finite() {
+        Ok(total)
+    } else {
+        Err(bad())
+    }
+}
+pub(super) fn unit_secs(unit: &str) -> Option<f64> {
+    Some(match unit.to_ascii_lowercase().trim_end_matches('s') {
+        "microsecond" => 1e-6,
+        "millisecond" => 1e-3,
+        "second" | "sec" => 1.,
+        "minute" | "min" => 60.,
+        "hour" => 3600.,
+        "day" => 86400.,
+        "week" => 604800.,
+        _ => return None,
+    })
+}
+fn moment(v: &Cell) -> Option<DateTime<Utc>> {
+    let Cell::Text(s) = v else { return None };
+    // "now" is a keyword of the time functions, not a stored value.
+    if s == "now" { None } else { time(s).ok() }
+}
+/// Seconds since the epoch of a timestamp, or the length of an interval.
+pub(super) fn epoch(v: &Cell) -> Result<f64> {
+    match v {
+        Cell::Integer(_) | Cell::Real(_) => v.number(),
+        _ => moment(v)
+            .map(|t| t.timestamp_micros() as f64 / 1e6)
+            .ok_or_else(|| invalid("timestamp or interval")),
+    }
+}
+/// `+` and `-` on a timestamp or a JSON document held in a parameter; `None`
+/// when the operands are neither.
+pub(super) fn temporal(a: &Cell, b: &Cell, minus: bool) -> Option<Result<Cell>> {
+    let Cell::Text(text) = a else {
+        return if minus || moment(b).is_none() {
+            None
+        } else {
+            temporal(b, a, false)
+        };
+    };
+    let Some(t) = moment(a) else {
+        // `$1::jsonb - 'key'`: the planner drops the cast, but no number
+        // starts with a brace or a bracket.
+        return (minus && matches!(b, Cell::Text(_)) && text.starts_with(['{', '[']))
+            .then(|| modify(a, b, true));
+    };
+    let date = text.len() == 10;
+    let secs = match b {
+        Cell::Real(secs) => *secs,
+        Cell::Integer(days) if date => *days as f64 * 86400.,
+        Cell::Text(s) => {
+            if let Some(other) = moment(b) {
+                return minus.then(|| {
+                    (t - other)
+                        .num_microseconds()
+                        .map(|n| (n as f64 / 1e6).encode())
+                        .ok_or_else(|| invalid("time overflow"))
+                });
+            }
+            match interval(s) {
+                Ok(secs) => secs,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        _ => return None,
+    };
+    let micros = if minus { -secs } else { secs } * 1e6;
+    if micros.abs() > 9e18 {
+        return Some(Err(invalid("time overflow")));
+    }
+    let Some(t) = t.checked_add_signed(chrono::Duration::microseconds(micros.round() as i64))
+    else {
+        return Some(Err(invalid("time overflow")));
+    };
+    Some(Ok(if date && secs % 86400. == 0. {
+        t.date_naive().to_string().encode()
+    } else {
+        t.encode()
+    }))
+}
+/// One element (`a[n]`) or a slice (`a[n:m]`) of an array; both count from 1.
+pub(super) fn slice(array: &Cell, from: Option<Cell>, to: Option<Cell>) -> Result<Cell> {
+    if array.null()
+        || [&from, &to]
+            .iter()
+            .any(|v| v.as_ref().is_some_and(Cell::null))
+    {
+        return Ok(Cell::Null);
+    }
+    let Json::Array(items) = json_value(array)? else {
+        return Err(invalid("subscript of a non-array"));
+    };
+    let bound = |v: Option<Cell>, or: i64| v.map_or(Ok(or), |v| i64::decode(&v));
+    let (from, to) = (bound(from, 1)?.max(1), bound(to, i64::MAX)?);
+    Ok(Json::Array(
+        items
+            .into_iter()
+            .zip(1..)
+            .filter(|(_, i)| (from..=to).contains(i))
+            .map(|(v, _)| v)
+            .collect(),
+    )
+    .to_string()
+    .encode())
+}
 pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
     let get = |i: usize| {
         vs.get(i)
@@ -194,6 +392,18 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
         return Ok(Json::Object(obj).to_string().encode());
     }
     let v = get(0)?;
+    if key == "concat_ws" {
+        if v.null() {
+            return Ok(Cell::Null);
+        }
+        return Ok(vs[1..]
+            .iter()
+            .filter(|v| !v.null())
+            .map(Cell::text)
+            .collect::<Result<Vec<_>>>()?
+            .join(&v.text()?)
+            .encode());
+    }
     if key == "json_quote" {
         return Ok(raw(v).to_string().encode());
     }
@@ -316,6 +526,20 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
             patch(&mut j, json_value(get(1)?)?);
             j.to_string().encode()
         }
+        "jsonb_set" => {
+            let mut j = json_value(v)?;
+            let keys = get(1)?.text()?;
+            let keys = keys.trim_matches(['{', '}']);
+            let value = document_value(get(2)?, exprs[2])?;
+            let create = vs.get(3).is_none_or(Cell::truth);
+            set_path(
+                &mut j,
+                keys.split(',').map(|k| k.trim().trim_matches('"')),
+                value,
+                create,
+            );
+            j.to_string().encode()
+        }
         "json_remove" | "json_set" => {
             let mut j = json_value(v)?;
             let remove = key == "json_remove";
@@ -346,7 +570,18 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
             }
             j.to_string().encode()
         }
-        "registry_raise" => return Err(Error::fault("23514", &v.text()?)),
+        // The guard of a purged version reports a duplicate key, which callers
+        // answer with a conflict.
+        "registry_raise" => {
+            return Err(match v.text()?.as_str() {
+                key @ "mcp_version_tombstones" => Error::constraint(
+                    "23505",
+                    key,
+                    &format!("duplicate key value violates unique constraint \"{key}\""),
+                ),
+                message => Error::fault("23514", message),
+            });
+        }
         _ => return Err(invalid(format!("unsupported function {key}"))),
     })
 }
@@ -354,7 +589,7 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
 // Decide from the schema and expression, never from a string that happens
 // to look like JSON. In particular concatenating two path strings must stay text.
 pub(super) fn document(c: &Context, e: &Expr) -> bool {
-    let (alias, field) = match e {
+    match e {
         Expr::Nested(inner) => return document(c, inner),
         Expr::BinaryOp {
             op: BinaryOperator::Arrow,
@@ -367,29 +602,77 @@ pub(super) fn document(c: &Context, e: &Expr) -> bool {
         } => return document(c, left),
         Expr::Function(f) => {
             return match name(&f.name).as_str() {
-                "json" | "json_object" | "json_array" | "json_set" | "json_patch"
+                "json" | "json_object" | "json_array" | "json_set" | "jsonb_set" | "json_patch"
                 | "json_quote" => true,
                 "coalesce" => eval::args(f).is_ok_and(|args| args.iter().any(|e| document(c, e))),
                 _ => false,
             };
         }
+        _ => {}
+    }
+    column_type(c, e).is_some_and(|ty| ty.starts_with("json") || ty.starts_with('_'))
+}
+
+/// The declared type of the column `e` names, if it names one.
+fn column_type(c: &Context, e: &Expr) -> Option<&'static str> {
+    let (alias, field) = match e {
+        Expr::Nested(inner) => return column_type(c, inner),
         Expr::Identifier(id) => (None, id.value.as_str()),
         Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
             (Some(ids[0].value.as_str()), ids[1].value.as_str())
         }
-        _ => return false,
+        _ => return None,
     };
-    let Some(b) = c.bindings.iter().rev().find(|b| {
+    let b = c.bindings.iter().rev().find(|b| {
         alias.is_none_or(|a| b.alias.eq_ignore_ascii_case(a))
             && b.names.iter().any(|n| n.eq_ignore_ascii_case(field))
-    }) else {
-        return false;
-    };
-    CAT.tables
+    })?;
+    let (table, _) = CAT
+        .tables
         .iter()
-        .find(|(_, t)| Arc::ptr_eq(&t.fields, &b.names))
-        .and_then(|(table, _)| crate::archive::SCHEMA[table].get(field))
-        .is_some_and(|ty| ty.starts_with("json") || ty.starts_with('_'))
+        .find(|(_, t)| Arc::ptr_eq(&t.fields, &b.names))?;
+    crate::archive::SCHEMA[table].get(field).map(String::as_str)
+}
+
+/// A plain PostgreSQL array literal such as `{read,write}`, as the list the store
+/// keeps. Quoted items are left alone.
+pub(super) fn array_literal(s: &str) -> Option<Cell> {
+    let items = s.strip_prefix('{')?.strip_suffix('}')?;
+    if items.contains(['"', '\\']) {
+        return None;
+    }
+    Some(
+        items
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<String>>()
+            .encode(),
+    )
+}
+
+/// Text spelled like an array literal. Beside an array column it stands for a
+/// list ([`comparable`]), so an index on the stored text cannot look it up.
+pub(super) fn literal(v: &Cell) -> bool {
+    matches!(v, Cell::Text(s) if s.starts_with('{') && s.ends_with('}'))
+}
+
+/// The two sides of a comparison. Beside an array column, `'{}'` is the empty
+/// list and not a text: `actions <> '{}'` decides who may see a repository.
+pub(super) fn comparable(c: &Context, sides: [(&Expr, Cell); 2]) -> [Cell; 2] {
+    let [(l, a), (r, b)] = sides;
+    if !(literal(&a) || literal(&b))
+        || ![l, r]
+            .iter()
+            .any(|e| matches!(column_type(c, e), Some("_text" | "_varchar")))
+    {
+        return [a, b];
+    }
+    [a, b].map(|v| match &v {
+        Cell::Text(s) => array_literal(s).unwrap_or(v),
+        _ => v,
+    })
 }
 
 pub(super) fn modify(base: &Cell, operand: &Cell, remove: bool) -> Result<Cell> {

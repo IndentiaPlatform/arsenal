@@ -3409,6 +3409,13 @@ impl BackupService {
 
         for (index, row) in rows.iter_mut().enumerate() {
             remap.apply(table, row);
+            // The RPM layout travels in the repository record but lives in
+            // `repository_config`; the caller restores it from `layouts`.
+            if table == "repositories" {
+                if let Some(record) = row.as_object_mut() {
+                    record.remove(crate::services::rpm_layout::CONFIG_KEY);
+                }
+            }
             let query = arsenal_store::archive::insert(table, row, true)?;
             let insert = arsenal_store::query(arsenal_store::AssertSqlSafe(&*query)).bind(&*row);
             if strict {

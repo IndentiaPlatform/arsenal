@@ -53,11 +53,17 @@ fn parent_key(parent: &str, columns: &[Ident]) -> Option<usize> {
             })
     })
 }
+/// An index expression without its spelling. PostgreSQL's indexes hash long text
+/// with `md5(...)` to fit a page and ours store it whole: the same uniqueness.
 fn index_key(s: &str) -> String {
-    s.to_lowercase()
+    static HASHED: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\bmd5\((\w+)\)").unwrap());
+    let key: String = s
+        .to_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '"')
-        .collect()
+        .collect();
+    HASHED.replace_all(&key, "$1").into_owned()
 }
 fn applies(key: &Key, conflict: &OnConflict) -> bool {
     match &conflict.conflict_target {
@@ -79,18 +85,57 @@ fn applies(key: &Key, conflict: &OnConflict) -> bool {
         }
     }
 }
-fn violation(key: &Key, table: &str) -> Error {
-    let cols = key
-        .columns
-        .iter()
-        .map(|k| format!("{table}.{}", name(k)))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Callers recognise a conflict by PostgreSQL's words, so report it in them.
+fn violation(key: &Key) -> Error {
     Error::constraint(
         "23505",
         &key.name,
-        &format!("UNIQUE constraint failed: {cols}"),
+        &format!(
+            "duplicate key value violates unique constraint \"{}\"",
+            key.name
+        ),
     )
+}
+/// A row of `table` names a `parent` row that does not exist.
+fn dangling(fk: &ForeignKeyConstraint, table: &str, parent: &str) -> Error {
+    Error::constraint(
+        "23503",
+        &fk.name.as_ref().map(name).unwrap_or_default(),
+        &format!(
+            "insert or update on table \"{table}\" violates foreign key constraint \
+             (no such row in \"{parent}\")"
+        ),
+    )
+}
+/// The value a column keeps of a text: PostgreSQL's literal forms become the
+/// form the store compares and reads back.
+fn column_value(table: &str, field: &str, v: Cell) -> Result<Cell> {
+    let Cell::Text(s) = &v else { return Ok(v) };
+    let Some(ty) = crate::archive::SCHEMA.get(table).and_then(|t| t.get(field)) else {
+        return Ok(v);
+    };
+    Ok(match ty.as_str() {
+        // The name of the zero timestamp would sort after every real one.
+        "timestamptz" if s == "epoch" => chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.encode(),
+        // A bare date is midnight, in the form every other timestamp has.
+        "timestamptz" if s.len() == 10 => match s.parse::<chrono::NaiveDate>() {
+            Ok(day) => day.and_time(chrono::NaiveTime::MIN).and_utc().encode(),
+            Err(_) => v,
+        },
+        // The text of a document's boolean (`->>`).
+        "bool" => match s.as_str() {
+            "true" => true.encode(),
+            "false" => false.encode(),
+            _ => v,
+        },
+        "bytea" => Cell::Blob(match s.strip_prefix("\\x") {
+            Some(digits) => hex::decode(digits).map_err(invalid)?,
+            None => s.clone().into_bytes(),
+        }),
+        // A plain array literal such as `{read,write}`.
+        "_text" | "_varchar" => scalar::array_literal(s).unwrap_or(v),
+        _ => v,
+    })
 }
 impl Engine {
     fn check_row(&mut self, table: &str, b: &Binding) -> Result<()> {
@@ -160,7 +205,7 @@ impl Engine {
                 if let Some(value) = self.key(&b, key)?
                     && maps[i].insert(read::tuple_key(&value)?, id).is_some()
                 {
-                    return Err(violation(key, table));
+                    return Err(violation(key));
                 }
             }
         }
@@ -333,7 +378,10 @@ impl Engine {
                     return Err(Error::constraint(
                         "23503",
                         &fk.name.as_ref().map(name).unwrap_or_default(),
-                        &format!("FOREIGN KEY constraint failed: {child}.{table}"),
+                        &format!(
+                            "update or delete on table \"{table}\" violates foreign key \
+                             constraint on table \"{child}\""
+                        ),
                     ));
                 }
             }
@@ -371,11 +419,7 @@ impl Engine {
             if let Some(i) = unique {
                 self.build_keys(&parent)?;
                 if !self.keys[&parent].1[i].contains_key(&read::tuple_key(&keys)?) {
-                    return Err(Error::constraint(
-                        "23503",
-                        &fk.name.as_ref().map(name).unwrap_or_default(),
-                        &format!("FOREIGN KEY constraint failed: {table}.{parent}"),
-                    ));
+                    return Err(dangling(fk, table, &parent));
                 }
                 continue;
             }
@@ -407,11 +451,7 @@ impl Engine {
                 }),
             };
             if !found {
-                return Err(Error::constraint(
-                    "23503",
-                    &fk.name.as_ref().map(name).unwrap_or_default(),
-                    &format!("FOREIGN KEY constraint failed: {table}.{parent}"),
-                ));
+                return Err(dangling(fk, table, &parent));
             }
         }
         Ok(())
@@ -460,7 +500,7 @@ impl Engine {
                         if let Some(v) = self.key(&b, key)?
                             && !sets[i].insert(read::tuple_key(&v)?)
                         {
-                            return Err(violation(key, table));
+                            return Err(violation(key));
                         }
                     }
                 }
@@ -555,6 +595,7 @@ impl Engine {
                     .split_whitespace()
                     .last()
                     .unwrap();
+                let id = name(id);
                 self.fixtures.retain(|r| r.name != id);
             } else {
                 self.fixtures
@@ -680,7 +721,11 @@ impl Engine {
                 self.fresh(t)?
             };
             for (&pos, v) in cols.iter().zip(data.iter()) {
-                Arc::make_mut(&mut b.row)[pos] = v.clone()
+                Arc::make_mut(&mut b.row)[pos] = if view.is_some() {
+                    v.clone()
+                } else {
+                    column_value(t, &names[pos], v.clone())?
+                }
             }
             if view.is_some() {
                 self.fire(t, "INSTEAD OF", "INSERT", None, Some(&b), &[])?;
@@ -706,10 +751,10 @@ impl Engine {
             };
             if let Some((key, existing)) = collision {
                 let Some(OnInsert::OnConflict(on)) = &i.on else {
-                    return Err(violation(key, t));
+                    return Err(violation(key));
                 };
                 if !applies(key, on) {
-                    return Err(violation(key, t));
+                    return Err(violation(key));
                 }
                 let OnConflictAction::DoUpdate(change) = &on.action else {
                     continue;
@@ -730,9 +775,10 @@ impl Engine {
                 if !self.replay && !self.state.deferred {
                     self.references(t, &b)?
                 }
+                self.fire(t, "AFTER", "INSERT", None, Some(&b), &[])?;
+                let b = self.settled(t, b)?;
                 self.inserted = true;
                 self.returning(&mut result, i.returning.as_deref(), &b)?;
-                self.fire(t, "AFTER", "INSERT", None, Some(&b), &[])?;
             }
         }
         Ok(result)
@@ -747,17 +793,41 @@ impl Engine {
         let mut next = old.clone();
         let mut changed = vec![];
         for a in assignments {
-            let AssignmentTarget::ColumnName(k) = &a.target else {
-                return Err(invalid("tuple assignment"));
+            let (targets, values) = match &a.target {
+                AssignmentTarget::ColumnName(k) => {
+                    (std::slice::from_ref(k), vec![self.eval(c, &a.value)?])
+                }
+                AssignmentTarget::Tuple(ks) => {
+                    let row = self.tuple(c, &a.value)?;
+                    (
+                        ks.as_slice(),
+                        row.unwrap_or_else(|| vec![Cell::Null; ks.len()]),
+                    )
+                }
             };
-            let k = name(k);
-            let field = k.rsplit('.').next().unwrap();
-            let i = position(&old.names, field)?;
-            Arc::make_mut(&mut next.row)[i] = self.eval(c, &a.value)?;
-            changed.push(field.to_string());
+            if targets.len() != values.len() {
+                return Err(invalid("tuple arity"));
+            }
+            for (k, value) in targets.iter().zip(values) {
+                let k = name(k);
+                let field = k.rsplit('.').next().unwrap();
+                let i = position(&old.names, field)?;
+                Arc::make_mut(&mut next.row)[i] = column_value(t, field, value)?;
+                changed.push(field.to_string());
+            }
         }
         self.replace(t, old, &next, &changed)?;
-        Ok(next)
+        self.settled(t, next)
+    }
+    /// The row as its own table's rules left it. Most of those rules replace
+    /// PostgreSQL `BEFORE` triggers, whose changes `RETURNING` reports.
+    fn settled(&self, t: &str, mut b: Binding) -> Result<Binding> {
+        if let Some(id) = b.id
+            && let Some(row) = self.state.rows(t)?.get(&id)
+        {
+            b.row = row.clone()
+        }
+        Ok(b)
     }
     fn replace(
         &mut self,
@@ -769,7 +839,7 @@ impl Engine {
         self.fire(t, "BEFORE", "UPDATE", Some(old), Some(next), changed)?;
         self.check_row(t, next)?;
         if let Some((key, _)) = self.conflict(t, next, old.id)? {
-            return Err(violation(key, t));
+            return Err(violation(key));
         }
         self.write_row(t, old.id.unwrap(), Some(next))?;
         if !self.state.deferred {
@@ -831,7 +901,10 @@ impl Engine {
                         _ => {
                             return Err(Error::fault(
                                 "23503",
-                                &format!("FOREIGN KEY constraint failed: {child}.{table}"),
+                                &format!(
+                                    "update or delete on table \"{table}\" violates foreign key \
+                                     constraint on table \"{child}\""
+                                ),
                             ));
                         }
                     }
@@ -924,6 +997,16 @@ impl Engine {
             self.mutation_candidates(&t, &alias, u.selection.as_ref(), joined, outer)?
         };
 
+        // With a FROM list, RETURNING may name its columns as well.
+        let joined = !from.is_empty()
+            && u.returning.as_ref().is_some_and(|p| {
+                p.iter().all(|i| {
+                    matches!(
+                        i,
+                        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    )
+                })
+            });
         if let Some(p) = &u.returning {
             result.names = read::headings(
                 &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
@@ -938,7 +1021,14 @@ impl Engine {
             for ctx in self.join_tables(&c, from)?.1 {
                 if self.condition(&ctx, u.selection.as_ref())? {
                     let next = self.assign(&t, &old, &ctx, &u.assignments)?;
-                    self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    if joined && let Some(p) = &u.returning {
+                        let mut ctx = ctx;
+                        ctx.bindings.push(next);
+                        result.changes += 1;
+                        result.rows.push(self.project(&ctx, p)?);
+                    } else {
+                        self.returning(&mut result, u.returning.as_deref(), &next)?;
+                    }
                     break;
                 }
             }

@@ -65,6 +65,7 @@ pub mod scan;
 pub mod search;
 pub mod security;
 pub mod self_upstream;
+pub(crate) mod spool;
 pub mod storage;
 pub mod storage_ext;
 pub mod system;
