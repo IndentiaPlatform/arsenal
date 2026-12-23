@@ -420,7 +420,12 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         Ok(path
             .trim_matches(['{', '}'])
             .split(',')
-            .try_fold(&value, |v, k| v.get(k))
+            .try_fold(&value, |v, k| match v {
+                serde_json::Value::Array(items) => {
+                    k.parse::<usize>().ok().and_then(|i| items.get(i))
+                }
+                _ => v.get(k),
+            })
             .filter(|v| !v.is_null())
             .map(|v| {
                 v.as_str()

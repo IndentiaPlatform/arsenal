@@ -2360,6 +2360,15 @@ impl ArtifactService {
 
     /// Get artifact by ID
     pub async fn get_by_id(&self, id: Uuid) -> Result<Artifact> {
+        Self::get_by_id_in(&self.db, id).await
+    }
+
+    /// [`Self::get_by_id`] on the caller's connection. Inside an open
+    /// transaction a read through the pool would wait for that transaction.
+    async fn get_by_id_in<'e, E>(db: E, id: Uuid) -> Result<Artifact>
+    where
+        E: arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
+    {
         let artifact = arsenal_store::query_as!(
             Artifact,
             r#"
@@ -2374,7 +2383,7 @@ impl ArtifactService {
             "#,
             id
         )
-        .fetch_optional(&self.db)
+        .fetch_optional(db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?;
@@ -2832,6 +2841,15 @@ impl ArtifactService {
     /// registration and request-path latency.
     pub async fn prepare_delete(&self, id: Uuid) -> Result<Artifact> {
         self.get_by_id(id).await
+    }
+
+    /// [`Self::prepare_delete`] inside the transaction that will delete it.
+    pub async fn prepare_delete_in_tx(
+        &self,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
+        id: Uuid,
+    ) -> Result<Artifact> {
+        Self::get_by_id_in(&mut **tx, id).await
     }
 
     /// The delete's single durable state change, inside a caller-owned

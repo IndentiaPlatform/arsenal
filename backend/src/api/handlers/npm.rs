@@ -25104,7 +25104,7 @@ mod publish_race_5399_tests {
         let b64 = base64::engine::general_purpose::STANDARD;
         assert_eq!(
             integrity,
-            format!("sha256-{}", b64.encode(sha2::Sha256::digest(&served))),
+            format!("sha512-{}", b64.encode(sha2::Sha512::digest(&served))),
             "served tarball matches the advertised dist.integrity"
         );
         assert_eq!(

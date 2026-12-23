@@ -1542,3 +1542,35 @@ fn epoch_is_the_zero_timestamp_in_a_timestamp_column() {
         0
     );
 }
+
+#[test]
+fn json_text_follows_postgres_for_booleans_and_list_positions() {
+    let mut v = View::new().unwrap();
+    let doc = r#"{"list":[{"sha":"abc"}],"on":true,"off":false}"#;
+    let r = v
+        .run(
+            "SELECT d #>> '{list,0,sha}', d ->> 'on', \
+             (d ->> 'on')::boolean, COALESCE((d ->> 'off')::boolean, true), \
+             d ->> 'on' = 'true' FROM (SELECT $1::jsonb AS d) t",
+            vec![doc.encode()],
+        )
+        .unwrap();
+    let row = &r.rows[0];
+    assert_eq!(row.get::<Option<String>, _>(0).as_deref(), Some("abc"));
+    assert_eq!(row.get::<String, _>(1), "true");
+    assert!(row.get::<bool, _>(2));
+    assert!(!row.get::<bool, _>(3));
+    assert!(row.get::<bool, _>(4));
+}
+
+#[test]
+fn a_bare_date_is_midnight_in_a_timestamp_column() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "rpm");
+    v.run("INSERT INTO rpm_repodata_roots (repository_id, root, dirty_since) VALUES ($1, 'x', '1999-01-01')", vec![repo.encode()]).unwrap();
+    let r = v
+        .run("SELECT dirty_since FROM rpm_repodata_roots", vec![])
+        .unwrap();
+    let at: chrono::DateTime<chrono::Utc> = r.rows[0].get(0);
+    assert_eq!(at.to_rfc3339(), "1999-01-01T00:00:00+00:00");
+}

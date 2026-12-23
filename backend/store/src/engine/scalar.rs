@@ -149,6 +149,8 @@ pub(super) fn extract(x: &Cell, key: &Cell, json: bool) -> Result<Cell> {
     let v = json_value(x)?;
     Ok(match path(&v, key)? {
         Some(v) if json => v.to_string().encode(),
+        // `->>` gives text, and PostgreSQL spells a boolean out in it.
+        Some(Json::Bool(b)) => b.to_string().encode(),
         Some(v) => json_cell(v),
         None => Cell::Null,
     })

@@ -232,10 +232,12 @@ CREATE TRIGGER conda_change AFTER UPDATE OF repository_id, path, name, version, 
  WHEN NEW.path LIKE '%.conda' OR NEW.path LIKE '%.tar.bz2' OR OLD.path LIKE '%.conda' OR OLD.path LIKE '%.tar.bz2' BEGIN
  INSERT INTO registry_conda_mark VALUES(NEW.id);
 END;
-CREATE TRIGGER conda_meta_insert AFTER INSERT ON artifact_metadata WHEN NEW.format IN ('conda','conda_native') BEGIN
+CREATE TRIGGER conda_meta_insert AFTER INSERT ON artifact_metadata WHEN NEW.format IN ('conda','conda_native')
+ AND EXISTS (SELECT 1 FROM artifacts a WHERE a.id=NEW.artifact_id AND (a.path LIKE '%.conda' OR a.path LIKE '%.tar.bz2')) BEGIN
  INSERT INTO registry_conda_mark VALUES(NEW.artifact_id);
 END;
-CREATE TRIGGER conda_meta_change AFTER UPDATE ON artifact_metadata WHEN NEW.format IN ('conda','conda_native') BEGIN
+CREATE TRIGGER conda_meta_change AFTER UPDATE ON artifact_metadata WHEN NEW.format IN ('conda','conda_native')
+ AND EXISTS (SELECT 1 FROM artifacts a WHERE a.id=NEW.artifact_id AND (a.path LIKE '%.conda' OR a.path LIKE '%.tar.bz2')) BEGIN
  INSERT INTO registry_conda_mark VALUES(NEW.artifact_id);
 END;
 

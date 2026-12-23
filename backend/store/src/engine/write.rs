@@ -84,6 +84,17 @@ fn column_value(table: &str, field: &str, v: Cell) -> Result<Cell> {
     Ok(match ty.as_str() {
         // The name of the zero timestamp would sort after every real one.
         "timestamptz" if s == "epoch" => chrono::DateTime::<chrono::Utc>::UNIX_EPOCH.encode(),
+        // A bare date is midnight, in the form every other timestamp has.
+        "timestamptz" if s.len() == 10 => match s.parse::<chrono::NaiveDate>() {
+            Ok(day) => day.and_time(chrono::NaiveTime::MIN).and_utc().encode(),
+            Err(_) => v,
+        },
+        // The text of a document's boolean (`->>`).
+        "bool" => match s.as_str() {
+            "true" => true.encode(),
+            "false" => false.encode(),
+            _ => v,
+        },
         "bytea" => Cell::Blob(match s.strip_prefix("\\x") {
             Some(digits) => hex::decode(digits).map_err(invalid)?,
             None => s.clone().into_bytes(),
@@ -342,6 +353,7 @@ impl Engine {
                     .split_whitespace()
                     .last()
                     .unwrap();
+                let id = name(id);
                 self.fixtures.retain(|r| r.name != id);
             } else {
                 self.fixtures
