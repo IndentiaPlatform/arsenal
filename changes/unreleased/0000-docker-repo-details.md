@@ -1,0 +1,5 @@
+---
+section: Added
+issues: [#0000]
+---
+- **Docker repositories show where to pull and push, and Set Me Up names the right registry address** (#0000). A docker repository with its own connector port (`docker.httpPort`) is reached as `<host>:<port>/<image>`, not under the repository path of the main port, but Set Me Up showed the path form, which that repository does not serve. `GET /artifactory/api/repositories/<key>` now adds `dockerConnector` (`port`, `host`, `pathEnabled`) and, for container repositories, `dockerStats` (`images`, `tags`); Set Me Up uses the connector (with an `insecure-registries` snippet, since the connector speaks plain HTTP), and the new `DOCKER_CONNECTOR_HOST` setting names the host when the UI's own host does not forward those ports. The repository details of a docker repository gain a Docker section with the registry, pull and push commands, image and tag counts and the virtual repositories that serve it, and no longer offer the file upload, which does not fit a registry.

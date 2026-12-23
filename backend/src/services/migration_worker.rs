@@ -13,6 +13,10 @@ use crate::services::indentia_search_service::{ArtifactDocument, IndentiaSearchS
 use crate::services::migration_service::{
     ConflictType, MigrationError, MigrationService, RepositoryType, SourceView,
 };
+use crate::services::oci_source_metadata::{
+    build_migration_metadata, effective_source_created_at, record_migration_metadata,
+    resolve_source_oci_metadata, MigrationMetadataInput, ResolvedOciMetadata, SourceTimes,
+};
 use crate::services::source_registry::SourceRegistry;
 use crate::storage::{StorageBackend, StorageLocation, StorageRegistry};
 use arsenal_store::StorePool;
@@ -1284,6 +1288,8 @@ impl MigrationWorker {
                     );
                 }
 
+                let source_times =
+                    SourceTimes::parse(artifact.created.as_deref(), artifact.modified.as_deref());
                 self.process_single_artifact(
                     item_id,
                     client.clone(),
@@ -1299,6 +1305,7 @@ impl MigrationWorker {
                     },
                     conflict_resolution,
                     include_metadata,
+                    source_times,
                     completed,
                     failed,
                     skipped,
@@ -1414,6 +1421,7 @@ impl MigrationWorker {
         expected: ExpectedChecksums,
         conflict_resolution: ConflictResolution,
         include_metadata: bool,
+        source_times: SourceTimes,
         completed: &mut i32,
         failed: &mut i32,
         skipped: &mut i32,
@@ -1467,6 +1475,7 @@ impl MigrationWorker {
                 package_type,
                 artifact_path,
                 include_metadata,
+                source_times,
                 &expected,
                 debian_component,
             )
@@ -2049,7 +2058,7 @@ impl MigrationWorker {
     /// for.
     #[allow(clippy::too_many_arguments)]
     async fn reject_conflicting_manifest_identity(
-        &self,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         item_id: Option<Uuid>,
         repository_id: Uuid,
         keys: &RepoKeys,
@@ -2065,7 +2074,7 @@ impl MigrationWorker {
         )
         .bind(repository_id)
         .bind(canonical_path)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(existing_hex) = existing else {
             return Ok(());
@@ -2091,7 +2100,7 @@ impl MigrationWorker {
             "#,
         )
         .bind(item_id)
-        .fetch_all(&self.db)
+        .fetch_all(&mut **tx)
         .await?;
 
         let source_prefix = format!("{}/", keys.source);
@@ -2243,6 +2252,7 @@ impl MigrationWorker {
         package_type: &str,
         artifact_path: &str,
         include_metadata: bool,
+        source_times: SourceTimes,
         expected: &ExpectedChecksums,
         debian_component: Option<&str>,
     ) -> Result<TransferResult, MigrationError> {
@@ -2491,6 +2501,38 @@ impl MigrationWorker {
             None
         };
 
+        // Preserve source metadata on the imported artifact. The effective
+        // creation time is the OCI config's `created` timestamp for OCI
+        // manifests (the image build time), falling back to the source
+        // listing's created/modified timestamp; non-OCI formats use the
+        // listing timestamps. The same values are recorded in the
+        // `artifact_metadata.properties["migration"]` document.
+        let is_oci_manifest = matches!(oci_role, OciRole::Manifest { .. });
+        let oci_source_metadata = match (&oci_role, oci_manifest_body.as_deref()) {
+            (OciRole::Manifest { image, .. }, Some(body)) => {
+                resolve_source_oci_metadata(client.as_ref(), repo_key, image, body).await
+            }
+            _ => ResolvedOciMetadata::default(),
+        };
+        let effective_created_at = effective_source_created_at(
+            is_oci_manifest,
+            source_times,
+            oci_source_metadata.config_created,
+        );
+        let migration_document = build_migration_metadata(&MigrationMetadataInput {
+            system: Some(client.source_type().to_string()),
+            source_url: client.origin_base_url(),
+            source_path: Some(artifact_path.to_string()),
+            source_created_at: source_times.created,
+            source_modified_at: source_times.modified,
+            oci_config_created: oci_source_metadata.config_created,
+            labels: oci_source_metadata.labels.clone(),
+            annotations: oci_source_metadata.annotations.clone(),
+            properties: metadata
+                .as_ref()
+                .and_then(|props| serde_json::to_value(props).ok()),
+        });
+
         // Upload to Arsenal storage. Docker/OCI manifests and blobs
         // go to the digest-addressed keys the V2 pull path resolves
         // (`oci-manifests/<digest>`, `oci-blobs/<digest>`); everything else
@@ -2634,7 +2676,10 @@ impl MigrationWorker {
                         // #3533 F2: a second, different manifest for the same
                         // `(image, reference)` in this job must not silently
                         // replace the first under the shared canonical path.
-                        self.reject_conflicting_manifest_identity(
+                        // On this transaction: it holds the registry view,
+                        // so a second connection would wait for it.
+                        Self::reject_conflicting_manifest_identity(
+                            &mut tx,
                             item_id,
                             repository_id,
                             keys,
@@ -2895,6 +2940,27 @@ impl MigrationWorker {
                         );
                     }
                     OciRole::NotOci => {}
+                }
+
+                // Source timestamp (also the retention basis: cleanup policies
+                // compare `artifacts.created_at`), plus the preserved source
+                // metadata document. Runs inside the same transaction as the
+                // artifact row so a migrated row never commits without it.
+                if let Some(artifact_id) = artifact_id {
+                    if let Some(created_at) = effective_created_at {
+                        arsenal_store::query("UPDATE artifacts SET created_at = $2 WHERE id = $1")
+                            .bind(artifact_id)
+                            .bind(created_at)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    record_migration_metadata(
+                        &mut tx,
+                        artifact_id,
+                        package_type,
+                        &migration_document,
+                    )
+                    .await?;
                 }
 
                 tx.commit().await?;
@@ -9248,6 +9314,7 @@ mod tests {
                 "generic",
                 "irrelevant/path",
                 false,
+                SourceTimes::default(),
                 &expected,
                 None,
             )
@@ -9450,6 +9517,7 @@ mod tests {
                 "generic",
                 "irrelevant/path",
                 false,
+                SourceTimes::default(),
                 &expected,
                 None,
             )
@@ -9789,6 +9857,7 @@ mod tests {
                 package_type,
                 path,
                 false,
+                SourceTimes::default(),
                 &ExpectedChecksums {
                     sha256: None,
                     sha1: None,
@@ -9844,6 +9913,7 @@ mod tests {
                 },
                 ConflictResolution::Overwrite,
                 false,
+                SourceTimes::default(),
                 &mut completed,
                 &mut failed,
                 &mut skipped,
@@ -11043,6 +11113,7 @@ mod tests {
                 "docker",
                 &list_path,
                 false,
+                SourceTimes::default(),
                 &ExpectedChecksums {
                     sha256: None,
                     sha1: None,
@@ -12645,6 +12716,7 @@ mod tests {
                     },
                     ConflictResolution::Skip,
                     false,
+                    SourceTimes::default(),
                     &mut c.0,
                     &mut c.1,
                     &mut c.2,
@@ -12716,6 +12788,7 @@ mod tests {
                 },
                 ConflictResolution::Skip,
                 false,
+                SourceTimes::default(),
                 &mut counters.0,
                 &mut counters.1,
                 &mut counters.2,
@@ -12931,6 +13004,7 @@ mod tests {
                     "debian",
                     path,
                     false,
+                    SourceTimes::default(),
                     &ExpectedChecksums {
                         sha256: None,
                         sha1: None,

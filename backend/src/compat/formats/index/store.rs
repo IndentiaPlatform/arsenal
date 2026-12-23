@@ -3,14 +3,18 @@
 //! storage API, plain content reads and copy/move see), marked
 //! [`props::GENERATED`].
 
+use std::sync::Arc;
+
 use axum::http::Method;
 use bytes::Bytes;
+use futures::stream::BoxStream;
 use uuid::Uuid;
 
 use crate::compat::lifecycle::guard;
 
 use crate::api::SharedState;
 use crate::services::artifact_service::ArtifactService;
+use crate::storage::StorageBackend;
 
 use super::props;
 
@@ -116,13 +120,45 @@ pub async fn put(
 /// The content of the live file at `path` of repository `key` (`None` when
 /// nothing is stored there).
 pub async fn read(state: &SharedState, key: &str, path: &str) -> Result<Option<Bytes>, String> {
+    let Some((storage, storage_key, _)) = locate(state, key, path).await? else {
+        return Ok(None);
+    };
+    storage
+        .get(&storage_key)
+        .await
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// [`read`] for a file of any size: its length and a stream of its content.
+pub async fn open(
+    state: &SharedState,
+    key: &str,
+    path: &str,
+) -> Result<Option<(u64, BoxStream<'static, crate::error::Result<Bytes>>)>, String> {
+    let Some((storage, storage_key, size)) = locate(state, key, path).await? else {
+        return Ok(None);
+    };
+    let stream = storage
+        .get_stream(&storage_key)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some((size, stream)))
+}
+
+/// The backend, storage key and size of the live file at `path`.
+async fn locate(
+    state: &SharedState,
+    key: &str,
+    path: &str,
+) -> Result<Option<(Arc<dyn StorageBackend>, String, u64)>, String> {
     let repo = state
         .create_repository_service()
         .get_by_key(key)
         .await
         .map_err(|e| e.to_string())?;
-    let storage_key: Option<String> = arsenal_store::query_scalar(
-        "SELECT storage_key FROM artifacts \
+    let row: Option<(String, i64)> = arsenal_store::query_as(
+        "SELECT storage_key, size_bytes FROM artifacts \
          WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
     .bind(repo.id)
@@ -130,17 +166,14 @@ pub async fn read(state: &SharedState, key: &str, path: &str) -> Result<Option<B
     .fetch_optional(&state.db)
     .await
     .map_err(|e| e.to_string())?;
-    let Some(storage_key) = storage_key else {
+    let Some((storage_key, size)) = row else {
         return Ok(None);
     };
     let storage = state
         .storage_for_repo(&repo.storage_location())
         .map_err(|e| e.to_string())?;
-    storage
-        .get(&storage_key)
-        .await
-        .map(Some)
-        .map_err(|e| e.to_string())
+    let size = u64::try_from(size).map_err(|e| e.to_string())?;
+    Ok(Some((storage, storage_key, size)))
 }
 
 /// Merge `block` into the `artifact_metadata` of the live file at `path`

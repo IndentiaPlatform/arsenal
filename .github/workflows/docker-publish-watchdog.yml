@@ -87,7 +87,7 @@ jobs:
   sweep:
     name: Cancel Docker Publish runs stuck waiting for a runner
     if: ${{ github.repository == 'IndentiaPlatform/arsenal' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read

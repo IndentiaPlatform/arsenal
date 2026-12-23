@@ -37,7 +37,39 @@ export type RepoSetup = {
   deployRepo?: string;
   /** Legacy `.npmrc` fragment from `GET /artifactory/api/npm/auth`. */
   npmAuth?: string;
+  /** Docker: the repository's own connector port (`dockerConnector` of its config). */
+  dockerConnector?: DockerConnector;
 };
+
+/**
+ * `dockerConnector` of a repository config (Arsenal extension): the plain-HTTP
+ * port a docker repository is served on, and the host clients reach it on when
+ * that is not the UI's host.
+ */
+export type DockerConnector = { port: number; host?: string | null; pathEnabled?: boolean };
+
+/** The connector of a repository config, when it has a valid one. */
+export function dockerConnectorOf(config: object | undefined): DockerConnector | undefined {
+  const c = (config as { dockerConnector?: unknown } | undefined)?.dockerConnector as Partial<DockerConnector> | undefined;
+  if (!c || typeof c.port !== "number" || !Number.isInteger(c.port) || c.port <= 0 || c.port > 65535) return undefined;
+  return { port: c.port, host: typeof c.host === "string" && c.host.trim() ? c.host.trim() : null, pathEnabled: c.pathEnabled === true };
+}
+
+/** `host[:port]` docker clients name, and the image prefix below it. */
+export function dockerRegistry(s: Pick<RepoSetup, "baseUrl" | "repo" | "repoUrl" | "dockerConnector">): {
+  host: string;
+  prefix: string;
+  insecure: boolean;
+} {
+  const c = s.dockerConnector;
+  if (c) {
+    const name = c.host ?? hostnameOf(s.baseUrl);
+    const host = `${name}:${c.port}`;
+    return { host, prefix: host, insecure: true };
+  }
+  const host = hostOf(serverOfUrl(s.repoUrl, s.baseUrl));
+  return { host, prefix: `${host}/${s.repo}`, insecure: false };
+}
 
 export type BuildsSetup = { baseUrl: string; user: string; token?: string; project?: string };
 
@@ -114,10 +146,23 @@ export const hostOf = (baseUrl: string) => {
   }
 };
 
+/** `scheme://host:port` → `host` (no port). */
+const hostnameOf = (baseUrl: string) => {
+  try {
+    return new URL(baseUrl).hostname;
+  } catch {
+    return baseUrl;
+  }
+};
+
+function serverOfUrl(repoUrl: string, baseUrl: string): string {
+  const i = repoUrl.lastIndexOf("/artifactory/");
+  return i > 0 ? repoUrl.slice(0, i) : baseUrl;
+}
+
 /** The repository URL's base (everything before `/artifactory/<repo>`), so API paths follow the member's server. */
 function serverOf(s: RepoSetup): string {
-  const i = s.repoUrl.lastIndexOf("/artifactory/");
-  return i > 0 ? s.repoUrl.slice(0, i) : s.baseUrl;
+  return serverOfUrl(s.repoUrl, s.baseUrl);
 }
 
 const api = (s: RepoSetup, kind: string) => `${serverOf(s)}/artifactory/api/${kind}/${s.repo}`;
@@ -238,10 +283,17 @@ password = ${tok}`,
 }
 
 function docker(s: RepoSetup, tok: string): Record<SetupTab, Snippet[]> {
-  const host = hostOf(serverOf(s));
-  const image = `${host}/${s.repo}/<image>:<tag>`;
+  const { host, prefix, insecure } = dockerRegistry(s);
+  const image = `${prefix}/<image>:<tag>`;
+  // A connector port speaks plain HTTP: the docker daemon must allow it.
+  const daemon: Snippet[] = insecure
+    ? [{ label: "/etc/docker/daemon.json", code: `{\n  "insecure-registries": ["${host}"]\n}` }]
+    : [];
   return {
-    configure: [{ label: "docker login", code: `echo '${tok}' | docker login ${host} --username ${s.user} --password-stdin` }],
+    configure: [
+      ...daemon,
+      { label: "docker login", code: `echo '${tok}' | docker login ${host} --username ${s.user} --password-stdin` },
+    ],
     resolve: [{ label: "docker pull", code: `docker pull ${image}` }],
     deploy: [{ label: "docker push", code: `docker tag <image>:<tag> ${image}\ndocker push ${image}` }],
   };

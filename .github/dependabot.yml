@@ -27,6 +27,12 @@ updates:
       - "registry/docker"
     commit-message:
       prefix: "chore"
+    # Node majors stay on the active LTS line by hand: Dependabot proposes
+    # every new major (it offered 22 -> 25, an odd release with a six-month
+    # life), and the web build is tested against the LTS only.
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
     groups:
       docker-images:
         patterns: ["*"]

@@ -185,14 +185,14 @@ serde_urlencoded = "0.7"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 tokio-stream = "0.1"
-bytes = "1.5"
+bytes = "1.9"
 
 # CLI
 clap = { version = "4.5", features = ["derive", "env"] }
 
 # WASM runtime
-wasmtime = { version = "36.0.22", features = ["component-model", "async"] }
-wasmtime-wasi = "36.0.22"
+wasmtime = { version = "36.0.25", features = ["component-model", "async"] }
+wasmtime-wasi = "36.0.25"
 
 # Git operations
 git2 = "0.21"

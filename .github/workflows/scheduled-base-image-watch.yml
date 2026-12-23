@@ -30,7 +30,7 @@ permissions:
 jobs:
   base-image-watch:
     name: Pinned base image watch
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: read

@@ -8,10 +8,11 @@ export function Brand() {
   );
 }
 
-export function Attribution() {
+/** The link to indentia.ai. The sign-in pages name the platform in full. */
+export function Attribution({ platform = false }: { platform?: boolean }) {
   return (
     <a className="ar-credit" href="https://indentia.ai" target="_blank" rel="noreferrer">
-      Indentia
+      {platform ? "Part of Indentia Platform" : "Indentia"}
     </a>
   );
 }

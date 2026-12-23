@@ -467,6 +467,40 @@ export const hubHandlers = [
     return new HttpResponse(null, { status: 204 });
   }),
 
+  http.get("*/api/models", () =>
+    HttpResponse.json([
+      {
+        id: "acme/tiny-llama",
+        modelId: "acme/tiny-llama",
+        author: "acme",
+        sha: commit,
+        lastModified: now,
+        private: false,
+        gated: false,
+        downloads: 1240,
+        likes: 42,
+        tags: ["llama", "dutch", "chat"],
+        pipeline_tag: "text-generation",
+        library_name: "transformers",
+        cardData: { license: "apache-2.0" },
+      },
+      {
+        id: "legacy/classic-model",
+        modelId: "legacy/classic-model",
+        author: "legacy",
+        sha: commit,
+        lastModified: now,
+        private: false,
+        gated: false,
+        downloads: 12,
+        likes: 1,
+        tags: ["classic"],
+        pipeline_tag: "text-generation",
+        library_name: "transformers",
+        cardData: { license: "mit" },
+      },
+    ]),
+  ),
   http.get("*/api/models/:ns/:name/refs", () => HttpResponse.json({ branches: [{ name: "main", ref: "refs/heads/main", targetCommit: commit }], tags: [], converts: [] })),
   http.get("*/api/models/:ns/:name/tree/:rev", ({ params }) => {
     const key = `${String(params.ns)}/${String(params.name)}`;

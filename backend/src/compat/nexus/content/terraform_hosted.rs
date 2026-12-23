@@ -627,12 +627,7 @@ async fn token(ctx: &Ctx<'_>, head: bool) -> Response {
 // ----------------------------------------------------------------- upload ----
 
 async fn read_body(request: Request) -> Result<Bytes, Response> {
-    #[allow(clippy::disallowed_methods)]
-    axum::body::to_bytes(request.into_body(), MAX_ARCHIVE)
-        .await
-        .map_err(|_| {
-            NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large").into_response()
-        })
+    super::held(request.into_body(), MAX_ARCHIVE).await
 }
 
 /// Stores `bytes` at `path` under the write policy, with `metadata`.

@@ -421,23 +421,14 @@ function MyAccess() {
   );
 }
 
-function ReaderCatalog() {
-  const me = useQuery(myGrants);
-  if (me.isPending) return <Loading />;
-  if (me.isError) return <ErrorState error={me.error} />;
-  const repos = (action: string) => me.data.grants.filter((g) => g.actions.includes(action)).map((g) => g.repository);
-  return <ModelsPage admin={false} readable={repos("read")} writable={repos("write")} />;
-}
-
 export function NativeWorkspace({ admin }: { admin: boolean }) {
   const { pathname, search } = useLocation();
   const nl = useI18n().locale === "nl";
   if (/^\/(organizations|containers|container-builds|usage-logs)(\/|$)/.test(pathname)) return <Containers />;
   if (admin && pathname === "/admin/oidc") return <NativeIdentity />;
   if (admin && pathname === "/admin/supply-chain") return <SupplyChain />;
-  if (admin && pathname === "/admin/jobs") return <Jobs />;
+  if (admin && pathname === "/admin/jobs") return <Jobs key={pathname + search} />;
   if (admin && pathname === "/admin/models") return <ModelsPage />;
-  if (pathname === "/models") return admin ? <ModelsPage /> : <ReaderCatalog />;
   if (pathname === "/profile") return <MyAccess />;
   if (
     ["/", "/search", "/artifacts", "/repositories"].includes(pathname) ||

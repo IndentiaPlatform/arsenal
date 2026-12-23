@@ -694,12 +694,55 @@ pub async fn get_one(
     if !crate::compat::auth::may_access_repo(&state, &user, repo.id, "read").await? {
         return Err(missing(&key));
     }
+    let side = crate::compat::nexus::repos::store::load(&state.db, repo.id)
+        .await
+        .ok()
+        .flatten();
+    let docker_stats =
+        if crate::services::repository_service::format_handler_key(&repo.format) == "oci" {
+            crate::compat::oci_storage::counts(&state, repo.id).await
+        } else {
+            None
+        };
     let mut view = view_of(&state, repo).await?;
     if !crate::compat::auth::is_unscoped_admin(&user) {
         let readable = readable_member_keys(&state, &service, &user, &view.members).await?;
         view.confine_to_reader(|k| readable.contains(k));
     }
-    Ok(Json(view.render()))
+    let mut body = view.render();
+    let host = std::env::var(DOCKER_CONNECTOR_HOST_ENV).ok();
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(connector) = side.and_then(|s| docker_connector(&s.document, host.as_deref())) {
+            obj.insert("dockerConnector".into(), connector);
+        }
+        if let Some((images, tags)) = docker_stats {
+            obj.insert(
+                "dockerStats".into(),
+                json!({ "images": images, "tags": tags }),
+            );
+        }
+    }
+    Ok(Json(body))
+}
+
+/// The host (name or address, without port) docker clients reach the
+/// per-repository connector ports on, when it differs from the host the UI
+/// is served from (a reverse proxy that only forwards 443, for example).
+pub const DOCKER_CONNECTOR_HOST_ENV: &str = "DOCKER_CONNECTOR_HOST";
+
+/// Arsenal extension of the repository document: the connector a docker
+/// repository with its own `docker.httpPort` is served on, so a client
+/// setup names `<host>:<port>/<image>` instead of a repository path the
+/// main port does not serve for it. `host` is [`DOCKER_CONNECTOR_HOST_ENV`]
+/// when set; without it the UI uses its own host name.
+fn docker_connector(document: &Value, host: Option<&str>) -> Option<Value> {
+    let port = crate::compat::nexus::docker::connectors::http_port(document)?;
+    let path_enabled = document
+        .pointer("/docker/pathEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let host = host.map(str::trim).filter(|h| !h.is_empty());
+    Some(json!({ "port": port, "host": host, "pathEnabled": path_enabled }))
 }
 
 /// R28: the members of a virtual that `user` may read (a member that
@@ -822,6 +865,29 @@ pub async fn configurations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_connector_names_the_port_and_the_configured_host() {
+        let doc = json!({"docker": {"httpPort": 5000, "pathEnabled": false}});
+        assert_eq!(
+            docker_connector(&doc, None),
+            Some(json!({"port": 5000, "host": null, "pathEnabled": false}))
+        );
+        assert_eq!(
+            docker_connector(&doc, Some(" 10.0.0.5 ")),
+            Some(json!({"port": 5000, "host": "10.0.0.5", "pathEnabled": false}))
+        );
+        assert_eq!(
+            docker_connector(&doc, Some("")).unwrap()["host"],
+            Value::Null
+        );
+        // No connector port: the repository is served on its path only.
+        assert_eq!(
+            docker_connector(&json!({"docker": {"pathEnabled": true}}), None),
+            None
+        );
+        assert_eq!(docker_connector(&json!({}), None), None);
+    }
 
     #[test]
     fn credential_changes() {

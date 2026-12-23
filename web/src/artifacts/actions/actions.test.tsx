@@ -76,7 +76,7 @@ describe("item actions model", () => {
   });
 
   it("gives the file browser a download URL for its context menu", () => {
-    const adapter = createRepoAdapter(toSummary(mockRepos[0]), { uncached: "(not cached)" });
+    const adapter = createRepoAdapter(toSummary(mockRepos[0]), { uncached: "(not cached)", timeout: "timed out" });
     expect(adapter.capabilities.download).toBe(true);
     expect(adapter.capabilities.delete).toBe(false);
     expect(adapter.downloadUrl?.({ id: "x", name: "demo.jar", kind: "file", path: "/org/demo.jar" })).toBe(

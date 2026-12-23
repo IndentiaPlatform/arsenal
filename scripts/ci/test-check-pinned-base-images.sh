@@ -33,7 +33,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD="$HERE/check-pinned-base-images.sh"
 
-TRIVY_IMAGE='aquasecurity/trivy'
+TRIVY_IMAGE='ghcr.io/artifact-keeper/trivy'
 R1='sha256:37317c08e42f6202ea5087f800739d0943cf8f17749a0a14b86951c5986b0c39'
 R2='sha256:279d5967de9267732bc7e55b82942772c62df639978edb43882544a13150651c'
 

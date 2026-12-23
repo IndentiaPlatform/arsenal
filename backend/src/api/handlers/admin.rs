@@ -29,6 +29,9 @@ use crate::services::backup_service::{
     BackupService, BackupStatus, BackupType, CreateBackupRequest as ServiceCreateBackup,
     RestoreOptions,
 };
+use crate::services::oci_source_metadata::{
+    run_oci_metadata_backfill, BackfillOptions, BackfillReport,
+};
 use crate::services::storage_service::StorageService;
 
 /// Create admin routes
@@ -58,6 +61,14 @@ pub fn router() -> Router<SharedState> {
         .route("/downloads/by-ip/{ip}", get(list_downloads_by_ip))
         .route("/downloads/by-user/{user_id}", get(list_downloads_by_user))
         .route("/cleanup", post(run_cleanup))
+        .route(
+            "/migrations/backfill-source-metadata",
+            post(backfill_source_metadata),
+        )
+        .route(
+            "/migrations/backfill-source-metadata/status",
+            get(source_metadata_backfill_status),
+        )
         .route("/reindex", post(trigger_reindex))
         .route("/packages/backfill", post(backfill_packages))
         .route("/rescan-for-inventory", post(rescan_for_inventory))
@@ -3041,6 +3052,189 @@ pub async fn delete_proxy_scan_verdicts(
     }))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SourceMetadataBackfillRequest {
+    /// Restrict the backfill to one repository key (optional).
+    pub repository_key: Option<String>,
+    /// Source registry URL stamped on the migration origin and metadata.
+    pub source_url: Option<String>,
+    /// Source system name recorded in the metadata document (e.g. `quay`, `nexus`).
+    pub source_type: Option<String>,
+    /// Count candidates without writing anything.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Concurrent storage reads (default 8, clamped 1..=64).
+    pub concurrency: Option<usize>,
+    /// Artifact rows per transaction (default 128, clamped 1..=1000).
+    pub batch_size: Option<usize>,
+    /// Stop after this many candidate artifact rows (optional).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SourceMetadataBackfillStartResponse {
+    pub started: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SourceMetadataBackfillStatusResponse {
+    pub running: bool,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub last_report: Option<BackfillReport>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct SourceMetadataBackfillState {
+    running: bool,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    last_report: Option<BackfillReport>,
+    last_error: Option<String>,
+}
+
+static SOURCE_METADATA_BACKFILL: OnceLock<std::sync::Mutex<SourceMetadataBackfillState>> =
+    OnceLock::new();
+
+fn source_metadata_backfill_state() -> &'static std::sync::Mutex<SourceMetadataBackfillState> {
+    SOURCE_METADATA_BACKFILL
+        .get_or_init(|| std::sync::Mutex::new(SourceMetadataBackfillState::default()))
+}
+
+fn render_source_metadata_backfill_status(
+    state: &SourceMetadataBackfillState,
+) -> SourceMetadataBackfillStatusResponse {
+    SourceMetadataBackfillStatusResponse {
+        running: state.running,
+        started_at: state.started_at.clone(),
+        finished_at: state.finished_at.clone(),
+        last_report: state.last_report.clone(),
+        last_error: state.last_error.clone(),
+    }
+}
+
+/// Start the one-off backfill of source metadata onto already-imported OCI
+/// artifacts (created_at from OCI `config.created`, labels/annotations,
+/// migration metadata document and a `hosted` -> `migration` origin stamp).
+/// Readable manifests without OCI config metadata still get the migration
+/// document and origin stamp so repeated runs progress past them.
+/// Admin only; runs in the background and returns 202.
+#[utoipa::path(
+    post,
+    path = "/migrations/backfill-source-metadata",
+    context_path = "/api/v1/admin",
+    tag = "admin",
+    request_body = SourceMetadataBackfillRequest,
+    responses(
+        (status = 202, description = "Backfill started", body = SourceMetadataBackfillStartResponse),
+        (status = 401, description = "Admin privileges required"),
+        (status = 409, description = "A backfill is already running")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn backfill_source_metadata(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Json(req): Json<SourceMetadataBackfillRequest>,
+) -> Result<(
+    axum::http::StatusCode,
+    Json<SourceMetadataBackfillStartResponse>,
+)> {
+    if !auth.is_admin {
+        return Err(AppError::Unauthorized(
+            "Admin privileges required".to_string(),
+        ));
+    }
+    {
+        let mut guard = source_metadata_backfill_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.running {
+            return Err(AppError::Conflict(
+                "A source-metadata backfill is already running".to_string(),
+            ));
+        }
+        guard.running = true;
+        guard.started_at = Some(chrono::Utc::now().to_rfc3339());
+        guard.finished_at = None;
+        guard.last_error = None;
+    }
+
+    let options = BackfillOptions {
+        repository_key: req.repository_key,
+        source_url: req.source_url,
+        source_type: req.source_type,
+        dry_run: req.dry_run,
+        concurrency: req.concurrency.unwrap_or(8),
+        batch_size: req.batch_size.unwrap_or(128),
+        limit: req.limit,
+    }
+    .normalized();
+    let db = state.db.clone();
+    let registry = state.storage_registry.clone();
+    tokio::spawn(async move {
+        let result = run_oci_metadata_backfill(&db, registry, &options).await;
+        let mut guard = source_metadata_backfill_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.running = false;
+        guard.finished_at = Some(chrono::Utc::now().to_rfc3339());
+        match result {
+            Ok(report) => {
+                tracing::info!(
+                    updated = report.artifacts_updated,
+                    scanned = report.artifacts_scanned,
+                    failed = report.artifacts_failed,
+                    dry_run = report.dry_run,
+                    "source-metadata backfill complete"
+                );
+                guard.last_report = Some(report);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "source-metadata backfill failed");
+                guard.last_error = Some(e.to_string());
+            }
+        }
+    });
+
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(SourceMetadataBackfillStartResponse {
+            started: true,
+            message: "Source-metadata backfill started in the background".to_string(),
+        }),
+    ))
+}
+
+/// Status / last result of the source-metadata backfill. Admin only.
+#[utoipa::path(
+    get,
+    path = "/migrations/backfill-source-metadata/status",
+    context_path = "/api/v1/admin",
+    tag = "admin",
+    responses(
+        (status = 200, description = "Backfill status", body = SourceMetadataBackfillStatusResponse),
+        (status = 401, description = "Admin privileges required")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn source_metadata_backfill_status(
+    State(_state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+) -> Result<Json<SourceMetadataBackfillStatusResponse>> {
+    if !auth.is_admin {
+        return Err(AppError::Unauthorized(
+            "Admin privileges required".to_string(),
+        ));
+    }
+    let guard = source_metadata_backfill_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(Json(render_source_metadata_backfill_status(&guard)))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -3064,6 +3258,8 @@ pub async fn delete_proxy_scan_verdicts(
         list_downloads_by_ip,
         list_downloads_by_user,
         run_cleanup,
+        backfill_source_metadata,
+        source_metadata_backfill_status,
         trigger_reindex,
         backfill_packages,
         rescan_for_inventory,
@@ -3105,6 +3301,10 @@ pub async fn delete_proxy_scan_verdicts(
         DownloadListResponse,
         CleanupRequest,
         CleanupResponse,
+        SourceMetadataBackfillRequest,
+        SourceMetadataBackfillStartResponse,
+        SourceMetadataBackfillStatusResponse,
+        BackfillReport,
         ReindexResponse,
         PackagesBackfillQuery,
         PackagesBackfillResponse,
@@ -4222,7 +4422,7 @@ mod tests {
                 Err(e)
                     if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("40001") =>
                 {
-                    continue
+                    continue;
                 }
                 Err(e) => panic!("proxy stats snapshot failed: {e}"),
             }

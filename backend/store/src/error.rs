@@ -56,7 +56,7 @@ pub enum Error {
     InvalidSavePointStatement,
     #[error("type named {type_name} not found")]
     TypeNotFound { type_name: String },
-    #[error("{0}")]
+    #[error("database driver error: {0}")]
     AnyDriverError(BoxErr),
     #[error("store protocol: {0}")]
     Protocol(String),

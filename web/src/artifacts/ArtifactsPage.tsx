@@ -15,6 +15,7 @@ import type { MessageKey } from "../i18n/messages";
 import {
   cacheRepo,
   createRepoAdapter,
+  LIST_TIMEOUT_MS,
   createTrashAdapter,
   folderPath,
   repoClass,
@@ -112,6 +113,7 @@ export function ArtifactsPage() {
   }, [all, q, cls, pkg]);
 
   const uncached = t("artifacts.uncached");
+  const timeout = t("artifacts.listTimeout", { seconds: String(LIST_TIMEOUT_MS / 1000) });
   // The repository being browsed stays in the sidebar even when filtered out.
   const listed = useMemo(
     () => (current && !inTrash && !shown.includes(current) ? [current, ...shown] : shown),
@@ -120,10 +122,10 @@ export function ArtifactsPage() {
   const trashLabel = t("trash.title");
   const adapters = useMemo(
     () => [
-      ...listed.filter((r) => r.key !== TRASH_REPO).map((r) => createRepoAdapter(r, { uncached })),
+      ...listed.filter((r) => r.key !== TRASH_REPO).map((r) => createRepoAdapter(r, { uncached, timeout })),
       ...(trashOn ? [createTrashAdapter(trashLabel)] : []),
     ],
-    [listed, uncached, trashOn, trashLabel],
+    [listed, uncached, timeout, trashOn, trashLabel],
   );
 
   const labels = useMemo(

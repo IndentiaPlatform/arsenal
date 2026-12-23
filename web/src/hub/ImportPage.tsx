@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { Alert, AlertDescription, AlertTitle } from "@indentia/ui/primitives/alert";
 import { Badge } from "@indentia/ui/primitives/badge";
@@ -545,9 +545,9 @@ function S3ImportForm({ onStarted }: { onStarted: () => void }) {
   );
 }
 
-function HfImportForm({ onStarted }: { onStarted: () => void }) {
+function HfImportForm({ onStarted, initialUrl = "" }: { onStarted: () => void; initialUrl?: string }) {
   const nl = useI18n().locale === "nl";
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl);
   const [token, setToken] = useState("");
   const [namespace, setNamespace] = useState("");
   const [name, setName] = useState("");
@@ -771,7 +771,9 @@ function HfImportForm({ onStarted }: { onStarted: () => void }) {
 export function ImportPage() {
   const nl = useI18n().locale === "nl";
   const client = useQueryClient();
-  const [tab, setTab] = useState<"s3" | "hf">("s3");
+  const [searchParams] = useSearchParams();
+  const initialUrl = searchParams.get("url") ?? "";
+  const [tab, setTab] = useState<"s3" | "hf">(initialUrl ? "hf" : "s3");
   const jobs = useQuery({ queryKey: ["hub-imports"], queryFn: () => hub.imports.list() });
   const onStarted = () => void client.invalidateQueries({ queryKey: ["hub-imports"] });
   return (
@@ -801,7 +803,7 @@ export function ImportPage() {
           </TabsTrigger>
         </TabsList>
       </Tabs>
-      {tab === "s3" ? <S3ImportForm onStarted={onStarted} /> : <HfImportForm onStarted={onStarted} />}
+      {tab === "s3" ? <S3ImportForm onStarted={onStarted} /> : <HfImportForm onStarted={onStarted} initialUrl={initialUrl} />}
       <ImportJobs />
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <Boxes size={13} />

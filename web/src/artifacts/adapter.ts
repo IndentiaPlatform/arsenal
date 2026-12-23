@@ -67,15 +67,44 @@ function node(repo: string, dir: string, uri: string, folder: boolean, extra: Pa
   };
 }
 
-async function listStorage(repo: string, dir: string): Promise<FileNode[]> {
-  const item = await artifactory.storage(repo, trimSlashes(dir));
+/** How long one folder listing may take before the browser shows an error with a retry. */
+export const LIST_TIMEOUT_MS = 45_000;
+
+/** A folder listing that did not answer within {@link LIST_TIMEOUT_MS}. */
+export class ListTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ListTimeoutError";
+  }
+}
+
+/**
+ * Run `call` with a signal that aborts after `ms`. A call cut off that way
+ * rejects with a {@link ListTimeoutError} carrying `message`, so the browser
+ * shows its error state (with a retry) instead of loading rows forever.
+ */
+export async function withTimeout<T>(call: (signal: AbortSignal) => Promise<T>, ms: number, message: string): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await call(controller.signal);
+  } catch (e) {
+    if (controller.signal.aborted) throw new ListTimeoutError(message);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function listStorage(repo: string, dir: string, signal?: AbortSignal): Promise<FileNode[]> {
+  const item = await artifactory.storage(repo, trimSlashes(dir), signal);
   return (item.children ?? []).map((c) => node(repo, dir, c.uri, c.folder));
 }
 
-async function listRemote(key: string, dir: string, uncachedSuffix: string): Promise<FileNode[]> {
+async function listRemote(key: string, dir: string, uncachedSuffix: string, signal?: AbortSignal): Promise<FileNode[]> {
   const [cached, upstream] = await Promise.allSettled([
-    listStorage(cacheRepo(key), dir),
-    artifactory.fileList(key, trimSlashes(dir)),
+    listStorage(cacheRepo(key), dir, signal),
+    artifactory.fileList(key, trimSlashes(dir), signal),
   ]);
   const nodes = new Map<string, FileNode>();
   if (cached.status === "fulfilled") {
@@ -102,11 +131,20 @@ async function listRemote(key: string, dir: string, uncachedSuffix: string): Pro
   return [...nodes.values()];
 }
 
-export type AdapterLabels = { uncached: string };
+export type AdapterLabels = {
+  uncached: string;
+  /** Error text of a listing that timed out. */
+  timeout: string;
+};
 
 export function createRepoAdapter(repo: RepositorySummary, labels: AdapterLabels): FileSystemAdapter {
   const remote = repoClass(repo) === "remote";
-  const list = (dir: string) => (remote ? listRemote(repo.key, dir, labels.uncached) : listStorage(repo.key, dir));
+  const list = (dir: string) =>
+    withTimeout(
+      (signal) => (remote ? listRemote(repo.key, dir, labels.uncached, signal) : listStorage(repo.key, dir, signal)),
+      LIST_TIMEOUT_MS,
+      labels.timeout,
+    );
   return {
     id: repo.key,
     label: repo.key,

@@ -309,6 +309,7 @@ async fn recipe_search(
         return latest;
     }
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: the `latest` revision document (JSON), capped at MAX_DOC (1 MiB) (#1608)
     let body = match axum::body::to_bytes(latest.into_body(), MAX_DOC).await {
         Ok(b) => b,
         Err(_) => return html(StatusCode::NOT_FOUND, false),
@@ -428,6 +429,7 @@ pub async fn finish_read(method: &Method, path: &str, mut response: Response) ->
     }
     let (mut parts, body) = response.into_parts();
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a revision-list document (JSON), capped at MAX_DOC (1 MiB) (#1608)
     let Ok(bytes) = axum::body::to_bytes(body, MAX_DOC).await
     else {
         return html(StatusCode::INTERNAL_SERVER_ERROR, false);
@@ -528,13 +530,9 @@ async fn v1_upload(ctx: &Ctx<'_>, file: &str, request: Request) -> Response {
     ) {
         return refusal;
     }
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(request.into_body(), MAX_V1_FILE).await {
+    let body = match super::held(request.into_body(), MAX_V1_FILE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let segs: Vec<&str> = file.split('/').collect();
     let stored = StoredFile {

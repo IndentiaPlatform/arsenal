@@ -1,6 +1,9 @@
 import { screen } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
 import userEvent from "@testing-library/user-event";
 import { expect, it } from "vitest";
+import { server } from "../mocks/server";
+import { mockUser } from "../mocks/data";
 import { renderApp } from "../test/render";
 
 it("lists hub models and opens the model detail with README and quants", async () => {
@@ -49,4 +52,12 @@ it("previews and starts S3 and Hugging Face imports", async () => {
   expect(await screen.findByText("deepseek-ai/DeepSeek-V4.1-Flash-1214")).toBeInTheDocument();
   const start = await screen.findByRole("button", { name: /Download into Arsenal/ });
   expect(start).toBeEnabled();
+});
+
+it("uses the hub pages inside the native runtime shell", async () => {
+  server.use(http.get("*/api/v1/auth/me", () => HttpResponse.json({ ...mockUser, runtime: "indentiadb" })));
+  renderApp("/models");
+  expect(await screen.findByText("acme/tiny-llama")).toBeInTheDocument();
+  expect(await screen.findByText("legacy/classic-model")).toBeInTheDocument();
+  expect(screen.queryByText("Model catalog")).not.toBeInTheDocument();
 });

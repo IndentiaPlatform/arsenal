@@ -269,6 +269,7 @@ export function GovernancePage() {
                   </Button>
                   <Evaluation
                     app={app.key}
+                    project={project}
                     onComplete={() => {
                       setSelectedApp(app.key);
                       setStatusMsg("Manual evaluation recorded.");

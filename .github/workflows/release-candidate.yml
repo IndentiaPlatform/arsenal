@@ -199,7 +199,7 @@ jobs:
   # ── which commit, which version ──────────────────────────────────────────────
   resolve:
     name: Resolve the commit and its version
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -443,7 +443,7 @@ jobs:
   warm-cli-caches:
     name: Dispatch the CLI build cache warm-up
     needs: resolve
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     continue-on-error: true
     permissions:
@@ -474,7 +474,7 @@ jobs:
   publish:
     name: Wait for a successful Docker Publish run
     needs: resolve
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Docker Publish for a fresh main commit can take 60-90 minutes on a cold
     # cache (see resolve-candidate-digest in release.yml); this follows it.
     timeout-minutes: 130
@@ -576,7 +576,7 @@ jobs:
     # After `publish` (#4372): preflight check 3 audits the Docker Publish run
     # for this commit, so it must not be dispatched while that run is pending.
     needs: [resolve, publish]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -646,7 +646,7 @@ jobs:
   bookkeeping:
     name: Release bookkeeping for the commit
     needs: resolve
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -816,7 +816,7 @@ jobs:
   images:
     name: Resolve the commit's published images
     needs: [resolve, publish]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # The wait for Docker Publish is the `publish` job's; once it is green
     # these steps are registry reads (~20s on the 1.11.2 candidate).
     timeout-minutes: 20
@@ -971,7 +971,7 @@ jobs:
   record:
     name: Record what this candidate tests
     needs: [resolve, bookkeeping, images]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read    # this run's referenced release-gate.yml commit
@@ -1189,7 +1189,7 @@ jobs:
     name: Refuse a re-run of the gate
     needs: [resolve, release-gate]
     if: ${{ !cancelled() && fromJSON(github.run_attempt) > 1 && needs.release-gate.result != 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions: {}
     steps:
       - name: Explain
@@ -1213,7 +1213,7 @@ jobs:
           && needs.images.result == 'success'
           && needs.record.result == 'success'
           && needs.release-gate.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read

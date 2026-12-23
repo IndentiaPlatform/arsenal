@@ -42,6 +42,7 @@ use crate::compat::nexus::auth::NexusPrincipal;
 use crate::compat::nexus::error::NexusError;
 use crate::compat::nexus::repos::formats::NexusType;
 use crate::compat::nexus::repos::handlers::{self, Resolved};
+use crate::compat::spool;
 
 use super::nuget_meta::{self as meta, Package, Urls};
 use super::nuget_symbols as sym;
@@ -985,15 +986,14 @@ async fn package_part(content_type: &str, body: Bytes) -> Option<(Option<String>
     if !content_type.to_ascii_lowercase().contains("multipart/") {
         return Some((None, body));
     }
-    let boundary = multer::parse_boundary(content_type).ok()?;
-    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
+    let max = body.len();
+    let mut mp = spool::multipart(content_type, body)?;
     while let Ok(Some(field)) = mp.next_field().await {
         let file = field.file_name().map(str::to_string);
         if file.is_none() && field.name() != Some("package") {
             continue;
         }
-        let bytes = field.bytes().await.ok()?;
+        let bytes = spool::hold_stream(field, max).await.ok()?;
         return Some((file, bytes));
     }
     None
@@ -1025,14 +1025,9 @@ async fn push(ctx: &Ctx<'_>, symbols_route: bool, request: Request) -> Response 
         return NexusError::html(StatusCode::UNAUTHORIZED).into_response();
     };
     let (parts, body) = request.into_parts();
-    // A package is read whole to look inside before it is stored.
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(body, MAX_PACKAGE).await {
+    let body = match super::held(body, MAX_PACKAGE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let content_type = parts
         .headers
