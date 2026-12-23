@@ -187,16 +187,17 @@ impl Context {
         }
     }
     fn resolve(&self, from: Option<&str>, field: &str) -> Result<Cell> {
-        for b in self.bindings.iter().rev() {
-            if let Some(alias) = from
-                && !b.alias.eq_ignore_ascii_case(alias)
-                && !CAT
-                    .tables
-                    .get(alias)
-                    .is_some_and(|t| Arc::ptr_eq(&t.fields, &b.names))
-            {
-                continue;
-            }
+        // An alias hides the table name, so in `FROM t ... (SELECT ... FROM t s
+        // WHERE s.id <> t.id)` the name `t` is the outer row. A table name
+        // finds an aliased row only when nothing goes by that name.
+        let named = |b: &&Binding| from.is_none_or(|a| b.alias.eq_ignore_ascii_case(a));
+        let base = from
+            .and_then(|a| CAT.tables.get(a))
+            .map(|table| &table.fields);
+        let aliased = |b: &&Binding| base.is_some_and(|fields| Arc::ptr_eq(fields, &b.names));
+        for b in (self.bindings.iter().rev().filter(named))
+            .chain(self.bindings.iter().rev().filter(aliased))
+        {
             if field.eq_ignore_ascii_case("rowid") && b.id.is_some() {
                 return Ok(b.id.encode());
             }
@@ -373,6 +374,16 @@ impl Engine {
                 rows: vec![],
                 changes: 0,
             });
+        }
+        // PostgreSQL has no NUL in text. Callers rely on the refusal.
+        if args
+            .iter()
+            .any(|v| matches!(v, Cell::Text(s) if s.contains('\0')))
+        {
+            return Err(Error::fault(
+                "22021",
+                "invalid byte sequence for encoding \"UTF8\": 0x00",
+            ));
         }
         let stmt = one(sql)?;
         let n = Self::arity(&stmt);

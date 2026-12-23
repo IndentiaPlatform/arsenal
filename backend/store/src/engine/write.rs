@@ -63,18 +63,27 @@ fn applies(key: &Key, conflict: &OnConflict) -> bool {
         }
     }
 }
-fn violation(key: &Key, table: &str) -> Error {
-    let cols = key
-        .columns
-        .iter()
-        .map(|k| format!("{table}.{}", name(k)))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Callers recognise a conflict by PostgreSQL's words, so report it in them.
+fn violation(key: &Key) -> Error {
     Error::constraint(
         "23505",
         &key.name,
-        &format!("UNIQUE constraint failed: {cols}"),
+        &format!(
+            "duplicate key value violates unique constraint \"{}\"",
+            key.name
+        ),
     )
+}
+/// A text literal written to a `bytea` column holds hex digits after `\x`.
+fn column_value(table: &str, field: &str, v: Cell) -> Result<Cell> {
+    let Cell::Text(s) = &v else { return Ok(v) };
+    if crate::archive::SCHEMA[table].get(field).map(String::as_str) != Some("bytea") {
+        return Ok(v);
+    }
+    Ok(Cell::Blob(match s.strip_prefix("\\x") {
+        Some(digits) => hex::decode(digits).map_err(invalid)?,
+        None => s.clone().into_bytes(),
+    }))
 }
 impl Engine {
     fn check_row(&mut self, table: &str, b: &Binding) -> Result<()> {
@@ -130,7 +139,7 @@ impl Engine {
                 if let Some(value) = self.key(&b, key)?
                     && maps[i].insert(read::tuple_key(&value)?, id).is_some()
                 {
-                    return Err(violation(key, table));
+                    return Err(violation(key));
                 }
             }
         }
@@ -219,7 +228,7 @@ impl Engine {
                         if let Some(v) = self.key(&b, key)?
                             && !sets[i].insert(read::tuple_key(&v)?)
                         {
-                            return Err(violation(key, table));
+                            return Err(violation(key));
                         }
                     }
                 }
@@ -440,7 +449,11 @@ impl Engine {
                 self.fresh(t)?
             };
             for (&pos, v) in cols.iter().zip(data.iter()) {
-                Arc::make_mut(&mut b.row)[pos] = v.clone()
+                Arc::make_mut(&mut b.row)[pos] = if view.is_some() {
+                    v.clone()
+                } else {
+                    column_value(t, &names[pos], v.clone())?
+                }
             }
             if view.is_some() {
                 self.fire(t, "INSTEAD OF", "INSERT", None, Some(&b), &[])?;
@@ -451,10 +464,10 @@ impl Engine {
             self.check_row(t, &b)?;
             if let Some((key, existing)) = self.conflict(t, &b, None)? {
                 let Some(OnInsert::OnConflict(on)) = &i.on else {
-                    return Err(violation(key, t));
+                    return Err(violation(key));
                 };
                 if !applies(key, on) {
-                    return Err(violation(key, t));
+                    return Err(violation(key));
                 }
                 let OnConflictAction::DoUpdate(change) = &on.action else {
                     continue;
@@ -475,9 +488,10 @@ impl Engine {
                 if !self.replay && !self.state.deferred {
                     self.references(t, &b)?
                 }
+                self.fire(t, "AFTER", "INSERT", None, Some(&b), &[])?;
+                let b = self.settled(t, b)?;
                 self.inserted = true;
                 self.returning(&mut result, i.returning.as_deref(), &b)?;
-                self.fire(t, "AFTER", "INSERT", None, Some(&b), &[])?;
             }
         }
         Ok(result)
@@ -498,11 +512,21 @@ impl Engine {
             let k = name(k);
             let field = k.rsplit('.').next().unwrap();
             let i = position(&old.names, field)?;
-            Arc::make_mut(&mut next.row)[i] = self.eval(c, &a.value)?;
+            Arc::make_mut(&mut next.row)[i] = column_value(t, field, self.eval(c, &a.value)?)?;
             changed.push(field.to_string());
         }
         self.replace(t, old, &next, &changed)?;
-        Ok(next)
+        self.settled(t, next)
+    }
+    /// The row as its own table's rules left it. Most of those rules replace
+    /// PostgreSQL `BEFORE` triggers, whose changes `RETURNING` reports.
+    fn settled(&self, t: &str, mut b: Binding) -> Result<Binding> {
+        if let Some(id) = b.id
+            && let Some(row) = self.state.rows(t)?.get(&id)
+        {
+            b.row = row.clone()
+        }
+        Ok(b)
     }
     fn replace(
         &mut self,
@@ -514,7 +538,7 @@ impl Engine {
         self.fire(t, "BEFORE", "UPDATE", Some(old), Some(next), changed)?;
         self.check_row(t, next)?;
         if let Some((key, _)) = self.conflict(t, next, old.id)? {
-            return Err(violation(key, t));
+            return Err(violation(key));
         }
         self.write_row(t, old.id.unwrap(), Some(next))?;
         if !self.state.deferred {

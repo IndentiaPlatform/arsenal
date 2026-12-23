@@ -510,6 +510,10 @@ impl Engine {
                 return Ok((count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).encode());
             }
         }
+        // `to_jsonb` of a document or an array column is that document.
+        if key == "json_quote" && !vs[0].null() && scalar::document(c, input[0]) {
+            return Ok(scalar::json_value(&vs[0])?.to_string().encode());
+        }
         scalar::apply(&key, &vs, &input)
     }
 }

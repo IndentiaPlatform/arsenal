@@ -1169,3 +1169,187 @@ fn jsonb_set_follows_the_path_and_keeps_documents() {
         .get(0);
     assert_eq!(none, None);
 }
+
+#[test]
+fn a_unique_violation_is_reported_in_postgres_words() {
+    let mut v = View::new().unwrap();
+    repository(&mut v, "docker");
+    let err = v
+        .run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('Other','pkg','local','npm','/data','private')", vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "error returned from database: duplicate key value violates unique constraint \"repositories_key_key\""
+    );
+    assert_eq!(
+        err.as_database_error().unwrap().constraint(),
+        Some("repositories_key_key")
+    );
+}
+
+/// The lease is set by a rule on `recorded_at`. A claim that got the old lease
+/// back could never release it, so uploads of that content were refused.
+#[test]
+fn returning_shows_what_the_tables_own_rules_changed() {
+    let mut v = View::new().unwrap();
+    let mut lease = |sql: &str, args| -> chrono::DateTime<chrono::Utc> {
+        v.run(sql, args).unwrap().rows[0].get(0)
+    };
+    let first = lease(
+        "INSERT INTO oci_gc_candidates (storage_key, storage_backend, recorded_at) \
+         VALUES ('k','filesystem', NOW() - INTERVAL '3 days') RETURNING leased_at",
+        vec![],
+    );
+    let claimed = lease(
+        "UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = 'k' RETURNING leased_at",
+        vec![],
+    );
+    assert!(claimed > first);
+    let released = v
+        .run(
+            "UPDATE oci_gc_candidates SET leased_at = NULL WHERE leased_at = $1",
+            vec![claimed.encode()],
+        )
+        .unwrap();
+    assert_eq!(released.changes, 1);
+}
+
+#[test]
+fn timestamps_in_an_array_equal_stored_timestamps() {
+    let mut v = View::new().unwrap();
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    v.run(
+        "INSERT INTO compat_build_info (name, number, started, body) VALUES ('b','7',$1,'{}')",
+        vec![at.encode()],
+    )
+    .unwrap();
+    let moved = v
+        .run(
+            "UPDATE compat_build_info SET name = 'c' WHERE (number, started) IN \
+             (SELECT * FROM unnest($1::text[], $2::timestamptz[])) RETURNING number",
+            vec![vec!["7".to_string()].encode(), vec![at].encode()],
+        )
+        .unwrap();
+    assert_eq!(moved.rows.len(), 1);
+    let stale = v
+        .run(
+            "SELECT count(*) FROM compat_build_info i CROSS JOIN \
+             (SELECT * FROM unnest($1::text[], $2::timestamptz[]) AS b(kind, built_at)) b \
+             WHERE i.started < b.built_at",
+            vec![vec!["x".to_string()].encode(), vec![at].encode()],
+        )
+        .unwrap();
+    assert_eq!(stale.rows[0].get::<i64, _>(0), 0);
+}
+
+#[test]
+fn an_array_column_and_a_json_argument_nest_as_documents() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "pacman");
+    let id = package(&mut v, &repo, "p.pkg").unwrap();
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+         SELECT id, 'pacman', jsonb_build_object('parts', $2::jsonb) FROM artifacts WHERE id = $1",
+        vec![
+            id.encode(),
+            serde_json::json!([{"storageKey": "g"}]).encode(),
+        ],
+    )
+    .unwrap();
+    v.run(
+        "INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)",
+        vec![id.encode(), vec!["usr/".to_string()].encode()],
+    )
+    .unwrap();
+    let row = v
+        .run(
+            "SELECT am.metadata || jsonb_build_object('files', to_jsonb(fl.files)), \
+                    am.metadata->'parts' @> jsonb_build_array(jsonb_build_object('storageKey', am.k)) \
+             FROM (SELECT artifact_id, metadata, 'g' AS k FROM artifact_metadata) am \
+             JOIN pacman_file_lists fl ON fl.artifact_id = am.artifact_id",
+            vec![],
+        );
+    let joined = v
+        .run(
+            "SELECT am.metadata || jsonb_build_object('files', to_jsonb(fl.files)) \
+             FROM artifact_metadata am JOIN pacman_file_lists fl ON fl.artifact_id = am.artifact_id",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        joined.rows[0].get::<serde_json::Value, _>(0),
+        serde_json::json!({"parts": [{"storageKey": "g"}], "files": ["usr/"]})
+    );
+    assert!(row.unwrap().rows[0].get::<bool, _>(1));
+}
+
+#[test]
+fn bytes_can_be_written_as_a_hex_literal() {
+    let mut v = View::new().unwrap();
+    v.run(
+        "INSERT INTO signing_keys (name, key_type, public_key_pem, private_key_enc, algorithm) \
+         VALUES ('k','rsa','pem','\\x0102','rsa2048')",
+        vec![],
+    )
+    .unwrap();
+    let read = |v: &mut View| -> Vec<u8> {
+        v.run("SELECT private_key_enc FROM signing_keys", vec![])
+            .unwrap()
+            .rows[0]
+            .get(0)
+    };
+    assert_eq!(read(&mut v), [1, 2]);
+    v.run(
+        "UPDATE signing_keys SET private_key_enc = '\\x00'::bytea",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(read(&mut v), [0]);
+}
+
+#[test]
+fn text_with_a_nul_is_refused() {
+    let mut v = View::new().unwrap();
+    let err = v.run("SELECT $1", vec!["a\0b".encode()]).err().unwrap();
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("22021")
+    );
+}
+
+/// Two repositories share one object: a fresh row of one protects the bytes
+/// from a sweep of the other's aged row.
+#[test]
+fn a_fresh_sibling_row_keeps_its_object() {
+    let mut v = View::new().unwrap();
+    let a = repository(&mut v, "docker");
+    let b: String = v
+        .run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('B','b','local','docker','/data','private') RETURNING id", vec![])
+        .unwrap()
+        .rows[0]
+        .get(0);
+    v.run(
+        "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at) \
+         VALUES ($1, $3, NOW() - INTERVAL '48 hours'), ($2, $3, NOW())",
+        vec![a.clone().encode(), b.encode(), "k".encode()],
+    )
+    .unwrap();
+    let gc = include_str!("../../src/services/storage_gc_service.rs");
+    let shared = gc
+        .split_once("const CLEANUP_KEY_SHARED_LIVENESS_SQL: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#")
+        .unwrap()
+        .0;
+    let done = v
+        .run(
+            &format!(
+                "UPDATE oci_upload_cleanup_keys SET pending_delete_at = NOW() WHERE repository_id = $1{shared}"
+            ),
+            vec![a.encode()],
+        )
+        .unwrap();
+    assert_eq!(done.changes, 0);
+}

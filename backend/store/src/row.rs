@@ -161,9 +161,23 @@ list!(
     Option<Uuid>,
     Option<i64>,
     Option<i32>,
-    DateTime<Utc>,
     Vec<u8>
 );
+/// Elements have the form of a single timestamp, so they compare as text.
+impl Encode for [DateTime<Utc>] {
+    fn encode(&self) -> Cell {
+        let times: Vec<_> = self
+            .iter()
+            .map(|t| t.to_rfc3339_opts(SecondsFormat::Micros, true))
+            .collect();
+        times.encode()
+    }
+}
+impl Decode for Vec<DateTime<Utc>> {
+    fn decode(v: &Cell) -> Result<Self> {
+        serde_json::from_str(&String::decode(v)?).map_err(|_| Error::invalid("list"))
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Record {
     pub(crate) names: Arc<Vec<String>>,
