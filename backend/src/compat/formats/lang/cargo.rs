@@ -16,7 +16,7 @@
 //!   index line yet ([`CargoHooks::build_index`]).
 
 use async_trait::async_trait;
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -31,6 +31,7 @@ use crate::compat::error::ArtifactoryError;
 use crate::compat::formats::hooks::{self, FmtRepo, FormatHooks};
 use crate::compat::formats::index::store;
 use crate::compat::formats::{authz, selfupstream};
+use crate::compat::spool;
 use crate::formats::cargo::{CargoHandler, CargoToml};
 
 use super::sub_request;
@@ -287,9 +288,11 @@ fn json_ok(body: Value) -> Response {
 /// index line is the publish metadata.
 async fn publish(state: &SharedState, repo: &FmtRepo, request: Request) -> Response {
     let headers = request.headers().clone();
-    #[allow(clippy::disallowed_methods)] // bounded by MAX_PUBLISH
-    let body = match axum::body::to_bytes(request.into_body(), MAX_PUBLISH).await {
+    let body = match spool::hold(request.into_body(), MAX_PUBLISH).await {
         Ok(b) => b,
+        Err(spool::SpoolError::Disk(e)) => {
+            return cargo_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
         Err(_) => return cargo_error(StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
     };
     let parsed = match native_cargo::parse_publish_payload(&body) {
@@ -322,7 +325,7 @@ async fn publish(state: &SharedState, repo: &FmtRepo, request: Request) -> Respo
     put.headers_mut()
         .insert(header::CONTENT_LENGTH, parsed.crate_bytes.len().into());
     let (parts, _) = put.into_parts();
-    let put = Request::from_parts(parts, Body::from(parsed.crate_bytes));
+    let put = Request::from_parts(parts, spool::body(parsed.crate_bytes));
     let deployed = selfupstream::oneshot(put)
         .await
         .unwrap_or_else(|| ArtifactoryError::not_found("Not Found").into_response());

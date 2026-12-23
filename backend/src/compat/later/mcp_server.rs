@@ -147,6 +147,8 @@ fn method_not_allowed(allow: &'static str) -> Response {
 /// JSON document is small and must be parsed whole.
 #[allow(clippy::disallowed_methods)] // bounded: 1 MiB JSON message
 async fn bounded_body(body: Body) -> Option<axum::body::Bytes> {
+    // STREAMING-EXEMPT: a JSON-RPC message or admin JSON document, capped at BODY_LIMIT
+    // (1 MiB) (#1608)
     to_bytes(body, BODY_LIMIT).await.ok()
 }
 

@@ -3000,7 +3000,7 @@ impl RepositoryService {
             }
         };
         Ok(match denial {
-            Some(denial) => Some(self.label_denial(repo_id, denial).await),
+            Some(denial) => Some(Self::label_denial(&self.db, repo_id, denial).await),
             None => None,
         })
     }
@@ -3008,14 +3008,21 @@ impl RepositoryService {
     /// Name the repository (and, for a project-scope refusal, the project)
     /// a quota denial refers to. Best effort: a failed lookup leaves the
     /// names out of the refusal body rather than failing the request.
-    pub(crate) async fn label_denial(&self, repo_id: Uuid, mut denial: QuotaDenial) -> QuotaDenial {
+    pub(crate) async fn label_denial<'e, E>(
+        executor: E,
+        repo_id: Uuid,
+        mut denial: QuotaDenial,
+    ) -> QuotaDenial
+    where
+        E: arsenal_store::GraphExecutor<'e>,
+    {
         let names: Option<(String, Option<String>)> = arsenal_store::query_as(
             "SELECT r.key, p.key FROM repositories r \
                LEFT JOIN projects p ON p.id = r.project_id \
               WHERE r.id = $1",
         )
         .bind(repo_id)
-        .fetch_optional(&self.db)
+        .fetch_optional(executor)
         .await
         .unwrap_or_else(|e| {
             tracing::debug!(error = %e, "could not name the repository of a quota refusal");
@@ -3305,7 +3312,7 @@ impl RepositoryService {
             Some(denial) => Some(denial),
             None if instance_quota => {
                 crate::services::quota::storage::instance_denial(
-                    &self.db,
+                    &mut **tx,
                     new_size - existing_at_path,
                 )
                 .await?
@@ -3313,7 +3320,7 @@ impl RepositoryService {
             None => None,
         };
         let denied_by = match denied_by {
-            Some(denial) => Some(self.label_denial(repo_id, denial).await),
+            Some(denial) => Some(Self::label_denial(&mut **tx, repo_id, denial).await),
             None => None,
         };
         // No manual charge here: the caller's artifact INSERT (same

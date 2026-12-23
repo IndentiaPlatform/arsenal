@@ -42,6 +42,7 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use uuid::Uuid;
 
+use crate::api::handlers::npm::{NpmDistHasher, NpmServerDist};
 use crate::api::SharedState;
 use crate::models::repository::RepositoryFormat;
 use crate::services::package_service::PackageService;
@@ -172,6 +173,8 @@ pub(crate) struct StagedNpm {
     package_name: String,
     version: String,
     version_data: serde_json::Value,
+    /// The checksums npm clients verify, computed from the tarball.
+    dist: NpmServerDist,
 }
 
 pub(crate) struct StagedPypi {
@@ -230,6 +233,7 @@ pub(crate) fn metadata_document(
                 "name": npm.package_name,
                 "version": npm.version,
                 "version_data": npm.version_data,
+                "dist": npm.dist.to_json(),
             }),
             properties: serde_json::json!({}),
         },
@@ -726,19 +730,26 @@ async fn stage_npm(
     source: FinalizeSource<'_>,
 ) -> Result<Option<StagedNpm>, String> {
     let head = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(2)));
-    let reader = HeadSniff {
+    let mut reader = HeadSniff {
         inner: BlockingStreamReader::spawn(source_stream(source).await?),
         head: head.clone(),
+        hasher: NpmDistHasher::default(),
     };
     let read = crate::util::bounded_archive::with_ingest_extraction_async(|| {
         tokio::task::spawn_blocking(move || {
-            crate::util::bounded_archive::read_metadata_from_tar_gz(reader, is_root_package_json)
+            let found = crate::util::bounded_archive::read_metadata_from_tar_gz(
+                &mut reader,
+                is_root_package_json,
+            )?;
+            // The search stops at package.json; the checksums cover the file.
+            std::io::copy(&mut reader, &mut std::io::sink())?;
+            Ok::<_, crate::error::AppError>((found, reader.hasher.finish()))
         })
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("npm tarball could not be read: {e}"))?;
-    let package_json = match read {
+    let (package_json, dist) = match read {
         Ok(found) => found,
         // Only a compat (Artifactory content API) deploy of bytes that are
         // no gzip stream at all is stored unindexed; a native publish, and
@@ -785,18 +796,22 @@ async fn stage_npm(
         package_name: target.name.clone(),
         version: target.version.clone(),
         version_data,
+        dist,
     }))
 }
 
-/// A reader that keeps the first two bytes it hands out (the gzip magic).
+/// A reader that keeps the first two bytes it hands out (the gzip magic) and
+/// hashes all of them.
 struct HeadSniff<R> {
     inner: R,
     head: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    hasher: NpmDistHasher,
 }
 
 impl<R: std::io::Read> std::io::Read for HeadSniff<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
         let mut head = self.head.lock().unwrap_or_else(|p| p.into_inner());
         let take = (2 - head.len().min(2)).min(n);
         head.extend_from_slice(&buf[..take]);
@@ -1006,6 +1021,7 @@ pub(crate) async fn record(
                 package_name,
                 version,
                 version_data,
+                dist: _,
             } = *npm;
             crate::api::handlers::npm::record_npm_install_script_analysis(
                 state,

@@ -58,7 +58,7 @@ const MARKER_APK_PATH: &str = "v3.24/main/aarch64/dtf-marker-1.0-r0.apk";
 /// Real minimal noarch RPM built with rpmbuild (Summary/License/URL set).
 const TEST_RPM: &[u8] = include_bytes!("fixtures/ak-meta-test-1.0-1.noarch.rpm");
 const TEST_RPM_FILENAME: &str = "ak-meta-test-1.0-1.noarch.rpm";
-const TEST_RPM_SUMMARY: &str = "Arsenal metadata test package";
+const TEST_RPM_SUMMARY: &str = "Artifact Keeper metadata test package";
 const TEST_RPM_SOURCE_RPM: &str = "ak-meta-test-1.0-1.src.rpm";
 
 /// Stands in for a repository key in index output, so two repositories'

@@ -183,8 +183,8 @@ pub async fn rewrite(
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    // A tag list the native handler built in memory; read back under a cap.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a tag list the native handler built in memory, capped at 16 MiB (#1608)
     let bytes = match axum::body::to_bytes(body, 16 << 20).await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),

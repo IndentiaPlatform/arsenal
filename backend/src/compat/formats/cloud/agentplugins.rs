@@ -184,6 +184,8 @@ async fn request_body(request: Request) -> Option<Vec<u8>> {
         .headers()
         .get(header::CONTENT_ENCODING)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    // STREAMING-EXEMPT: a git upload-pack request (want/have lines), capped at MAX_REQUEST (1 MiB),
+    // its gunzip at the same cap; not an artifact body (#1608)
     let bytes = axum::body::to_bytes(request.into_body(), MAX_REQUEST)
         .await
         .ok()?;

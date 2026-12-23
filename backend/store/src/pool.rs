@@ -498,13 +498,17 @@ impl StoreConnection {
             let tokens = words
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .collect::<Vec<_>>();
-            if (*reads
-                || tokens
-                    .iter()
-                    .any(|w| matches!(*w, "insert" | "update" | "delete")))
-                && tokens.iter().any(|w| tables.iter().any(|s| s == w))
-            {
-                return Err(Error::fault("57014", "fixture table unavailable"));
+            let writes = tokens
+                .iter()
+                .any(|w| matches!(*w, "insert" | "update" | "delete"));
+            if (*reads || writes) && tokens.iter().any(|w| tables.iter().any(|s| s == w)) {
+                // A read runs into the timeout of a database that cannot
+                // answer; a write is refused by one that can.
+                return Err(if writes {
+                    Error::fault("55000", "fixture table is read-only")
+                } else {
+                    Error::fault("57014", "canceling statement due to statement timeout")
+                });
             }
         }
 

@@ -392,7 +392,9 @@ pub async fn after_forward(
         return resp;
     };
     let (mut parts, body) = resp.into_parts();
-    #[allow(clippy::disallowed_methods)] // bounded by INDEX_CAP
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: the native index.yaml (metadata), capped at INDEX_CAP (64 MiB); over-cap is
+    // 502 (#1608)
     let Ok(bytes) = axum::body::to_bytes(body, INDEX_CAP).await
     else {
         return ArtifactoryError::new(StatusCode::BAD_GATEWAY, "index.yaml too large")
