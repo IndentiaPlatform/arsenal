@@ -306,10 +306,12 @@ impl Engine {
                 if v.null() || p.null() {
                     return Ok(Cell::Null);
                 }
-                let esc = escape_char
-                    .as_ref()
-                    .and_then(|v| v.value.clone().into_string())
-                    .and_then(|s| s.chars().next());
+                // A backslash escapes unless the statement says otherwise;
+                // `ESCAPE ''` turns escaping off.
+                let esc = match escape_char {
+                    None => Some('\\'),
+                    Some(v) => v.value.clone().into_string().and_then(|s| s.chars().next()),
+                };
                 (like(&v.text()?, &p.text()?, esc)? ^ negated).encode()
             }
             E::RLike {
@@ -507,6 +509,10 @@ impl Engine {
             if let Some(count) = self.counters.get(&key) {
                 return Ok((count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).encode());
             }
+        }
+        // `to_jsonb` of a document or an array column is that document.
+        if key == "json_quote" && !vs[0].null() && scalar::document(c, input[0]) {
+            return Ok(scalar::json_value(&vs[0])?.to_string().encode());
         }
         scalar::apply(&key, &vs, &input)
     }

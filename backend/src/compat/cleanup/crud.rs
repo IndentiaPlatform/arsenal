@@ -248,7 +248,7 @@ pub mod store {
     ) -> Result<bool, ArtifactoryError> {
         let r = arsenal_store::query(
             "UPDATE compat_cu_policies SET enabled = $3, \
-             document = jsonb_set(document, '{enabled}', to_jsonb($3)), updated_at = now() \
+             document = jsonb_set(document, '{enabled}', to_jsonb($3::boolean)), updated_at = now() \
              WHERE policy_key = $1 AND item_type = $2",
         )
         .bind(key)

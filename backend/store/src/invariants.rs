@@ -990,3 +990,366 @@ fn catalog_winner_is_independent_of_upload_order() {
         assert_eq!(winner.get::<i32, _>(1), 10);
     }
 }
+
+#[test]
+fn like_escapes_with_a_backslash_unless_told_otherwise() {
+    let mut v = View::new().unwrap();
+    let result = v
+        .run(
+            r"SELECT 'w/b_1.txt' LIKE $1, 'w/bx1.txt' LIKE $1, 'W/B_1.TXT' ILIKE $1,
+                     'b%1' LIKE 'b\%1', 'bx1' LIKE 'b\%1',
+                     'a\b' LIKE 'a\b' ESCAPE '', 'a\b' LIKE 'a\b', 'a!b' LIKE 'a!!b' ESCAPE '!',
+                     (SELECT bool_and('b_1' LIKE p) FROM unnest($2::text[]) p) IS NOT FALSE",
+            vec![
+                r"w/b\_1.txt".to_string().encode(),
+                vec![r"b\_1".to_string()].encode(),
+            ],
+        )
+        .unwrap();
+    for (i, expected) in [true, false, true, true, false, true, false, true, true]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(result.rows[0].get::<bool, _>(i), expected, "check {i}");
+    }
+}
+
+#[test]
+fn nested_json_fields_are_read_back_and_rewritten() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let id = package(&mut v, &repo, "servers/a/1/server.json").unwrap();
+    let doc = serde_json::json!({"ingest": {"unresolved": [{"error": "x"}], "at": "t"}});
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id,format,metadata) VALUES($1,'mcp',$2)",
+        vec![id.encode(), doc.encode()],
+    )
+    .unwrap();
+    let read = |v: &mut View| {
+        let row = v
+            .run(
+                "SELECT m.metadata->'ingest'->'unresolved', m.metadata->'ingest'->>'reResolveAttemptedAt' \
+                 FROM artifacts a JOIN artifact_metadata m ON m.artifact_id = a.id WHERE a.id = $1",
+                vec![id.encode()],
+            )
+            .unwrap()
+            .rows
+            .remove(0);
+        (
+            row.get::<Option<serde_json::Value>, _>(0),
+            row.get::<Option<String>, _>(1),
+        )
+    };
+    assert_eq!(
+        read(&mut v),
+        (Some(serde_json::json!([{"error": "x"}])), None)
+    );
+    for drop_ingest in [false, true] {
+        if drop_ingest {
+            v.run(
+                "UPDATE artifact_metadata SET metadata = CASE WHEN a.name = 'other' \
+                   THEN jsonb_set(jsonb_set(metadata, '{packages}', '[]'), '{ingest,unresolved}', '[]') \
+                   ELSE metadata - 'ingest' END \
+                 FROM artifacts a WHERE a.id = artifact_metadata.artifact_id AND a.repository_id = $1",
+                vec![repo.encode()],
+            )
+            .unwrap();
+            assert_eq!(read(&mut v), (None, None));
+        }
+        v.run(
+            "UPDATE artifact_metadata SET metadata = jsonb_set(metadata, '{ingest}', \
+             COALESCE(metadata->'ingest', '{}'::jsonb) || jsonb_build_object( \
+               'unresolved', $2::jsonb, 'reResolveAttemptedAt', now()::text)) \
+             WHERE artifact_id = $1",
+            vec![id.encode(), serde_json::json!([{"error": "y"}]).encode()],
+        )
+        .unwrap();
+        let (unresolved, at) = read(&mut v);
+        assert_eq!(unresolved, Some(serde_json::json!([{"error": "y"}])));
+        assert!(at.is_some(), "without ingest: {drop_ingest}");
+    }
+}
+
+#[test]
+fn a_purged_mcp_version_is_a_duplicate_key() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "mcp");
+    let publish = |v: &mut View| {
+        v.run(
+            "INSERT INTO artifacts (repository_id,path,name,version,size_bytes,checksum_sha256,storage_key,content_type) \
+             VALUES($1,'servers/a/1/server.json','a','1',2,$2,'k','application/json')",
+            vec![repo.encode(), "b".repeat(64).encode()],
+        )
+    };
+    publish(&mut v).unwrap();
+    v.run("DELETE FROM artifacts", vec![]).unwrap();
+    let err = publish(&mut v).err().unwrap();
+    let fault = err.as_database_error().unwrap();
+    assert!(fault.is_unique_violation(), "{err}");
+    assert!(err.to_string().contains("duplicate key"), "{err}");
+}
+
+#[test]
+fn aql_build_rows_unfold_the_published_modules() {
+    let mut v = View::new().unwrap();
+    let body = serde_json::json!({"modules": [{
+        "artifacts": [{"sha256": "AA"}, {"name": "no checksum"}],
+        "dependencies": [{"sha1": "BB"}]
+    }]});
+    let sql = r#"SELECT name, number, sha256, owner, dep FROM ( SELECT b.name, b.build_number::text AS number, ba.checksum_sha256 AS sha256, b.created_by AS owner, false AS dep FROM builds b JOIN build_artifacts ba ON ba.build_id = b.id UNION SELECT c.name, c.number, lower(a->>'sha256'), c.created_by, false FROM compat_build_info c, jsonb_array_elements(CASE jsonb_typeof(c.body->'modules') WHEN 'array' THEN c.body->'modules' ELSE '[]'::jsonb END) m, jsonb_array_elements(CASE jsonb_typeof(m->'artifacts') WHEN 'array' THEN m->'artifacts' ELSE '[]'::jsonb END) a WHERE a->>'sha256' IS NOT NULL UNION SELECT c.name, c.number, lower(COALESCE(d->>'sha256', d->>'sha1')), c.created_by, true FROM compat_build_info c, jsonb_array_elements(CASE jsonb_typeof(c.body->'modules') WHEN 'array' THEN c.body->'modules' ELSE '[]'::jsonb END) m, jsonb_array_elements(CASE jsonb_typeof(m->'dependencies') WHEN 'array' THEN m->'dependencies' ELSE '[]'::jsonb END) d WHERE COALESCE(d->>'sha256', d->>'sha1') IS NOT NULL ) rows WHERE (SELECT bool_and(name LIKE p) FROM unnest($1::text[]) p) IS NOT FALSE"#
+        .replace(
+            "compat_build_info c",
+            "(SELECT 'b_1' AS name, '1' AS number, $2::jsonb AS body, NULL AS created_by) c",
+        );
+    let mut rows: Vec<(String, bool)> = v
+        .run(
+            &sql,
+            vec![vec![r"b\_%".to_string()].encode(), body.encode()],
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| (r.get(2), r.get(4)))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [("aa".to_string(), false), ("bb".to_string(), true)]);
+}
+
+#[test]
+fn jsonb_set_follows_the_path_and_keeps_documents() {
+    let mut v = View::new().unwrap();
+    let doc = serde_json::json!({"a": {"b": 1}, "list": [1, 2], "text": "plain"});
+    for (expr, want) in [
+        (
+            "jsonb_set($1, '{a,b}', '2')",
+            serde_json::json!({"a": {"b": 2}, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set(jsonb_set($1, '{list}', '[]'), '{a,c}', $2)",
+            serde_json::json!({"a": {"b": 1, "c": {"k": "v"}}, "list": [], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', COALESCE($1->'none', '{}'::jsonb) || jsonb_build_object('k', $2::jsonb))",
+            serde_json::json!({"a": {"k": {"k": "v"}}, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', $1->'text')",
+            serde_json::json!({"a": "plain", "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{list,-1}', to_jsonb('x'::text))",
+            serde_json::json!({"a": {"b": 1}, "list": [1, "x"], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', to_jsonb(true::boolean))",
+            serde_json::json!({"a": true, "list": [1, 2], "text": "plain"}),
+        ),
+        (
+            "jsonb_set($1, '{a}', 'null'::jsonb)",
+            serde_json::json!({"a": null, "list": [1, 2], "text": "plain"}),
+        ),
+        // No parent, or a new key that may not be created: unchanged.
+        ("jsonb_set($1, '{none,b}', '2')", doc.clone()),
+        ("jsonb_set($1, '{new}', '2', false)", doc.clone()),
+    ] {
+        let got: serde_json::Value = v
+            .run(
+                &format!("SELECT {expr}, $2"),
+                vec![doc.encode(), serde_json::json!({"k": "v"}).encode()],
+            )
+            .unwrap_or_else(|e| panic!("{expr}: {e}"))
+            .rows[0]
+            .get(0);
+        assert_eq!(got, want, "{expr}");
+    }
+    let none: Option<serde_json::Value> = v
+        .run("SELECT jsonb_set($1, '{a}', NULL)", vec![doc.encode()])
+        .unwrap()
+        .rows[0]
+        .get(0);
+    assert_eq!(none, None);
+}
+
+#[test]
+fn a_unique_violation_is_reported_in_postgres_words() {
+    let mut v = View::new().unwrap();
+    repository(&mut v, "docker");
+    let err = v
+        .run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('Other','pkg','local','npm','/data','private')", vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "error returned from database: duplicate key value violates unique constraint \"repositories_key_key\""
+    );
+    assert_eq!(
+        err.as_database_error().unwrap().constraint(),
+        Some("repositories_key_key")
+    );
+}
+
+/// The lease is set by a rule on `recorded_at`. A claim that got the old lease
+/// back could never release it, so uploads of that content were refused.
+#[test]
+fn returning_shows_what_the_tables_own_rules_changed() {
+    let mut v = View::new().unwrap();
+    let mut lease = |sql: &str, args| -> chrono::DateTime<chrono::Utc> {
+        v.run(sql, args).unwrap().rows[0].get(0)
+    };
+    let first = lease(
+        "INSERT INTO oci_gc_candidates (storage_key, storage_backend, recorded_at) \
+         VALUES ('k','filesystem', NOW() - INTERVAL '3 days') RETURNING leased_at",
+        vec![],
+    );
+    let claimed = lease(
+        "UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE storage_key = 'k' RETURNING leased_at",
+        vec![],
+    );
+    assert!(claimed > first);
+    let released = v
+        .run(
+            "UPDATE oci_gc_candidates SET leased_at = NULL WHERE leased_at = $1",
+            vec![claimed.encode()],
+        )
+        .unwrap();
+    assert_eq!(released.changes, 1);
+}
+
+#[test]
+fn timestamps_in_an_array_equal_stored_timestamps() {
+    let mut v = View::new().unwrap();
+    let at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    v.run(
+        "INSERT INTO compat_build_info (name, number, started, body) VALUES ('b','7',$1,'{}')",
+        vec![at.encode()],
+    )
+    .unwrap();
+    let moved = v
+        .run(
+            "UPDATE compat_build_info SET name = 'c' WHERE (number, started) IN \
+             (SELECT * FROM unnest($1::text[], $2::timestamptz[])) RETURNING number",
+            vec![vec!["7".to_string()].encode(), vec![at].encode()],
+        )
+        .unwrap();
+    assert_eq!(moved.rows.len(), 1);
+    let stale = v
+        .run(
+            "SELECT count(*) FROM compat_build_info i CROSS JOIN \
+             (SELECT * FROM unnest($1::text[], $2::timestamptz[]) AS b(kind, built_at)) b \
+             WHERE i.started < b.built_at",
+            vec![vec!["x".to_string()].encode(), vec![at].encode()],
+        )
+        .unwrap();
+    assert_eq!(stale.rows[0].get::<i64, _>(0), 0);
+}
+
+#[test]
+fn an_array_column_and_a_json_argument_nest_as_documents() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "pacman");
+    let id = package(&mut v, &repo, "p.pkg").unwrap();
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+         SELECT id, 'pacman', jsonb_build_object('parts', $2::jsonb) FROM artifacts WHERE id = $1",
+        vec![
+            id.encode(),
+            serde_json::json!([{"storageKey": "g"}]).encode(),
+        ],
+    )
+    .unwrap();
+    v.run(
+        "INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)",
+        vec![id.encode(), vec!["usr/".to_string()].encode()],
+    )
+    .unwrap();
+    let row = v
+        .run(
+            "SELECT am.metadata || jsonb_build_object('files', to_jsonb(fl.files)), \
+                    am.metadata->'parts' @> jsonb_build_array(jsonb_build_object('storageKey', am.k)) \
+             FROM (SELECT artifact_id, metadata, 'g' AS k FROM artifact_metadata) am \
+             JOIN pacman_file_lists fl ON fl.artifact_id = am.artifact_id",
+            vec![],
+        );
+    let joined = v
+        .run(
+            "SELECT am.metadata || jsonb_build_object('files', to_jsonb(fl.files)) \
+             FROM artifact_metadata am JOIN pacman_file_lists fl ON fl.artifact_id = am.artifact_id",
+            vec![],
+        )
+        .unwrap();
+    assert_eq!(
+        joined.rows[0].get::<serde_json::Value, _>(0),
+        serde_json::json!({"parts": [{"storageKey": "g"}], "files": ["usr/"]})
+    );
+    assert!(row.unwrap().rows[0].get::<bool, _>(1));
+}
+
+#[test]
+fn bytes_can_be_written_as_a_hex_literal() {
+    let mut v = View::new().unwrap();
+    v.run(
+        "INSERT INTO signing_keys (name, key_type, public_key_pem, private_key_enc, algorithm) \
+         VALUES ('k','rsa','pem','\\x0102','rsa2048')",
+        vec![],
+    )
+    .unwrap();
+    let read = |v: &mut View| -> Vec<u8> {
+        v.run("SELECT private_key_enc FROM signing_keys", vec![])
+            .unwrap()
+            .rows[0]
+            .get(0)
+    };
+    assert_eq!(read(&mut v), [1, 2]);
+    v.run(
+        "UPDATE signing_keys SET private_key_enc = '\\x00'::bytea",
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(read(&mut v), [0]);
+}
+
+#[test]
+fn text_with_a_nul_is_refused() {
+    let mut v = View::new().unwrap();
+    let err = v.run("SELECT $1", vec!["a\0b".encode()]).err().unwrap();
+    assert_eq!(
+        err.as_database_error().unwrap().code().as_deref(),
+        Some("22021")
+    );
+}
+
+/// Two repositories share one object: a fresh row of one protects the bytes
+/// from a sweep of the other's aged row.
+#[test]
+fn a_fresh_sibling_row_keeps_its_object() {
+    let mut v = View::new().unwrap();
+    let a = repository(&mut v, "docker");
+    let b: String = v
+        .run("INSERT INTO repositories (name,key,repo_type,format,storage_path,visibility) VALUES ('B','b','local','docker','/data','private') RETURNING id", vec![])
+        .unwrap()
+        .rows[0]
+        .get(0);
+    v.run(
+        "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at) \
+         VALUES ($1, $3, NOW() - INTERVAL '48 hours'), ($2, $3, NOW())",
+        vec![a.clone().encode(), b.encode(), "k".encode()],
+    )
+    .unwrap();
+    let gc = include_str!("../../src/services/storage_gc_service.rs");
+    let shared = gc
+        .split_once("const CLEANUP_KEY_SHARED_LIVENESS_SQL: &str = r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#")
+        .unwrap()
+        .0;
+    let done = v
+        .run(
+            &format!(
+                "UPDATE oci_upload_cleanup_keys SET pending_delete_at = NOW() WHERE repository_id = $1{shared}"
+            ),
+            vec![a.encode()],
+        )
+        .unwrap();
+    assert_eq!(done.changes, 0);
+}

@@ -29,7 +29,7 @@ pub(super) fn json_value(v: &Cell) -> Result<Json> {
     }
 }
 pub(super) fn arg(v: &Cell, e: &Expr) -> Result<Json> {
-    if matches!(e,Expr::Function(f) if matches!(name(&f.name).as_str(),"json"|"json_object"|"json_array"|"json_patch"|"json_set"|"json_quote"|"json_group_array"|"json_group_object"))
+    if matches!(e,Expr::Function(f) if matches!(name(&f.name).as_str(),"json"|"json_object"|"json_array"|"json_patch"|"json_set"|"jsonb_set"|"json_quote"|"json_group_array"|"json_group_object"))
         || matches!(
             e,
             Expr::BinaryOp {
@@ -42,6 +42,57 @@ pub(super) fn arg(v: &Cell, e: &Expr) -> Result<Json> {
     } else {
         Ok(raw(v))
     }
+}
+/// A `jsonb` argument. A string taken out of a document with `->` has lost its
+/// quotes, so text that does not parse there is that string.
+fn document_value(v: &Cell, e: &Expr) -> Result<Json> {
+    let mut inner = e;
+    while let Expr::Nested(e) = inner {
+        inner = e;
+    }
+    match inner {
+        Expr::BinaryOp {
+            op: BinaryOperator::Arrow,
+            ..
+        } => Ok(json_value(v).unwrap_or_else(|_| raw(v))),
+        _ => json_value(v),
+    }
+}
+/// Sets the value at `keys`. As in Postgres, a path whose parent does not
+/// exist leaves the document as it is, and `create` decides whether the last
+/// key may be new.
+fn set_path<'a>(
+    mut node: &mut Json,
+    keys: impl Iterator<Item = &'a str>,
+    value: Json,
+    create: bool,
+) {
+    let mut keys = keys.peekable();
+    while let Some(key) = keys.next() {
+        let last = keys.peek().is_none();
+        let next = match node {
+            Json::Object(map) => {
+                if last && create && !map.contains_key(key) {
+                    map.insert(key.into(), Json::Null);
+                }
+                map.get_mut(key)
+            }
+            Json::Array(items) => {
+                let Ok(at) = key.parse::<i64>() else { return };
+                let len = items.len() as i64;
+                let at = if at < 0 { at + len } else { at };
+                if last && create && !(0..len).contains(&at) {
+                    let end = if at < 0 { 0 } else { items.len() };
+                    return items.insert(end, value);
+                }
+                usize::try_from(at).ok().and_then(|at| items.get_mut(at))
+            }
+            _ => None,
+        };
+        let Some(next) = next else { return };
+        node = next;
+    }
+    *node = value;
 }
 pub(super) fn project(b: &Binding) -> Result<Json> {
     let t = CAT
@@ -316,6 +367,20 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
             patch(&mut j, json_value(get(1)?)?);
             j.to_string().encode()
         }
+        "jsonb_set" => {
+            let mut j = json_value(v)?;
+            let keys = get(1)?.text()?;
+            let keys = keys.trim_matches(['{', '}']);
+            let value = document_value(get(2)?, exprs[2])?;
+            let create = vs.get(3).is_none_or(Cell::truth);
+            set_path(
+                &mut j,
+                keys.split(',').map(|k| k.trim().trim_matches('"')),
+                value,
+                create,
+            );
+            j.to_string().encode()
+        }
         "json_remove" | "json_set" => {
             let mut j = json_value(v)?;
             let remove = key == "json_remove";
@@ -346,7 +411,18 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
             }
             j.to_string().encode()
         }
-        "registry_raise" => return Err(Error::fault("23514", &v.text()?)),
+        // The guard of a purged version reports a duplicate key, which callers
+        // answer with a conflict.
+        "registry_raise" => {
+            return Err(match v.text()?.as_str() {
+                key @ "mcp_version_tombstones" => Error::constraint(
+                    "23505",
+                    key,
+                    &format!("duplicate key value violates unique constraint \"{key}\""),
+                ),
+                message => Error::fault("23514", message),
+            });
+        }
         _ => return Err(invalid(format!("unsupported function {key}"))),
     })
 }
@@ -367,7 +443,7 @@ pub(super) fn document(c: &Context, e: &Expr) -> bool {
         } => return document(c, left),
         Expr::Function(f) => {
             return match name(&f.name).as_str() {
-                "json" | "json_object" | "json_array" | "json_set" | "json_patch"
+                "json" | "json_object" | "json_array" | "json_set" | "jsonb_set" | "json_patch"
                 | "json_quote" => true,
                 "coalesce" => eval::args(f).is_ok_and(|args| args.iter().any(|e| document(c, e))),
                 _ => false,
