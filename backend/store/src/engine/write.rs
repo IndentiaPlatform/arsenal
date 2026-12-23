@@ -228,7 +228,10 @@ impl Engine {
                 return Err(Error::constraint(
                     "23503",
                     &fk.name.as_ref().map(name).unwrap_or_default(),
-                    &format!("FOREIGN KEY constraint failed: {table}.{parent}"),
+                    &format!(
+                        "insert or update on table \"{table}\" violates foreign key constraint \
+                         (no such row in \"{parent}\")"
+                    ),
                 ));
             }
         }
@@ -641,7 +644,10 @@ impl Engine {
                         _ => {
                             return Err(Error::fault(
                                 "23503",
-                                &format!("FOREIGN KEY constraint failed: {child}.{table}"),
+                                &format!(
+                                    "update or delete on table \"{table}\" violates foreign key \
+                                     constraint on table \"{child}\""
+                                ),
                             ));
                         }
                     }

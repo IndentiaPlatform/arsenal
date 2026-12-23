@@ -79,9 +79,11 @@ WHEN OLD.origin IS NOT NULL AND OLD.origin<>'{}' AND (NEW.origin IS DISTINCT FRO
  -- was preserved was stamped `hosted` at insert. A backfill may relabel that
  -- row `migration` in the same repository, but never the reverse and never
  -- any other origin transition.
+ -- The test on NEW comes first and is never NULL: clearing the origin must
+ -- not make the whole condition NULL, which would let the update through.
  AND NOT (
-      json_type(OLD.origin,'$.kind')='text' AND (OLD.origin->>'kind')='hosted'
-      AND json_type(NEW.origin,'$.kind')='text' AND (NEW.origin->>'kind')='migration'
+      NEW.origin IS NOT NULL AND (json_type(NEW.origin,'$.kind') IS NOT DISTINCT FROM 'text')
+      AND json_type(OLD.origin,'$.kind')='text' AND (OLD.origin->>'kind')='hosted' AND (NEW.origin->>'kind')='migration'
       AND (NEW.origin->>'repository_key')=(OLD.origin->>'repository_key')
  ) BEGIN
   SELECT registry_raise('artifact origin is immutable');

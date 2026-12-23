@@ -1574,3 +1574,59 @@ fn a_bare_date_is_midnight_in_a_timestamp_column() {
     let at: chrono::DateTime<chrono::Utc> = r.rows[0].get(0);
     assert_eq!(at.to_rfc3339(), "1999-01-01T00:00:00+00:00");
 }
+
+#[test]
+fn a_recorded_origin_cannot_be_cleared() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let id = package(&mut v, &repo, "a.bin").unwrap();
+    for origin in ["NULL", "'{\"kind\":\"proxy\"}'"] {
+        let r = v.run(
+            &format!("UPDATE artifacts SET origin = {origin} WHERE id = $1"),
+            vec![id.encode()],
+        );
+        assert!(r.is_err(), "{origin}");
+    }
+}
+
+#[test]
+fn a_date_cast_keeps_the_day() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    package(&mut v, &repo, "a.bin").unwrap();
+    let today = chrono::Utc::now().date_naive();
+    let r = v
+        .run(
+            "SELECT created_at::date, (created_at AT TIME ZONE 'UTC')::date FROM artifacts \
+             WHERE created_at::DATE BETWEEN $1 AND $1",
+            vec![today.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows.len(), 1);
+    assert_eq!(r.rows[0].get::<chrono::NaiveDate, _>(0), today);
+    assert_eq!(r.rows[0].get::<chrono::NaiveDate, _>(1), today);
+}
+
+#[test]
+fn a_join_counts_only_rows_with_a_partner() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "maven");
+    let jar = package(&mut v, &repo, "g/a/1/a-1.jar").unwrap();
+    package(&mut v, &repo, "g/a/1/a-1.jar.sha1").unwrap();
+    package(&mut v, &repo, "g/a/maven-metadata.xml").unwrap();
+    v.run(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'maven', '{}')",
+        vec![jar.encode()],
+    )
+    .unwrap();
+    let r = v
+        .run(
+            "SELECT COUNT(*) FROM artifacts a \
+             JOIN artifact_metadata am ON am.artifact_id = a.id \
+             WHERE a.repository_id = $1 \
+               AND (a.path LIKE '%.sha1' OR a.path LIKE '%maven-metadata.xml')",
+            vec![repo.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<i64, _>(0), 0);
+}

@@ -115,6 +115,11 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         events.lock().unwrap().push((ctx.get(0)?, ctx.get(1)?));
         Ok(1)
     })?;
+    // Timestamps are UTC text, so the day is the part before the `T`.
+    c.add("registry_date", 1, |c| {
+        Ok(c.get::<Option<String>>(0)?
+            .map(|s| s.chars().take(10).collect::<String>()))
+    })?;
     c.add("datetime_utc", 1, |ctx| {
         let s = ctx.get::<String>(0)?;
         if s == "+24:00:00" {
@@ -463,6 +468,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\bak_rpm_repodata_depth\((\$\d+|[\w.]+)\)","COALESCE((SELECT CAST(value AS INTEGER) FROM repository_config WHERE repository_id=$1 AND key='repodata_depth'),0)"),
  (r"(?i)\bto_jsonb\(\s*(\$\d+|[\w.]+)::bool(?:ean)?\s*\)","json(CASE WHEN $1 IS NULL THEN 'null' WHEN $1 THEN 'true' ELSE 'false' END)"),
  (r"(?i)(@\d+@\s*,\s*)(\$\d+)::jsonb\b","${1}json($2)"),
+ (r"(?i)(\([^()]*\)|[\w.]+)::\s*date\b","registry_date($1)"),
  (r"(?i)::\s*(?:double precision|character varying|timestamp with time zone|[a-z_][a-z0-9_]*)(?:\[\])?",""),
  (r"\$([0-9]+)","?${1}"),
  (r"(?i)\bFOR\s+(?:NO KEY UPDATE|UPDATE|KEY SHARE|SHARE)(?:\s+OF\s+[a-z0-9_,]+)?(?:\s+(?:SKIP LOCKED|NOWAIT))?\s*(?:;|$|\))"," )ENDLOCK"),
