@@ -1262,7 +1262,7 @@ async fn complete_session_commit(
     // instance storage quota applies to it too.
     {
         let admission = if replication_trusted {
-            crate::services::quota::storage::instance_denial(&state.db, session.total_size)
+            crate::services::quota::storage::instance_denial(&mut *tx, session.total_size)
                 .await
                 .map(
                     |denied_by| crate::services::repository_service::QuotaAdmission {
