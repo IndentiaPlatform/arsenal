@@ -731,6 +731,16 @@ fn not_found() -> Response {
     ArtifactoryError::not_found("Not found").into_response()
 }
 
+fn organization_not_found(org: &str) -> Response {
+    json_response(
+        StatusCode::NOT_FOUND,
+        json!({"errors": [{
+            "status": "404", "title": "Not Found",
+            "detail": format!("organization {org} not found"),
+        }]}),
+    )
+}
+
 fn json_response(status: StatusCode, body: Value) -> Response {
     let mut r = (status, axum::Json(body)).into_response();
     r.headers_mut().insert(
@@ -806,7 +816,15 @@ impl Ctx<'_> {
                 r
             }
             Route::Organization { org } => {
-                self.backend(&org, false).await?;
+                if let Err(refused) = self.backend(&org, false).await {
+                    // An unknown and an unreadable organization answer alike,
+                    // in the JSON:API form a Terraform client reads.
+                    return Err(if refused.status() == StatusCode::NOT_FOUND {
+                        organization_not_found(&org)
+                    } else {
+                        refused
+                    });
+                }
                 json_response(
                     StatusCode::OK,
                     json!({"data": {"id": org, "type": "organizations", "attributes": {"name": org}}}),
