@@ -25,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
+use futures::StreamExt;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -32,6 +33,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::compat::nexus::CONTENT_PREFIX;
+use crate::compat::spool;
 
 /// `Docker-Distribution-Api-Version`.
 pub const API_VERSION: &str = "registry/2.0";
@@ -238,8 +240,8 @@ pub async fn translate_error(op: &Op, method: &Method, response: Response) -> Re
         return response;
     }
     let (parts, body) = response.into_parts();
-    // A small error document the native handler built in memory.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a registry error document, capped at ERROR_MAX (64 KiB) (#1608)
     let bytes = match axum::body::to_bytes(body, ERROR_MAX).await {
         Ok(b) => b,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
@@ -446,20 +448,26 @@ pub async fn with_etag(db: &StorePool, digest: &str, head: bool, response: Respo
         let body = if head { Body::empty() } else { body };
         return Response::from_parts(parts, body);
     }
-    // At most ETAG_MAX bytes, bounded by the Content-Length checked above.
-    #[allow(clippy::disallowed_methods)]
-    let bytes = match axum::body::to_bytes(body, ETAG_MAX).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    // At most ETAG_MAX bytes, bounded by the Content-Length checked above. A
+    // `HEAD` only needs the digest, a `GET` sends the blob after it.
+    let (sha1, body) = if head {
+        let mut hasher = Sha1::new();
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(c) => hasher.update(&c),
+                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
+        (hex::encode(hasher.finalize()), Body::empty())
+    } else {
+        match spool::hold(body, ETAG_MAX).await {
+            Ok(b) => (hex::encode(Sha1::digest(&b)), spool::body(b)),
+            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        }
     };
-    let sha1 = hex::encode(Sha1::digest(&bytes));
     store_sha1(db, digest, &sha1).await;
     set_etag(&mut parts.headers, &sha1);
-    let body = if head {
-        Body::empty()
-    } else {
-        Body::from(bytes)
-    };
     Response::from_parts(parts, body)
 }
 
@@ -595,8 +603,8 @@ pub async fn check_manifest_blobs(
     request: Request,
 ) -> Result<Request, Response> {
     let (parts, body) = request.into_parts();
-    // A manifest, capped at MANIFEST_MAX.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a manifest PUT body, capped at MANIFEST_MAX (4 MiB); never a blob (#1608)
     let bytes: Bytes = match axum::body::to_bytes(body, MANIFEST_MAX).await {
         Ok(b) => b,
         Err(_) => {
