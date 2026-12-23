@@ -207,17 +207,6 @@ Of these six, only Arsenal has:
 - **JFrog** has multi-node clusters, bidirectional federation and commercial support with an SLA.
 - **Nexus Pro** has a supported high-availability setup.
 
-### Sources
-
-Checked on 22 December 2026. JFrog and Nexus rows follow the self-managed editions. Vendors change their
-editions, so check their pages before you decide. Corrections are welcome as an issue.
-
-- JFrog: [feature comparison matrix](https://docs.jfrog.com/installation/docs/feature-comparison-matrix-for-self-mangaged-jpds), [package types](https://docs.jfrog.com/artifactory/docs/supported-package-types)
-- Nexus: [feature matrix](https://help.sonatype.com/en/nexus-repository-feature-matrix.html), [formats](https://help.sonatype.com/en/formats.html)
-- Harbor: [README](https://github.com/goharbor/harbor#features), [documentation](https://goharbor.io/docs/)
-- Quay: [README](https://github.com/quay/quay#readme), [configuration schema](https://github.com/quay/quay/blob/master/util/config/schema.py)
-- MatrixHub: [overview](https://matrixhub.ai/docs/overview/), [roadmap](https://github.com/matrixhub-ai/matrixhub/blob/main/ROADMAP.md)
-
 ## Web workspace
 
 The [web client](web/README.md) (Vite, React and `@indentia/ui`) runs as a
