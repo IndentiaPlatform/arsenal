@@ -1649,6 +1649,11 @@ export const handlers = [
   // backend pending: GET/PUT/POST/DELETE /artifactory/api/replications/{key}, POST /artifactory/api/replications/multiple/{key},
   // POST /artifactory/api/replication/execute/{key}, GET /artifactory/api/replication/{key},
   // GET /artifactory/api/system/replications, POST /artifactory/api/system/replications/block and /unblock
+  http.get("*/artifactory/api/replications", () =>
+    HttpResponse.json(
+      state.repos.filter((r) => (r.replications ?? []).length > 0).map((r) => ({ repoKey: r.key })),
+    ),
+  ),
   http.get("*/artifactory/api/replications/:key", ({ params }) => {
     const r = replicatedRepo(String(params.key));
     if (typeof r === "string") return replError(r);

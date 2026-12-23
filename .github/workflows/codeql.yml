@@ -11,7 +11,7 @@ on:
 jobs:
   analyze:
     name: Analyze
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       security-events: write
       contents: read
@@ -28,5 +28,39 @@ jobs:
         with:
           languages: actions
 
+      # Code scanning needs GitHub Advanced Security in a private repository,
+      # and without it the upload fails the job ("Advanced Security must be
+      # enabled"). A private repository therefore keeps the SARIF as a run
+      # artifact and lists the findings in the job summary. Set the repository
+      # variable CODEQL_UPLOAD=true once Advanced Security is on.
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          upload: ${{ (github.event.repository.private && vars.CODEQL_UPLOAD != 'true') && 'never' || 'always' }}
+          output: codeql-sarif
+
+      - name: Summarise findings
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json
+          rows = []
+          for path in glob.glob("codeql-sarif/*.sarif"):
+              for run in json.load(open(path)).get("runs", []):
+                  for r in run.get("results", []):
+                      loc = r.get("locations", [{}])[0].get("physicalLocation", {})
+                      rows.append((r.get("level", "warning"), r.get("ruleId", "?"),
+                                   loc.get("artifactLocation", {}).get("uri", "?"),
+                                   loc.get("region", {}).get("startLine", "?")))
+          print(f"### CodeQL: {len(rows)} finding(s)")
+          for level, rule, uri, line in rows:
+              print(f"- `{level}` {rule} at `{uri}:{line}`")
+          PY
+
+      - name: Keep the SARIF
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: codeql-sarif
+          path: codeql-sarif
+          if-no-files-found: ignore

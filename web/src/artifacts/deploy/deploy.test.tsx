@@ -113,8 +113,16 @@ describe("deploy dialog", () => {
     expect(within(details).queryByRole("button", { name: "Deploy…" })).not.toBeInTheDocument();
     unmount();
 
-    renderApp("/artifacts/libs-release-local/");
+    const second = renderApp("/artifacts/libs-release-local/");
     expect(await within(await screen.findByRole("region", { name: "Details" })).findByRole("button", { name: "Deploy…" })).toBeInTheDocument();
+    second.unmount();
+
+    // A container repository is filled with `docker push`: no upload, but its pull and push commands.
+    renderApp("/artifacts/docker-local/");
+    const docker = await screen.findByRole("region", { name: "Details" });
+    expect(await within(docker).findByText("docker push arsenal.example.test/docker-local/<image>:<tag>", { exact: false })).toBeInTheDocument();
+    expect(within(docker).getByText("docker-virtual")).toBeInTheDocument();
+    expect(within(docker).queryByRole("button", { name: "Deploy…" })).not.toBeInTheDocument();
   });
 
   it("deploys a file with properties into the folder and opens it", async () => {

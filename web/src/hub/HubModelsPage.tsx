@@ -13,6 +13,7 @@ import { Input } from "@indentia/ui/primitives/input";
 import { NativeSelect, NativeSelectOption } from "@indentia/ui/primitives/native-select";
 import { Tabs, TabsList, TabsTrigger } from "@indentia/ui/primitives/tabs";
 import { Textarea } from "@indentia/ui/primitives/textarea";
+import { queries } from "../api";
 import { hub, type HubRepo } from "../api/hub";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
@@ -85,8 +86,10 @@ export function CreateRepoDialog({
   const nl = useI18n().locale === "nl";
   const client = useQueryClient();
   const navigate = useNavigate();
-  const [namespace, setNamespace] = useState("acme");
+  const me = useQuery(queries.me());
+  const [namespace, setNamespace] = useState("");
   const [name, setName] = useState("");
+  const effectiveNamespace = namespace || me.data?.username || "";
   const [visibility, setVisibility] = useState("public");
   const [description, setDescription] = useState("");
   const [license, setLicense] = useState("");
@@ -98,7 +101,7 @@ export function CreateRepoDialog({
     mutationFn: () =>
       hub.repos.create({
         type: kind,
-        namespace: namespace.trim(),
+        namespace: effectiveNamespace.trim(),
         name: name.trim(),
         visibility,
         description,
@@ -117,7 +120,7 @@ export function CreateRepoDialog({
       navigate(`/${kind === "model" ? "models" : "datasets"}/${encodeURIComponent(repo.namespace)}/${encodeURIComponent(repo.name)}`);
     },
   });
-  const valid = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(namespace.trim()) && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name.trim());
+  const valid = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(effectiveNamespace.trim()) && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name.trim());
   function submit(e: FormEvent) {
     e.preventDefault();
     if (!valid || create.isPending) return;
@@ -138,7 +141,13 @@ export function CreateRepoDialog({
           <div className="grid gap-4 sm:grid-cols-2">
             <Field>
               <FieldLabel htmlFor="repo-ns">Namespace</FieldLabel>
-              <Input id="repo-ns" required value={namespace} onChange={(e) => setNamespace(e.target.value)} placeholder="acme" />
+              <Input
+                id="repo-ns"
+                required
+                value={effectiveNamespace}
+                onChange={(e) => setNamespace(e.target.value)}
+                placeholder={nl ? "je namespace" : "your namespace"}
+              />
             </Field>
             <Field>
               <FieldLabel htmlFor="repo-name">{nl ? "Naam" : "Name"}</FieldLabel>
@@ -214,9 +223,42 @@ export function HubModelsPage() {
   const [vis, setVis] = useState("all");
   const [createOpen, setCreateOpen] = useState(false);
   const repos = useQuery({ queryKey: ["hub-repos", "model"], queryFn: () => hub.repos.list({ type: "model" }) });
+  const published = useQuery({ queryKey: ["hub-models-published"], queryFn: hub.models.list, retry: false });
+  const allModels = useMemo(() => {
+    const byPath = new Map<string, HubRepo>();
+    for (const r of repos.data?.items ?? []) byPath.set(r.path, r);
+    for (const m of published.data ?? []) {
+      const id = m.id || m.modelId || "";
+      if (!id || byPath.has(id)) continue;
+      const [ns, ...rest] = id.split("/");
+      const name = rest.join("/");
+      if (!ns || !name) continue;
+      byPath.set(id, {
+        id,
+        path: id,
+        type: "model",
+        namespace: ns,
+        name,
+        visibility: m.private ? "private" : "public",
+        owner: m.author ?? ns,
+        description: "",
+        license: m.cardData?.license ?? null,
+        task: m.pipeline_tag ?? null,
+        library: m.library_name ?? null,
+        tags: m.tags ?? [],
+        gated: m.gated ? { mode: typeof m.gated === "string" ? m.gated : "manual" } : null,
+        mirror: false,
+        downloads: m.downloads ?? 0,
+        likes: m.likes ?? 0,
+        created: m.lastModified ?? new Date().toISOString(),
+        updated: m.lastModified ?? new Date().toISOString(),
+      });
+    }
+    return [...byPath.values()];
+  }, [repos.data, published.data]);
   const items = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return (repos.data?.items ?? [])
+    return allModels
       .filter((r) => vis === "all" || r.visibility === vis)
       .filter((r) =>
         !needle
@@ -224,16 +266,16 @@ export function HubModelsPage() {
           : `${r.path} ${r.description} ${r.tags.join(" ")} ${r.task ?? ""} ${r.library ?? ""}`.toLowerCase().includes(needle),
       )
       .sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
-  }, [repos.data, search, vis]);
-  const counts = useMemo(() => {
-    const all = repos.data?.items ?? [];
-    return {
-      all: all.length,
-      public: all.filter((r) => r.visibility === "public").length,
-      internal: all.filter((r) => r.visibility === "internal").length,
-      private: all.filter((r) => r.visibility === "private").length,
-    };
-  }, [repos.data]);
+  }, [allModels, search, vis]);
+  const counts = useMemo(
+    () => ({
+      all: allModels.length,
+      public: allModels.filter((r) => r.visibility === "public").length,
+      internal: allModels.filter((r) => r.visibility === "internal").length,
+      private: allModels.filter((r) => r.visibility === "private").length,
+    }),
+    [allModels],
+  );
   return (
     <section className="flex flex-col gap-5">
       <PageHeading

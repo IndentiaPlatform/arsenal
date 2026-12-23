@@ -271,6 +271,85 @@ mod contract {
             assert_eq!(r.rows[0].get::<bool, _>(0), expected);
         }
     }
+    /// Separate pools behave like separate processes: each holds its own view
+    /// and races the others for the one IndentiaDB head. Every autocommit
+    /// insert must land, however often it loses that race on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
+    async fn durable_registry_concurrent_autocommit_writers() {
+        const WRITERS: usize = 16;
+        const ROWS: usize = 20;
+        let url = std::env::var("INDENTIADB_URL").unwrap();
+        let scope = uuid::Uuid::new_v4().to_string();
+        let opts = PoolOptions::new().isolated(&scope);
+        async fn users(opts: &PoolOptions, url: &str) -> i64 {
+            query_scalar("SELECT count(*) FROM users")
+                .fetch_one(&opts.clone().connect(url).await.unwrap())
+                .await
+                .unwrap()
+        }
+        let before = users(&opts, &url).await;
+        let mut writers = Vec::new();
+        for w in 0..WRITERS {
+            let pool = opts.clone().connect(&url).await.unwrap();
+            writers.push(tokio::spawn(async move {
+                for r in 0..ROWS {
+                    let name = format!("writer-{w}-{r}");
+                    query("INSERT INTO users (username,email) VALUES ($1,$2)")
+                        .bind(&name)
+                        .bind(format!("{name}@example.invalid"))
+                        .execute(&pool)
+                        .await
+                        .map_err(|e| format!("{name}: {e}"))?;
+                }
+                Ok::<_, String>(())
+            }));
+        }
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+        assert_eq!(users(&opts, &url).await - before, (WRITERS * ROWS) as i64);
+    }
+    /// A sibling pool waits for the other pool's open transaction. An
+    /// independent pool on the same scope does not: it moves the head, and the
+    /// transaction loses with 40P01.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an isolated IndentiaDB tenant"]
+    async fn durable_registry_sibling_pool_does_not_race_open_transactions() {
+        const INSERT: &str = "INSERT INTO users (username,email) VALUES ($1,$1)";
+        let url = std::env::var("INDENTIADB_URL").unwrap();
+        for independent in [true, false] {
+            let scope = uuid::Uuid::new_v4().to_string();
+            let opts = PoolOptions::new().isolated(&scope);
+            let pool = opts.clone().connect(&url).await.unwrap();
+            let other = if independent {
+                opts.connect(&url).await.unwrap()
+            } else {
+                pool.sibling(2).unwrap()
+            };
+            let observer = other.clone();
+            let mut tx = pool.begin().await.unwrap();
+            query(INSERT).bind("tx").execute(&mut *tx).await.unwrap();
+            let rival =
+                tokio::spawn(async move { query(INSERT).bind("rival").execute(&other).await });
+            if independent {
+                rival.await.unwrap().unwrap();
+                let lost = tx.commit().await.unwrap_err();
+                assert_eq!(
+                    lost.as_database_error().unwrap().code().as_deref(),
+                    Some("40P01")
+                );
+            } else {
+                while observer.projection_waiters() == 0 && !rival.is_finished() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert!(!rival.is_finished(), "the sibling must wait for the lock");
+                tx.commit().await.unwrap();
+                rival.await.unwrap().unwrap();
+            }
+        }
+    }
     #[tokio::test]
     #[ignore = "requires an isolated IndentiaDB tenant"]
     async fn durable_registry_queue() {

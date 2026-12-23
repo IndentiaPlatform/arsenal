@@ -19,6 +19,7 @@ import {
   Hammer,
   ScrollText,
   CloudCog,
+  CloudDownload,
   CodeXml,
   Cpu,
   Database,
@@ -113,6 +114,13 @@ const icons: Record<string, LucideIcon> = {
   "admin-storage": Database,
   "admin-logs": Terminal,
   "admin-support": BookOpen,
+  "hub-models": Cpu,
+  datasets: Database,
+  discover: Globe,
+  collections: BookOpen,
+  ollama: Terminal,
+  import: CloudDownload,
+  "admin-access-requests": ShieldCheck,
 };
 const groups = [
   ["Registry", "Register", "admin-repositories", "admin-replications", "models", "distribution"],
@@ -156,28 +164,37 @@ function persist(name: string, value: string) {
 }
 
 const matchesNative = (url: string, path: string) =>
-  url === path || (["/organizations", "/containers"].includes(path) && url.startsWith(path + "/"));
-function registryPages(isAdmin: boolean, { t, locale }: ReturnType<typeof useI18n>) {
+  url === path || (path !== "/" && url.startsWith(path + "/")) || (["/organizations", "/containers"].includes(path) && url.startsWith(path + "/"));
+type NativeDestination = {
+  path: string;
+  icon: LucideIcon;
+  label: string;
+  group: "Registry" | "Hub" | "Containers" | "Operations" | "Identity";
+};
+function registryPages(isAdmin: boolean, { t, locale }: ReturnType<typeof useI18n>): NativeDestination[] {
   const nl = locale === "nl";
   return [
-    { path: "/", icon: Boxes, label: t("nav.artifacts") },
-    {
-      path: isAdmin ? "/admin/models" : "/models",
-      icon: Cpu,
-      label: isAdmin ? t("nav.models") : nl ? "Modelcatalogus" : "Model catalog",
-    },
-    { path: "/organizations", icon: Building2, label: nl ? "Organisaties" : "Organizations" },
-    { path: "/containers", icon: Container, label: nl ? "Containerrepositories" : "Container repositories" },
-    { path: "/container-builds", icon: Hammer, label: "Builds" },
-    { path: "/usage-logs", icon: ScrollText, label: nl ? "Gebruikslog" : "Usage logs" },
+    { path: "/", icon: Boxes, label: t("nav.artifacts"), group: "Registry" },
+    { path: "/models", icon: Cpu, label: t("nav.hubModels"), group: "Hub" },
+    { path: "/datasets", icon: Database, label: t("nav.datasets"), group: "Hub" },
+    { path: "/discover", icon: Globe, label: t("nav.discover"), group: "Hub" },
+    { path: "/collections", icon: BookOpen, label: t("nav.collections"), group: "Hub" },
+    { path: "/ollama", icon: Terminal, label: t("nav.ollama"), group: "Hub" },
+    { path: "/import", icon: CloudDownload, label: t("nav.import"), group: "Hub" },
+    { path: "/organizations", icon: Building2, label: nl ? "Organisaties" : "Organizations", group: "Containers" },
+    { path: "/containers", icon: Container, label: nl ? "Containerrepositories" : "Container repositories", group: "Containers" },
+    { path: "/container-builds", icon: Hammer, label: "Builds", group: "Containers" },
+    { path: "/usage-logs", icon: ScrollText, label: nl ? "Gebruikslog" : "Usage logs", group: "Containers" },
     ...(isAdmin
       ? [
-          { path: "/admin/supply-chain", icon: ShieldCheck, label: nl ? "Toeleveringsketen" : "Supply chain" },
-          { path: "/admin/jobs", icon: Workflow, label: nl ? "Taken" : "Jobs" },
-          { path: "/admin/oidc", icon: LockKeyhole, label: t("nav.oidc") },
+          { path: "/admin/models", icon: Cpu, label: t("nav.models"), group: "Operations" as const },
+          { path: "/admin/supply-chain", icon: ShieldCheck, label: nl ? "Toeleveringsketen" : "Supply chain", group: "Operations" as const },
+          { path: "/admin/jobs", icon: Workflow, label: nl ? "Taken" : "Jobs", group: "Operations" as const },
+          { path: "/admin/access-requests", icon: ShieldCheck, label: t("nav.admin.accessRequests"), group: "Operations" as const },
         ]
       : []),
-    { path: "/profile", icon: CircleUserRound, label: nl ? "Mijn toegang" : "My access" },
+    { path: "/profile", icon: CircleUserRound, label: nl ? "Mijn toegang" : "My access", group: "Identity" },
+    ...(isAdmin ? [{ path: "/admin/oidc", icon: LockKeyhole, label: t("nav.oidc"), group: "Identity" as const }] : []),
   ];
 }
 
@@ -249,34 +266,35 @@ function Navigation({
           {toggleRail}
         </nav>
         <nav className="ar-nav" aria-label={t("nav.sidebar")}>
-          {[
-            destinations.slice(0, 2),
-            destinations.slice(2, 6),
-            destinations.slice(6, -1).filter((d) => d.path !== "/admin/oidc"),
-            destinations.filter((d) => ["/profile", "/admin/oidc"].includes(d.path)),
-          ].map(
-            (group, i) =>
-              group.length > 0 && (
-                <div key={i}>
-                  <strong>
-                    {["Registry", "Containers", nl ? "Operaties" : "Operations", nl ? "Identiteit" : "Identity"][i]}
-                  </strong>
-                  {group.map(({ path, icon: Icon, label }) => (
-                    <button
-                      key={path}
-                      aria-current={matchesNative(pathname, path) ? "page" : undefined}
-                      onClick={() => {
-                        navigate(path);
-                        close();
-                      }}
-                    >
-                      <Icon />
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              ),
-          )}
+          {(
+            [
+              ["Registry", "Registry"],
+              ["Hub", nl ? "Modellen & datasets" : "Models & datasets"],
+              ["Containers", "Containers"],
+              ["Operations", nl ? "Operaties" : "Operations"],
+              ["Identity", nl ? "Identiteit" : "Identity"],
+            ] as const
+          ).map(([group, label]) => {
+            const items = destinations.filter((d) => d.group === group);
+            return items.length > 0 ? (
+              <div key={group}>
+                <strong>{label}</strong>
+                {items.map(({ path, icon: Icon, label: itemLabel }) => (
+                  <button
+                    key={path}
+                    aria-current={matchesNative(pathname, path) ? "page" : undefined}
+                    onClick={() => {
+                      navigate(path);
+                      close();
+                    }}
+                  >
+                    <Icon />
+                    {itemLabel}
+                  </button>
+                ))}
+              </div>
+            ) : null;
+          })}
         </nav>
       </>
     );
@@ -288,7 +306,7 @@ function Navigation({
     section.id === "platform"
       ? [
           ["Platform", "Platform", "overview", "artifacts", "packages", "builds", "release-lifecycle", "search"],
-          ...(isAdmin ? groups.slice(0, 2) : []),
+          ["Hub", "Hub", "hub-models", "datasets", "discover", "collections", "ollama", "import"],
         ]
       : groups;
   const destinations = sections.flatMap((s) => s.items);
@@ -408,6 +426,9 @@ export function Shell() {
   const item = visibleSections(isAdmin)
     .flatMap((s) => s.items)
     .find((i) => i.id === current?.id);
+  const nativeHubRoute =
+    /^\/(models|datasets|discover|collections|ollama|import)(\/|$)/.test(pathname) ||
+    pathname === "/admin/access-requests";
   const title = native
     ? (registryPages(isAdmin, i18n).find((d) => matchesNative(pathname, d.path))?.label ??
       (pathname === "/models"
@@ -616,7 +637,9 @@ export function Shell() {
             {!native && project && pathname !== "/admin/models" && <code>{project}</code>}
           </nav>
           <div className="ar-page">
-            <Suspense fallback={<Loading />}>{native ? <NativeWorkspace admin={isAdmin} /> : <Outlet />}</Suspense>
+            <Suspense fallback={<Loading />}>
+              {native && !nativeHubRoute ? <NativeWorkspace admin={isAdmin} /> : <Outlet />}
+            </Suspense>
           </div>
         </main>
       </div>

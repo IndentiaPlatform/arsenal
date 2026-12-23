@@ -27,6 +27,10 @@ const cases = {
   "/repositories/*": ["/repositories/libs-release-local/"],
   "/packages/:type/:name": ["/packages/maven/org.acme%3Ademo"],
   "/packages/:type/:name/:version": ["/packages/maven/org.acme%3Ademo/1.2.0"],
+  "/docs/*": ["/docs"],
+  "/models/:ns/:name": ["/models/acme/tiny-llama"],
+  "/datasets/:ns/:name": ["/datasets/acme/dutch-reviews"],
+  "/collections/:owner/:slug": ["/collections/acme/nederlandse-llms"],
   "/builds/:name": ["/builds/arsenal-backend?project=alpha"],
   "/builds/:name/:number": ["/builds/arsenal-backend/42?project=alpha"],
   "/release-bundles/:name": ["/release-bundles/arsenal-release?project=alpha"],
@@ -149,6 +153,14 @@ async function run(width, locale) {
         row.title = "Callback denial";
         continue;
       }
+      if (pattern === "/docs/*") {
+        await expect(p.locator(".docs-shell")).toBeVisible();
+        await expect(p.locator(".docs-shell")).toContainText(/\S/);
+        row.title = await p.title();
+        row.disabled = false;
+        row.controls = await p.locator("button:not(:disabled),a,input,select,textarea").count();
+        continue;
+      }
       const expected = native ? url.split("?")[0] : (redirects[url] ?? url.split("?")[0]);
       await expect(p).toHaveURL((u) => u.pathname === expected);
       await expect(p.locator(".ar-page")).toBeVisible();
@@ -172,6 +184,9 @@ async function run(width, locale) {
       });
       Object.assign(row, summary);
       if (native) {
+        const hubAvailable =
+          /^\/(models|datasets|discover|collections|ollama|import)(\/|$)/.test(expected) ||
+          expected === "/admin/access-requests";
         const available =
           [
             "/",
@@ -185,6 +200,7 @@ async function run(width, locale) {
             "/artifacts",
             "/artifacts/",
           ].includes(expected) ||
+          hubAvailable ||
           (/^\/(artifacts|repositories)\//.test(expected) && !expected.startsWith("/artifacts/auto-trashcan/"));
         if (summary.disabled === available) errors.push("Unexpected availability");
       }

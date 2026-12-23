@@ -102,7 +102,7 @@ env:
 jobs:
   promote:
     name: Promote the certified commit
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Two Docker Publish promotes (~10 min each) plus the polling around them.
     timeout-minutes: 90
     permissions:

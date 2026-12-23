@@ -35,6 +35,10 @@ pub const LIST_MANIFEST_FILE: &str = "list.manifest.json";
 
 /// Upper bound of the tags one listing walks.
 const TAG_CAP: i64 = 10_000;
+/// Upper bound of the image names, or of one image's tags, a folder listing
+/// reads. Names and tags are short strings, so this is far above any real
+/// registry while still bounding a pathological one.
+const LISTING_CAP: i64 = 100_000;
 /// Largest manifest or config body read to derive the tree and properties.
 const BODY_CAP: u64 = 4 * 1024 * 1024;
 
@@ -269,6 +273,103 @@ pub async fn tags(state: &SharedState, repo_id: Uuid, folder: &str) -> Vec<TagRo
         })
         .filter(|r| r.touches(folder))
         .collect()
+}
+
+/// Whether `path` can name a file of the tree: a manifest or a blob in a tag
+/// folder. Anything else is a folder (or nothing), so callers skip the
+/// per-tag file synthesis for it.
+pub fn may_be_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.contains('/')
+        && (name == MANIFEST_FILE || name == LIST_MANIFEST_FILE || name.starts_with("sha256__"))
+}
+
+/// The immediate children of `folder` from image `names` below or at it and
+/// the `tags` of the image named `folder`. Every child above a tag folder is
+/// itself a folder: files only live inside tag folders.
+fn folder_children_of(folder: &str, names: &[String], tags: &[String]) -> Vec<(String, bool)> {
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for name in names {
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some(segment) = rest.split('/').next().filter(|s| !s.is_empty()) {
+            out.insert(segment.to_string());
+        }
+    }
+    out.extend(tags.iter().filter(|t| !t.is_empty()).cloned());
+    out.into_iter().map(|name| (name, true)).collect()
+}
+
+/// The immediate children of `folder` when it lies above the tag folders
+/// (the root, a namespace, or an image), read from image names and tags
+/// only. No manifest is fetched, so the root of a registry with tens of
+/// thousands of tags lists in one query instead of one storage read per tag.
+///
+/// `None` when `folder` holds no image below or at it: a tag folder (whose
+/// manifest and blob files [`files`] builds) or a path that does not exist.
+pub async fn folder_children(
+    state: &SharedState,
+    repo_id: Uuid,
+    folder: &str,
+) -> Option<Vec<(String, bool)>> {
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let names: Vec<String> = arsenal_store::query_scalar(
+        "SELECT DISTINCT name FROM oci_tags \
+         WHERE repository_id = $1 AND starts_with(name, $2) ORDER BY name LIMIT $3",
+    )
+    .bind(repo_id)
+    .bind(&prefix)
+    .bind(LISTING_CAP)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let tags: Vec<String> = if folder.is_empty() {
+        Vec::new()
+    } else {
+        arsenal_store::query_scalar(
+            "SELECT tag FROM oci_tags WHERE repository_id = $1 AND name = $2 \
+             ORDER BY tag LIMIT $3",
+        )
+        .bind(repo_id)
+        .bind(folder)
+        .bind(LISTING_CAP)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+    };
+    let children = folder_children_of(folder, &names, &tags);
+    (!children.is_empty()).then_some(children)
+}
+
+/// The number of images (distinct names) and tags of a container
+/// repository, for the repository's summary. `None` when the registry tables
+/// cannot be read.
+pub async fn counts(state: &SharedState, repo_id: Uuid) -> Option<(usize, i64)> {
+    let names: Vec<String> = arsenal_store::query_scalar(
+        "SELECT DISTINCT name FROM oci_tags WHERE repository_id = $1 ORDER BY name LIMIT $2",
+    )
+    .bind(repo_id)
+    .bind(LISTING_CAP)
+    .fetch_all(&state.db)
+    .await
+    .ok()?;
+    let tags: i64 =
+        arsenal_store::query_scalar("SELECT count(*) FROM oci_tags WHERE repository_id = $1")
+            .bind(repo_id)
+            .fetch_one(&state.db)
+            .await
+            .ok()?;
+    Some((names.len(), tags))
 }
 
 fn sha1_md5(bytes: &[u8]) -> (String, String) {
@@ -620,6 +721,104 @@ mod tests {
         };
         let body = small_object(&small, "k", Some(2 << 20)).await.unwrap();
         assert_eq!(body.len(), 2 << 20);
+    }
+
+    #[test]
+    fn only_manifests_and_blobs_in_a_folder_may_be_files() {
+        assert!(may_be_file("team/app/7/manifest.json"));
+        assert!(may_be_file("team/app/7/list.manifest.json"));
+        assert!(may_be_file("team/app/7/sha256__ab"));
+        for folder in ["", "team", "team/app", "team/app/7", "manifest.json"] {
+            assert!(!may_be_file(folder), "{folder}");
+        }
+    }
+
+    #[test]
+    fn folder_children_are_the_next_name_segment_and_the_image_tags() {
+        let names: Vec<String> = ["eagle/x", "lvmit/app", "lvmit/app/sub", "lvmit/web", "solo"]
+            .map(String::from)
+            .to_vec();
+        let at_root = folder_children_of("", &names, &[]);
+        assert_eq!(
+            at_root,
+            vec![
+                ("eagle".to_string(), true),
+                ("lvmit".to_string(), true),
+                ("solo".to_string(), true)
+            ]
+        );
+        let lvmit: Vec<String> = names[1..4].to_vec();
+        assert_eq!(
+            folder_children_of("lvmit", &lvmit, &[]),
+            vec![("app".to_string(), true), ("web".to_string(), true)]
+        );
+        // An image with tags and a nested image: both are folders.
+        let tags = ["1.0".to_string(), "latest".to_string()];
+        assert_eq!(
+            folder_children_of("lvmit/app", &["lvmit/app/sub".to_string()], &tags),
+            vec![
+                ("1.0".to_string(), true),
+                ("latest".to_string(), true),
+                ("sub".to_string(), true)
+            ]
+        );
+        // A name equal to the folder adds no empty child.
+        assert!(folder_children_of("solo", &["solo".to_string()], &[]).is_empty());
+    }
+
+    /// The root and namespace listings come from names and tags alone, and a
+    /// tag folder (whose files need its manifest) is left to [`files`].
+    #[tokio::test]
+    async fn folder_children_reads_names_and_tags_from_the_registry() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        for (name, tag) in [
+            ("ns/app", "1.0"),
+            ("ns/app", "2.0"),
+            ("ns/web", "latest"),
+            ("top", "x"),
+        ] {
+            arsenal_store::query(
+                "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(fx.repo_id)
+            .bind(name)
+            .bind(tag)
+            .bind(format!("sha256:{}", "c".repeat(64)))
+            .bind(MAN)
+            .execute(&fx.pool)
+            .await
+            .expect("seed oci tag");
+        }
+        let names = |v: Option<Vec<(String, bool)>>| {
+            v.map(|c| c.into_iter().map(|(n, _)| n).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            names(folder_children(&fx.state, fx.repo_id, "").await),
+            Some(vec!["ns".to_string(), "top".to_string()])
+        );
+        assert_eq!(
+            names(folder_children(&fx.state, fx.repo_id, "ns").await),
+            Some(vec!["app".to_string(), "web".to_string()])
+        );
+        assert_eq!(
+            names(folder_children(&fx.state, fx.repo_id, "ns/app").await),
+            Some(vec!["1.0".to_string(), "2.0".to_string()])
+        );
+        assert_eq!(
+            folder_children(&fx.state, fx.repo_id, "ns/app/1.0").await,
+            None
+        );
+        assert_eq!(folder_children(&fx.state, fx.repo_id, "nope").await, None);
+        assert_eq!(counts(&fx.state, fx.repo_id).await, Some((3, 4)));
+        let _ = arsenal_store::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
     }
 
     #[tokio::test]

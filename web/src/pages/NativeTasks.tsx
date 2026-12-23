@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useDeferredValue, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@indentia/ui/primitives/button";
@@ -9,7 +9,7 @@ import { Table, TableHeader, TableHead, TableBody, TableCell, TableRow } from "@
 import { FormSectionCard } from "@indentia/ui/ops/forms";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { MetadataPanel } from "@indentia/ui/ops/data";
-import { BookOpenCheck, ListChecks, FileSearch, History, Play, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
+import { BookOpenCheck, ListChecks, FileSearch, History, Play, RefreshCw, Search, ShieldCheck, Terminal } from "lucide-react";
 import { registry, type ReportKind, type ReportRequest } from "../api/native";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
@@ -21,7 +21,6 @@ const kinds = {
   rebuilds: ["Rebuilds", "Opnieuw bouwen"],
   suppliers: ["Suppliers", "Leveranciers"],
 } satisfies Record<ReportKind, string[]>;
-const digest = "[a-f0-9]{64}";
 const taskPath = "/admin/jobs";
 
 function Pager({ offset, set, more }: { offset: number; set: (n: number) => void; more: boolean }) {
@@ -107,23 +106,38 @@ export function SupplyChain() {
         >
           <label>
             {nl ? "Inventarisrevisie" : "Inventory revision"}
-            <Input
+            <NativeSelect
               required
-              pattern={digest}
               value={revision}
+              disabled={revisions.isPending}
               onChange={(e) => {
-                setRevision(e.target.value.trim());
+                setRevision(e.target.value);
                 run(undefined);
               }}
-              placeholder="SHA-256"
-              list="known-revisions"
-            />
+            >
+              <option value="">
+                {revisions.isPending
+                  ? nl
+                    ? "Revisies laden…"
+                    : "Loading revisions…"
+                  : revisions.data?.items.length
+                    ? nl
+                      ? "Kies een gepubliceerde revisie"
+                      : "Choose a published revision"
+                    : nl
+                      ? "Geen gepubliceerde revisies"
+                      : "No published revisions"}
+              </option>
+              {revision && !revisions.data?.items.includes(revision) ? (
+                <option value={revision}>{revision.slice(0, 16)}…</option>
+              ) : null}
+              {revisions.data?.items.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </NativeSelect>
           </label>
-          <datalist id="known-revisions">
-            {revisions.data?.items.map((r) => (
-              <option key={r} value={r} />
-            ))}
-          </datalist>
           {revisions.isError ? (
             <ErrorState error={revisions.error} />
           ) : (
@@ -306,11 +320,31 @@ function JobDetails({ id }: { id: string }) {
   );
 }
 
+type JobFile = { repository: string; path: string; sha256: string };
+
 export function Jobs() {
   const nl = useI18n().locale === "nl";
   const [params, change] = useSearchParams();
   const id = params.get("id") ?? "";
+  const paramRepo = params.get("repository") ?? "";
+  const paramPath = params.get("path") ?? "";
+  const paramSha = params.get("sha256") ?? "";
   const [offset, setOffset] = useState(0);
+  const [file, setFile] = useState<JobFile | null>(() =>
+    paramRepo && paramPath && paramSha ? { repository: paramRepo, path: paramPath, sha256: paramSha } : null,
+  );
+  const [fileTerm, setFileTerm] = useState("");
+  const fileQuery = useDeferredValue(fileTerm.trim());
+  const fileSearch = useQuery({
+    queryKey: ["native-file-search", fileQuery],
+    queryFn: () => registry.search(fileQuery),
+    enabled: fileQuery.length >= 2,
+    retry: false,
+  });
+  const fileHits = (fileSearch.data?.items ?? []).filter((f) => f.sha256);
+  const selectedIndex = file
+    ? fileHits.findIndex((f) => f.repository === file.repository && f.path === file.path && f.sha256 === file.sha256)
+    : -1;
   const jobs = useQuery({
     queryKey: ["native-jobs", offset],
     queryFn: () => registry.jobs(offset),
@@ -347,39 +381,81 @@ export function Jobs() {
             }
           >
             <form
-              key={params.get("path")}
               className="ar-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                const form = new FormData(e.currentTarget, (e.nativeEvent as SubmitEvent).submitter);
+                if (!file || queue.isPending) return;
+                const submitter = (e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
                 queue.mutate({
-                  kind: form.get("kind") === "publish" ? "publish" : "integrity",
-                  repository: String(form.get("repository")),
-                  path: String(form.get("path")),
-                  sha256: String(form.get("sha256")),
+                  kind: submitter?.value === "publish" ? "publish" : "integrity",
+                  repository: file.repository,
+                  path: file.path,
+                  sha256: file.sha256,
                 });
               }}
             >
-              <div className="grid gap-3 md:grid-cols-2">
-                <label>
-                  Repository
-                  <Input name="repository" required defaultValue={params.get("repository") ?? ""} />
-                </label>
-                <label>
-                  {nl ? "Pad" : "Path"}
-                  <Input name="path" required defaultValue={params.get("path") ?? ""} />
-                </label>
-              </div>
               <label>
-                SHA-256
-                <Input required pattern={digest} name="sha256" defaultValue={params.get("sha256") ?? ""} />
+                {nl ? "Bestand zoeken" : "Find file"}
+                <Input
+                  value={fileTerm}
+                  onChange={(e) => setFileTerm(e.target.value)}
+                  placeholder={nl ? "Bestandsnaam, pad of SHA-256…" : "File name, path or SHA-256…"}
+                  autoComplete="off"
+                />
+                <span className="ar-caption flex items-center gap-1">
+                  <Search className="size-3" />
+                  {nl
+                    ? "Zoek en kies een vrijgegeven bestand; de repository, het pad en de digest worden automatisch ingevuld."
+                    : "Search and pick a released file; repository, path and digest are filled automatically."}
+                </span>
               </label>
+              {fileSearch.isError ? <ErrorState error={fileSearch.error} /> : null}
+              {fileQuery.length >= 2 && fileSearch.isPending ? (
+                <p role="status">{nl ? "Bestanden zoeken…" : "Searching files…"}</p>
+              ) : null}
+              {fileQuery.length >= 2 && fileSearch.isSuccess && fileHits.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  {nl ? "Geen vrijgegeven bestanden gevonden." : "No released files found."}
+                </p>
+              ) : null}
+              {fileHits.length > 0 ? (
+                <label>
+                  {nl ? "Gevonden bestand" : "Matching file"}
+                  <NativeSelect
+                    value={selectedIndex >= 0 ? String(selectedIndex) : ""}
+                    onChange={(e) => {
+                      const index = Number(e.target.value);
+                      const hit = Number.isInteger(index) ? fileHits[index] : undefined;
+                      setFile(hit ? { repository: hit.repository, path: hit.path, sha256: hit.sha256 } : null);
+                    }}
+                  >
+                    <option value="">{nl ? "Kies een bestand" : "Choose a file"}</option>
+                    {fileHits.map((f, i) => (
+                      <option key={`${f.repository}/${f.path}/${f.sha256}`} value={String(i)}>
+                        {f.repository} · {f.path}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </label>
+              ) : null}
+              {file ? (
+                <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs">
+                  <div className="font-medium break-all">
+                    {file.repository} · {file.path}
+                  </div>
+                  <div className="font-mono text-muted-foreground break-all">SHA-256 {file.sha256}</div>
+                </div>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {nl ? "Kies eerst een bestand uit de zoekresultaten." : "Choose a file from the search results first."}
+                </p>
+              )}
               <div className="flex flex-wrap gap-2">
-                <Button name="kind" value="integrity" type="submit" disabled={queue.isPending}>
+                <Button name="kind" value="integrity" type="submit" disabled={queue.isPending || !file}>
                   <ShieldCheck />
                   {nl ? "Integriteit controleren" : "Verify integrity"}
                 </Button>
-                <Button name="kind" value="publish" variant="outline" type="submit" disabled={queue.isPending}>
+                <Button name="kind" value="publish" variant="outline" type="submit" disabled={queue.isPending || !file}>
                   {nl ? "Inventaris publiceren" : "Publish inventory"}
                 </Button>
               </div>
@@ -430,21 +506,25 @@ export function Jobs() {
           </div>
         </div>
         <div className="ar-stack">
-          <form
-            className="ar-form ar-box ar-pad"
-            onSubmit={(e) => {
-              e.preventDefault();
-              change({ id: String(new FormData(e.currentTarget).get("id")) });
-            }}
-          >
+          <div className="ar-form ar-box ar-pad">
             <label>
-              {nl ? "Taak-ID" : "Job ID"}
-              <Input name="id" key={id} defaultValue={id} required placeholder="UUID" />
-            </label>
-            <Button variant="outline" type="submit">
               {nl ? "Taak openen" : "Open job"}
-            </Button>
-          </form>
+              <NativeSelect
+                value={id}
+                onChange={(e) => change(e.target.value ? { id: e.target.value } : {})}
+              >
+                <option value="">{nl ? "Kies een taak" : "Choose a job"}</option>
+                {id && !(jobs.data?.items ?? []).some((j) => j.id === id) ? (
+                  <option value={id}>{id.slice(0, 12)}…</option>
+                ) : null}
+                {(jobs.data?.items ?? []).map((j) => (
+                  <option key={j.id} value={j.id}>
+                    {j.id.slice(0, 8)}… · {j.kind ?? "job"} · {j.state}
+                  </option>
+                ))}
+              </NativeSelect>
+            </label>
+          </div>
           {id && <JobDetails id={id} />}
         </div>
       </div>

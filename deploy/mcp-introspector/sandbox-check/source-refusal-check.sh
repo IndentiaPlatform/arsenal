@@ -53,10 +53,19 @@ EOF
 fi
 
 # Did the run that started at $1 (epoch seconds) start a guest?
+#
+# `{{json .}}`, not `{{.ID}}`: Docker 29 dropped the top-level ID from its
+# event messages, and the template error left the output empty, so every
+# refusal case read "no guest" whatever happened. An events call that fails
+# ends the check instead: without it no case can be judged.
 started_guest() {
   if [ -n "$ENGINE" ]; then
-    [ -n "$("$ENGINE" events --since "$1" --until "$(date +%s)" \
-              --filter "label=$LABEL" --filter event=create --format '{{.ID}}' 2>/dev/null)" ]
+    if ! created="$("$ENGINE" events --since "$1" --until "$(date +%s)" \
+              --filter "label=$LABEL" --filter event=create --format '{{json .}}')"; then
+      echo "FAIL could not read $ENGINE events; no case can be judged"
+      exit 1
+    fi
+    [ -n "$created" ]
   else
     [ -s "$work/launches" ]
   fi

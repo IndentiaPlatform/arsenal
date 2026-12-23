@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 import { server } from "../mocks/server";
 import { renderApp } from "../test/render";
 import { artifactsUrl, parseSplat } from "./paths";
-import { createRepoAdapter, folderPath, packageIcon } from "./adapter";
+import { createRepoAdapter, folderPath, ListTimeoutError, packageIcon, withTimeout } from "./adapter";
+import { dockerRepoFacts } from "./details/dockerRepo";
 
 const browser = () => screen.findByRole("region", { name: "Repository browser" });
 /** Re-queries the region: the browser remounts when the URL changes outside it. */
@@ -31,7 +32,7 @@ describe("artifact browser paths", () => {
   it("merges cached and upstream content of a remote", async () => {
     const adapter = createRepoAdapter(
       { key: "npm-remote", type: "REMOTE", packageType: "Npm" },
-      { uncached: "(not cached)" },
+      { uncached: "(not cached)", timeout: "timed out" },
     );
     const { nodes } = await adapter.list("/lodash/");
     expect(nodes.map((n) => [n.name, n.path, n.metadata])).toEqual([
@@ -47,8 +48,72 @@ describe("artifact browser paths", () => {
     server.use(
       http.get("*/artifactory/api/storage/npm-remote", () => HttpResponse.json({ errors: [{ status: 404 }] }, { status: 404 })),
     );
-    const adapter = createRepoAdapter({ key: "npm-remote", type: "REMOTE", packageType: "npm" }, { uncached: "x" });
+    const adapter = createRepoAdapter({ key: "npm-remote", type: "REMOTE", packageType: "npm" }, { uncached: "x", timeout: "t" });
     expect((await adapter.list("/")).nodes.map((n) => n.name)).toEqual(["lodash"]);
+  });
+});
+
+describe("folder listing timeout", () => {
+  it("turns a listing that does not answer in time into a timeout error", async () => {
+    const hang = (signal: AbortSignal) =>
+      new Promise<string>((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))));
+    const err = await withTimeout(hang, 5, "too slow").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ListTimeoutError);
+    expect((err as Error).message).toBe("too slow");
+    await expect(withTimeout(async () => "ok", 1000, "x")).resolves.toBe("ok");
+    // Other failures pass through unchanged.
+    const boom = new Error("boom");
+    await expect(withTimeout(() => Promise.reject(boom), 1000, "x")).rejects.toBe(boom);
+  });
+});
+
+describe("docker repository facts", () => {
+  const BASE = "https://arsenal.example.test";
+  const configurations = {
+    VIRTUAL: [
+      { key: "docker-group", rclass: "virtual" as const, packageType: "docker", repositories: ["docker-hosted", "hub"] },
+      { key: "other", rclass: "virtual" as const, packageType: "docker", repositories: ["hub"] },
+    ],
+  };
+
+  it("names the connector port, counts and groups of a hosted repository", () => {
+    const facts = dockerRepoFacts(
+      {
+        key: "docker-hosted",
+        rclass: "local",
+        packageType: "docker",
+        dockerConnector: { port: 5000, host: "10.0.0.5" },
+        dockerStats: { images: 12, tags: 340 },
+      },
+      BASE,
+      configurations,
+    );
+    expect(facts).toEqual({
+      registry: "10.0.0.5:5000",
+      pull: "docker pull 10.0.0.5:5000/<image>:<tag>",
+      push: "docker push 10.0.0.5:5000/<image>:<tag>",
+      insecure: true,
+      images: 12,
+      tags: 340,
+      groups: ["docker-group"],
+    });
+  });
+
+  it("falls back to the UI host and the repository path", () => {
+    const viaUiHost = dockerRepoFacts(
+      { key: "d", rclass: "local", packageType: "docker", dockerConnector: { port: 8082 } },
+      "https://arsenal.example.test:8443",
+    );
+    expect(viaUiHost.registry).toBe("arsenal.example.test:8082");
+    const pathOnly = dockerRepoFacts({ key: "hub", rclass: "remote", packageType: "docker" }, BASE, configurations);
+    expect(pathOnly).toMatchObject({
+      registry: "arsenal.example.test",
+      pull: "docker pull arsenal.example.test/hub/<image>:<tag>",
+      push: undefined,
+      insecure: false,
+      groups: ["docker-group", "other"],
+    });
+    expect(pathOnly.images).toBeUndefined();
   });
 });
 

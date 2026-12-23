@@ -535,6 +535,37 @@ kbd {
   text-align: left;
   white-space: nowrap;
 }
+.ar-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: -2px -4px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+.ar-sort:hover,
+.ar-sort[data-active="true"] {
+  color: var(--foreground);
+}
+.ar-sort:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.ar-sort svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+.ar-sort[data-active="true"] svg {
+  opacity: 0.9;
+}
 .ar-tabs {
   overflow-x: auto;
   border-bottom: 1px solid var(--border);
@@ -579,6 +610,7 @@ kbd {
 }
 .ar-login .ar-credit {
   position: absolute;
+  right: 18px;
   bottom: 14px;
 }
 @media (max-width: 1080px) {

@@ -183,7 +183,7 @@ env:
 jobs:
   resolve:
     name: Resolve the lines and their images
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -334,7 +334,7 @@ jobs:
     name: Yield to a release candidate
     needs: resolve
     if: ${{ needs.resolve.outputs.run == 'true' && inputs.self_test_run == '' && fromJSON(github.run_attempt) == 1 }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 300
     permissions:
       contents: read
@@ -362,7 +362,7 @@ jobs:
     name: Yield to a release candidate (continued)
     needs: sentinel
     if: ${{ needs.sentinel.outputs.result == 'handoff' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 300
     permissions:
       contents: read
@@ -388,7 +388,7 @@ jobs:
     needs: [resolve, gate]
     # Not on a cancelled (pre-empted) run: a cancelled tier is not a red one.
     if: ${{ !cancelled() && needs.resolve.outputs.run == 'true' && contains(needs.resolve.outputs.lanes, ' gate ') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -470,7 +470,7 @@ jobs:
         include:
           - lane: s3
             prefix: 'S3 [{line}]'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -524,7 +524,7 @@ jobs:
     name: Nightly finished
     needs: [report, report-lanes]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions: {}
     steps:

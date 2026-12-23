@@ -74,7 +74,18 @@ END;
 CREATE TRIGGER artifact_origin_immutable BEFORE UPDATE OF origin ON artifacts
 WHEN OLD.origin IS NOT NULL AND OLD.origin<>'{}' AND (NEW.origin IS DISTINCT FROM OLD.origin)
  AND (json_type(OLD.origin,'$.upstream_url') IS DISTINCT FROM 'text' OR
-      NEW.origin IS DISTINCT FROM json_set(OLD.origin,'$.upstream_url',ak_normalize_upstream_url(OLD.origin->>'upstream_url'))) BEGIN
+      NEW.origin IS DISTINCT FROM json_set(OLD.origin,'$.upstream_url',ak_normalize_upstream_url(OLD.origin->>'upstream_url')))
+ -- One-way provenance backfill: an artifact imported before source metadata
+ -- was preserved was stamped `hosted` at insert. A backfill may relabel that
+ -- row `migration` in the same repository, but never the reverse and never
+ -- any other origin transition.
+ -- The test on NEW comes first and is never NULL: clearing the origin must
+ -- not make the whole condition NULL, which would let the update through.
+ AND NOT (
+      NEW.origin IS NOT NULL AND (json_type(NEW.origin,'$.kind') IS NOT DISTINCT FROM 'text')
+      AND json_type(OLD.origin,'$.kind')='text' AND (OLD.origin->>'kind')='hosted' AND (NEW.origin->>'kind')='migration'
+      AND (NEW.origin->>'repository_key')=(OLD.origin->>'repository_key')
+ ) BEGIN
   SELECT registry_raise('artifact origin is immutable');
 END;
 CREATE TRIGGER artifact_deleted AFTER UPDATE OF is_deleted ON artifacts
@@ -223,10 +234,12 @@ CREATE TRIGGER conda_change AFTER UPDATE OF repository_id, path, name, version, 
  WHEN NEW.path LIKE '%.conda' OR NEW.path LIKE '%.tar.bz2' OR OLD.path LIKE '%.conda' OR OLD.path LIKE '%.tar.bz2' BEGIN
  INSERT INTO registry_conda_mark VALUES(NEW.id);
 END;
-CREATE TRIGGER conda_meta_insert AFTER INSERT ON artifact_metadata WHEN NEW.format IN ('conda','conda_native') BEGIN
+CREATE TRIGGER conda_meta_insert AFTER INSERT ON artifact_metadata WHEN NEW.format IN ('conda','conda_native')
+ AND EXISTS (SELECT 1 FROM artifacts a WHERE a.id=NEW.artifact_id AND (a.path LIKE '%.conda' OR a.path LIKE '%.tar.bz2')) BEGIN
  INSERT INTO registry_conda_mark VALUES(NEW.artifact_id);
 END;
-CREATE TRIGGER conda_meta_change AFTER UPDATE ON artifact_metadata WHEN NEW.format IN ('conda','conda_native') BEGIN
+CREATE TRIGGER conda_meta_change AFTER UPDATE ON artifact_metadata WHEN NEW.format IN ('conda','conda_native')
+ AND EXISTS (SELECT 1 FROM artifacts a WHERE a.id=NEW.artifact_id AND (a.path LIKE '%.conda' OR a.path LIKE '%.tar.bz2')) BEGIN
  INSERT INTO registry_conda_mark VALUES(NEW.artifact_id);
 END;
 

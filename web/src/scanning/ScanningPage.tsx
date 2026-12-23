@@ -4,11 +4,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, FileSearch, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@indentia/ui/primitives/button";
 import { Input } from "@indentia/ui/primitives/input";
+import { NativeSelect } from "@indentia/ui/primitives/native-select";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { Dialog, DialogTitle, DialogDescription, DialogContent } from "@indentia/ui/primitives/dialog";
 import { useProjectScope, withScope } from "../app/scope";
 import { type Policy, type Watch, pageSize, reportKinds, scanning as api } from "../api/scanning";
 import { ErrorState, Loading } from "../components/State";
+import { queries } from "../api";
+import { ArtifactPicker } from "./ArtifactPicker";
 import { RuleEditor } from "./RuleEditor";
 import { useI18n } from "../i18n/i18n";
 
@@ -24,7 +27,6 @@ const tabs = {
 };
 type Tab = keyof typeof tabs;
 const base = "/admin/scanning";
-const uuid = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}";
 type Action = {
   label: string;
   content?: ReactNode;
@@ -69,6 +71,126 @@ export function ScanningPage() {
   );
 }
 
+function ReportRepoField({ tr }: { tr: (en: string, nl: string) => string }) {
+  const reposQ = useQuery({
+    queryKey: ["scanning", "repositories"],
+    queryFn: api.repositories,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const repos = reposQ.data ?? [];
+  const [chosen, setChosen] = useState("");
+  const value = chosen || (repos.length === 1 ? repos[0].key : "");
+  return (
+    <>
+      <label>
+        Repository
+        <NativeSelect name="repo" required value={value} onChange={(e) => setChosen(e.target.value)}>
+          <option value="">{tr("Choose a repository", "Kies een repository")}</option>
+          {repos.map((r) => (
+            <option key={r.id} value={r.key}>
+              {r.key}
+            </option>
+          ))}
+        </NativeSelect>
+      </label>
+      {reposQ.isError ? <ErrorState error={reposQ.error} onRetry={() => void reposQ.refetch()} /> : null}
+    </>
+  );
+}
+
+function ProjectField({
+  project,
+  tr,
+}: {
+  project?: string;
+  tr: (en: string, nl: string) => string;
+}) {
+  const projectsQ = useQuery({ ...queries.projects() });
+  const projects = projectsQ.data ?? [];
+  const [chosen, setChosen] = useState("");
+  const value = chosen || project || (projects.length === 1 ? projects[0].project_key : "");
+  return (
+    <>
+      <label>
+        {tr("Project", "Project")}
+        <NativeSelect name="project" required value={value} onChange={(e) => setChosen(e.target.value)}>
+          <option value="">{tr("Choose a project", "Kies een project")}</option>
+          {project && !projects.some((p) => p.project_key === project) ? (
+            <option value={project}>{project}</option>
+          ) : null}
+          {projects.map((p) => (
+            <option key={p.project_key} value={p.project_key}>
+              {p.display_name ? `${p.display_name} (${p.project_key})` : p.project_key}
+            </option>
+          ))}
+        </NativeSelect>
+      </label>
+      {projectsQ.isError ? <ErrorState error={projectsQ.error} onRetry={() => void projectsQ.refetch()} /> : null}
+    </>
+  );
+}
+
+function ScanTargetFields({
+  bill,
+  tr,
+}: {
+  bill: boolean;
+  tr: (en: string, nl: string) => string;
+}) {
+  const reposQ = useQuery({
+    queryKey: ["scanning", "repositories"],
+    queryFn: api.repositories,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const repos = reposQ.data ?? [];
+  const [targetKind, setTargetKind] = useState<"artifact" | "repository">("artifact");
+  const [targetRepo, setTargetRepo] = useState("");
+  return (
+    <>
+      {bill ? (
+        <label>
+          {tr("Format", "Formaat")}
+          <select name="format">
+            <option value="cyclonedx">CycloneDX</option>
+            <option value="spdx">SPDX</option>
+          </select>
+        </label>
+      ) : (
+        <label>
+          {tr("Target", "Doel")}
+          <NativeSelect
+            name="target"
+            value={targetKind}
+            onChange={(e) => setTargetKind(e.target.value as "artifact" | "repository")}
+          >
+            <option value="artifact">Artifact</option>
+            <option value="repository">Repository</option>
+          </NativeSelect>
+        </label>
+      )}
+      {!bill && targetKind === "repository" ? (
+        <label>
+          Repository
+          <NativeSelect name="repo_id" required value={targetRepo} onChange={(e) => setTargetRepo(e.target.value)}>
+            <option value="">{tr("Choose a repository", "Kies een repository")}</option>
+            {repos.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.key}
+                {r.repo_type ? ` · ${r.repo_type}` : ""}
+              </option>
+            ))}
+          </NativeSelect>
+          {reposQ.isError ? <ErrorState error={reposQ.error} onRetry={() => void reposQ.refetch()} /> : null}
+        </label>
+      ) : (
+        <ArtifactPicker />
+      )}
+    </>
+  );
+}
+
 function Panel({ tab, project }: { tab: Tab; project?: string }) {
   const client = useQueryClient();
   const nl = useI18n().locale === "nl";
@@ -80,6 +202,14 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const reposQ = useQuery({
+    queryKey: ["scanning", "repositories"],
+    queryFn: api.repositories,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const repos = reposQ.data ?? [];
+  const stagingRepos = repos.filter((r) => (r.repo_type ?? "").toLowerCase() === "staging");
   const specific = ["watches", "policies"].includes(tab);
   const scope = specific && project ? project : tr("Instance-wide", "Hele instantie");
   const show = (action: Action) => {
@@ -157,7 +287,7 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
   }
   const action = () => {
     if (specific) return edit();
-    if (tab === "reports")
+    if (tab === "reports") {
       return show({
         label: tr("New report", "Nieuw rapport"),
         content: (
@@ -183,10 +313,7 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
                 ))}
               </select>
             </label>
-            <label>
-              Repository
-              <Input required name="repo" pattern=".*\S.*" placeholder="libs-release-local" />
-            </label>
+            <ReportRepoField tr={tr} />
           </>
         ),
         run: async (get) => {
@@ -196,8 +323,9 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
           return tr("Report submitted", "Rapport aangevraagd") + " · " + r.report_id;
         },
       });
+    }
 
-    if (tab === "exceptions")
+    if (tab === "exceptions") {
       return show({
         label: tr("Ignore a CVE", "CVE negeren"),
         content: (
@@ -206,10 +334,7 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
               CVE
               <Input name="cve" placeholder="CVE-2025-1234" required pattern="CVE-[0-9]{4}-[0-9]{4,}" />
             </label>
-            <label>
-              {tr("Project key", "Projectsleutel")}
-              <Input name="project" defaultValue={project} required pattern=".*\S.*" />
-            </label>
+            <ProjectField project={project} tr={tr} />
             {reason}
             {expiry}
           </>
@@ -221,38 +346,26 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
             ignore_filters: { cves: [get("cve")], projects: [get("project")] },
           }),
       });
+    }
     const bill = tab === "sbom";
     show({
       label: bill ? tr("Generate SBOM", "SBOM genereren") : tr("Start scan", "Scan starten"),
-      content: (
-        <>
-          {bill ? (
-            <label>
-              {tr("Format", "Formaat")}
-              <select name="format">
-                <option value="cyclonedx">CycloneDX</option>
-                <option value="spdx">SPDX</option>
-              </select>
-            </label>
-          ) : (
-            <label>
-              {tr("Target", "Doel")}
-              <select name="target">
-                <option value="artifact">Artifact</option>
-                <option value="repository">Repository</option>
-              </select>
-            </label>
-          )}
-          <label>
-            UUID
-            <Input name="id" required pattern={uuid} />
-          </label>
-        </>
-      ),
+      content: <ScanTargetFields bill={bill} tr={tr} />,
       run: async (get) => {
-        if (bill) return api.generate(get("id"), get("format"));
+        if (bill) {
+          const id = get("id");
+          if (!id) throw new Error(tr("Choose an artifact.", "Kies een artefact."));
+          return api.generate(id, get("format"));
+        }
+        const repoId = get("repo_id");
+        const artifactId = get("id");
+        if (get("target") === "repository") {
+          if (!repoId) throw new Error(tr("Choose a repository.", "Kies een repository."));
+        } else if (!artifactId) {
+          throw new Error(tr("Choose an artifact.", "Kies een artefact."));
+        }
         const res = await api.start(
-          get("target") === "artifact" ? { artifact_id: get("id") } : { repository_id: get("id") },
+          get("target") === "repository" ? { repository_id: repoId } : { artifact_id: artifactId },
         );
         return res.message + " · " + tr("Queued", "In wachtrij") + " " + res.artifacts_queued;
       },
@@ -634,7 +747,7 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
           )}
         </div>
       </div>
-      {(staging || tab === "violations") && (
+      {tab === "violations" && (
         <form
           className="flex max-w-lg gap-2"
           onSubmit={(e) => {
@@ -643,15 +756,38 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
             setFilter(String(new FormData(e.currentTarget).get("value") ?? "").trim());
           }}
         >
-          <Input
-            name="value"
-            aria-label={staging ? "Staging repository UUID" : "Watch"}
-            placeholder={staging ? "Staging repository UUID" : tr("Watch name", "Naam van watch")}
-            required={staging}
-            pattern={staging ? uuid : undefined}
-          />
+          <Input name="value" aria-label="Watch" placeholder={tr("Watch name", "Naam van watch")} />
           <Button variant="outline">{tr("Apply", "Toepassen")}</Button>
         </form>
+      )}
+      {staging && (
+        <label className="flex max-w-lg flex-col gap-1">
+          {tr("Staging repository", "Staging-repository")}
+          <NativeSelect
+            aria-label={tr("Staging repository", "Staging-repository")}
+            value={filter}
+            disabled={reposQ.isPending || stagingRepos.length === 0}
+            onChange={(e) => {
+              setFilter(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="">
+              {reposQ.isPending
+                ? tr("Loading repositories…", "Repositories laden…")
+                : stagingRepos.length === 0
+                  ? tr("No staging repositories configured", "Geen staging-repositories geconfigureerd")
+                  : tr("Choose a staging repository", "Kies een staging-repository")}
+            </option>
+            {stagingRepos.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.key}
+                {r.name && r.name !== r.key ? ` · ${r.name}` : ""}
+              </option>
+            ))}
+          </NativeSelect>
+          {reposQ.isError ? <ErrorState error={reposQ.error} onRetry={() => void reposQ.refetch()} /> : null}
+        </label>
       )}
       {notice && <p role="status">{notice}</p>}
       {grid.isError ? (
@@ -659,8 +795,8 @@ function Panel({ tab, project }: { tab: Tab; project?: string }) {
       ) : staging && !filter ? (
         <p className="ar-caption">
           {tr(
-            "Enter a staging repository UUID to review packages.",
-            "Geef een staging-repository-UUID op om pakketten te beoordelen.",
+            "Choose a staging repository to review packages.",
+            "Kies een staging-repository om pakketten te beoordelen.",
           )}
         </p>
       ) : !result ? (

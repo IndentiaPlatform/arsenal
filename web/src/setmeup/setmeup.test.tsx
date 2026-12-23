@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { state } from "../mocks/handlers";
 import { server } from "../mocks/server";
 import { renderApp } from "../test/render";
-import { buildSnippets, familyOf, parseBaseUrl, repoSnippets, repoUrlFor, TOKEN_PLACEHOLDER, type RepoSetup } from "./model";
+import { buildSnippets, dockerConnectorOf, familyOf, parseBaseUrl, repoSnippets, repoUrlFor, TOKEN_PLACEHOLDER, type RepoSetup } from "./model";
 
 const BASE = "https://arsenal.example.test";
 const setup = (over: Partial<RepoSetup>): RepoSetup => ({
@@ -53,6 +53,15 @@ describe("set me up model", () => {
       `index-url = https://dev:T@arsenal.example.test/artifactory/api/pypi/r/simple`,
     );
     expect(codes(repoSnippets(setup({ packageType: "docker" })).deploy)).toContain("docker push arsenal.example.test/r/<image>:<tag>");
+    // A repository with its own connector port is named by host:port, without the repository path.
+    const connector = repoSnippets(setup({ packageType: "docker", dockerConnector: { port: 5000, host: "10.0.0.5" } }));
+    expect(codes(connector.configure)).toContain("docker login 10.0.0.5:5000 --username dev");
+    expect(codes(connector.configure)).toContain('"insecure-registries": ["10.0.0.5:5000"]');
+    expect(codes(connector.resolve)).toContain("docker pull 10.0.0.5:5000/<image>:<tag>");
+    expect(codes(connector.deploy)).toContain("docker push 10.0.0.5:5000/<image>:<tag>");
+    expect(dockerConnectorOf({ dockerConnector: { port: 70000 } })).toBeUndefined();
+    expect(dockerConnectorOf({ dockerConnector: { port: 5000, host: " " } })).toEqual({ port: 5000, host: null, pathEnabled: false });
+    expect(dockerConnectorOf(undefined)).toBeUndefined();
     expect(codes(repoSnippets(setup({ packageType: "cargo", token: "T" })).configure)).toContain('token = "Bearer T"');
     expect(codes(repoSnippets(setup({ packageType: "go" })).configure)).toContain("/artifactory/api/go/r,direct");
     expect(codes(repoSnippets(setup({ packageType: "nuget" })).configure)).toContain("/artifactory/api/nuget/v3/r/index.json");

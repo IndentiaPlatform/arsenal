@@ -43,6 +43,8 @@ export type Watch = {
 export type ExceptionRule = { notes: string; expires_at?: string; ignore_filters: Record<string, unknown[]> };
 export type Violation = { issue_id: string; watch_name: string; severity: string; description?: string };
 export type Staged = { id: string; package_name: string; version: string; status: string; attestation_state: string };
+export type ScanRepository = { id: string; key: string; name?: string; repo_type?: string; format?: string };
+export type ScanArtifact = { id: string; name?: string; path?: string; repository_key?: string; version?: string };
 type Results<T> = { items: T[]; total: number };
 export type Report = {
   id: number;
@@ -83,6 +85,14 @@ export const scanning = {
   abortReport: (id: number) => request(reports + "/abort/" + encodeURIComponent(id), { method: "POST" }),
   deleteReport: (id: number) => request(reports + "/" + encodeURIComponent(id), { method: "DELETE" }),
   scans: (page: number) => request<Results<Scan>>(scans, { query: { page, per_page: pageSize } }),
+  repositories: () =>
+    request<{ items?: ScanRepository[] }>("/api/v1/repositories", { query: { per_page: 200 } }).then(
+      (r) => r?.items ?? [],
+    ),
+  artifacts: (search: string) =>
+    request<{ results?: ScanArtifact[] }>("/api/v1/search/quick", { query: { q: search, limit: 25 } }).then(
+      (r) => r?.results ?? [],
+    ),
   start: (body: { artifact_id: string } | { repository_id: string }) =>
     request<{ artifacts_queued: number; message: string }>("/api/v1/security/scan", { method: "POST", body }),
   findings: (id: string, page: number) =>

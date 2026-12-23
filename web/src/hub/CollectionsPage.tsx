@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, BookOpen, Boxes, Cpu, FolderPlus, Globe, Lock, Plus, RefreshCw, Settings2, Trash2 } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { Alert, AlertDescription } from "@indentia/ui/primitives/alert";
@@ -160,15 +160,52 @@ export function CollectionDetailPage() {
   const navigate = useNavigate();
   const [editOpen, setEditOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
-  const [itemType, setItemType] = useState("model");
   const [itemId, setItemId] = useState("");
   const [note, setNote] = useState("");
+  const repos = useQuery({
+    queryKey: ["hub-repos", "all"],
+    queryFn: () => hub.repos.list(),
+    enabled: addOpen,
+  });
+  const repoChoices = useMemo(() => {
+    const all = repos.data?.items ?? [];
+    if (itemId && !all.some((r) => r.path === itemId)) {
+      return [
+        ...all,
+        {
+          id: itemId,
+          path: itemId,
+          type: "model" as const,
+          namespace: itemId.split("/")[0] ?? "",
+          name: itemId.split("/").slice(1).join("/"),
+          visibility: "public" as const,
+          owner: itemId.split("/")[0] ?? "",
+          description: "",
+          license: null,
+          task: null,
+          library: null,
+          tags: [],
+          gated: null,
+          mirror: false,
+          created: "",
+          updated: "",
+        },
+      ];
+    }
+    return all;
+  }, [repos.data, itemId]);
+  const selectedRepo = repoChoices.find((r) => r.path === itemId);
   const query = useQuery({
     queryKey: ["hub-collection", owner, slug],
     queryFn: () => hub.collections.get(owner, slug),
   });
   const add = useMutation({
-    mutationFn: () => hub.collections.addItem(owner, slug, { item_id: itemId.trim(), item_type: itemType, note }),
+    mutationFn: () =>
+      hub.collections.addItem(owner, slug, {
+        item_id: itemId.trim(),
+        item_type: selectedRepo?.type ?? "model",
+        note,
+      }),
     onSuccess: (c) => {
       client.setQueryData(["hub-collection", owner, slug], c);
       setAddOpen(false);
@@ -290,15 +327,34 @@ export function CollectionDetailPage() {
           </DialogHeader>
           <form onSubmit={submitItem} className="flex flex-col gap-4">
             <Field>
-              <FieldLabel htmlFor="item-type">{nl ? "Type" : "Type"}</FieldLabel>
-              <NativeSelect id="item-type" value={itemType} onChange={(e) => setItemType(e.target.value)}>
-                <NativeSelectOption value="model">Model</NativeSelectOption>
-                <NativeSelectOption value="dataset">Dataset</NativeSelectOption>
+              <FieldLabel htmlFor="item-id">{nl ? "Model of dataset" : "Model or dataset"}</FieldLabel>
+              <NativeSelect
+                id="item-id"
+                required
+                value={itemId}
+                disabled={repos.isPending}
+                onChange={(e) => setItemId(e.target.value)}
+              >
+                <NativeSelectOption value="">
+                  {repos.isPending
+                    ? nl
+                      ? "Repositories laden…"
+                      : "Loading repositories…"
+                    : repoChoices.length === 0
+                      ? nl
+                        ? "Geen modellen of datasets beschikbaar"
+                        : "No models or datasets available"
+                      : nl
+                        ? "Kies een repository"
+                        : "Choose a repository"}
+                </NativeSelectOption>
+                {repoChoices.map((r) => (
+                  <NativeSelectOption key={`${r.type}/${r.path}`} value={r.path}>
+                    {r.type === "model" ? "Model" : "Dataset"} · {r.path}
+                  </NativeSelectOption>
+                ))}
               </NativeSelect>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="item-id">{nl ? "Repository" : "Repository"}</FieldLabel>
-              <Input id="item-id" required value={itemId} onChange={(e) => setItemId(e.target.value)} placeholder="acme/tiny-llm" />
+              {repos.isError ? <Alert variant="destructive"><AlertDescription>{repos.error.message}</AlertDescription></Alert> : null}
             </Field>
             <Field>
               <FieldLabel htmlFor="item-note">{nl ? "Notitie" : "Note"}</FieldLabel>

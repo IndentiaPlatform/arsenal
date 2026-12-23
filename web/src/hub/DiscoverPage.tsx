@@ -209,12 +209,22 @@ export function DiscoverPage() {
                 </Link>
               </Button>
             ) : (
-              <span className="text-xs text-muted-foreground flex items-center gap-1">
-                <ArrowUpRight size={13} />
-                {nl
-                  ? "Gebruik de legacy model-sync of push via de Hub API om dit item te importeren."
-                  : "Use the legacy model sync or push through the Hub API to import this item."}
-              </span>
+              <>
+                <span className="text-xs text-muted-foreground flex items-center gap-1">
+                  <ArrowUpRight size={13} />
+                  {nl ? "Nog niet in Arsenal." : "Not in Arsenal yet."}
+                </span>
+                <Button asChild size="sm">
+                  <Link
+                    to={`/import?url=${encodeURIComponent(
+                      detail.data?.source_url ??
+                        `https://huggingface.co/${selected?.kind === "datasets" ? "datasets/" : ""}${selected?.ns ?? ""}/${selected?.name ?? ""}`,
+                    )}`}
+                  >
+                    <ArrowUpRight size={14} /> {nl ? "Importeren in Arsenal" : "Import into Arsenal"}
+                  </Link>
+                </Button>
+              </>
             )}
           </div>
         </DialogContent>

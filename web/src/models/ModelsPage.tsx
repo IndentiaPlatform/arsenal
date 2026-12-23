@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
+import { Link } from "react-router";
 import { PageHeading } from "@indentia/ui/ops/shell";
 import { Alert, AlertDescription, AlertTitle } from "@indentia/ui/primitives/alert";
 import { Badge } from "@indentia/ui/primitives/badge";
@@ -9,7 +10,7 @@ import { Field, FieldLabel } from "@indentia/ui/primitives/field";
 import { Input } from "@indentia/ui/primitives/input";
 import { useI18n } from "../i18n/i18n";
 import { models, type Job } from "../api/models";
-import { Cpu, Download, FileCheck } from "lucide-react";
+import { Boxes, Cpu, Download, FileCheck } from "lucide-react";
 import { FormSectionCard } from "@indentia/ui/ops/forms";
 import { NativeSelect, NativeSelectOption } from "@indentia/ui/primitives/native-select";
 import { encodePath } from "../api/http";
@@ -70,6 +71,16 @@ export function ModelsPage({
         title={admin ? t("nav.models") : nl ? "Modelcatalogus" : "Model catalog"}
         description={
           admin ? t("models.intro") : nl ? "Vrijgegeven modellen per repository." : "Released snapshots by repository."
+        }
+        actions={
+          admin ? (
+            <Button asChild variant="outline" size="sm">
+              <Link to="/models">
+                <Boxes />
+                {nl ? "Open modellen" : "Open models"}
+              </Link>
+            </Button>
+          ) : undefined
         }
       />
       {!admin &&

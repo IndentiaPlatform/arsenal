@@ -1,0 +1,33 @@
+name: Free runner disk
+description: >-
+  Delete the preinstalled toolchains a Rust or container job never uses, so a
+  cold target/ directory, a 12 GiB swapfile and a docker build fit on the
+  GitHub-hosted runner's root disk.
+runs:
+  using: composite
+  steps:
+    - name: Free runner disk
+      # A self-hosted runner keeps its disk between jobs and runs several at
+      # once on one Docker daemon: pruning every image there would pull images
+      # out from under a concurrent job, and the trees below do not exist.
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: |
+        # A private repository's ubuntu-24.04 runner has a 72 GB root disk
+        # with about 20 GB free, against ~80 GB free on the public-repository
+        # runner this CI was sized for. Check Rust, the unit shards and the
+        # Windows cross-builds filled it ("No space left on device") before
+        # or during their compile. These trees are Android, .NET, Haskell,
+        # Swift, PowerShell, browser and CodeQL installs no job here reads
+        # (CodeQL runs in its own workflow, which does not use this action).
+        # Best effort: a failure leaves the disk as it was, never a red job.
+        df -h / | tail -1 | awk '{print "before: " $4 " free of " $2}'
+        for d in /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                 /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell \
+                 /usr/local/share/chromium /opt/microsoft /opt/google \
+                 /opt/hostedtoolcache/CodeQL /usr/local/julia*; do
+          [ -e "$d" ] && sudo rm -rf "$d" &
+        done
+        wait
+        sudo docker image prune --all --force >/dev/null 2>&1 || true
+        df -h / | tail -1 | awk '{print "after:  " $4 " free of " $2}'

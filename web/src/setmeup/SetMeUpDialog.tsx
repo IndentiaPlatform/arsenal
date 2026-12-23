@@ -15,7 +15,7 @@ import { useProjectScope } from "../app/scope";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
 import type { MessageKey } from "../i18n/messages";
-import { buildSnippets, familyOf, parseBaseUrl, repoSnippets, repoUrlFor, type SetupTab, type TabContent } from "./model";
+import { buildSnippets, dockerConnectorOf, familyOf, parseBaseUrl, repoSnippets, repoUrlFor, type SetupTab, type TabContent } from "./model";
 
 /** Select value of the build-info target; repositories are `repo:<key>`. */
 export const BUILDS = "builds";
@@ -101,6 +101,7 @@ export function SetMeUpDialog({ initial, onClose }: { initial?: string; onClose:
       token: tokenValue,
       deployRepo: config.data.defaultDeploymentRepo,
       npmAuth: npmAuth.data,
+      dockerConnector: dockerConnectorOf(config.data),
     });
   }, [target, baseUrl, user, tokenValue, project, config.data, npmAuth.data]);
 

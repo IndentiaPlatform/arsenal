@@ -579,7 +579,10 @@ mod tests {
                 .unwrap();
             let parsed: Vec<String> = serde_json::from_str(actions).unwrap();
             for action in parsed {
-                assert!(ROLE_ACTIONS.contains(&action.as_str()), "{action}");
+                assert!(
+                    ROLE_ACTIONS.contains(&action.as_str()) || pipeline_actions::is_action(&action),
+                    "{action}"
+                );
             }
         }
         for name in [

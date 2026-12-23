@@ -547,13 +547,9 @@ async fn upload(ctx: &Ctx<'_>, version: &str, request: Request) -> Response {
     let Some(user_id) = ctx.principal.user().map(|u| u.user_id) else {
         return NexusError::html(StatusCode::UNAUTHORIZED).into_response();
     };
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(request.into_body(), MAX_ARCHIVE).await {
+    let body = match super::held(request.into_body(), MAX_ARCHIVE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
     let composer = match composer_json(&body).await {
         Ok(c) => c,

@@ -644,7 +644,7 @@ export function LoginPage() {
           </CardContent>
         </Card>
       )}
-      <Attribution />
+      <Attribution platform />
       <ServiceHealth />
     </main>
   );
