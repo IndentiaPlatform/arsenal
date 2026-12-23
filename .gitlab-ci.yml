@@ -1,0 +1,126 @@
+# arm64 images of Arsenal, built on the arm64 GitLab runner (tag arm64-m2) and
+# pushed to ghcr.io. GitHub Actions builds amd64 (.github/workflows/
+# publish-images.yml, with the repository variable ARM64_BUILDER=gitlab).
+# scripts/ci/join-arch-images.sh joins both into one image per commit, so this
+# project must hold the same commits as GitHub.
+#
+# The build runs Buildah in an unprivileged container. The runner has to allow it
+# user namespaces and mounts, in [runners.docker] of its config.toml:
+#   security_opt = ["seccomp=unconfined", "apparmor=unconfined"]
+# The layer cache lives on the runner's /cache volume.
+#
+# Needs the protected CI/CD variables GHCR_USERNAME and GHCR_TOKEN (a token with
+# write:packages for ghcr.io/indentiaplatform).
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+
+stages: [build, publish]
+
+.images:
+  parallel:
+    matrix:
+      - IMAGE: [web, registry-worker, openscap, backend]
+  variables:
+    REPO: ghcr.io/indentiaplatform/arsenal-$IMAGE
+  # A half-finished publish leaves one architecture without its partner.
+  interruptible: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+    - if: $CI_COMMIT_TAG
+    - changes:
+        - backend/**/*
+        - web/**/*
+        - docker/**/*
+        - registry/**/*
+        - docs/indentiadb.md
+        - docs/model-hub.md
+        - LICENSE*
+        - NOTICE
+        - THIRD_PARTY_NOTICES
+        - Cargo.toml
+        - Cargo.lock
+        - rust-toolchain.toml
+        - .github/workflows/publish-images.yml
+        - .gitlab-ci.yml
+
+build-arm64:
+  extends: .images
+  stage: build
+  image: quay.io/buildah/stable:v1.46.1
+  tags: [arm64-m2]
+  timeout: 4h
+  resource_group: arsenal-images-arm64
+  variables:
+    GIT_DEPTH: "1"
+    BUILDAH_ISOLATION: chroot
+    # --storage-driver, not STORAGE_DRIVER: with the variable Buildah keeps the
+    # image's fuse-overlayfs setting, and every RUN step fails.
+    BUILDAH: buildah --root /cache/buildah/root --storage-driver overlay
+    # The backend link peaks near 18 GB; more parallel rustc jobs add to that.
+    CARGO_BUILD_JOBS: "6"
+  before_script:
+    - test "$(uname -m)" = aarch64
+    - mkdir -p /cache/buildah/root /cache/buildah/tmp
+    - export TMPDIR=/cache/buildah/tmp
+    # Outside the checkout and the cache, so the token leaves with the container.
+    - export AUTHFILE=/tmp/auth.json
+    - printf '%s' "$GHCR_TOKEN" | buildah login --authfile "$AUTHFILE" -u "$GHCR_USERNAME" --password-stdin ghcr.io
+  script:
+    - |
+      $BUILDAH build \
+        --file "docker/Dockerfile.$IMAGE" \
+        --platform linux/arm64 \
+        --format docker \
+        --layers \
+        --build-arg "GIT_SHA=$CI_COMMIT_SHA" \
+        --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+        --label "org.opencontainers.image.source=https://github.com/IndentiaPlatform/arsenal" \
+        --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        --label "org.opencontainers.image.created=$CI_JOB_STARTED_AT" \
+        --tag "$REPO:build-arm64-$CI_COMMIT_SHA" .
+    - |
+      $BUILDAH push --authfile "$AUTHFILE" \
+        --digestfile "digest-$IMAGE" "$REPO:build-arm64-$CI_COMMIT_SHA"
+    - cat "digest-$IMAGE"
+  after_script:
+    # Keep the layers of the last builds. Buildah cannot prune down to a size, so
+    # above the limit the whole cache goes and the next build starts cold.
+    - export TMPDIR=/cache/buildah/tmp
+    - $BUILDAH rm --all >/dev/null || true
+    - $BUILDAH prune --force --filter until=336h >/dev/null || true
+    - |
+      used="$(du -sm /cache/buildah | cut -f1)"
+      echo "layer cache: ${used} MB"
+      if [ "$used" -gt 45000 ]; then $BUILDAH rmi --all --force >/dev/null || true; fi
+    - df -h /cache | tail -1
+  # One name per image: the publish jobs receive the files of all builds.
+  artifacts:
+    paths: ["digest-$IMAGE"]
+    expire_in: 1 day
+
+# Only talks to the registry: records the arm64 image, and publishes the
+# multi-arch tags when GitHub's amd64 image of this commit is there.
+publish:
+  extends: .images
+  stage: publish
+  image: docker:29-cli
+  tags: [arm64-m2]
+  before_script:
+    - apk add --no-cache bash
+    - export DOCKER_CONFIG="$(mktemp -d)"
+    - printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+  script:
+    - tags="sha-$(printf '%.7s' "$CI_COMMIT_SHA")"
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        version="${CI_COMMIT_TAG#v}"
+        tags="$tags $version"
+        # A prerelease such as 1.2.3-rc.1 does not move the 1.2 tag.
+        case "$version" in *-*) ;; *) tags="$tags ${version%.*}" ;; esac
+      else
+        tags="$tags latest"
+      fi
+    - bash scripts/ci/join-arch-images.sh "$REPO" arm64 "$(cat "digest-$IMAGE")" "$CI_COMMIT_SHA" $tags

@@ -1660,8 +1660,7 @@ pub(crate) fn parse_publish_payload(body: &Bytes) -> Result<ParsedPublishPayload
         );
     }
 
-    let crate_bytes =
-        Bytes::copy_from_slice(&body[crate_data_offset..crate_data_offset + crate_len]);
+    let crate_bytes = body.slice(crate_data_offset..crate_data_offset + crate_len);
 
     Ok(ParsedPublishPayload {
         metadata,

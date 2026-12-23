@@ -31,10 +31,10 @@ for details and the production checklist.
 > **IndentiaDB Community Edition.** Arsenal works with the free **IndentiaDB
 > Community Edition** — this is no longer a time-limited trial, and no license
 > key is required. The bundled database is
-> `ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9`, pinned by commit so
-> every `docker compose up` runs the same build. If the package is not public
-> for your account, run `docker login ghcr.io` first. Set `INDENTIADB_IMAGE` to
-> use another build or a mirror.
+> `ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f`, pinned by commit so
+> every `docker compose up` runs the same build, on amd64 and arm64. If the
+> package is not public for your account, run `docker login ghcr.io` first. Set
+> `INDENTIADB_IMAGE` to use another build or a mirror.
 
 ## Rust distribution highlights
 
@@ -206,17 +206,6 @@ Of these six, only Arsenal has:
 - **Quay** builds images from a Dockerfile on a Git push, and runs active on several sites with replicated storage.
 - **JFrog** has multi-node clusters, bidirectional federation and commercial support with an SLA.
 - **Nexus Pro** has a supported high-availability setup.
-
-### Sources
-
-Checked on 22 December 2026. JFrog and Nexus rows follow the self-managed editions. Vendors change their
-editions, so check their pages before you decide. Corrections are welcome as an issue.
-
-- JFrog: [feature comparison matrix](https://docs.jfrog.com/installation/docs/feature-comparison-matrix-for-self-mangaged-jpds), [package types](https://docs.jfrog.com/artifactory/docs/supported-package-types)
-- Nexus: [feature matrix](https://help.sonatype.com/en/nexus-repository-feature-matrix.html), [formats](https://help.sonatype.com/en/formats.html)
-- Harbor: [README](https://github.com/goharbor/harbor#features), [documentation](https://goharbor.io/docs/)
-- Quay: [README](https://github.com/quay/quay#readme), [configuration schema](https://github.com/quay/quay/blob/master/util/config/schema.py)
-- MatrixHub: [overview](https://matrixhub.ai/docs/overview/), [roadmap](https://github.com/matrixhub-ai/matrixhub/blob/main/ROADMAP.md)
 
 ## Web workspace
 

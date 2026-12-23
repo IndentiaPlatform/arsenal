@@ -41,7 +41,7 @@ use arsenal_backend::models::access_scope::AccessScope;
 /// Real minimal noarch RPM built with rpmbuild (Summary/License/URL set).
 const TEST_RPM: &[u8] = include_bytes!("fixtures/ak-meta-test-1.0-1.noarch.rpm");
 const TEST_RPM_FILENAME: &str = "ak-meta-test-1.0-1.noarch.rpm";
-const TEST_RPM_SUMMARY: &str = "Arsenal metadata test package";
+const TEST_RPM_SUMMARY: &str = "Artifact Keeper metadata test package";
 const TEST_RPM_SOURCE_RPM: &str = "ak-meta-test-1.0-1.src.rpm";
 
 // ===========================================================================

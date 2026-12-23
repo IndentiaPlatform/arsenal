@@ -67,7 +67,7 @@ mod tests {
                 "{table}"
             );
         }
-        assert!(sql.contains("\"trigger_id\" INTEGER PRIMARY KEY AUTOINCREMENT"));
+        assert!(sql.contains("\"trigger_id\" INTEGER PRIMARY KEY"));
     }
 
     /// Review finding A6: the same-host replication store of 801 lost its

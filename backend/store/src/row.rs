@@ -50,7 +50,9 @@ impl Decode for String {
 }
 macro_rules! number {($($n:ty),*)=>{$(
 impl Encode for $n{fn encode(&self)->Cell{Cell::Integer(*self as i64)}}
-impl Decode for $n{fn decode(v:&Cell)->Result<Self>{match v{Cell::Integer(x)=>(*x).try_into().map_err(|_|Error::invalid("integer range")),_=>String::decode(v)?.parse().map_err(|_|Error::invalid("integer"))}}}
+impl Decode for $n{fn decode(v:&Cell)->Result<Self>{match v{Cell::Integer(x)=>(*x).try_into().map_err(|_|Error::invalid("integer range")),
+// `expr::bigint` rounds. The planner drops the cast, so round here.
+Cell::Real(x) if x.is_finite()&&x.abs()<9e15=>(x.round() as i64).try_into().map_err(|_|Error::invalid("integer range")),_=>String::decode(v)?.parse().map_err(|_|Error::invalid("integer"))}}}
 )*}}
 number!(i8, u8, i16, u16, i32, u32, i64, usize);
 macro_rules! float {($($n:ty),*)=>{$(
@@ -161,9 +163,23 @@ list!(
     Option<Uuid>,
     Option<i64>,
     Option<i32>,
-    DateTime<Utc>,
     Vec<u8>
 );
+/// Elements have the form of a single timestamp, so they compare as text.
+impl Encode for [DateTime<Utc>] {
+    fn encode(&self) -> Cell {
+        let times: Vec<_> = self
+            .iter()
+            .map(|t| t.to_rfc3339_opts(SecondsFormat::Micros, true))
+            .collect();
+        times.encode()
+    }
+}
+impl Decode for Vec<DateTime<Utc>> {
+    fn decode(v: &Cell) -> Result<Self> {
+        serde_json::from_str(&String::decode(v)?).map_err(|_| Error::invalid("list"))
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Record {
     pub(crate) names: Arc<Vec<String>>,

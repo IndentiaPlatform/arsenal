@@ -1000,11 +1000,32 @@ impl AuditService {
         Ok(id)
     }
 
+    /// [`AuditService::log`] on the caller's connection, for a caller that
+    /// already holds a transaction.
+    pub async fn log_in<'e, E>(executor: E, entry: AuditEntry) -> Result<Uuid>
+    where
+        E: arsenal_store::GraphExecutor<'e>,
+    {
+        audit_export::emit_entry(&entry);
+        let id = entry.event_id;
+        Self::insert_row_in(executor, &entry)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(id)
+    }
+
     /// Single-row `audit_log` INSERT — the shared statement behind
     /// [`AuditService::log`] and the per-row fallback in
     /// [`AuditService::log_batch`]. Does NOT emit the export record (callers
     /// emit exactly once, before any insert attempt).
     async fn insert_row(&self, entry: &AuditEntry) -> arsenal_store::Result<()> {
+        Self::insert_row_in(&self.db, entry).await
+    }
+
+    async fn insert_row_in<'e, E>(executor: E, entry: &AuditEntry) -> arsenal_store::Result<()>
+    where
+        E: arsenal_store::GraphExecutor<'e>,
+    {
         arsenal_store::query(
             r#"
             INSERT INTO audit_log (id, user_id, action, resource_type, resource_id, details, ip_address, correlation_id)
@@ -1019,7 +1040,7 @@ impl AuditService {
         .bind(&entry.details)
         .bind(entry.ip_address.map(|ip| ip.to_string()))
         .bind(&entry.correlation_id)
-        .execute(&self.db)
+        .execute(executor)
         .await?;
         Ok(())
     }

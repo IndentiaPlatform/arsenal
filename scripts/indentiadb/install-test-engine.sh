@@ -3,13 +3,16 @@
 set -euo pipefail
 
 binary="${INDENTIADB_TEST_BINARY:-}"
+edition=enterprise
 if [[ -n "$binary" ]]; then
   if [[ ! -x "$binary" ]]; then
     echo "INDENTIADB_TEST_BINARY is not executable: $binary" >&2
     exit 1
   fi
 else
-  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9}"
+  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f}"
+  # The image is the Community Edition; registry-e2e.mjs configures it as such.
+  edition=community
   binary="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/indentiagraph"
   container=""
   cleanup() {
@@ -47,7 +50,7 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  printf 'IG_BIN=%s\n' "$binary" >> "$GITHUB_ENV"
+  printf 'IG_BIN=%s\nINDENTIADB_TEST_EDITION=%s\n' "$binary" "$edition" >> "$GITHUB_ENV"
 else
   printf '%s\n' "$binary"
 fi

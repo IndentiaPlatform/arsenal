@@ -21220,6 +21220,7 @@ mod rattler_streaming_differential_tests {
 #[cfg(test)]
 mod repodata_byte_stability_tests {
     use crate::api::handlers::test_db_helpers as tdh;
+    use sha2::Digest;
 
     fn conda_v1_package(name: &str, version: &str, build: &str) -> Vec<u8> {
         let index = serde_json::json!({
@@ -21357,6 +21358,8 @@ mod repodata_byte_stability_tests {
   "repodata_version": 1
 }"#;
 
+    /// The package holds a zstd stream, whose bytes depend on the zstd
+    /// release, so its checksums and size are filled in from the package.
     const GOLDEN_LINUX64: &str = r#"{
   "info": {
     "subdir": "linux-64"
@@ -21376,10 +21379,10 @@ mod repodata_byte_stability_tests {
       "fn": "rattlerpy-0.4.1-py312h02b7e37_1.conda",
       "indexed_timestamp": {ts},
       "license": "BSD-3-Clause",
-      "md5": "9f2993fb3eeeebbb9128a5c6b6b537d4",
+      "md5": "{md5}",
       "name": "rattlerpy",
-      "sha256": "ca5792b5733e64ca5de5776440792fd6b531ed9b2ded6a928a82682646d71a55",
-      "size": 523,
+      "sha256": "{sha256}",
+      "size": {size},
       "subdir": "linux-64",
       "version": "0.4.1"
     }
@@ -21423,11 +21426,16 @@ mod repodata_byte_stability_tests {
             conda_v1_package("zlib", "1.2.13", "hd590300_5"),
         )
         .await;
+        let rattler = conda_v2_package("rattlerpy", "0.4.1", "py312h02b7e37_1");
+        let golden_linux64 = GOLDEN_LINUX64
+            .replace("{md5}", &format!("{:x}", md5::Md5::digest(&rattler)))
+            .replace("{sha256}", &format!("{:x}", sha2::Sha256::digest(&rattler)))
+            .replace("{size}", &rattler.len().to_string());
         upload(
             &fx,
             "linux-64",
             "rattlerpy-0.4.1-py312h02b7e37_1.conda",
-            conda_v2_package("rattlerpy", "0.4.1", "py312h02b7e37_1"),
+            rattler,
         )
         .await;
 
@@ -21463,13 +21471,13 @@ mod repodata_byte_stability_tests {
         );
         assert_eq!(
             linux64,
-            golden(GOLDEN_LINUX64, &key, rattler_ts),
+            golden(&golden_linux64, &key, rattler_ts),
             "linux-64/repodata.json bytes changed"
         );
         // One version per name here, so current_repodata is the same document.
         assert_eq!(
             current,
-            golden(GOLDEN_LINUX64, &key, rattler_ts),
+            golden(&golden_linux64, &key, rattler_ts),
             "linux-64/current_repodata.json bytes changed"
         );
     }

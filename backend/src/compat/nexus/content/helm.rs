@@ -197,8 +197,9 @@ async fn rewrite_index_response(response: Response) -> Response {
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    // The native index is a document the handler rendered in memory.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: the native index.yaml, capped at MAX_INDEX (LARGE_METADATA_MAX_BYTES,
+    // 128 MiB) (#1608)
     let read = axum::body::to_bytes(body, MAX_INDEX).await;
     let Ok(bytes) = read else {
         return NexusError::html(StatusCode::INTERNAL_SERVER_ERROR).into_response();

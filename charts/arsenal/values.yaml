@@ -27,7 +27,7 @@ database:
   embedded:
     enabled: false
     # Pinned IndentiaDB Community Edition build; override for a mirror or another release.
-    image: ghcr.io/indentiaplatform/indentiadb:e3232f8a2a4dcc919aa2b1eec7df26adbb52a3a9
+    image: ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f
     pullPolicy: IfNotPresent
     user: root
     passwordSecret:

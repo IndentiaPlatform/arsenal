@@ -1324,9 +1324,9 @@ impl FindingAcknowledgementService {
     /// reads the decision's `expires_at` itself, so a missed tick costs only
     /// freshness.
     ///
-    /// The audit row is written before the lapse is marked recorded, so a crash in
-    /// between repeats the row on the next tick rather than losing it, and one that
-    /// could not be written stays unmarked and is tried again. `SKIP LOCKED` keeps
+    /// The audit row and the recorded mark commit together, so a crash loses
+    /// neither and repeats neither; a row that could not be written leaves its
+    /// decision unmarked and is tried again. `SKIP LOCKED` keeps
     /// replicas off each other's rows. Returns the number recorded.
     pub async fn record_expired(&self) -> Result<u64> {
         let mut tx = self
@@ -1346,13 +1346,24 @@ impl FindingAcknowledgementService {
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
-        let audit = AuditService::new(self.db.clone());
         let mut recorded = Vec::with_capacity(lapsed.len());
         for decision in &lapsed {
             let entry =
                 decision_audit_entry(AuditAction::FindingAcknowledgementExpired, decision, None);
-            match audit.log(entry).await {
-                Ok(_) => recorded.push(decision),
+            // On this transaction: it holds the registry view, so a second
+            // connection would wait for it. The savepoint keeps one failed row
+            // from undoing the others.
+            let mut savepoint = arsenal_store::Connection::begin(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            match AuditService::log_in(&mut *savepoint, entry).await {
+                Ok(_) => {
+                    savepoint
+                        .commit()
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+                    recorded.push(decision);
+                }
                 Err(e) => {
                     tracing::warn!(acknowledgement = %decision.id, error = %e, "lapse not audited; will retry");
                 }
