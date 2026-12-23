@@ -288,6 +288,9 @@ impl Engine {
                 let b = self.eval(c, right)?;
                 if matches!(op, Op::Minus | Op::StringConcat) && scalar::document(c, left) {
                     scalar::modify(&v, &b, *op == Op::Minus)?
+                } else if matches!(op, Op::Eq | Op::NotEq) {
+                    let [v, b] = scalar::comparable(c, [(left, v), (right, b)]);
+                    binary(v, op, b)?
                 } else {
                     binary(v, op, b)?
                 }

@@ -589,7 +589,7 @@ pub(super) fn apply(key: &str, vs: &[Cell], exprs: &[&Expr]) -> Result<Cell> {
 // Decide from the schema and expression, never from a string that happens
 // to look like JSON. In particular concatenating two path strings must stay text.
 pub(super) fn document(c: &Context, e: &Expr) -> bool {
-    let (alias, field) = match e {
+    match e {
         Expr::Nested(inner) => return document(c, inner),
         Expr::BinaryOp {
             op: BinaryOperator::Arrow,
@@ -608,23 +608,66 @@ pub(super) fn document(c: &Context, e: &Expr) -> bool {
                 _ => false,
             };
         }
+        _ => {}
+    }
+    column_type(c, e).is_some_and(|ty| ty.starts_with("json") || ty.starts_with('_'))
+}
+
+/// The declared type of the column `e` names, if it names one.
+fn column_type(c: &Context, e: &Expr) -> Option<&'static str> {
+    let (alias, field) = match e {
+        Expr::Nested(inner) => return column_type(c, inner),
         Expr::Identifier(id) => (None, id.value.as_str()),
         Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
             (Some(ids[0].value.as_str()), ids[1].value.as_str())
         }
-        _ => return false,
+        _ => return None,
     };
-    let Some(b) = c.bindings.iter().rev().find(|b| {
+    let b = c.bindings.iter().rev().find(|b| {
         alias.is_none_or(|a| b.alias.eq_ignore_ascii_case(a))
             && b.names.iter().any(|n| n.eq_ignore_ascii_case(field))
-    }) else {
-        return false;
-    };
-    CAT.tables
+    })?;
+    let (table, _) = CAT
+        .tables
         .iter()
-        .find(|(_, t)| Arc::ptr_eq(&t.fields, &b.names))
-        .and_then(|(table, _)| crate::archive::SCHEMA[table].get(field))
-        .is_some_and(|ty| ty.starts_with("json") || ty.starts_with('_'))
+        .find(|(_, t)| Arc::ptr_eq(&t.fields, &b.names))?;
+    crate::archive::SCHEMA[table].get(field).map(String::as_str)
+}
+
+/// A plain PostgreSQL array literal such as `{read,write}`, as the list the store
+/// keeps. Quoted items are left alone.
+pub(super) fn array_literal(s: &str) -> Option<Cell> {
+    let items = s.strip_prefix('{')?.strip_suffix('}')?;
+    if items.contains(['"', '\\']) {
+        return None;
+    }
+    Some(
+        items
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<String>>()
+            .encode(),
+    )
+}
+
+/// The two sides of a comparison. Beside an array column, `'{}'` is the empty
+/// list and not a text: `actions <> '{}'` decides who may see a repository.
+pub(super) fn comparable(c: &Context, sides: [(&Expr, Cell); 2]) -> [Cell; 2] {
+    let literal = |v: &Cell| matches!(v, Cell::Text(s) if s.starts_with('{') && s.ends_with('}'));
+    let [(l, a), (r, b)] = sides;
+    if !(literal(&a) || literal(&b))
+        || ![l, r]
+            .iter()
+            .any(|e| matches!(column_type(c, e), Some("_text" | "_varchar")))
+    {
+        return [a, b];
+    }
+    [a, b].map(|v| match &v {
+        Cell::Text(s) => array_literal(s).unwrap_or(v),
+        _ => v,
+    })
 }
 
 pub(super) fn modify(base: &Cell, operand: &Cell, remove: bool) -> Result<Cell> {

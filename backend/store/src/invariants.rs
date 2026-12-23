@@ -1630,3 +1630,32 @@ fn a_join_counts_only_rows_with_a_partner() {
         .unwrap();
     assert_eq!(r.rows[0].get::<i64, _>(0), 0);
 }
+
+#[test]
+fn a_grant_without_actions_is_an_empty_list_however_it_was_written() {
+    let mut v = View::new().unwrap();
+    let grant = "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
+                 VALUES ('user', $1, 'repository', $2, ";
+    let id = || uuid::Uuid::new_v4().encode();
+    v.run(&format!("{grant}'{{}}')"), vec![id(), id()]).unwrap();
+    v.run(
+        &format!("{grant}$3)"),
+        vec![id(), id(), Vec::<String>::new().encode()],
+    )
+    .unwrap();
+    v.run(&format!("{grant}'{{read}}')"), vec![id(), id()])
+        .unwrap();
+    let mut count = |filter: &str| {
+        v.run(
+            &format!("SELECT COUNT(*) FROM permissions p WHERE {filter}"),
+            vec![],
+        )
+        .unwrap()
+        .rows[0]
+            .get::<i64, _>(0)
+    };
+    assert_eq!(count("p.actions <> '{}'"), 1);
+    assert_eq!(count("actions = '{}'"), 2);
+    assert_eq!(count("p.actions = '{read}'"), 1);
+    assert_eq!(count("p.conditions = '{}'::jsonb"), 3);
+}

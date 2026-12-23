@@ -100,17 +100,7 @@ fn column_value(table: &str, field: &str, v: Cell) -> Result<Cell> {
             None => s.clone().into_bytes(),
         }),
         // A plain array literal such as `{read,write}`.
-        "_text" | "_varchar"
-            if s.starts_with('{') && s.ends_with('}') && !s.contains(['"', '\\']) =>
-        {
-            s[1..s.len() - 1]
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<String>>()
-                .encode()
-        }
+        "_text" | "_varchar" => scalar::array_literal(s).unwrap_or(v),
         _ => v,
     })
 }
