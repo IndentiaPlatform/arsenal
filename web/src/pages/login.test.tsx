@@ -76,6 +76,14 @@ describe("login", () => {
     expect(alert).toHaveTextContent("Sign-in failed: Invalid credentials");
   });
 
+  it("names the Indentia Platform and links to it", async () => {
+    resetMockState(false);
+    renderApp("/login");
+    const credit = await screen.findByRole("link", { name: "Part of Indentia Platform" });
+    expect(credit).toHaveAttribute("href", "https://indentia.ai");
+    expect(credit).toHaveClass("ar-credit");
+  });
+
   it("keeps the button disabled until both fields are filled", async () => {
     resetMockState(false);
     renderApp("/login");

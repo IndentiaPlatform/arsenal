@@ -54,7 +54,7 @@ concurrency:
 jobs:
   verify-main-ancestor:
     name: Verify commits trace back to main
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       # Not a gate step: it writes an annotation and always succeeds. Nothing
       # below is conditional on it, which is the whole point of #4070.

@@ -289,8 +289,9 @@ async fn rewrite_body(response: Response, edit: impl FnOnce(&[u8]) -> Option<Vec
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    // Bounded: only `.pom` and `maven-metadata.xml` bodies, at most MAX_BODY.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: only `.pom` and `maven-metadata.xml` bodies, Content-Length pre-checked and
+    // capped at MAX_BODY (16 MiB) (#1608)
     let bytes = match to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
         Err(e) => {

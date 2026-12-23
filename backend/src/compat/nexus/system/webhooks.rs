@@ -627,8 +627,9 @@ pub async fn audit_layer(request: Request, next: Next) -> Response {
         return INITIATOR.scope(who, next.run(request)).await;
     };
     let (parts, body) = request.into_parts();
-    // A bounded configuration document (a few hundred bytes), not content.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a configuration-write JSON document, capped at AUDIT_BODY_LIMIT (256 KiB);
+    // not content (#1608)
     let read = to_bytes(body, AUDIT_BODY_LIMIT).await;
     let bytes = match read {
         Ok(b) => b,

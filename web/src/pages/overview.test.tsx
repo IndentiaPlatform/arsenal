@@ -28,6 +28,34 @@ describe("overview", () => {
     await waitFor(() => expect(label.nextElementSibling).toHaveTextContent(/^1$/));
   });
 
+  it("sorts the repository table from its column headers", async () => {
+    renderApp("/");
+    await screen.findByRole("heading", { name: "Overview" });
+    const table = await screen.findByRole("table");
+    const user = userEvent.setup();
+    const expectOrder = (keys: string[]) => {
+      const rows = within(table).getAllByRole("row").slice(1);
+      expect(rows).toHaveLength(keys.length);
+      rows.forEach((row, i) => {
+        expect(within(row).getByRole("link", { name: keys[i] })).toBeInTheDocument();
+      });
+    };
+    expect(within(table).getByRole("columnheader", { name: "Storage" })).toHaveAttribute("aria-sort", "descending");
+    expectOrder(["libs-release-local", "docker-local", "pypi-local", "ansible-local", "chef-local", "conda-local"]);
+
+    await user.click(within(table).getByRole("button", { name: "Name" }));
+    expect(within(table).getByRole("columnheader", { name: "Name" })).toHaveAttribute("aria-sort", "ascending");
+    expectOrder(["ansible-local", "chef-local", "conda-local", "cran-local", "debian-local", "docker-local"]);
+
+    await user.click(within(table).getByRole("button", { name: "Name" }));
+    expect(within(table).getByRole("columnheader", { name: "Name" })).toHaveAttribute("aria-sort", "descending");
+    expectOrder(["skills-local", "pypi-local", "npm-remote", "libs-virtual", "libs-release-local", "libs-federated"]);
+
+    await user.click(within(table).getByRole("button", { name: "Storage" }));
+    expect(within(table).getByRole("columnheader", { name: "Storage" })).toHaveAttribute("aria-sort", "descending");
+    expectOrder(["libs-release-local", "docker-local", "pypi-local", "ansible-local", "chef-local", "conda-local"]);
+  });
+
   it("shows an error with retry when storage figures fail", async () => {
     let fail = true;
     server.use(

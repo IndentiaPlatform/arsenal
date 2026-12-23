@@ -2,9 +2,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   Boxes,
   ChevronRight,
+  ChevronsUpDown,
   Database,
   HardDrive,
   Layers,
@@ -21,6 +24,9 @@ import { buildPath, byLastStarted } from "../builds/model";
 import { useI18n } from "../i18n/i18n";
 import { parseSize } from "../monitoring/monitoringModel";
 import { GetStartedCard } from "./GetStartedCard";
+
+type SortColumn = "name" | "type" | "format" | "storage";
+type SortState = { column: SortColumn; direction: "asc" | "desc" };
 
 const shades = ["var(--ar-blue)", "var(--ar-green)", "var(--ar-lilac)", "var(--ar-gold)", "var(--ar-hot)"];
 const glyphs: Record<string, [string, number]> = {
@@ -48,6 +54,7 @@ export function OverviewPage() {
   const builds = useQuery(buildList(project, []));
   const all = [ping, version, repos, builds, ...(isAdmin ? [storage] : [])];
   const [choice, choose] = useState<{ project?: string; kind: string }>();
+  const [sort, setSort] = useState<SortState>({ column: "storage", direction: "desc" });
   const name = me.data?.display_name || me.data?.username || "";
   const list = repos.data?.items ?? [];
   const repoCount = repos.data ? (repos.data.total ?? list.length) : undefined;
@@ -56,8 +63,17 @@ export function OverviewPage() {
   const stats = new Map(isAdmin ? storage.data?.repositoriesSummaryList?.map((row) => [row.repoKey, row]) : []);
   const reportedSize = (k: string) => stats.get(k)?.usedSpaceInBytes ?? parseSize(stats.get(k)?.usedSpace);
   const size = (k: string) => reportedSize(k) ?? 0;
-  const ordered = [...list].sort((a, b) => size(b.key) - size(a.key) || a.key.localeCompare(b.key));
-  const max = ordered.length ? size(ordered[0].key) : 0;
+  const kindLabel = (k: string) => k.slice(0, 1) + k.slice(1).toLowerCase();
+  const ordered = [...list].sort((a, b) => {
+    let primary = 0;
+    if (sort.column === "name") primary = a.key.localeCompare(b.key);
+    else if (sort.column === "type") primary = kindLabel(a.type).localeCompare(kindLabel(b.type));
+    else if (sort.column === "format") primary = (a.packageType ?? "").localeCompare(b.packageType ?? "");
+    else primary = size(a.key) - size(b.key);
+    if (primary === 0) return a.key.localeCompare(b.key);
+    return sort.direction === "asc" ? primary : -primary;
+  });
+  const max = list.reduce((highest, r) => Math.max(highest, size(r.key)), 0);
   const kinds = [...new Set(list.map((r) => r.type))].sort();
   const selected = choice?.project === project && choice && kinds.includes(choice.kind) ? choice.kind : undefined;
   const rows = ordered.filter((r) => !selected || r.type === selected).slice(0, 6);
@@ -68,7 +84,33 @@ export function OverviewPage() {
     const end = start + (n / list.length) * 360;
     return shades[i % shades.length] + " " + start + "deg " + end + "deg";
   });
-  const kindLabel = (k: string) => k.slice(0, 1) + k.slice(1).toLowerCase();
+  const toggleSort = (column: SortColumn) =>
+    setSort((prev) =>
+      prev.column === column
+        ? { column, direction: prev.direction === "asc" ? "desc" : "asc" }
+        : { column, direction: column === "storage" ? "desc" : "asc" },
+    );
+  const sortHeader = (column: SortColumn, label: string) => {
+    const active = sort.column === column;
+    const ariaSort = active ? (sort.direction === "asc" ? "ascending" : "descending") : "none";
+    return (
+      <th aria-sort={ariaSort}>
+        <button
+          type="button"
+          className="ar-sort"
+          data-active={active ? "true" : undefined}
+          onClick={() => toggleSort(column)}
+        >
+          {label}
+          {active ? (
+            sort.direction === "asc" ? <ArrowUp aria-hidden="true" /> : <ArrowDown aria-hidden="true" />
+          ) : (
+            <ChevronsUpDown aria-hidden="true" />
+          )}
+        </button>
+      </th>
+    );
+  };
   const formats = new Set(list.map((r) => r.packageType?.toLowerCase()).filter(Boolean)).size;
   const facts = [
     { label: t("overview.repositories"), icon: Database, value: repoCount, loading: repos.isPending },
@@ -174,10 +216,10 @@ export function OverviewPage() {
                 <table>
                   <thead>
                     <tr>
-                      <th>{nl ? "Naam" : "Name"}</th>
-                      <th>Type</th>
-                      <th>{nl ? "Formaat" : "Format"}</th>
-                      {isAdmin && <th>{nl ? "Opslag" : "Storage"}</th>}
+                      {sortHeader("name", nl ? "Naam" : "Name")}
+                      {sortHeader("type", "Type")}
+                      {sortHeader("format", nl ? "Formaat" : "Format")}
+                      {isAdmin && sortHeader("storage", nl ? "Opslag" : "Storage")}
                     </tr>
                   </thead>
                   <tbody>

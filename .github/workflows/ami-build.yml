@@ -52,7 +52,7 @@ concurrency:
 jobs:
   build-ami:
     name: Build Arsenal AMI
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     # Under release.yml's 120-minute follower, so a hung build ends here
     # with its own verdict rather than outliving the job waiting for it.
     timeout-minutes: 110

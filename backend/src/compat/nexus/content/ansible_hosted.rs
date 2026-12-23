@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::Request,
     http::{header, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -44,6 +44,7 @@ use crate::compat::nexus::error::NexusError;
 use crate::compat::nexus::head::{self, HeadRule};
 use crate::compat::nexus::repos::formats::NexusType;
 use crate::compat::nexus::repos::handlers::{self, Resolved};
+use crate::compat::spool;
 
 use super::nuget::repo_base;
 use super::nuget_hosted::{store_bytes, StoredFile};
@@ -576,19 +577,6 @@ pub(crate) async fn intercept(
 
 // ---------------------------------------------------------------- publish ----
 
-/// The `file` part of a multipart form.
-async fn form_file(content_type: &str, body: Bytes) -> Option<Bytes> {
-    let boundary = multer::parse_boundary(content_type).ok()?;
-    let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) });
-    let mut mp = multer::Multipart::new(stream, boundary);
-    loop {
-        let field = mp.next_field().await.ok()??;
-        if field.name() == Some("file") {
-            return field.bytes().await.ok();
-        }
-    }
-}
-
 async fn publish(ctx: &Ctx<'_>, request: Request) -> Response {
     let Some(user_id) = ctx.principal.user().map(|u| u.user_id) else {
         return NexusError::html(StatusCode::UNAUTHORIZED).into_response();
@@ -599,15 +587,11 @@ async fn publish(ctx: &Ctx<'_>, request: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    #[allow(clippy::disallowed_methods)]
-    let body = match axum::body::to_bytes(request.into_body(), MAX_ARCHIVE).await {
+    let body = match super::held(request.into_body(), MAX_ARCHIVE).await {
         Ok(b) => b,
-        Err(_) => {
-            return NexusError::plain(StatusCode::PAYLOAD_TOO_LARGE, "Upload too large")
-                .into_response()
-        }
+        Err(resp) => return resp,
     };
-    let Some(file) = form_file(&content_type, body).await else {
+    let Some(file) = spool::form_file(&content_type, body, "file").await else {
         return bad_request("Missing file in upload");
     };
     let info = match manifest_of(&file) {

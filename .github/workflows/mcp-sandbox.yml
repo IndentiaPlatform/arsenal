@@ -48,7 +48,7 @@ concurrency:
 jobs:
   sandboxed-probe:
     name: 🧪 MCP sandboxed probe (gVisor)
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # A cold build of the backend crate's dependency graph plus the bin.
     timeout-minutes: 45
     env:
@@ -56,6 +56,33 @@ jobs:
       CARGO_NET_RETRY: "10"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The steps below assume a Docker daemon of their own: fixed container,
+      # network and port names, and checks that no sandbox-labelled container
+      # or network exists anywhere. A self-hosted runner shares its daemon
+      # with other jobs, so wait for a host-wide lock and hold it until the
+      # job ends. The holder runs in the background; the runner kills it with
+      # the job's other orphan processes, also when the job is cancelled.
+      # Under the lock, clear whatever a killed earlier holder left behind.
+      - name: Hold this runner's Docker daemon for the sandbox checks
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          lock=/tmp/arsenal-mcp-sandbox.lock
+          held="$RUNNER_TEMP/mcp-sandbox-lock-held"
+          nohup flock -o "$lock" sh -c "touch '$held'; exec sleep 86400" >/dev/null 2>&1 &
+          for _ in $(seq 1 240); do
+            [ -f "$held" ] && break
+            sleep 10
+          done
+          if [ ! -f "$held" ]; then
+            echo "::error title=Docker daemon busy::another MCP sandbox job held this runner's Docker daemon for 40 minutes"
+            exit 1
+          fi
+          docker rm -f ak-sbx-registry ak-gateway >/dev/null 2>&1 || true
+          docker ps -aq --filter label=com.artifactkeeper.mcp-sandbox | xargs -r docker rm -f
+          docker network ls -q --filter label=com.artifactkeeper.mcp-sandbox | xargs -r docker network rm
+          docker network rm ak-mcp-sandbox-egress-ci >/dev/null 2>&1 || true
 
       - name: Validate the reference deployment files
         run: |
@@ -76,14 +103,23 @@ jobs:
         timeout-minutes: 15
         run: |
           set -eux
-          curl -fsSL --retry 3 --max-time 60 https://gvisor.dev/archive.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
-            | sudo tee /etc/apt/sources.list.d/gvisor.list
-          bash scripts/ci/apt-install-bounded.sh runsc protobuf-compiler
-          sudo runsc install
-          sudo systemctl restart docker
-          docker info --format '{{json .Runtimes}}' | grep -q runsc
+          # A self-hosted runner registers runsc once, with the flags its host
+          # needs (an unprivileged LXC cannot load gVisor's device-cgroup
+          # filter, so it runs with --ignore-cgroups). Re-registering and
+          # restarting dockerd there would drop those flags and kill the
+          # containers of every other job on the same daemon.
+          if docker info --format '{{json .Runtimes}}' | grep -q runsc; then
+            echo "runsc is already registered with Docker; using it as is"
+          else
+            curl -fsSL --retry 3 --max-time 60 https://gvisor.dev/archive.key \
+              | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
+              | sudo tee /etc/apt/sources.list.d/gvisor.list
+            bash scripts/ci/apt-install-bounded.sh runsc protobuf-compiler
+            sudo runsc install
+            sudo systemctl restart docker
+            docker info --format '{{json .Runtimes}}' | grep -q runsc
+          fi
           # gVisor answers with its own kernel, not the runner's.
           guest="$(docker run --rm --runtime=runsc docker.io/library/alpine:3.20 uname -r)"
           test "$guest" != "$(uname -r)"
@@ -237,3 +273,7 @@ jobs:
           fi
           cat "$RUNNER_TEMP/retired.txt"
           grep -q 'AK_MCP_SANDBOX_NETWORK=ak-mcp-sandbox is no longer supported' "$RUNNER_TEMP/retired.txt"
+
+      - name: Remove the stand-in registry and forwarder
+        if: always()
+        run: docker rm -f ak-sbx-registry ak-gateway >/dev/null 2>&1 || true

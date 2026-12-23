@@ -10,9 +10,10 @@
 # network and needs none of those ports.
 #
 # Invariant: in every service that starts by default (no `profiles:`), other
-# than `caddy`, each published port is bound to a loopback address
+# than the reverse proxy, each published port is bound to a loopback address
 # (127.0.0.1, ::1 or localhost). Opt-in profiles (Dependency-Track) are out of
-# scope.
+# scope. Arsenal's reverse proxy is the `web` service: Caddy serves the web
+# app from that image and routes the API to the backend.
 #
 # Usage: check-compose-published-ports.sh [compose-file]
 
@@ -22,11 +23,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 COMPOSE="${1:-$ROOT/docker-compose.yml}"
 
 python3 - "$COMPOSE" <<'PY'
+import re
 import sys
 
 import yaml
 
-PUBLIC_SERVICES = {"caddy"}
+PUBLIC_SERVICES = {"web"}
 LOOPBACK = {"127.0.0.1", "::1", "[::1]", "localhost"}
 
 path = sys.argv[1]
@@ -38,7 +40,10 @@ def host_ip(port):
     """Host address of one `ports:` entry, or None when it binds all interfaces."""
     if isinstance(port, dict):
         return port.get("host_ip") or None
-    spec = str(port).split("/", 1)[0]
+    # Resolve `${VAR:-default}` / `${VAR-default}` to its default, as Compose
+    # does with VAR unset, so its `:` does not read as an address separator.
+    spec = re.sub(r"\$\{[^}:-]+:?-([^}]*)\}", r"\1", str(port))
+    spec = spec.split("/", 1)[0]
     if spec.startswith("["):  # [::1]:8080:80
         return spec[: spec.index("]") + 1]
     parts = spec.split(":")

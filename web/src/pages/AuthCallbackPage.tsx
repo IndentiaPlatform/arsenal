@@ -102,7 +102,7 @@ export function AuthCallbackPage() {
           )}
         </CardContent>
       </Card>
-      <Attribution />
+      <Attribution platform />
     </main>
   );
 }
