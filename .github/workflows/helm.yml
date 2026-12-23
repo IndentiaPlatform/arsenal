@@ -32,4 +32,4 @@ jobs:
           done
           helm package "$chart" --destination "$RUNNER_TEMP"
       - name: Test the provisioning script
-        run: node --test charts/arsenal/tests/provision.test.mjs
+        run: node charts/arsenal/tests/provision.test.mjs # without the flag: ci_test_surface reads it as a cargo target
