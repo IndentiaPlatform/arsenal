@@ -476,7 +476,9 @@ pub async fn serve(state: &SharedState, req: Request) -> Response {
     match (target, method) {
         (Target::Collection, Method::GET) => list(state).await,
         (Target::Collection, Method::POST) => {
-            #[allow(clippy::disallowed_methods)] // bounded: 1 MiB JSON document
+            #[allow(clippy::disallowed_methods)]
+            // STREAMING-EXEMPT: an MCP server registration document (JSON), capped at BODY_LIMIT
+            // (1 MiB) (#1608)
             let bytes = to_bytes(req.into_body(), BODY_LIMIT).await;
             let Some(body) = bytes.ok().and_then(|b| serde_json::from_slice(&b).ok()) else {
                 return bad("INVALID_ARGUMENT", "The request body is not valid JSON")

@@ -140,7 +140,8 @@ async fn gate(State(state): State<SharedState>, req: Request) -> Response {
     }
     let caller = Caller::of(&state, req.headers()).await;
     let query = query_map(req.uri().query());
-    #[allow(clippy::disallowed_methods)] // bounded: 4 MiB JSON document
+    #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a worker-service JSON request, capped at MAX_BODY (4 MiB) (#1608)
     let bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
         Ok(b) => b,
         Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"),

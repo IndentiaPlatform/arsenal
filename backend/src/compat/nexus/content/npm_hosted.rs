@@ -529,8 +529,8 @@ async fn delete_package(ctx: &Ctx<'_>, name: &str, request: Request) -> Response
     let doc_uri = format!("{}/{}?write=true", ctx.mount(), native_name(name));
     let current = ctx.call(&parts, Method::GET, &doc_uri, Bytes::new()).await;
     let rev = if current.status() == StatusCode::OK {
-        // A packument the native handler built; read it under a cap.
         #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a packument read for its `_rev`, capped at MAX_DOC (256 MiB) (#1608)
         let read = axum::body::to_bytes(current.into_body(), MAX_DOC).await;
         read.ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -703,8 +703,8 @@ async fn group_read(
         if resp.status() != StatusCode::OK {
             continue;
         }
-        // A member packument is JSON its handler built; read it under a cap.
         #[allow(clippy::disallowed_methods)]
+        // STREAMING-EXEMPT: a member packument (JSON), capped at MAX_DOC (256 MiB) (#1608)
         let read = axum::body::to_bytes(resp.into_body(), MAX_DOC).await;
         if let Ok(Ok(d)) = read.map(|b| serde_json::from_slice::<Value>(&b)) {
             if d.is_object() {

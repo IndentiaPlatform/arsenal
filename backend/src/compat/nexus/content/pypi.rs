@@ -297,9 +297,9 @@ async fn body_text(response: Response) -> Option<(axum::http::response::Parts, S
         return None;
     }
     let (parts, body) = response.into_parts();
-    // A simple page is HTML the native handler built in memory; read it back
-    // under a cap to rewrite it.
     #[allow(clippy::disallowed_methods)]
+    // STREAMING-EXEMPT: a simple-index HTML page the native handler built, capped at MAX_PAGE
+    // (64 MiB) (#1608)
     let bytes = axum::body::to_bytes(body, MAX_PAGE).await.ok()?;
     Some((parts, String::from_utf8_lossy(&bytes).into_owned()))
 }

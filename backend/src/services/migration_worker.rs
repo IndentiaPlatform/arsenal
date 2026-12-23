@@ -2058,7 +2058,7 @@ impl MigrationWorker {
     /// for.
     #[allow(clippy::too_many_arguments)]
     async fn reject_conflicting_manifest_identity(
-        &self,
+        tx: &mut arsenal_store::Transaction<'_, arsenal_store::Graph>,
         item_id: Option<Uuid>,
         repository_id: Uuid,
         keys: &RepoKeys,
@@ -2074,7 +2074,7 @@ impl MigrationWorker {
         )
         .bind(repository_id)
         .bind(canonical_path)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some(existing_hex) = existing else {
             return Ok(());
@@ -2100,7 +2100,7 @@ impl MigrationWorker {
             "#,
         )
         .bind(item_id)
-        .fetch_all(&self.db)
+        .fetch_all(&mut **tx)
         .await?;
 
         let source_prefix = format!("{}/", keys.source);
@@ -2676,7 +2676,10 @@ impl MigrationWorker {
                         // #3533 F2: a second, different manifest for the same
                         // `(image, reference)` in this job must not silently
                         // replace the first under the shared canonical path.
-                        self.reject_conflicting_manifest_identity(
+                        // On this transaction: it holds the registry view,
+                        // so a second connection would wait for it.
+                        Self::reject_conflicting_manifest_identity(
+                            &mut tx,
                             item_id,
                             repository_id,
                             keys,
