@@ -320,6 +320,8 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
                     -- upgrade can still hold `files` in the document itself.
                     -- Comparing one stripped side with one unstripped side
                     -- would re-arm that package after every push, forever.
+                    -- `$4` is `$3` without `files`, stripped by the caller:
+                    -- the store cannot drop a key from a bound document.
                     (
                         $3::jsonb IS NOT NULL
                         AND (
@@ -329,7 +331,7 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
                             END
                         ) IS DISTINCT FROM (
                             CASE WHEN r.format::text = 'pacman' AND jsonb_typeof($3::jsonb) = 'object'
-                                 THEN $3::jsonb - 'files'
+                                 THEN $4::jsonb
                                  ELSE $3::jsonb
                             END
                         )
@@ -1573,10 +1575,15 @@ impl PeerInstanceService {
         sent_checksum: Option<&str>,
         sent_metadata: Option<&serde_json::Value>,
     ) -> Result<bool> {
+        let mut without_files = sent_metadata.cloned();
+        if let Some(serde_json::Value::Object(document)) = without_files.as_mut() {
+            document.remove("files");
+        }
         let result = arsenal_store::query(REARM_SUPERSEDED_PUSH_SQL)
             .bind(task_id)
             .bind(sent_checksum)
             .bind(sent_metadata)
+            .bind(without_files)
             .execute(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;

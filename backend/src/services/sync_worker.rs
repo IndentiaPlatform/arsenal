@@ -989,14 +989,11 @@ async fn claim_pending_sync_tasks(
             a.version AS artifact_version,
             COALESCE(c.target_path, a.path) AS artifact_path,
             am.format AS artifact_metadata_format,
+            am.metadata AS artifact_metadata,
             -- #4424: a pacman file list lives in pacman_file_lists; the
             -- payload carries it inside the document, where a peer of any
             -- version finds it (a current one moves it back out).
-            CASE
-                WHEN am.format = 'pacman' AND fl.files IS NOT NULL
-                    THEN am.metadata || jsonb_build_object('files', to_jsonb(fl.files))
-                ELSE am.metadata
-            END AS artifact_metadata,
+            fl.files AS pacman_files,
             am.properties AS artifact_metadata_properties,
             CASE
                 WHEN p.version = a.version THEN p.description
@@ -1049,8 +1046,18 @@ async fn claim_pending_sync_tasks(
 
     rows.into_iter()
         .map(|row| {
-            let task =
+            let mut task =
                 TaskRow::from_row(&row).map_err(|e| format!("Failed to decode task row: {e}"))?;
+            let pacman_files: Option<Vec<String>> = row
+                .try_get("pacman_files")
+                .map_err(|e| format!("Failed to decode pacman_files: {e}"))?;
+            if let (Some("pacman"), Some(files), Some(serde_json::Value::Object(metadata))) = (
+                task.artifact_metadata_format.as_deref(),
+                pacman_files,
+                task.artifact_metadata.as_mut(),
+            ) {
+                metadata.insert("files".to_string(), files.into());
+            }
             let claim_token: Uuid = row
                 .try_get("claim_token")
                 .map_err(|e| format!("Failed to decode claim_token: {e}"))?;
@@ -3233,22 +3240,26 @@ async fn handle_transfer_failure_scoped(
     let backoff = retry_policy.calculate_backoff(consecutive);
 
     // Update peer instance: decrement active_transfers, bump failure counters, set backoff.
-    let _ = arsenal_store::query(
+    let backed_off = arsenal_store::query(
         r#"
         UPDATE peer_instances
         SET
             active_transfers = GREATEST(active_transfers - 1, 0),
             consecutive_failures = consecutive_failures + 1,
             transfer_failures_total = transfer_failures_total + 1,
-            backoff_until = NOW() + $2::INTERVAL,
+            backoff_until = $2,
             updated_at = NOW()
         WHERE id = $1
         "#,
     )
     .bind(task.peer_instance_id)
-    .bind(format!("{} seconds", backoff.as_secs()))
+    .bind(Utc::now() + backoff)
     .execute(db)
     .await;
+    // Unrecorded, the peer keeps the slot and gets no pause: say so.
+    if let Err(e) = backed_off {
+        tracing::warn!("Failed to back off peer {}: {e}", task.peer_instance_id);
+    }
 
     // Without probes a demoted peer waits for its own heartbeat to come back
     if env_bool("PEER_HEARTBEAT_ENABLED", true) {
