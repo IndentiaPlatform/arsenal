@@ -37,11 +37,17 @@ fn target(f: &TableFactor) -> Result<(String, String)> {
             .unwrap_or_else(|| name(n)),
     ))
 }
+/// An index expression without its spelling. PostgreSQL's indexes hash long text
+/// with `md5(...)` to fit a page and ours store it whole: the same uniqueness.
 fn index_key(s: &str) -> String {
-    s.to_lowercase()
+    static HASHED: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\bmd5\((\w+)\)").unwrap());
+    let key: String = s
+        .to_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '"')
-        .collect()
+        .collect();
+    HASHED.replace_all(&key, "$1").into_owned()
 }
 fn applies(key: &Key, conflict: &OnConflict) -> bool {
     match &conflict.conflict_target {

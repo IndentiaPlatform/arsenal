@@ -1659,3 +1659,59 @@ fn a_grant_without_actions_is_an_empty_list_however_it_was_written() {
     assert_eq!(count("p.actions = '{read}'"), 1);
     assert_eq!(count("p.conditions = '{}'::jsonb"), 3);
 }
+
+#[test]
+fn an_array_subquery_is_sorted_and_paged_by_row() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    for path in ["c", "a", "d", "b"] {
+        package(&mut v, &repo, path).unwrap();
+    }
+    let r = v
+        .run(
+            "WITH m AS (SELECT path FROM artifacts WHERE repository_id = $1) \
+             SELECT (SELECT COUNT(*) FROM m), \
+                    ARRAY(SELECT path FROM m ORDER BY path LIMIT $2 OFFSET $3), \
+                    ARRAY(SELECT path FROM m ORDER BY path DESC), \
+                    ARRAY(SELECT path FROM m ORDER BY path LIMIT 5 OFFSET 9)",
+            vec![repo.encode(), 2_i64.encode(), 1_i64.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<i64, _>(0), 4);
+    assert_eq!(r.rows[0].get::<Vec<String>, _>(1), ["b", "c"]);
+    assert_eq!(r.rows[0].get::<Vec<String>, _>(2), ["d", "c", "b", "a"]);
+    assert!(r.rows[0].get::<Vec<String>, _>(3).is_empty());
+
+    let r = v
+        .run(
+            "SELECT ARRAY(SELECT a.path::text FROM artifacts a \
+                          WHERE a.repository_id = r.id ORDER BY a.path) AS paths \
+             FROM repositories r WHERE r.id = $1",
+            vec![repo.encode()],
+        )
+        .unwrap();
+    assert_eq!(r.rows[0].get::<Vec<String>, _>(0), ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn a_hashed_conflict_target_finds_the_live_decision() {
+    let mut v = View::new().unwrap();
+    let repo = repository(&mut v, "generic");
+    let carry = "INSERT INTO finding_acknowledgements (lineage_id, repository_id, checksum_sha256, \
+                     finding_class, advisory_key, component_key, component_version_key, \
+                     max_severity_rank, reason, created_via) \
+                 VALUES ($2, $1, 'c0', 'vulnerability', 'CVE-1', 'lodash', '4', 3, 'ok', 'promotion') \
+                 ON CONFLICT (\
+                     COALESCE(repository_id, '00000000-0000-0000-0000-000000000000'::uuid), \
+                     checksum_sha256, finding_class, md5(advisory_key), md5(component_key), \
+                     md5(component_version_key)) WHERE revoked_at IS NULL \
+                 DO NOTHING RETURNING id";
+    let mut run = || {
+        v.run(carry, vec![repo.encode(), uuid::Uuid::new_v4().encode()])
+            .unwrap()
+            .rows
+            .len()
+    };
+    assert_eq!(run(), 1);
+    assert_eq!(run(), 0);
+}

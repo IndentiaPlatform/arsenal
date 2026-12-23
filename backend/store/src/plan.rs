@@ -537,7 +537,7 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
  (r"(?i)\btrim\(leading\s+(@\d+@)\s+from\s+([\w.]+)\)","ltrim($2,$1)"),
  (r"(?i)\bsubstring\(([\w.]+)\s+from\s+(@\d+@)\)","registry_match($1,$2)"),
  (r"(?i)\bRIGHT\(([\w.]+),\s*length\((\?\d+)\)\)","substr($1,-length($2))"),
- (r"(?i)\barray\s*\(\s*SELECT\s+(DISTINCT\s+)?([\w.]+)\s+FROM\b","(SELECT json_group_array($1$2) FROM"),
+ (r"(?i)\barray\s*\(\s*SELECT\s+(DISTINCT\s+)?([\w.]+)\s+FROM\b","ARRAY("),
  (r"(?i)\bjson_group_array\(([\w.]+)\s+ORDER BY\s+([\w.]+)\s+DESC\)\)\[1\]","json_group_array($1 ORDER BY $2 DESC))->>0"),
  (r"(?i)\bFROM\s+unnest\((\?\d+),\s*(\?\d+)\)\s+ON CONFLICT","FROM (SELECT a.value,b.value FROM json_each($1) a JOIN json_each($2) b USING(key)) WHERE TRUE ON CONFLICT"),
 ].into_iter().map(|(r,s)|(Regex::new(r).unwrap(),s)).collect()
@@ -579,6 +579,8 @@ pub fn lower(sql: &str) -> String {
                     }
                 })
                 .into_owned();
+        } else if *template == "ARRAY(" {
+            q = array(q, r);
         } else if template.ends_with("ENDLOCK") {
             q = r
                 .replace_all(
@@ -724,6 +726,34 @@ fn boundary(text: &str, keywords: &[&str]) -> usize {
         }
     }
     text.len()
+}
+// `ARRAY(SELECT x FROM ... ORDER BY ... LIMIT ...)`: the order and the page apply
+// to the rows, so they go in the aggregate or in a query below it. Beside an
+// aggregate they would sort and cut its single result row.
+fn array(mut q: String, start: &Regex) -> String {
+    while let Some(c) = start.captures(&q) {
+        let m = c.get(0).unwrap();
+        let distinct = c.get(1).map_or("", |d| d.as_str());
+        let item = &c[2];
+        let rest = &q[m.end()..];
+        let rest = &rest[..boundary(rest, &[])];
+        let from = &rest[..boundary(rest, &["ORDER", "LIMIT", "OFFSET"])];
+        let tail = &rest[from.len()..];
+        let order = &tail[..boundary(tail, &["LIMIT", "OFFSET"])];
+        let replacement = if order.len() < tail.len() {
+            format!(
+                "(SELECT json_group_array(item) FROM \
+                 (SELECT {distinct}{item} AS item FROM{from}{tail}) AS items"
+            )
+        } else if order.is_empty() {
+            format!("(SELECT json_group_array({distinct}{item}) FROM{from}")
+        } else {
+            format!("(SELECT json_group_array({distinct}{item} {order}) FROM{from}")
+        };
+        let end = m.end() + rest.len();
+        q.replace_range(m.start()..end, &replacement);
+    }
+    q
 }
 fn distinct(mut q: String) -> String {
     static START: LazyLock<Regex> =
