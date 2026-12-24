@@ -253,6 +253,19 @@ into Grafana for a ready-made dashboard. See
 For Kubernetes, see the [Arsenal Helm chart](charts/arsenal/README.md) for
 both runtime profiles and the embedded IndentiaDB Community Edition setup.
 
+The chart can also configure the instance. With `provisioning.enabled=true` it
+creates and updates repositories, Docker ports, groups, permissions, replication
+and cleanup policies from your values file, and never deletes. Set
+`openshift: true` on OpenShift and OKD. Start from the
+[complete example](charts/arsenal/examples/full-provisioned.yaml):
+
+```sh
+helm upgrade --install arsenal ./charts/arsenal --namespace arsenal \
+  --values charts/arsenal/examples/full-provisioned.yaml
+```
+
+The Secrets named in the example must exist first.
+
 The default `arsenal` binary uses **IndentiaDB** for accounts, groups, roles,
 permissions, package metadata, search, scan queues and other background jobs.
 This is the full API with protocol handlers, SSO and replication. Artifact

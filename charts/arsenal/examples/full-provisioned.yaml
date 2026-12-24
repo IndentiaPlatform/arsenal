@@ -1,0 +1,102 @@
+runtime: full
+openshift: true
+database:
+  url: https://indentiadb.example.org:7001
+  tokenSecret:
+    name: arsenal-database
+backend:
+  jwtSecret:
+    name: arsenal-backend
+  secretEnv:
+    ADMIN_PASSWORD:
+      name: arsenal-admin
+      key: ADMIN_PASSWORD
+ingress:
+  enabled: true
+  host: arsenal.example.org
+  tls:
+    secretName: arsenal-tls
+dockerConnectors:
+  - repository: docker-hosted
+    port: 5000
+    forceBasicAuth: true
+  - repository: docker-group
+    port: 8082
+    forceBasicAuth: true
+provisioning:
+  enabled: true
+  auth:
+    passwordSecret:
+      name: arsenal-admin
+  repositories:
+    - key: docker-hosted
+      name: docker-hosted
+      format: docker
+      repo_type: local
+      visibility: private
+      allow_public_with_upstream_credentials: false
+      promotion_only: false
+      versioning_enabled: false
+      curation_enabled: false
+      curation_default_action: allow
+    - key: docker-hub-proxy
+      name: docker-hub-proxy
+      format: docker
+      repo_type: remote
+      visibility: private
+      upstream_url: https://registry-1.docker.io
+      allow_public_with_upstream_credentials: false
+      promotion_only: false
+      versioning_enabled: false
+      curation_enabled: false
+      curation_default_action: allow
+      cache_ttl_seconds: 86400
+      upstream_auth:
+        auth_type: basic
+        username: example
+        password:
+          secret_ref: upstream_auth/docker-hub-proxy
+    - key: docker-group
+      name: docker-group
+      format: docker
+      repo_type: virtual
+      visibility: private
+      allow_public_with_upstream_credentials: false
+      promotion_only: false
+      versioning_enabled: false
+      curation_enabled: false
+      curation_default_action: allow
+      members:
+        - {key: docker-hosted, priority: 1}
+        - {key: docker-hub-proxy, priority: 2}
+  secrets:
+    upstream_auth/docker-hub-proxy:
+      name: arsenal-dockerhub
+      key: token
+  groups:
+    - name: developers
+      description: Development team
+  permissions:
+    - group: developers
+      repository: docker-hosted
+      actions: [read, write]
+  peers:
+    - name: homelab
+      endpointUrl: https://arsenal-homelab.example.org
+      apiKeySecret:
+        name: arsenal-homelab-peer
+        key: token
+  syncPolicies:
+    - name: images-to-homelab
+      repositories: [docker-hosted]
+      peers: [homelab]
+      replication_mode: push
+      artifact_filter:
+        max_age_days: 30
+  lifecyclePolicies:
+    - name: old-images
+      repositories: [docker-hosted]
+      policy_type: max_age_days
+      config:
+        days: 90
+      enabled: false

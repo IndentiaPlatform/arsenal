@@ -90,6 +90,8 @@ reports exactly what those routes report.
   filter, `npm_scope_policy` absent means no restriction,
   `stale_if_error_grace_seconds` absent means the instance default, an empty
   `routing_rules` or `members` list is omitted.
+- `cache_ttl_seconds` and `on_upstream_not_found` are always exported for a
+  Remote. Leave them out of a hand-written document to keep the target's value.
 - `upstream_mode` is the mode stored for the Remote (`upstream_mode` of
   `GET .../upstream-mode`), not the effective one: the instance-wide
   `PROXY_UPSTREAM_MODE=cache_only` environment variable belongs to the

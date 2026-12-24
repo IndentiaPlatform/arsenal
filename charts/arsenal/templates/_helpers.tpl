@@ -96,3 +96,13 @@ http://127.0.0.1:7001
       key: {{ required (printf "secretEnv.%s.key is required" $name) $reference.key | quote }}
 {{- end }}
 {{- end -}}
+
+{{- define "arsenal.containerSecurityContext" -}}
+runAsNonRoot: true
+{{- if not .Values.openshift }}
+runAsUser: 1001
+{{- end }}
+allowPrivilegeEscalation: false
+capabilities:
+  drop: ["ALL"]
+{{- end -}}

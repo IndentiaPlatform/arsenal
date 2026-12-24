@@ -402,15 +402,21 @@ fn to_object(repo: &ConfigRepository) -> serde_json::Map<String, serde_json::Val
     }
 }
 
+/// Fields an import leaves as they are when the document omits them.
+const KEPT_WHEN_ABSENT: [&str; 2] = ["cache_ttl_seconds", "on_upstream_not_found"];
+
 /// The top-level fields of `desired` that differ from `current`, sorted. An
 /// absent field equals an absent field; two `secret_ref`s with the same name
-/// are equal (the import cannot see either value).
+/// are equal (the import cannot see either value). `cache_ttl_seconds` and
+/// `on_upstream_not_found` always have a value on a remote and the import
+/// leaves them alone when the document omits them, so absent is no change.
 pub fn changed_fields(desired: &ConfigRepository, current: &ConfigRepository) -> Vec<String> {
     let a = to_object(desired);
     let b = to_object(current);
     let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     keys.into_iter()
         .filter(|k| a.get(*k) != b.get(*k))
+        .filter(|k| a.contains_key(*k) || !KEPT_WHEN_ABSENT.contains(&k.as_str()))
         .cloned()
         .collect()
 }
@@ -879,6 +885,17 @@ mod tests {
     }
 
     /// #5407: `cache_only` is exported and diffed; `online` is the absent default.
+    #[test]
+    fn omitted_always_set_fields_are_not_a_change() {
+        let current = remote("r");
+        let mut desired = current.clone();
+        desired.cache_ttl_seconds = None;
+        desired.on_upstream_not_found = None;
+        assert!(changed_fields(&desired, &current).is_empty());
+        desired.cache_ttl_seconds = Some(1);
+        assert_eq!(changed_fields(&desired, &current), ["cache_ttl_seconds"]);
+    }
+
     #[test]
     fn upstream_mode_is_exported_only_when_cache_only_and_planned_as_a_change() {
         assert_eq!(upstream_mode_from_read(UpstreamMode::Online), None);
