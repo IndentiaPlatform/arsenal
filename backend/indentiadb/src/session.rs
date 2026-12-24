@@ -2,9 +2,9 @@
 //! version. Only its digest reaches IndentiaDB. Key rotation and grant
 //! edits invalidate every prior session, including across server restarts.
 use super::{
-    check_key,
-    db::{digest, literal, sha, ApiResult, Db},
-    json, Code, Extension, HeaderMap, Identity, Json, State, Value,
+    Code, Extension, HeaderMap, Identity, Json, State, Value, check_key,
+    db::{ApiResult, Db, digest, literal, sha},
+    json,
 };
 use axum::{
     http::header::SET_COOKIE,
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 const COOKIE: &str = "__Host-arsenal-session";
+const SESSION_HINT: &str = "ak_session";
 const LIFE: i64 = 900;
 const MAX_LIFE: i64 = 28800;
 
@@ -54,7 +55,14 @@ fn cookie(headers: &HeaderMap) -> ApiResult<String> {
 fn response(token: &str, ttl: i64) -> Response {
     let value =
         format!("{COOKIE}={token}; Max-Age={ttl}; Path=/; Secure; HttpOnly; SameSite=Strict");
-    ([(SET_COOKIE,value)],Json(json!({"access_token":"","refresh_token":"","token_type":"cookie","expires_in":ttl,"must_change_password":false}))).into_response()
+    let hint_value = if ttl > 0 { "1" } else { "" };
+    let hint =
+        format!("{SESSION_HINT}={hint_value}; Max-Age={ttl}; Path=/; Secure; SameSite=Strict");
+    let mut response = ([(SET_COOKIE, value)],Json(json!({"access_token":"","refresh_token":"","token_type":"cookie","expires_in":ttl,"must_change_password":false}))).into_response();
+    response
+        .headers_mut()
+        .append(SET_COOKIE, hint.parse().expect("valid session hint cookie"));
+    response
 }
 async fn issue(db: &Db, user: &Identity, until: i64) -> ApiResult<Response> {
     let now = Utc::now().timestamp();
