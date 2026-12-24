@@ -56,6 +56,9 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Trusted same-repository jobs can use the optional Spark scale set. Fork PRs
+# and merge-queue runs stay on GitHub-hosted runners.
+
 jobs:
   # ════════════════════════════════════════════════════════════════════════════
   # DOCS-ONLY / BACKEND-CHANGE GATE
@@ -139,7 +142,7 @@ jobs:
   # and failed listing. Independent of the arms below, like `tests`.
   changes:
     name: 🔍 Docs-Only Gate
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -442,7 +445,7 @@ jobs:
   # base) — not from attacker-influenced checkout content.
   release-bump:
     name: 🔍 Release-Bump Gate
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -583,7 +586,7 @@ jobs:
     # every merge. Hosted it has no sccache and a 4-vCPU / 16 GB VM; the
     # estimate is 10-15 min cold, and the rust-cache below is saved from
     # `main` so PR runs are warm.
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # 30, not 20: a cold rust-cache is a full `cargo clippy` of the
     # dependency graph, and the job has been cancelled at 20 with every step
     # green, once inside the cache-save step itself (#3944). A cancellation
@@ -842,7 +845,7 @@ jobs:
   # change. It runs and may skip exactly when Check Rust does.
   windows-cross-check:
     name: 🪟 Windows Cross-Check
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Always cold (no rust-cache, see below): 6-11 minutes for the check,
     # plus at most 2 x 6 minutes of package download on a slow mirror and
     # about a minute to unpack. 40 leaves headroom over that ~24-minute
@@ -970,12 +973,12 @@ jobs:
   # skipped by design.
   test-backend-unit-shard:
     name: 🧪 Unit Tests (${{ matrix.shard }})
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Measured locally per leg: ~2 min instrumented lib-test compile at -j4
     # (20-core aarch64 host; a 4-vCPU hosted runner is slower), ~2-4 min of
     # tests, plus the instrumented dependency graph when the cache misses.
     # 100 on a self-hosted runner (vars.LINUX_RUNNER), which two jobs share.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
+    timeout-minutes: ${{ (vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER) && 100 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs -- see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1016,12 +1019,13 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/indentiadb/install-test-engine.sh
         env:
-          INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
+          INDENTIADB_TEST_IMAGE: ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f@sha256:c4247096af6b5bd1a78c3fb27dbec99f4fcc207ee7b4cdbdd8cb8b1900ea4c9b
           INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
       - name: Record IndentiaDB test-engine fingerprint
         run: |
           printf 'edition=%s\n' "$INDENTIADB_TEST_EDITION"
+          printf 'image=%s\n' "$INDENTIADB_TEST_IMAGE"
           printf 'sha256='
           sha256sum "$IG_BIN" | cut -d' ' -f1
 
@@ -1053,8 +1057,7 @@ jobs:
         with:
           tool: cargo-llvm-cov,cargo-nextest
 
-      # The self-hosted runner image ships protoc; ubuntu-24.04 does not,
-      # and build scripts in the dependency tree need it. services-1 also
+      # Build scripts in the dependency tree need protoc. services-1 also
       # gets squashfs-tools so the incus scanner's real mksquashfs/unsquashfs
       # tests run as the non-root runner user instead of skipping (#4470).
       # Bounded (#6272): scripts/ci/apt-install-bounded.sh caps each download
@@ -1167,7 +1170,7 @@ jobs:
         id: build
         # 50 on a self-hosted runner (vars.LINUX_RUNNER): two Rust jobs share
         # its cores there, and the router leg ran past 30 under that load.
-        timeout-minutes: ${{ vars.LINUX_RUNNER && 50 || 30 }}
+        timeout-minutes: ${{ (vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER) && 50 || 30 }}
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
@@ -1306,7 +1309,7 @@ jobs:
   # false (see that job), and `rust`/`bump_only` skip it as before.
   test-backend-integration:
     name: 🧪 Backend Integration Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Hosted estimate 25-35 min cold (the pool run was ~2 min of test-crate
     # compile and ~6 min of serial tests on a warm persistent target dir).
     # The acceptance bar for staying on PRs is 35 min and 12 GiB peak RSS;
@@ -1314,7 +1317,7 @@ jobs:
     # ceiling wastes the whole run.
     # On a self-hosted runner (vars.LINUX_RUNNER) two such jobs share one
     # machine and its cores, so the ceilings stretch; hosted runners keep 60.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 100 || 60 }}
+    timeout-minutes: ${{ (vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER) && 100 || 60 }}
     needs: [changes, release-bump]
     # Skip on docs-only PRs and version-bump-only release PRs — see check-rust.
     # `tests != 'false'` fails open: an empty output (the gate died) runs it.
@@ -1344,12 +1347,13 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/indentiadb/install-test-engine.sh
         env:
-          INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
+          INDENTIADB_TEST_IMAGE: ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f@sha256:c4247096af6b5bd1a78c3fb27dbec99f4fcc207ee7b4cdbdd8cb8b1900ea4c9b
           INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
       - name: Record IndentiaDB test-engine fingerprint
         run: |
           printf 'edition=%s\n' "$INDENTIADB_TEST_EDITION"
+          printf 'image=%s\n' "$INDENTIADB_TEST_IMAGE"
           printf 'sha256='
           sha256sum "$IG_BIN" | cut -d' ' -f1
 
@@ -1813,7 +1817,7 @@ jobs:
   # CONTRACT_FILTER or the integration targets named below.
   workflow-contracts:
     name: 🧾 Workflow Contract Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     needs: [changes, release-bump]
     if: ${{ !cancelled() && needs.changes.outputs.rust == 'false' && needs.changes.outputs.workflow_contracts != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1933,7 +1937,7 @@ jobs:
   # to run; any other skip, and every failure or cancellation, fails.
   test-backend-unit:
     name: 🧪 Backend Unit Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     needs: [changes, release-bump, test-backend-unit-shard, test-backend-integration]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.release-bump.outputs.bump_only != 'true' }}
@@ -1960,7 +1964,7 @@ jobs:
 
   shell-tests:
     name: 🐚 Shell Tests
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     needs: changes
     # Skip on docs-only PRs — see check-rust.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
@@ -2002,12 +2006,22 @@ jobs:
       - name: Lint workflows (actionlint)
         env:
           ACTIONLINT_VERSION: 1.7.12
-          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/actionlint"
           mkdir -p "$dir"
-          tarball="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          case "$(uname -m)" in
+            x86_64)
+              ACTIONLINT_ARCH=amd64
+              ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+              ;;
+            aarch64|arm64)
+              ACTIONLINT_ARCH=arm64
+              ACTIONLINT_SHA256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+              ;;
+            *) echo "Unsupported runner architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          tarball="actionlint_${ACTIONLINT_VERSION}_linux_${ACTIONLINT_ARCH}.tar.gz"
           curl -fsSL --retry 3 -o "$dir/$tarball" \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${tarball}"
           echo "${ACTIONLINT_SHA256}  $dir/$tarball" | sha256sum -c -
@@ -2692,7 +2706,7 @@ jobs:
   # no branch-protection change is needed for it to block.
   version-pin-bump:
     name: 🔖 Version Pin Bump
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # PR-only: the question is whether THIS BRANCH moved a component's sources
     # without bumping its VERSION, which needs a base ref to diff against.
     if: ${{ github.event_name == 'pull_request' }}
@@ -2753,7 +2767,7 @@ jobs:
     name: 🐹 Go Floor Agreement
     needs: detect-changes
     if: ${{ !cancelled() && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docker == 'true' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2778,7 +2792,7 @@ jobs:
     name: 🐹 Scanner Adapter (Go)
     needs: changes
     if: ${{ needs.changes.outputs.scanner_adapter != 'false' }}
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -2840,7 +2854,7 @@ jobs:
   # required context; CI Complete is.
   coverage-gates:
     name: 📊 Code Coverage
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # The unit-test legs only, not the `test-backend-unit` aggregate: the
     # integration suites contribute no coverage, and waiting for them would
@@ -3329,7 +3343,7 @@ jobs:
     # The in-cluster suites (e2e.yml, cache-correctness, concurrency, the
     # scheduled trivy scan) stay on ak-e2e-runners; scheduled-tests.yml's
     # nightly smoke moved here too, onto a prebuilt image (#4723).
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # Depend on the required fast-CI gates as well as the image build so a
     # known-red Check Rust or unit-test run never launches smoke. Smoke only
     # runs when all three succeeded; if the backend image was skipped (no
@@ -3372,7 +3386,12 @@ jobs:
           mkdir -p "$DOCKER_CONFIG/cli-plugins"
 
           echo "Downloading Docker Compose ${COMPOSE_VERSION}..."
-          curl -fSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-x86_64" \
+          case "$(uname -m)" in
+            x86_64) COMPOSE_ARCH=x86_64 ;;
+            aarch64|arm64) COMPOSE_ARCH=aarch64 ;;
+            *) echo "Unsupported runner architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-${COMPOSE_ARCH}" \
             -o "$COMPOSE_BINARY"
 
           # Verify download succeeded (curl -f returns non-zero on HTTP errors,
@@ -3469,7 +3488,7 @@ jobs:
   # queue should spend its slots on the checks it waits for.
   detect-changes:
     name: 🔍 Detect Changes
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 8
     if: ${{ github.event_name != 'merge_group' }}
     permissions:
@@ -3528,7 +3547,7 @@ jobs:
     # (20260907) reports 145 GB with 86 GB free before any cleanup (same
     # release/1.10.x job), against a build that holds the cooked target
     # dir, the loaded image and a ~505 MB gzipped tarball.
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     # The release profile's cold-cook worst case (60-90 min on a hosted
     # runner, per the schedule note in docker-publish.yml) set this ceiling.
     # The `ci` cook is cached by the Warm CI Image Cache job (see the build
@@ -3536,7 +3555,7 @@ jobs:
     # until hosted runs confirm the figure, since a cancellation at the
     # ceiling wastes the whole build. 150 on a self-hosted runner, whose
     # first build with the kept builder state cooks cold beside a Rust job.
-    timeout-minutes: ${{ vars.LINUX_RUNNER && 150 || 90 }}
+    timeout-minutes: ${{ (vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER) && 150 || 90 }}
     needs: [changes, detect-changes]
     # Pushes and pull requests: backend image inputs (the `backend` filter),
     # or the `ci:image` label on a pull request. `!cancelled()` plus an
@@ -3603,7 +3622,7 @@ jobs:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./docker/Dockerfile.backend
-          platforms: linux/amd64
+          platforms: linux/${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
           push: false
           load: true
           tags: arsenal-backend:pr-test
@@ -3627,8 +3646,8 @@ jobs:
           # below); `buildcache-ci-amd64`, warmed on `main` by the Warm CI
           # Image Cache job below, holds the `ci` cook (#6133).
           cache-from: |
-            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-ci-amd64
-            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-amd64
+            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-ci-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
           # CARGO_BUILD_JOBS=4: the hosted runner's core count, which is what
           # cargo would use anyway; passed explicitly because the Dockerfile
           # defaults to 8 for the self-hosted pools (see
@@ -3691,7 +3710,7 @@ jobs:
   # rest of the container chain: CI Complete does not wait for it.
   warm-ci-image-cache:
     name: 🐳 Warm CI Image Cache
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 45
     needs: [detect-changes]
     if: ${{ !cancelled() && github.repository == 'IndentiaPlatform/arsenal' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.backend == 'true' }}
@@ -3721,12 +3740,12 @@ jobs:
           context: .
           file: ./docker/Dockerfile.backend
           target: deps
-          platforms: linux/amd64
+          platforms: linux/${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
           push: false
           cache-from: |
-            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-ci-amd64
-            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-amd64
-          cache-to: type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-ci-amd64,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-ci-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+            type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+          cache-to: type=registry,ref=ghcr.io/indentiaplatform/arsenal-backend:buildcache-ci-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }},mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             CARGO_BUILD_JOBS=4
             CARGO_PROFILE=ci
@@ -3736,7 +3755,7 @@ jobs:
     # GitHub-hosted for the same reason as build-backend-image above; a
     # small UBI image (docker-publish.yml built it in ~1 min on ubuntu-24.04
     # before #4206) that needs no pool.
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     needs: [changes, detect-changes]
     # Its own filter on every event (its Dockerfile and the one script the
@@ -3755,12 +3774,12 @@ jobs:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./docker/Dockerfile.openscap
-          platforms: linux/amd64
+          platforms: linux/${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
           push: false
           load: true
           tags: arsenal-openscap:pr-test
           # Read-only registry cache — see backend image build for rationale.
-          cache-from: type=registry,ref=ghcr.io/indentiaplatform/arsenal-openscap:buildcache-amd64
+          cache-from: type=registry,ref=ghcr.io/indentiaplatform/arsenal-openscap:buildcache-${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
 
       - name: Verify image starts
         run: |
@@ -3783,7 +3802,7 @@ jobs:
 
   security-audit:
     name: 🔒 Security Audit
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     needs: changes
     # Skip on docs-only PRs — see check-rust. (Docs-only PRs never change
@@ -3809,7 +3828,7 @@ jobs:
 
   ci-complete:
     name: ✅ CI Complete
-    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # Not smoke-e2e, build-backend-image or build-openscap-image: they are
     # advisory (see the container-chain note in the step below), and a

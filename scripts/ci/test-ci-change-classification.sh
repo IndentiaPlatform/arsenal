@@ -659,9 +659,10 @@ want_fact() {
   if [ "$(fact "$1")" = "$2" ]; then pass "$3"; else fail "$3: $1=$(fact "$1"), want $2"; fi
 }
 want_fact trigger_merge_group true "ci.yml triggers on merge_group (required checks must report in the queue)"
+spark_runner_expr="\${{ (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-24.04' || vars.ARSENAL_CI_RUNNER || vars.LINUX_RUNNER || 'ubuntu-24.04' }}"
 for j in check-rust windows-cross-check test-backend-integration test-backend-unit ci-complete; do
-  want_fact "runs_on_$j" "\${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}" \
-    "$j runs on the LINUX_RUNNER self-hosted label, else pinned GitHub-hosted ubuntu-24.04"
+  want_fact "runs_on_$j" "$spark_runner_expr" \
+    "$j uses the Spark runner only for trusted runs; merge groups and fork PRs stay on GitHub-hosted ubuntu-24.04"
 done
 for j in smoke-e2e build-backend-image build-openscap-image; do
   want_fact "cc_needs_$j" false "CI Complete does not wait for advisory $j"

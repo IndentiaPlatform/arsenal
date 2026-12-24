@@ -10,7 +10,7 @@ if [[ -n "$binary" ]]; then
     exit 1
   fi
 else
-  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f}"
+  image="${INDENTIADB_TEST_IMAGE:-ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f@sha256:c4247096af6b5bd1a78c3fb27dbec99f4fcc207ee7b4cdbdd8cb8b1900ea4c9b}"
   # The image is the Community Edition; registry-e2e.mjs configures it as such.
   edition=community
   binary="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/indentiagraph"
@@ -22,10 +22,9 @@ else
   }
   trap cleanup EXIT
 
-  # The image is private. INDENTIADB_REGISTRY_TOKEN is the job token (it
-  # needs `packages: read` and Actions access to the indentiadb package) or a
-  # read:packages token in the INDENTIADB_PULL_TOKEN secret. Without one the
-  # pull is anonymous and only works where the host is already logged in.
+  # A GitHub token with `packages: read` also permits pulling private tags.
+  # The pinned Community Edition image is public and can be pulled anonymously
+  # where neither token is present.
   if [[ -n "${INDENTIADB_REGISTRY_TOKEN:-}" ]]; then
     printf '%s' "$INDENTIADB_REGISTRY_TOKEN" |
       docker login "${image%%/*}" -u "${GITHUB_ACTOR:-indentiadb-ci}" --password-stdin >/dev/null
@@ -51,6 +50,9 @@ fi
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'IG_BIN=%s\nINDENTIADB_TEST_EDITION=%s\n' "$binary" "$edition" >> "$GITHUB_ENV"
+  if [[ -n "${image:-}" ]]; then
+    printf 'INDENTIADB_TEST_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+  fi
 else
   printf '%s\n' "$binary"
 fi
