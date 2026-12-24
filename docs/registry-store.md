@@ -177,11 +177,13 @@ revoke the original grant and check the same reader session again. Override
 the default debug executable paths with `ARSENAL_TEST_BIN` and
 `ARSENAL_TEST_IMPORTER` when using a custom Cargo target directory.
 
-For CI, the workflow extracts `indentiagraph` from the public IndentiaDB Community Edition image for
-each test runner. To use a separately provisioned executable, set the
-`INDENTIADB_TEST_BINARY` workflow variable to its absolute path. The harness
-creates its own tenant and short-lived credentials. It must never point to a
-shared installation.
+For CI, the workflow extracts `indentiagraph` from the digest-pinned
+IndentiaDB Community Edition image for each test runner. The CI workflow clears
+`INDENTIADB_TEST_BINARY` so a runner-level path cannot silently replace that
+engine. For local runs of `scripts/indentiadb/install-test-engine.sh`, the
+`INDENTIADB_TEST_BINARY` environment variable can select a separately
+provisioned executable by absolute path. The harness creates its own tenant
+and short-lived credentials. It must never point to a shared installation.
 
 The statement check parses the extracted queries and tries them against the
 fixture with null parameters. Each statement check is rolled back. It reports lease
