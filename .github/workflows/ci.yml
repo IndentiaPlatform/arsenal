@@ -1019,6 +1019,9 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/indentiadb/install-test-engine.sh
         env:
+          # Do not inherit a runner-local binary such as /opt/indentiadb/indentiagraph.
+          # The digest-pinned image below is the reproducible test-engine source.
+          INDENTIADB_TEST_BINARY: ""
           INDENTIADB_TEST_IMAGE: ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f@sha256:c4247096af6b5bd1a78c3fb27dbec99f4fcc207ee7b4cdbdd8cb8b1900ea4c9b
           INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
@@ -1347,6 +1350,9 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/indentiadb/install-test-engine.sh
         env:
+          # Do not inherit a runner-local binary such as /opt/indentiadb/indentiagraph.
+          # The digest-pinned image below is the reproducible test-engine source.
+          INDENTIADB_TEST_BINARY: ""
           INDENTIADB_TEST_IMAGE: ghcr.io/indentiaplatform/indentiadb:d4158d123e6e58f2fcc262f6366ffe9a2c65f64f@sha256:c4247096af6b5bd1a78c3fb27dbec99f4fcc207ee7b4cdbdd8cb8b1900ea4c9b
           INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
