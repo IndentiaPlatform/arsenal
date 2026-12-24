@@ -242,7 +242,7 @@ unicode-normalization = "0.1.25"
 # already uses (rustls 0.23 above). `x509-cert` is used to extract the Fulcio
 # leaf-certificate identity ourselves AFTER verification (the crate exposes
 # only assertion policies, never the parsed identity).
-sigstore = { version = "=0.14.0", default-features = false, features = [
+sigstore = { version = "=0.16.0", default-features = false, features = [
     "verify",
     "sigstore-trust-root",
     "rustls-tls",
