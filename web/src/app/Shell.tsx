@@ -651,7 +651,7 @@ export function Shell() {
         </main>
       </div>
       <footer className="ar-footer">
-        <span>Arsenal v{__ARSENAL_VERSION__}</span>
+        <a href="https://github.com/IndentiaPlatform/arsenal">Arsenal v{__ARSENAL_VERSION__}</a>
         {instance && <span>· {instance}</span>}
         <Attribution />
       </footer>

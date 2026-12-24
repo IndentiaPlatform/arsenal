@@ -489,7 +489,7 @@ pub fn render_with_note(key: &str, folder: &str, entries: &[Entry], note: Option
         "<!DOCTYPE html>\n<html>\n<head><meta name=\"robots\" content=\"noindex\" />\n\
          <title>Index of {title}</title>\n</head>\n<body>\n<h1>Index of {title}</h1>\n\
          {note}<pre>Name    Last modified      Size</pre><hr/>\n<pre>{rows}</pre>\n<hr/>\
-         <address style=\"font-size:small;\">Artifactory Server</address></body></html>\n"
+         <address style=\"font-size:small;\">Indentia Arsenal Server - www.indentia.ai</address></body></html>\n"
     )
 }
 
