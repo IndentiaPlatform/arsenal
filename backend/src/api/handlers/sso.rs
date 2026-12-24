@@ -3630,8 +3630,9 @@ mod tests {
     #[test]
     fn test_sso_callback_redirect_sets_access_and_refresh_cookies() {
         // Regression for #1405: the 307 redirect must carry Set-Cookie
-        // headers for both tokens so the browser has the auth cookies
-        // installed by the time it lands on the frontend /callback page.
+        // headers for both tokens and the frontend-readable session hint so
+        // the browser has the auth cookies installed by the time it lands on
+        // the frontend /callback page.
         let response = build_sso_callback_redirect(
             "/callback?code=xyz",
             "the_access_token",
@@ -3648,8 +3649,8 @@ mod tests {
             .collect();
         assert_eq!(
             cookies.len(),
-            2,
-            "must set both access and refresh cookies on the redirect, got {cookies:?}"
+            3,
+            "must set access, refresh, and session-hint cookies on the redirect, got {cookies:?}"
         );
         let access = cookies
             .iter()
@@ -3678,6 +3679,14 @@ mod tests {
         assert!(
             refresh.contains("Path=/api/v1/auth/refresh"),
             "refresh cookie must be scoped to the refresh path, got {refresh}"
+        );
+        let session_hint = cookies
+            .iter()
+            .find(|c| c.starts_with("ak_session="))
+            .expect("must include the frontend-readable ak_session hint");
+        assert_eq!(
+            session_hint,
+            "ak_session=1; SameSite=Strict; Path=/; Max-Age=604800"
         );
     }
 

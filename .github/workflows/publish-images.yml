@@ -138,6 +138,23 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }}
 
+      - name: Record build filesystem headroom
+        if: steps.gate.outputs.run == 'true'
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          set -euo pipefail
+          for path in / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; do
+            printf '\nfilesystem for %s\n' "$path"
+            df -B1 -T "$path"
+            df -i "$path"
+          done
+          docker_root="$(docker info --format '{{.DockerRootDir}}')"
+          printf '\nDocker root: %s\n' "$docker_root"
+          df -B1 -T "$docker_root"
+          df -i "$docker_root"
+          docker buildx du --builder "$BUILDER" || true
+
       - name: Build and push by digest
         if: steps.gate.outputs.run == 'true'
         id: build
@@ -154,6 +171,24 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record remaining build filesystem headroom
+        if: ${{ always() && steps.gate.outputs.run == 'true' && steps.buildx.outputs.name != '' }}
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          for path in / "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; do
+            printf '\nfilesystem for %s\n' "$path"
+            df -B1 -T "$path" || true
+            df -i "$path" || true
+          done
+          docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+          if [ -n "$docker_root" ]; then
+            printf '\nDocker root: %s\n' "$docker_root"
+            df -B1 -T "$docker_root" || true
+            df -i "$docker_root" || true
+          fi
+          docker buildx du --builder "$BUILDER" || true
 
       - name: Record digest
         if: steps.gate.outputs.run == 'true'

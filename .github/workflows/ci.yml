@@ -1019,6 +1019,12 @@ jobs:
           INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
           INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
 
+      - name: Record IndentiaDB test-engine fingerprint
+        run: |
+          printf 'edition=%s\n' "$INDENTIADB_TEST_EDITION"
+          printf 'sha256='
+          sha256sum "$IG_BIN" | cut -d' ' -f1
+
       # rust-toolchain.toml pins the compiler; this installs exactly that
       # version plus llvm-tools (llvm-profdata / llvm-cov for cargo-llvm-cov).
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -1340,6 +1346,12 @@ jobs:
         env:
           INDENTIADB_TEST_BINARY: ${{ vars.INDENTIADB_TEST_BINARY }}
           INDENTIADB_REGISTRY_TOKEN: ${{ secrets.INDENTIADB_PULL_TOKEN || github.token }}
+
+      - name: Record IndentiaDB test-engine fingerprint
+        run: |
+          printf 'edition=%s\n' "$INDENTIADB_TEST_EDITION"
+          printf 'sha256='
+          sha256sum "$IG_BIN" | cut -d' ' -f1
 
       # rust-toolchain.toml pins the compiler (#3551); this installs exactly
       # that version, and the next step proves it is the one in force.
