@@ -47,6 +47,46 @@ fn member(x: Cell, items: impl Iterator<Item = Cell>, not: bool) -> Cell {
     }
     if nil { Cell::Null } else { not.encode() }
 }
+/// The values of `SELECT value FROM json_each(?n)`, the lowering of
+/// `col = ANY($n)`, kept for one statement: the argument cannot change while
+/// the statement runs, so the array is decoded once rather than once per row,
+/// and a text value is found by hash rather than by a scan of every member.
+pub(super) struct MemberSet {
+    pub(super) items: Vec<Cell>,
+    text: std::collections::HashSet<String>,
+    null: bool,
+}
+impl MemberSet {
+    fn new(items: Vec<Cell>) -> Self {
+        Self {
+            text: items
+                .iter()
+                .filter_map(|v| match v {
+                    Cell::Text(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            null: items.iter().any(Cell::null),
+            items,
+        }
+    }
+    /// [`member`] over the items. Text equals only identical text, so a text
+    /// `x` is decided by the hash set alone.
+    fn member(&self, x: Cell, not: bool) -> Cell {
+        match &x {
+            Cell::Text(s) if !self.items.is_empty() => {
+                if self.text.contains(s) {
+                    (!not).encode()
+                } else if self.null {
+                    Cell::Null
+                } else {
+                    not.encode()
+                }
+            }
+            _ => member(x, self.items.iter().cloned(), not),
+        }
+    }
+}
 fn logic(a: &Cell, b: &Cell, and: bool) -> Cell {
     if [a, b].iter().any(|v| !v.null() && v.truth() != and) {
         return (!and).encode();
@@ -58,6 +98,30 @@ fn logic(a: &Cell, b: &Cell, and: bool) -> Cell {
     }
 }
 fn like(text: &str, pat: &str, escape: Option<char>) -> Result<bool> {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        // The translated regex per (pattern, escape), so a constant pattern is
+        // translated and compiled once per thread, not once per row.
+        static LIKE: RefCell<HashMap<(String, Option<char>), regex::Regex>> =
+            RefCell::new(HashMap::new());
+    }
+    let key = (pat.to_owned(), escape);
+    LIKE.with(|m| {
+        // Matched in place: a cloned `Regex` would start with a cold cache.
+        if let Some(r) = m.borrow().get(&key) {
+            return Ok(r.is_match(text));
+        }
+        let r = like_pattern(pat, escape)?;
+        let matched = r.is_match(text);
+        let mut m = m.borrow_mut();
+        if m.len() >= 256 {
+            m.clear();
+        }
+        m.insert(key, r);
+        Ok(matched)
+    })
+}
+fn like_pattern(pat: &str, escape: Option<char>) -> Result<regex::Regex> {
     let mut source = String::from("(?is)^");
     let mut chars = pat.chars();
     while let Some(c) = chars.next() {
@@ -75,9 +139,7 @@ fn like(text: &str, pat: &str, escape: Option<char>) -> Result<bool> {
         }
     }
     source.push('$');
-    Ok(crate::registry_pattern(&source)
-        .map_err(invalid)?
-        .is_match(text))
+    crate::registry_pattern(&source).map_err(invalid)
 }
 pub(super) fn binary(a: Cell, op: &Op, b: Cell) -> Result<Cell> {
     if matches!(op, Op::And | Op::Or) {
@@ -97,9 +159,7 @@ pub(super) fn binary(a: Cell, op: &Op, b: Cell) -> Result<Cell> {
         Op::StringConcat => format!("{}{}", a.text()?, b.text()?).encode(),
         Op::Arrow | Op::LongArrow => scalar::extract(&a, &b, *op == Op::Arrow)?,
         Op::Regexp | Op::PGRegexMatch | Op::PGRegexNotMatch => {
-            (crate::registry_pattern(&b.text()?)
-                .map_err(invalid)?
-                .is_match(&a.text()?)
+            (crate::pattern::pattern_matches(&b.text()?, &a.text()?).map_err(invalid)?
                 ^ (*op == Op::PGRegexNotMatch))
                 .encode()
         }
@@ -174,6 +234,34 @@ impl Engine {
     }
     pub(super) fn values(&mut self, c: &Context, es: &[Expr]) -> Result<Vec<Cell>> {
         es.iter().map(|e| self.eval(c, e)).collect()
+    }
+    /// The members of `q` when it is exactly `SELECT value FROM json_each(?n)`,
+    /// computed on first use in the statement and kept until it ends
+    /// ([`MemberSet`]). `None` for any other subquery, which may depend on the
+    /// row and is evaluated each time.
+    pub(super) fn bound_members(
+        &mut self,
+        c: &Context,
+        q: &Query,
+    ) -> Result<Option<Arc<MemberSet>>> {
+        let Some(Expr::Value(v)) = super::read::json_values(q) else {
+            return Ok(None);
+        };
+        let Value::Placeholder(p) = &v.value else {
+            return Ok(None);
+        };
+        if let Some(set) = self.members.get(p) {
+            return Ok(Some(set.clone()));
+        }
+        let items = self
+            .query(q, c)?
+            .rows
+            .iter()
+            .filter_map(|r| r.first().cloned())
+            .collect();
+        let set = Arc::new(MemberSet::new(items));
+        self.members.insert(p.clone(), set.clone());
+        Ok(Some(set))
     }
     pub(super) fn eval(&mut self, c: &Context, e: &Expr) -> Result<Cell> {
         stacker::maybe_grow(384 * 1024, 4 * 1024 * 1024, || self.expression(c, e))
@@ -394,14 +482,20 @@ impl Engine {
                 expr,
                 subquery,
                 negated,
-            } => member(
-                self.eval(c, expr)?,
-                self.query(subquery, c)?
-                    .rows
-                    .iter()
-                    .filter_map(|r| r.first().cloned()),
-                *negated,
-            ),
+            } => {
+                let x = self.eval(c, expr)?;
+                match self.bound_members(c, subquery)? {
+                    Some(set) => set.member(x, *negated),
+                    None => member(
+                        x,
+                        self.query(subquery, c)?
+                            .rows
+                            .iter()
+                            .filter_map(|r| r.first().cloned()),
+                        *negated,
+                    ),
+                }
+            }
             E::Exists { subquery, negated } => {
                 ((!self.query(subquery, c)?.rows.is_empty()) ^ negated).encode()
             }

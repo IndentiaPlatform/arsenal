@@ -39,6 +39,7 @@ De legacy-backend heeft deze schermen in de sectie **Beheer**, in de zijbalkgroe
 | Scherm | Route | Wat het laat zien |
 | --- | --- | --- |
 | **Dashboard** | `/admin/monitoring/dashboard` | Requests per minuut, foutpercentage, p95-latency, downloads, uploads, mislukte aanmeldingen, scans, opslag tegenover de quota, de databasepool en de scanwachtrij, met grafieken van de laatste 24 uur. Vernieuwt elke 30 seconden. |
+| **Overdrachten** | `/admin/monitoring/transfers` | Wat deze instantie naar haar peers stuurt en van ze ontvangt: de instanties met de snelheid per richting, elke lopende overdracht met voortgang en resterende tijd, de snelheid over de laatste 15 minuten, en wat wacht, mislukt of aangekomen is. Vernieuwt elke 2 seconden. |
 | **Monitoring** | `/admin/monitoring` | Opent **Federatiestatus**: hoe elke gefedereerde repository synchroon blijft met zijn leden, met achterstand en mislukte binaire taken. |
 | **Servicestatus** | `/admin/monitoring/services` | Of het platform draait en gereed is, en de staat van elke service op elke node. |
 | **Opslag** | `/admin/monitoring/storage` | Binaries, gebruik van de bestandsopslag en de ruimte die elke repository inneemt. |

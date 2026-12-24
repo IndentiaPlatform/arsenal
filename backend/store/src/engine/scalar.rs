@@ -652,10 +652,15 @@ pub(super) fn array_literal(s: &str) -> Option<Cell> {
     )
 }
 
+/// Text spelled like an array literal. Beside an array column it stands for a
+/// list ([`comparable`]), so an index on the stored text cannot look it up.
+pub(super) fn literal(v: &Cell) -> bool {
+    matches!(v, Cell::Text(s) if s.starts_with('{') && s.ends_with('}'))
+}
+
 /// The two sides of a comparison. Beside an array column, `'{}'` is the empty
 /// list and not a text: `actions <> '{}'` decides who may see a repository.
 pub(super) fn comparable(c: &Context, sides: [(&Expr, Cell); 2]) -> [Cell; 2] {
-    let literal = |v: &Cell| matches!(v, Cell::Text(s) if s.starts_with('{') && s.ends_with('}'));
     let [(l, a), (r, b)] = sides;
     if !(literal(&a) || literal(&b))
         || ![l, r]

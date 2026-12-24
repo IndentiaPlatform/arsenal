@@ -26,6 +26,7 @@ pub fn router() -> Router<SharedState> {
         .route("/", get(list_peers).post(register_peer))
         .route("/announce", post(announce_peer))
         .route("/identity", get(get_identity))
+        .merge(super::peer_transfers::router())
         .route("/{id}", get(get_peer).delete(unregister_peer))
         .route("/{id}/heartbeat", post(heartbeat))
         .route("/{id}/sync", post(trigger_sync))
@@ -864,6 +865,8 @@ async fn get_identity(
         run_subscription_now,
         announce_peer,
         get_identity,
+        super::peer_transfers::get_transfers,
+        super::peer_transfers::get_transfer_tasks,
     ),
     components(schemas(
         RegisterPeerRequest,
@@ -876,6 +879,13 @@ async fn get_identity(
         SyncTaskResponse,
         AnnouncePeerRequest,
         IdentityResponse,
+        super::peer_transfers::TransfersResponse,
+        super::peer_transfers::TransferPeer,
+        super::peer_transfers::TransferTasksResponse,
+        super::peer_transfers::TransferCounts,
+        super::peer_transfers::TransferTask,
+        crate::services::transfer_board::LiveTransfer,
+        crate::services::transfer_board::TransferStep,
     ))
 )]
 pub struct PeersApiDoc;
@@ -1876,6 +1886,8 @@ mod tests {
 
             let reads = [
                 format!("/{peer}"),
+                "/transfers".to_string(),
+                "/transfers/tasks".to_string(),
                 format!("/{peer}/sync/tasks"),
                 format!("/{peer}/repositories"),
                 format!("/{peer}/repositories/{other}"),

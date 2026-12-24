@@ -68,7 +68,7 @@ curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories" \
 curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories/<repo-uuid>/sync" \
   -H "Authorization: Bearer $LOW_ADMIN_TOKEN"
 
-# Watch the queue.
+# Watch the queue. In the web app: Administration > Transfers.
 curl "$LOW/api/v1/peers/<peer-id>/sync/tasks" -H "Authorization: Bearer $LOW_ADMIN_TOKEN"
 ```
 
@@ -117,7 +117,7 @@ Notes:
 | Mode | What it does today |
 | --- | --- |
 | `push` | Every artifact uploaded to the repository is queued for the peer as it lands. Existing content is sent when you call the subscription's `sync` route. |
-| `mirror` | Queued like `push` as each artifact is uploaded. With a cron `replication_schedule` (UTC, for example `0 */6 * * *`), the sync worker also runs a whole-repository pass each time the schedule is due: it queues every artifact the peer has no task for, the same work as the `sync` route, and sets `last_replicated_at` when the pass is queued. A subscription that has never completed a pass runs one on the first check (about once a minute). Missed occurrences, for example while the backend was down or upstream jobs were paused, add up to one pass, not a backlog. An invalid cron expression is refused with 400. Without a schedule, `mirror` behaves exactly like `push`. |
+| `mirror` | Queued like `push` as each artifact is uploaded. With a cron `replication_schedule` (UTC, for example `0 */6 * * *`), the sync worker also runs a whole-repository pass each time the schedule is due: it queues every artifact the peer is missing (never sent, out of retries, or a container tag that moved since), the same work as the `sync` route, and sets `last_replicated_at` when the pass is queued. A subscription that has never completed a pass runs one on the first check (about once a minute). Missed occurrences, for example while the backend was down or upstream jobs were paused, add up to one pass, not a backlog. An invalid cron expression is refused with 400. Without a schedule, `mirror` behaves exactly like `push`. |
 | `none` | Assigned, not replicated. |
 | `pull` | Refused with 400 on `POST /api/v1/peers/{id}/repositories` and on sync policies. It was accepted before, but nothing ever created a sync task for it, so such a subscription never moved a byte. Existing `pull` rows are left in place, logged once at startup and reported as inactive. Re-subscribe them with `push` or `mirror`. |
 
@@ -129,14 +129,46 @@ that `pull` names is not implemented.
 Use `POST /api/v1/peers/{id}/repositories/{repo_id}/sync` after the first
 subscription and after any gap in connectivity, to resend what the high side
 is missing, or give a `mirror` subscription a schedule so this happens on its
-own. Either way, tasks that already completed are not repeated, and a `sync`
+own. Either way, what the peer already has is not sent again, and a `sync`
 call counts as a pass: the schedule next fires at its first occurrence after
-the call.
+the call. A subscription that a sync policy manages sends only what the
+policy's `artifact_filter` selects, in a pass as well as for an upload.
+
+A pass runs behind new uploads: what is published while a backlog drains goes
+out first.
 
 Read the subscription back with `GET /api/v1/peers/{id}/repositories/{repo_id}`
 to check its mode, schedule and filter. A `replication_filter`
 (`{"include_patterns": [...], "exclude_patterns": [...]}`) limits which paths
 are sent.
+
+#### Container images, bandwidth and backlog
+
+- An image is sent as its layers and then its manifest. A layer the peer
+  already holds is skipped, so a new tag on a shared base costs only what
+  changed. Both sides need this release for that; an older receiver gets every
+  layer, as before. A moved tag (`:latest`) is sent again when it is pushed.
+- Layers are streamed from storage, a few megabytes in memory at a time, and
+  an upload ends only after five minutes without progress. The receiver
+  stages each layer on its scratch disk first, so that disk needs room for the
+  largest layer times `concurrent_transfers_limit` (default 5).
+- When the connection drops in the middle of a layer, the receiver keeps what
+  arrived and the sender goes on from there. A part that is never finished is
+  deleted after 24 hours. Both sides need this release. A reverse proxy in
+  front of the receiver must pass the body on as it arrives (nginx:
+  `proxy_request_buffering off`), or nothing has arrived when the link drops.
+  With several receiver replicas the part is only found when they share the
+  staging directory (`AK_UPLOAD_STAGING_DIR`); otherwise the layer starts over.
+- `PUT /api/v1/peers/{id}/network-profile` sets `max_bandwidth_bps`, a cap in
+  **bits** per second on everything one instance sends to the peer (`0` removes
+  it), `concurrent_transfers_limit`, and a daily `sync_window_start` /
+  `sync_window_end`. `sync_window_timezone` takes `UTC`, an offset such as
+  `+01:00`, or `CET`; it does not take names such as `Europe/Amsterdam`.
+- `ak_peer_sync_tasks{peer, status}` is the backlog per peer. `failed` counts
+  the tasks that ran out of retries. They stay behind until a `sync` call or a
+  scheduled `mirror` pass picks them up.
+- A layer missing from the sender's own storage fails that image only; the
+  peer keeps receiving everything else.
 
 ### Bundles across a physical gap (planned)
 

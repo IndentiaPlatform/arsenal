@@ -55,6 +55,8 @@
   "GET /api/v1/jobs/:p",
   "GET /api/v1/me",
   "GET /api/v1/me/ollama-keys",
+  "GET /api/v1/peers/transfers",
+  "GET /api/v1/peers/transfers/tasks",
   "GET /api/v1/repositories",
   "GET /api/v1/sbom",
   "GET /api/v1/sbom/:p",

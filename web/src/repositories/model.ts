@@ -1,9 +1,10 @@
 /**
  * Repository administration list (task 3.1): rows joined from the list call,
- * the full configurations and the v3 list (last activity), plus the
- * "Recently viewed" store and the "Inactive" rules.
+ * the full configurations, the v3 list (last activity) and the storage summary
+ * (files and size), plus the "Recently viewed" store and the "Inactive" rules.
  */
 import type { RepoClass, RepositoryConfig, RepositoryConfigurations, RepositorySummary, RepositoryV3 } from "../api/types";
+import type { RepoUsage } from "../projects/model";
 
 export const CLASSES: RepoClass[] = ["local", "remote", "virtual", "federated"];
 export type RepoView = "all" | RepoClass | "recent" | "inactive";
@@ -20,6 +21,10 @@ export type RepoRow = {
   description?: string;
   projectKey?: string;
   lastActivity?: string;
+  /** Files in the repository, from the storage summary; `undefined` until it is known. */
+  files?: number;
+  /** Sum of the sizes of those files: a blob that several paths share counts once per path. */
+  bytes?: number;
   multiSite?: MultiSite;
   inactive: InactiveReason[];
 };
@@ -56,12 +61,17 @@ export function configIndex(configs: RepositoryConfigurations | undefined): Map<
   return m;
 }
 
+/** Files and bytes of one repository, from the storage rollup or the storage summary. */
+export type Usage = Pick<RepoUsage, "key" | "files" | "bytes">;
+
 export function buildRows(
   list: RepositorySummary[],
   configs: Map<string, RepositoryConfig>,
   activity: RepositoryV3[] | undefined,
+  usage?: Usage[],
 ): RepoRow[] {
   const last = new Map((activity ?? []).map((a) => [a.key, a.lastActivity]));
+  const used = new Map((usage ?? []).map((u) => [u.key, u]));
   return list.map((r) => {
     const c = configs.get(r.key);
     return {
@@ -71,6 +81,8 @@ export function buildRows(
       description: r.description || c?.description || undefined,
       projectKey: c?.projectKey,
       lastActivity: last.get(r.key),
+      files: used.get(r.key)?.files,
+      bytes: used.get(r.key)?.bytes,
       multiSite: multiSiteOf(c),
       inactive: inactiveReasons(c),
     };

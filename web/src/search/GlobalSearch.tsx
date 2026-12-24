@@ -1,6 +1,6 @@
 /**
- * Header search: a type picker next to the library omnibox. Enter opens
- * `/search?type=&q=` (keeping the project scope); Ctrl/Cmd+K opens the
+ * Header search: a type picker (everything by default) next to the library
+ * omnibox. Enter opens `/search?type=&q=` (keeping the project scope); Ctrl/Cmd+K opens the
  * command palette with recent items and live results.
  */
 import { useEffect, useState } from "react";
@@ -9,7 +9,7 @@ import { HeaderOmnibox } from "@indentia/ui";
 import { NativeSelect, NativeSelectOption } from "@indentia/ui/primitives/native-select";
 import { useProjectScope } from "../app/scope";
 import { useI18n } from "../i18n/i18n";
-import { parseSearchType, SEARCH_TYPES, searchHref, TYPE_LABEL, type SearchType } from "./model";
+import { DEFAULT_SEARCH_SCOPE, parseSearchScope, SCOPE_LABEL, SEARCH_SCOPES, searchHref, type SearchScope } from "./model";
 import { pushRecent } from "./recent";
 import { SearchPalette } from "./SearchPalette";
 
@@ -24,9 +24,9 @@ export function GlobalSearch() {
   const onSearchPage = pathname === "/search";
 
   // Follow the URL while the result page is open (back/forward, page form).
-  const urlType = onSearchPage ? parseSearchType(params.get("type")) : null;
+  const urlType = onSearchPage ? parseSearchScope(params.get("type")) : null;
   const urlQuery = onSearchPage ? (params.get("q") ?? "") : null;
-  const [type, setType] = useState<SearchType>(urlType ?? "artifacts");
+  const [type, setType] = useState<SearchScope>(urlType ?? DEFAULT_SEARCH_SCOPE);
   const [value, setValue] = useState(urlQuery ?? "");
   const [seen, setSeen] = useState({ urlType, urlQuery });
   if (seen.urlType !== urlType || seen.urlQuery !== urlQuery) {
@@ -55,18 +55,13 @@ export function GlobalSearch() {
     navigate(to);
   };
 
-  const typeLabel = t(TYPE_LABEL[type]);
+  const placeholder = type === "all" ? t("search.placeholder.all") : t("search.placeholder", { type: t(SCOPE_LABEL[type]) });
   return (
     <div className="flex w-full min-w-0 max-w-3xl items-center gap-2">
-      <NativeSelect
-        size="sm"
-        aria-label={t("search.type")}
-        value={type}
-        onChange={(e) => setType(e.target.value as SearchType)}
-      >
-        {SEARCH_TYPES.map((s) => (
+      <NativeSelect size="sm" aria-label={t("search.type")} value={type} onChange={(e) => setType(e.target.value as SearchScope)}>
+        {SEARCH_SCOPES.map((s) => (
           <NativeSelectOption key={s} value={s}>
-            {t(TYPE_LABEL[s])}
+            {t(SCOPE_LABEL[s])}
           </NativeSelectOption>
         ))}
       </NativeSelect>
@@ -74,7 +69,7 @@ export function GlobalSearch() {
         value={value}
         onChange={setValue}
         onSearch={submit}
-        placeholder={t("search.placeholder", { type: typeLabel })}
+        placeholder={placeholder}
         searchLabel={t("search.submit")}
         clearLabel={t("search.clear")}
         kbdHint={isMac() ? "⌘K" : "Ctrl K"}

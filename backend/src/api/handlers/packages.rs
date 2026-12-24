@@ -18,7 +18,7 @@ use crate::models::access_scope::AccessScope;
 use crate::services::curation_service::version_compare;
 use crate::services::package_service::{
     live_package_predicate, live_package_version_predicate, newest_catalog_version,
-    package_download_count_over_versions, package_download_counts, version_download_count_sql,
+    package_download_count_over_versions, package_download_counts, package_version_download_counts,
 };
 use crate::services::repository_service::{
     build_visibility_clause_for, RepoVisibility, VisibilityBind,
@@ -671,10 +671,9 @@ pub async fn get_package_versions(
     // soft-deleted version disappears from the list and comes back on restore
     // without any catalog write.
     let live_versions = live_package_version_predicate();
-    let download_count = version_download_count_sql();
     let versions_sql = format!(
         r#"
-        SELECT pv.version, pv.size_bytes, {download_count} AS download_count,
+        SELECT pv.version, pv.size_bytes, NULL::BIGINT AS download_count,
                pv.created_at, pv.checksum_sha256
         FROM package_versions pv
         JOIN packages p ON p.id = pv.package_id
@@ -692,6 +691,14 @@ pub async fn get_package_versions(
 
     if let Some(visible) = mcp_visible_versions(&state, auth.as_ref(), id).await {
         versions.retain(|v| visible.contains(&v.version));
+    }
+    // #5346: counted for all versions in a fixed number of reads, not one
+    // subquery per version.
+    let counts = package_version_download_counts(&state.db, id)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    for v in &mut versions {
+        v.download_count = counts.get(&v.version).copied().flatten();
     }
 
     versions.sort_by(|a, b| match version_compare(&a.version, &b.version) {

@@ -171,16 +171,29 @@ impl ArtifactFilter {
             return false;
         }
 
-        for (required_key, required_value) in &self.match_tags {
-            let tag_match = artifact_tags.iter().any(|(k, v)| {
-                k == required_key && (required_value.is_empty() || v == required_value)
-            });
-            if !tag_match {
-                return false;
-            }
-        }
+        self.matches_tags(artifact_tags.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
 
-        true
+    /// The tag half of [`Self::matches_with_tags`]: every required tag is
+    /// among `artifact_tags`.
+    pub fn matches_tags<'a>(
+        &self,
+        artifact_tags: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    ) -> bool {
+        self.match_tags.iter().all(|(key, value)| {
+            artifact_tags
+                .clone()
+                .any(|(k, v)| k == key && (value.is_empty() || v == value))
+        })
+    }
+
+    /// Whether this filter lets every artifact through.
+    pub fn is_unrestricted(&self) -> bool {
+        self.max_age_days.is_none()
+            && self.max_size_bytes.is_none()
+            && self.include_paths.is_empty()
+            && self.exclude_paths.is_empty()
+            && self.match_tags.is_empty()
     }
 }
 
@@ -1215,7 +1228,7 @@ impl SyncPolicyService {
                 )
                 .bind(peer_id)
                 .bind(artifact.id)
-                .bind(0i32)
+                .bind(crate::services::peer_instance_service::BACKFILL_PRIORITY)
                 .execute(&self.db)
                 .await;
                 total_queued += 1;

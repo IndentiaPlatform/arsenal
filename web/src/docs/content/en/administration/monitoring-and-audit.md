@@ -39,6 +39,7 @@ The legacy compatibility backend has these screens under **Administration**, gro
 | Screen | Route | What it shows |
 | --- | --- | --- |
 | **Dashboard** | `/admin/monitoring/dashboard` | Requests per minute, error rate, p95 latency, downloads, uploads, failed sign-ins, scans, storage against its quota, the database pool and the scan queue, with charts of the last 24 hours. Refreshes every 30 seconds. |
+| **Transfers** | `/admin/monitoring/transfers` | What this instance sends to and receives from its peers: the instances with the speed in each direction, every running transfer with progress and time left, the speed over the last 15 minutes, and what waits, failed or arrived. Refreshes every 2 seconds. |
 | **Monitoring** | `/admin/monitoring` | Opens **Federation status**: how each federated repository keeps in sync with its members, with lag and failed binary tasks. |
 | **Service status** | `/admin/monitoring/services` | Whether the platform is up and ready, and the state of each service on each node. |
 | **Storage** | `/admin/monitoring/storage` | Binaries, file-store usage and the space each repository takes. |

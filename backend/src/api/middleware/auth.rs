@@ -664,6 +664,22 @@ fn credential_is_session_cookie(headers: &HeaderMap) -> bool {
     !has_header_credential(headers) && session_cookie_token(headers).is_some()
 }
 
+/// The session cookie's access token when the cookie is the request's only
+/// credential (no `Authorization`, no `X-API-Key`).
+///
+/// For a handler that re-issues the caller's read to a route that takes header
+/// credentials only: the `/v2` registry routes speak the registry protocol and
+/// never read the cookie, so a web-UI session reaching them through the
+/// Artifactory layout of a container repository was refused with a Basic
+/// challenge, which the browser shows as a login dialog.
+pub(crate) fn session_cookie_bearer(headers: &HeaderMap) -> Option<&str> {
+    if has_header_credential(headers) {
+        None
+    } else {
+        session_cookie_token(headers)
+    }
+}
+
 /// Whether the request presents a credential in a HEADER (`Authorization` or
 /// `X-API-Key`), as opposed to the session cookie.
 fn has_header_credential(headers: &HeaderMap) -> bool {
@@ -6381,6 +6397,23 @@ mod tests {
         );
         assert_eq!(session_cookie_token(&headers), Some("abc123"));
         assert!(session_cookie_token(&HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn session_cookie_bearer_only_when_the_cookie_is_the_sole_credential() {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, "ak_access_token=abc123".parse().unwrap());
+        assert_eq!(session_cookie_bearer(&headers), Some("abc123"));
+        let mut basic = headers.clone();
+        basic.insert(AUTHORIZATION, "Basic dTpw".parse().unwrap());
+        assert!(
+            session_cookie_bearer(&basic).is_none(),
+            "a header credential wins"
+        );
+        let mut keyed = headers.clone();
+        keyed.insert(&X_API_KEY, "k".parse().unwrap());
+        assert!(session_cookie_bearer(&keyed).is_none());
+        assert!(session_cookie_bearer(&HeaderMap::new()).is_none());
     }
 
     #[test]

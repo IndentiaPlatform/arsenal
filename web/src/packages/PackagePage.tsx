@@ -16,17 +16,21 @@ import { withScope } from "../app/scope";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
 import { versionUrl, type PackageSummary, type PackageVersion } from "./model";
-import { formatDate, TypeIcon, usePackages } from "./PackagesPage";
+import { formatDate, TypeIcon, useScopeRepos } from "./PackagesPage";
 import * as pq from "./queries";
 
-/** Loads the packages and finds the one the route names; renders the page states around `children`. */
+/** Loads the package the route names from the index; renders the page states around `children`. */
 export function PackageFrame({ children }: { children: (pkg: PackageSummary, project?: string) => ReactNode }) {
   const { t } = useI18n();
   const { type = "", name = "" } = useParams();
-  const { project, pkgs, isPending, error, retry } = usePackages();
-  if (isPending && !error) return <Loading />;
-  if (error) return <ErrorState error={error} onRetry={retry} />;
-  const pkg = pkgs.data?.find((p) => p.type === type && p.name === name);
+  const scope = useScopeRepos();
+  const project = scope.project;
+  const emptyScope = scope.keys?.length === 0;
+  const detail = useQuery({ ...pq.packageDetail(type, name, scope.keys), enabled: scope.ready && !emptyScope });
+  const error = scope.error ?? (pq.isNotFound(detail.error) ? null : detail.error);
+  if (error) return <ErrorState error={error} onRetry={() => (scope.error ? scope.retry() : void detail.refetch())} />;
+  if (!emptyScope && (!scope.ready || detail.isPending)) return <Loading />;
+  const pkg = detail.data;
   if (!pkg) {
     return (
       <section className="flex flex-col gap-4">

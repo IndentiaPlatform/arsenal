@@ -1023,7 +1023,7 @@ pub fn router() -> Router<SharedState> {
         // with missing blobs.
         .route(
             "/{key}/oci/blobs/{digest}",
-            put(super::oci_v2::replicate_oci_blob),
+            put(super::oci_v2::replicate_oci_blob).head(super::oci_v2::replicated_oci_blob_held),
         )
         .route(
             "/{key}/oci/manifests/{digest}",

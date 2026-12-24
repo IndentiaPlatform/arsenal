@@ -104,6 +104,7 @@ export const keys = {
   environments: ["access", "environments"] as const,
   environmentList: (project?: string) => ["access", "environments", project ?? null] as const,
   storageInfo: ["storage", "info"] as const,
+  storageTree: ["storage", "tree"] as const,
   systemConfiguration: ["system", "configuration"] as const,
   npmAuth: ["npm", "auth"] as const,
   search: (type: SearchType, q: string, project?: string) => ["search", type, q, project ?? null] as const,
@@ -237,6 +238,20 @@ export const repositoryConsumers = (repo: string) =>
   queryOptions({ queryKey: keys.repositoryConsumers(repo), queryFn: async ({ signal }) => consumersOf(await projectApi.projectScopedConsumers(repo, signal)) });
 export const storageInfo = () =>
   queryOptions({ queryKey: keys.storageInfo, queryFn: ({ signal }) => artifactory.storageInfo(signal) });
+/** Depth and width of the storage tree the repository overview shows. */
+export const STORAGE_TREE = { depth: 3, limit: 25 } as const;
+/**
+ * The server's cached storage rollup (files and bytes per repository and folder). While the
+ * server recounts in the background the answer says so, and it is asked again a little later.
+ */
+export const storageTree = () =>
+  queryOptions({
+    queryKey: keys.storageTree,
+    queryFn: ({ signal }) => artifactory.storageTree(STORAGE_TREE, signal),
+    enabled: served("GET /artifactory/api/v1/storage/tree"),
+    staleTime: 60_000,
+    refetchInterval: (q) => (q.state.data?.refreshing ? 5_000 : false),
+  });
 export const systemConfiguration = () =>
   queryOptions({
     queryKey: keys.systemConfiguration,

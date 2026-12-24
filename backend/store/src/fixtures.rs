@@ -83,6 +83,67 @@ mod tests {
         );
     }
 
+    /// `snapshot_reads`: a query outside a transaction runs beside the
+    /// transaction that holds the projection, on the committed state, and a
+    /// query with a side effect still waits for the projection.
+    #[tokio::test]
+    #[ignore = "requires a running IndentiaDB tenant"]
+    async fn a_query_runs_beside_an_open_transaction_on_committed_state() {
+        let url = std::env::var("INDENTIADB_URL").unwrap();
+        let pool = PoolOptions::new()
+            .isolated(&uuid::Uuid::new_v4().to_string())
+            .snapshot_reads(true)
+            .connect(&url)
+            .await
+            .unwrap();
+        let insert = "INSERT INTO groups(name) VALUES ($1)";
+        let count = "SELECT COUNT(*) FROM groups WHERE name IN ('one','two')";
+        let beside = || async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                query_scalar::<_, i64>(count).fetch_one(&pool),
+            )
+            .await
+            .expect("the query waited for the open transaction")
+            .unwrap()
+        };
+        query(insert).bind("one").execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        query(insert).bind("two").execute(&mut *tx).await.unwrap();
+        assert!(pool.projection_in_use());
+        // Uncommitted rows are not seen.
+        assert_eq!(beside().await, 1);
+        tx.commit().await.unwrap();
+        assert_eq!(beside().await, 2);
+
+        // Committed rows are seen beside the next transaction, too.
+        let tx = pool.begin().await.unwrap();
+        assert!(pool.projection_in_use());
+        assert_eq!(beside().await, 2);
+        // A query that emits an event is run under the lock, after the
+        // transaction, exactly as before.
+        let event = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                query_scalar::<_, i64>("SELECT registry_event('fixture', 'beside')")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.projection_waiters() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the event query did not queue for the projection");
+        assert!(!event.is_finished());
+        tx.rollback().await.unwrap();
+        assert_eq!(event.await.unwrap(), 1);
+        assert!(!pool.projection_in_use());
+    }
+
     #[test]
     fn conda_mark_observer_ignores_non_package_writes() {
         use crate::{Encode, Row, view::View};

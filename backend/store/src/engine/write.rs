@@ -6,6 +6,11 @@ fn position(fields: &[String], key: &str) -> Result<usize> {
         .position(|k| k.eq_ignore_ascii_case(key))
         .ok_or_else(|| invalid(format!("unknown column {key}")))
 }
+/// Up to this many written rows, a commit checks references by scanning.
+pub(crate) const DIRECT_REFERENCE_CHECKS: usize = 16;
+/// Parent key tuples per (parent table, referred columns), built lazily
+/// for one verify pass and dropped with it.
+type ParentKeys = HashMap<(String, Vec<String>), std::collections::HashSet<Vec<u8>>>;
 fn record(table: &str, id: i64, row: Data) -> Binding {
     Binding {
         alias: table.into(),
@@ -36,6 +41,17 @@ fn target(f: &TableFactor) -> Result<(String, String)> {
             .map(|x| name(&x.name))
             .unwrap_or_else(|| name(n)),
     ))
+}
+/// The unique key of `parent` whose columns are exactly `columns`, in order,
+/// covering every row (no partial-index filter).
+fn parent_key(parent: &str, columns: &[Ident]) -> Option<usize> {
+    CAT.tables.get(parent)?.keys.iter().position(|k| {
+        k.filter.is_none()
+            && k.columns.len() == columns.len()
+            && k.columns.iter().zip(columns).all(|(e, c)| {
+                matches!(e, Expr::Identifier(id) if id.value.eq_ignore_ascii_case(&c.value))
+            })
+    })
 }
 /// An index expression without its spelling. PostgreSQL's indexes hash long text
 /// with `md5(...)` to fit a page and ours store it whole: the same uniqueness.
@@ -77,6 +93,17 @@ fn violation(key: &Key) -> Error {
         &format!(
             "duplicate key value violates unique constraint \"{}\"",
             key.name
+        ),
+    )
+}
+/// A row of `table` names a `parent` row that does not exist.
+fn dangling(fk: &ForeignKeyConstraint, table: &str, parent: &str) -> Error {
+    Error::constraint(
+        "23503",
+        &fk.name.as_ref().map(name).unwrap_or_default(),
+        &format!(
+            "insert or update on table \"{table}\" violates foreign key constraint \
+             (no such row in \"{parent}\")"
         ),
     )
 }
@@ -150,9 +177,23 @@ impl Engine {
         }
         Ok(Some(vs))
     }
-    // These indexes are scoped to one statement, including its rules.
-    // They never outlive a rollback, refresh or transaction boundary.
+    /// Drops the unique-key index of `table` when its rows changed outside
+    /// [`Self::write_row`], or were replaced by a rollback or a restore.
+    fn forget_stale_keys(&mut self, table: &str) {
+        if let Some((seen, _)) = self.keys.get(table)
+            && !self
+                .state
+                .tables
+                .get(table)
+                .is_some_and(|rows| super::current(seen, rows))
+        {
+            self.keys.remove(table);
+        }
+    }
+    // These indexes outlive the statement: `write_row` maintains them, and
+    // `forget_stale_keys` drops them once the rows changed any other way.
     pub(super) fn build_keys(&mut self, table: &str) -> Result<()> {
+        self.forget_stale_keys(table);
         if self.keys.contains_key(table) {
             return Ok(());
         }
@@ -168,7 +209,8 @@ impl Engine {
                 }
             }
         }
-        self.keys.insert(table.into(), maps);
+        self.keys
+            .insert(table.into(), (Arc::downgrade(&rows), maps));
         Ok(())
     }
     fn conflict(
@@ -177,10 +219,22 @@ impl Engine {
         b: &Binding,
         skip: Option<i64>,
     ) -> Result<Option<(&'static Key, i64)>> {
+        self.conflict_on(table, b, skip, |_| true)
+    }
+    /// The first of `table`'s keys that `wanted` accepts on which `b`
+    /// collides with a row other than `skip`, and that row.
+    fn conflict_on(
+        &mut self,
+        table: &str,
+        b: &Binding,
+        skip: Option<i64>,
+        wanted: impl Fn(&Key) -> bool,
+    ) -> Result<Option<(&'static Key, i64)>> {
         self.build_keys(table)?;
         for (i, key) in CAT.tables[table].keys.iter().enumerate() {
-            if let Some(values) = self.key(b, key)?
-                && let Some(&id) = self.keys[table][i].get(&read::tuple_key(&values)?)
+            if wanted(key)
+                && let Some(values) = self.key(b, key)?
+                && let Some(&id) = self.keys[table].1[i].get(&read::tuple_key(&values)?)
                 && Some(id) != skip
             {
                 return Ok(Some((key, id)));
@@ -189,46 +243,215 @@ impl Engine {
         Ok(None)
     }
     fn write_row(&mut self, table: &str, id: i64, next: Option<&Binding>) -> Result<()> {
+        let eq_edits = self.eq_index_edits(table, id, next.map(|b| &b.row))?;
+        self.forget_stale_keys(table);
         if self.keys.contains_key(table) {
             let old = self
                 .state
                 .rows(table)?
                 .get(&id)
                 .map(|row| record(table, id, row.clone()));
+            // Evaluate every key before touching the index, so an error
+            // cannot leave it half updated.
+            let mut edits = vec![];
             for (i, key) in CAT.tables[table].keys.iter().enumerate() {
                 if let Some(ref b) = old
                     && let Some(v) = self.key(b, key)?
                 {
-                    self.keys.get_mut(table).unwrap()[i].remove(&read::tuple_key(&v)?);
+                    edits.push((i, read::tuple_key(&v)?, None));
                 }
                 if let Some(b) = next
                     && let Some(v) = self.key(b, key)?
                 {
-                    self.keys.get_mut(table).unwrap()[i].insert(read::tuple_key(&v)?, id);
+                    edits.push((i, read::tuple_key(&v)?, Some(id)));
+                }
+            }
+            let maps = &mut self.keys.get_mut(table).unwrap().1;
+            for (i, value, owner) in edits {
+                match owner {
+                    Some(id) => maps[i].insert(value, id),
+                    None => maps[i].remove(&value),
+                };
+            }
+        }
+        self.apply_eq_index_edits(id, eq_edits);
+        self.state.put(table, id, next.map(|b| b.row.clone()))?;
+        // The write moved the rows; the maintained indexes describe them.
+        let rows = Arc::downgrade(&self.state.tables[table]);
+        if let Some((seen, _)) = self.keys.get_mut(table) {
+            *seen = rows.clone();
+        }
+        for ((t, _), (seen, _)) in self.eq_index.iter_mut() {
+            if t == table {
+                *seen = rows.clone();
+            }
+        }
+        Ok(())
+    }
+    /// The ids of the rows of `table` whose `columns` hold `values`: from the
+    /// equality index when the values are text, else by a scan.
+    fn rows_with(&mut self, table: &str, columns: &[Ident], values: &[Cell]) -> Result<Vec<i64>> {
+        let names = &CAT.tables[table].fields;
+        let mut probe = columns
+            .iter()
+            .zip(values)
+            .map(|(c, v)| Ok((position(names, &c.value)?, v.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        probe.sort_by_key(|(i, _)| *i);
+        if probe.iter().all(|(_, v)| matches!(v, Cell::Text(_)))
+            && probe.windows(2).all(|w| w[0].0 != w[1].0)
+        {
+            let (cols, probe): (Vec<usize>, Vec<Cell>) = probe.into_iter().unzip();
+            if let Some(ids) = self.eq_rows(table, cols, &[probe])? {
+                return Ok(ids);
+            }
+        }
+        let rows = self.state.tables[table].clone();
+        let mut ids = vec![];
+        for (&id, row) in rows.iter() {
+            if fields(&record(table, id, row.clone()), columns)? == values {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+    /// Whether a row of `parent` holds `values` in `columns`.
+    fn parent_holds(&mut self, parent: &str, columns: &[Ident], values: &[Cell]) -> Result<bool> {
+        if !values.iter().any(|c| matches!(c, Cell::Real(_)))
+            && let Some(i) = parent_key(parent, columns)
+        {
+            self.build_keys(parent)?;
+            return Ok(self.keys[parent].1[i].contains_key(&read::tuple_key(values)?));
+        }
+        Ok(!self.rows_with(parent, columns, values)?.is_empty())
+    }
+    /// The reference check at the end of a statement that deferred it (one
+    /// that removed rows): the rows it wrote reference existing parents, and
+    /// no row still references a key it removed or changed. The rows it did
+    /// not touch were consistent before it, so this is the whole-registry
+    /// check restricted to what the statement can have broken.
+    pub(crate) fn verify_statement(&mut self, before: &Snapshot) -> Result<()> {
+        let row = |s: &Snapshot, t: &str, id: i64| s.tables.get(t)?.get(&id).cloned();
+        let changed = self
+            .state
+            .dirty
+            .iter()
+            .filter(|(t, id)| {
+                CAT.tables.contains_key(t)
+                    && match (row(before, t, *id), row(&self.state, t, *id)) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(&a, &b),
+                        (a, b) => a.is_some() != b.is_some(),
+                    }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for (table, id) in &changed {
+            if let Some(now) = row(&self.state, table, *id) {
+                self.check_references(table, &record(table, *id, now), None)?;
+            }
+        }
+        for (table, id) in &changed {
+            let Some(old) = row(before, table, *id) else {
+                continue;
+            };
+            let old = record(table, *id, old);
+            let new = row(&self.state, table, *id).map(|r| record(table, *id, r));
+            for (child, t) in &CAT.tables {
+                for fk in &t.refs {
+                    if name(&fk.foreign_table) != *table {
+                        continue;
+                    }
+                    let keys = fields(&old, &fk.referred_columns)?;
+                    if keys.iter().any(Cell::null) {
+                        continue;
+                    }
+                    if let Some(new) = &new
+                        && fields(new, &fk.referred_columns)? == keys
+                    {
+                        continue;
+                    }
+                    if self.parent_holds(table, &fk.referred_columns, &keys)?
+                        || self.rows_with(child, &fk.columns, &keys)?.is_empty()
+                    {
+                        continue;
+                    }
+                    return Err(Error::constraint(
+                        "23503",
+                        &fk.name.as_ref().map(name).unwrap_or_default(),
+                        &format!(
+                            "update or delete on table \"{table}\" violates foreign key \
+                             constraint on table \"{child}\""
+                        ),
+                    ));
                 }
             }
         }
-        self.state.put(table, id, next.map(|b| b.row.clone()))
+        self.verify_visibility()
     }
-    fn references(&self, table: &str, b: &Binding) -> Result<()> {
+    fn references(&mut self, table: &str, b: &Binding) -> Result<()> {
+        self.check_references(table, b, None)
+    }
+    /// Foreign-key check for one row. With `index`, parent keys are looked up
+    /// in a set built once per (parent, columns) for the current state, so a
+    /// whole-table verify is linear instead of scanning the parent per row.
+    /// Without it, a parent whose unique key is exactly the referred columns
+    /// answers from its kept unique-key index. Keys holding a `Real` keep the
+    /// scan: `f64` equality is not the same as equality of its encoding
+    /// (`-0.0`, `NaN`).
+    fn check_references(
+        &mut self,
+        table: &str,
+        b: &Binding,
+        mut index: Option<&mut ParentKeys>,
+    ) -> Result<()> {
         for fk in &CAT.tables[table].refs {
             let keys = fields(b, &fk.columns)?;
             if keys.iter().any(Cell::null) {
                 continue;
             }
             let parent = name(&fk.foreign_table);
-            if !self.state.rows(&parent)?.iter().any(|(&id, v)| {
-                fields(&record(&parent, id, v.clone()), &fk.referred_columns)
-                    .is_ok_and(|vs| vs == keys)
-            }) {
-                return Err(Error::constraint(
-                    "23503",
-                    &fk.name.as_ref().map(name).unwrap_or_default(),
-                    &format!(
-                        "insert or update on table \"{table}\" violates foreign key constraint \
-                         (no such row in \"{parent}\")"
-                    ),
-                ));
+            let exact = keys.iter().any(|c| matches!(c, Cell::Real(_)));
+            let unique = if exact || index.is_some() {
+                None
+            } else {
+                parent_key(&parent, &fk.referred_columns)
+            };
+            if let Some(i) = unique {
+                self.build_keys(&parent)?;
+                if !self.keys[&parent].1[i].contains_key(&read::tuple_key(&keys)?) {
+                    return Err(dangling(fk, table, &parent));
+                }
+                continue;
+            }
+            let found = match index.as_deref_mut() {
+                Some(index) if !exact => {
+                    let slot = (
+                        parent.clone(),
+                        fk.referred_columns
+                            .iter()
+                            .map(|c| c.value.to_lowercase())
+                            .collect::<Vec<_>>(),
+                    );
+                    if !index.contains_key(&slot) {
+                        let mut set = std::collections::HashSet::new();
+                        for (&id, v) in self.state.rows(&parent)? {
+                            if let Ok(vs) =
+                                fields(&record(&parent, id, v.clone()), &fk.referred_columns)
+                            {
+                                set.insert(read::tuple_key(&vs)?);
+                            }
+                        }
+                        index.insert(slot.clone(), set);
+                    }
+                    index[&slot].contains(&read::tuple_key(&keys)?)
+                }
+                _ => self.state.rows(&parent)?.iter().any(|(&id, v)| {
+                    fields(&record(&parent, id, v.clone()), &fk.referred_columns)
+                        .is_ok_and(|vs| vs == keys)
+                }),
+            };
+            if !found {
+                return Err(dangling(fk, table, &parent));
             }
         }
         Ok(())
@@ -245,6 +468,27 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn verify(&mut self, full: bool) -> Result<()> {
+        let mut index = ParentKeys::new();
+        if !full && !self.state.deferred {
+            // Only rows written since the last commit need a reference check.
+            // `dirty` is ordered like the catalog walk below, so the first
+            // failure reported is the same one. A handful of rows is cheaper
+            // to check against the parents' kept unique-key indexes (or by
+            // scanning) than by indexing every large parent table afresh.
+            let dirty = self.state.dirty.iter().cloned().collect::<Vec<_>>();
+            let indexed = dirty.len() > DIRECT_REFERENCE_CHECKS;
+            for (table, id) in dirty {
+                if !CAT.tables.contains_key(&table) {
+                    continue;
+                }
+                let Some(row) = self.state.rows(&table)?.get(&id).cloned() else {
+                    continue;
+                };
+                let b = record(&table, id, row);
+                self.check_references(&table, &b, indexed.then_some(&mut index))?
+            }
+            return self.verify_visibility();
+        }
         for (table, t) in &CAT.tables {
             let rows = self.state.tables[table].clone();
             let mut sets = vec![BTreeSet::new(); t.keys.len()];
@@ -260,9 +504,7 @@ impl Engine {
                         }
                     }
                 }
-                if full || self.state.deferred || self.state.dirty.contains(&(table.clone(), id)) {
-                    self.references(table, &b)?
-                }
+                self.check_references(table, &b, Some(&mut index))?
             }
         }
         self.verify_visibility()
@@ -328,6 +570,7 @@ impl Engine {
         if self.state.rows(table)?.contains_key(&id) {
             return Err(invalid("duplicate row identifier"));
         }
+        self.forget_eq_index(table);
         self.state.put(table, id, Some(b.row.clone()))?;
         scalar::project(&b)
     }
@@ -491,7 +734,22 @@ impl Engine {
             let id = self.prepare_id(t, &mut b)?;
             self.fire(t, "BEFORE", "INSERT", None, Some(&b), &[])?;
             self.check_row(t, &b)?;
-            if let Some((key, existing)) = self.conflict(t, &b, None)? {
+            // The conflict target decides first, as in PostgreSQL: a row that
+            // collides on it takes the DO action even when it also collides
+            // on another key, which is usually the same existing row. Any
+            // other collision is a violation; the DO UPDATE checks its result
+            // against the other rows.
+            let arbiter = match &i.on {
+                Some(OnInsert::OnConflict(on)) => {
+                    self.conflict_on(t, &b, None, |key| applies(key, on))?
+                }
+                _ => None,
+            };
+            let collision = match arbiter {
+                Some(hit) => Some(hit),
+                None => self.conflict(t, &b, None)?,
+            };
+            if let Some((key, existing)) = collision {
                 let Some(OnInsert::OnConflict(on)) = &i.on else {
                     return Err(violation(key));
                 };
@@ -605,9 +863,12 @@ impl Engine {
                 {
                     continue;
                 }
-                let rows = self.state.tables[child].clone();
-                for (&id, row) in rows.iter() {
-                    let b = record(child, id, row.clone());
+                for id in self.rows_with(child, &fk.columns, &keys)? {
+                    // An earlier action of this loop may have changed the row.
+                    let Some(row) = self.state.rows(child)?.get(&id).cloned() else {
+                        continue;
+                    };
+                    let b = record(child, id, row);
                     if fields(&b, &fk.columns)? != keys {
                         continue;
                     }
@@ -665,6 +926,37 @@ impl Engine {
         self.cascade(t, b, None)?;
         self.fire(t, "AFTER", "DELETE", Some(b), None, &[])
     }
+    /// The rows an UPDATE or DELETE may touch: the candidates `lookup`
+    /// derives from its WHERE clause, or every row. Only without joined
+    /// tables, whose bindings would shadow the target's bare column names.
+    /// The statement still evaluates its full condition on each candidate.
+    fn mutation_candidates(
+        &mut self,
+        t: &str,
+        alias: &str,
+        selection: Option<&Expr>,
+        joined: bool,
+        outer: &Context,
+    ) -> Result<Vec<(i64, Data)>> {
+        if !joined
+            && let Some(filter) = selection
+            && let Some(mut ids) = self.lookup(t, alias, filter, &outer.child())?
+        {
+            ids.sort_unstable();
+            ids.dedup();
+            let rows = self.state.rows(t)?;
+            return Ok(ids
+                .into_iter()
+                .filter_map(|id| rows.get(&id).map(|v| (id, v.clone())))
+                .collect());
+        }
+        Ok(self
+            .state
+            .rows(t)?
+            .iter()
+            .map(|(&id, v)| (id, v.clone()))
+            .collect())
+    }
     pub(super) fn update(&mut self, u: &Update, outer: &Context) -> Result<Relation> {
         let (t, alias) = target(&u.table.relation)?;
         let from = match &u.from {
@@ -701,11 +993,8 @@ impl Engine {
                 .map(|v| vec![(id, v.clone())])
                 .unwrap_or_default()
         } else {
-            self.state
-                .rows(&t)?
-                .iter()
-                .map(|(&id, v)| (id, v.clone()))
-                .collect()
+            let joined = !from.is_empty() || !u.table.joins.is_empty();
+            self.mutation_candidates(&t, &alias, u.selection.as_ref(), joined, outer)?
         };
 
         // With a FROM list, RETURNING may name its columns as well.
@@ -755,12 +1044,13 @@ impl Engine {
                 .relation,
         )?;
         let mut result = Relation::default();
-        let rows = self
-            .state
-            .tables
-            .get(&t)
-            .ok_or_else(|| invalid(format!("unknown table {t}")))?
-            .clone();
+        if !self.state.tables.contains_key(&t) {
+            return Err(invalid(format!("unknown table {t}")));
+        }
+        let joined = tables.len() > 1
+            || tables.first().is_some_and(|f| !f.joins.is_empty())
+            || d.using.as_deref().is_some_and(|u| !u.is_empty());
+        let rows = self.mutation_candidates(&t, &alias, d.selection.as_ref(), joined, outer)?;
         if let Some(p) = &d.returning {
             result.names = read::headings(
                 &scope(&Binding::null(&alias, CAT.tables[&t].fields.clone())),
@@ -768,8 +1058,8 @@ impl Engine {
             )?
         }
         let mut selected = vec![];
-        for (&id, row) in rows.iter() {
-            let mut old = record(&t, id, row.clone());
+        for (id, row) in rows {
+            let mut old = record(&t, id, row);
             old.alias = alias.clone();
             let mut c = outer.child();
             c.bindings.push(old.clone());

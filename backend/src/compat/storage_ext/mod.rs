@@ -10,10 +10,12 @@ pub mod list;
 pub mod metadata;
 pub mod migrations;
 pub mod misc;
+pub mod packages;
 pub mod push;
 pub mod stats;
 pub mod summary;
 pub mod trash;
+pub mod tree;
 
 use axum::response::Response;
 

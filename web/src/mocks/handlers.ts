@@ -5,14 +5,16 @@
 import {operationHandlers,resetOperations} from "./operations";
 import { workspaceHandlers,resetWorkspace } from "./workspace";
 import { http, HttpResponse } from "msw";
-import type { AccessGroup, KeyPair, LifecycleAnswer, PromotionRequest, PromotionStatus, ReleaseBundlePatch, ReleaseBundleRecord, ReleaseBundleCreateRequest, ReleaseBundleExportRequest, ReleaseBundleExportStatus, ReleaseBundleName, BuildDeleteRequest, BuildDiff, BuildDiffGroup, BuildInfo, BuildPromotionRequest, BuildRetentionRequest, Project, ProjectBody, ProjectMember, ProjectMemberKind, GlobalRole, AccessPermission, AccessUser, MavenIndexer, PackageSettings, PropertySet, ReplicationConfig, RepoLayout, RepositoryConfig, RepositoryExportRequest, Stage } from "../api/types";
+import type { AccessGroup, KeyPair, LifecycleAnswer, PromotionRequest, PromotionStatus, ReleaseBundlePatch, ReleaseBundleRecord, ReleaseBundleCreateRequest, ReleaseBundleExportRequest, ReleaseBundleExportStatus, ReleaseBundleName, BuildDeleteRequest, BuildDiff, BuildDiffGroup, BuildInfo, BuildPromotionRequest, BuildRetentionRequest, Project, ProjectBody, ProjectMember, ProjectMemberKind, GlobalRole, AccessPermission, AccessUser, MavenIndexer, PackageSettings, PropertySet, ReplicationConfig, RepoLayout, RepositoryConfig, RepositoryExportRequest, Stage, StorageTreeNode } from "../api/types";
 import { defaultLayout } from "../repositories/editorModel";
 import { isBuiltInLayout } from "../settings/configModel";
 import { wildcardMatcher, wildcardRegExp } from "../search/model";
 import { AqlParseError, parseAql, runAql, type AqlRow } from "./aql";
+import { groupPackages, packageIndexPage } from "./packages";
 import { keyHandlers, resetKeyState } from "./keys";
 import { logHandlers, resetLogState } from "./logs";
 import { monitoringHandlers, resetMonitoringState } from "./monitoring";
+import { resetTransfersState, transfersHandlers } from "./transfers";
 import { applyMaintenancePatch, maintenanceHandlers, maintenanceXml, resetMaintenanceState } from "./maintenance";
 import { cleanupHandlers, resetCleanupState } from "./cleanup";
 import { resetWebhookState, webhookHandlers } from "./webhooks";
@@ -44,6 +46,7 @@ import {
   mockEnvironmentsInUse,
   mockRepoShares,
   mockRepoSizes,
+  mockStorageTreeNode,
   mockPypi,
   mockReleaseBundles,
   mockReceivedBundles,
@@ -101,6 +104,29 @@ const mockArchiveEntries: Record<string, string[]> = {
 const searchableItems = () =>
   Object.keys(state.storage).filter((k) => !k.endsWith("/") && !k.startsWith(`${TRASH}/`));
 const searchableFiles = () => searchableItems().filter((k) => !state.storage[k]?.children);
+
+/** A file of the mock storage as an AQL item row. */
+function fileRow(key: string) {
+  const item = state.storage[key];
+  const segs = item.path.split("/").filter(Boolean);
+  return {
+    repo: item.repo,
+    path: segs.slice(0, -1).join("/") || ".",
+    name: segs[segs.length - 1],
+    type: "file" as const,
+    size: Number(item.size ?? 0),
+    created: item.created,
+    modified: item.lastModified ?? item.created,
+    properties: Object.entries(state.properties[key] ?? {}).flatMap(([k, vs]) => vs.map((value) => ({ key: k, value }))),
+  };
+}
+
+/** The packages of the mock storage, within the `repos` scope of `url` (Arsenal's package index). */
+function mockPackages(url: URL) {
+  const only = url.searchParams.get("repos")?.split(",").filter(Boolean);
+  const repos = state.repos.filter((r) => !only || only.includes(r.key)).map(toSummary);
+  return groupPackages(searchableFiles().map(fileRow), repos);
+}
 
 /** A `{results}` body of storage URIs plus the item's own facts (`X-Result-Detail: info`). */
 function advancedResults(url: URL, keys: string[], extra: (key: string) => Record<string, unknown> = () => ({})) {
@@ -414,6 +440,7 @@ export function resetMockState(signedIn = true, refreshable = false) {
   resetKeyState();
   resetLogState();
   resetMonitoringState();
+  resetTransfersState();
   resetMaintenanceState();
   resetCleanupState();
   state.signedIn = signedIn;
@@ -1364,6 +1391,38 @@ export const handlers = [
   http.get("*/artifactory/api/npm/auth", () =>
     HttpResponse.text(`_auth = ${btoa(`${state.isAdmin ? "admin" : "dev"}:mock-secret`)}\n`),
   ),
+  // GET /artifactory/api/v1/storage/tree: the server's cached storage rollup.
+  // `repo` + `path` answer one folder (its children paged by `offset`/`limit`).
+  http.get("*/artifactory/api/v1/storage/tree", ({ request }) => {
+    const q = new URL(request.url).searchParams;
+    const head = {
+      computedAt: "2026-12-19T10:15:00Z",
+      ageSeconds: 30,
+      refreshing: false,
+      elapsedMs: q.get("refresh") ? 2400 : 1200,
+      rows: 56,
+    };
+    const repo = q.get("repo");
+    const path = q.get("path");
+    if (repo && path !== null) {
+      let node: StorageTreeNode | undefined = state.repos.some((r) => r.key === repo) ? mockStorageTreeNode(repo) : undefined;
+      for (const seg of path.split("/").filter(Boolean)) node = node?.children?.find((c) => c.name === seg);
+      if (!node || node.files === 0) return HttpResponse.json({ ...head, node: null });
+      const offset = Number(q.get("offset") ?? 0);
+      const limit = Number(q.get("limit") ?? 500);
+      const children = (node.children ?? []).slice(offset, offset + limit).map(({ children: _c, more: _m, ...c }) => c);
+      const more = Math.max(0, (node.children ?? []).length - offset - limit);
+      return HttpResponse.json({ ...head, node: { ...node, children, more: more || undefined } });
+    }
+    const depth = Number(q.get("depth") ?? 3);
+    return HttpResponse.json({
+      ...head,
+      repositories: state.repos.map((r) => {
+        const n = mockStorageTreeNode(r.key);
+        return depth === 0 ? { ...n, children: undefined, more: undefined } : n;
+      }),
+    });
+  }),
   // backend pending: GET /artifactory/api/storageinfo
   http.get("*/artifactory/api/storageinfo", () =>
     HttpResponse.json({
@@ -1781,7 +1840,15 @@ export const handlers = [
       if (upstream) return HttpResponse.json(upstream);
       const children = state.storage[key]?.children;
       if (isRemote || !children) return err(404, "Unable to find item");
-      return HttpResponse.json({ files: children.map((c) => ({ uri: c.uri, folder: c.folder })) });
+      const base = segs.filter(Boolean).join("/");
+      return HttpResponse.json({
+        files: children.map((c) => {
+          const item = state.storage[`${repo}/${base ? `${base}/` : ""}${c.uri.replace(/^\/+/, "")}`];
+          return c.folder || !item
+            ? { uri: c.uri, folder: c.folder }
+            : { uri: c.uri, folder: false, size: Number(item.size ?? 0), lastModified: item.lastModified };
+        }),
+      });
     }
     // backend pending: GET /artifactory/api/storage/{repo}/{path}?properties (404 when the item has none)
     if (new URL(request.url).searchParams.has("properties")) {
@@ -1998,6 +2065,19 @@ export const handlers = [
       .filter((p) => (path.includes("**/") ? p.split("/").some((seg) => match(seg)) : whole.test(p)));
     return HttpResponse.json({ repoUri: `${url.origin}/artifactory/${repo}`, sourcePattern: pattern, files });
   }),
+  // Arsenal: GET /artifactory/api/v1/packages/index (one page of the package index)
+  http.get("*/artifactory/api/v1/packages/index", ({ request }) => {
+    const url = new URL(request.url);
+    return HttpResponse.json(packageIndexPage(mockPackages(url), url.searchParams));
+  }),
+  // Arsenal: GET /artifactory/api/v1/packages/index/package (one package of the index)
+  http.get("*/artifactory/api/v1/packages/index/package", ({ request }) => {
+    const url = new URL(request.url);
+    const q = url.searchParams;
+    const pkg = mockPackages(url).find((p) => p.type === q.get("type") && p.name === q.get("name"));
+    if (!pkg) return err(404, `No package ${q.get("name")} of type ${q.get("type")}`);
+    return HttpResponse.json({ computedAt: new Date(0).toISOString(), ageSeconds: 0, refreshing: false, package: pkg });
+  }),
   // backend pending: POST /artifactory/api/search/aql (items of the mock storage and builds; entries and archives are empty)
   http.post("*/artifactory/api/search/aql", async ({ request }) => {
     let q;
@@ -2007,22 +2087,7 @@ export const handlers = [
       return err(400, e instanceof AqlParseError ? e.message : "Failed to parse query");
     }
     const domains: Record<string, () => AqlRow[]> = {
-      items: () =>
-        searchableFiles()
-            .map((key) => [key, state.storage[key]] as const)
-            .map(([key, item]) => {
-              const segs = item.path.split("/").filter(Boolean);
-              return {
-                repo: item.repo,
-                path: segs.slice(0, -1).join("/") || ".",
-                name: segs[segs.length - 1],
-                type: "file",
-                size: Number(item.size ?? 0),
-                created: item.created,
-                modified: item.lastModified ?? item.created,
-                properties: Object.entries(state.properties[key] ?? {}).flatMap(([k, vs]) => vs.map((value) => ({ key: k, value }))),
-              };
-            }),
+      items: () => searchableFiles().map(fileRow),
       builds: () => mockBuilds.map((b) => ({ name: b.name, number: "1", created: b.lastStarted })),
       entries: () => [],
       archives: () => [],
@@ -3111,6 +3176,7 @@ export const handlers = [
   ...logHandlers(() => state.isAdmin),
   // Service status and storage monitoring (task 9.7). backend pending: readiness, router health, storageinfo/calculate.
   ...monitoringHandlers(() => state.isAdmin),
+  ...transfersHandlers(() => state.isAdmin),
   // Maintenance, backups and system import/export (task 9.8). backend pending: storage gc/optimize/prune, export/import system.
   ...maintenanceHandlers(
     () => state.isAdmin,

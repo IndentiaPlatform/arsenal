@@ -1773,6 +1773,14 @@ pub(crate) async fn register_test_peer(pool: &StorePool, name_prefix: &str, tag:
     .id
 }
 
+/// Remove a peer of [`register_test_peer`]; its tasks go with it.
+pub(crate) async fn remove_test_peer(pool: &StorePool, peer: Uuid) {
+    let _ = arsenal_store::query("DELETE FROM peer_instances WHERE id = $1")
+        .bind(peer)
+        .execute(pool)
+        .await;
+}
+
 pub(crate) async fn send(app: Router, req: Request<Body>) -> (StatusCode, Bytes) {
     let resp = app.oneshot(req).await.expect("oneshot");
     let status = resp.status();

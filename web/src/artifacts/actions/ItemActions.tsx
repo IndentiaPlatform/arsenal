@@ -1,6 +1,22 @@
 import { useId, useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Copy, Download, FolderInput, Layers, Trash2 } from "lucide-react";
+import { Link } from "react-router";
+import {
+  ChevronDown,
+  ClipboardCopy,
+  Copy,
+  Download,
+  ExternalLink,
+  FolderInput,
+  FolderOpen,
+  Layers,
+  Link2,
+  MoreHorizontal,
+  PanelRightOpen,
+  RefreshCw,
+  Settings,
+  Trash2,
+} from "lucide-react";
 import { Alert, AlertDescription } from "@indentia/ui/primitives/alert";
 import {
   AlertDialog,
@@ -39,6 +55,8 @@ import { Loading } from "../../components/State";
 import { useI18n } from "../../i18n/i18n";
 import { repoClass } from "../adapter";
 import type { DockerTag } from "../details/packageModel";
+import { editUrl } from "../../repositories/model";
+import { reindexPath } from "../../repositories/editorModel";
 import { cleanTargetPath, itemActions, parentOf, targetRepositories } from "./model";
 
 /** What changed, and where the browser should go next (else it stays and refreshes). */
@@ -410,11 +428,16 @@ function DeleteVersionsDialog({
 
 type Open = "copy" | "move" | "delete" | "versions" | null;
 
+/** Where the actions sit: a toolbar (Download button plus the Actions menu) or one compact menu (table rows, tree, search hits). */
+export type ActionsVariant = "toolbar" | "menu";
+
 /**
- * Download link and the Actions menu of the selected file or folder: copy,
- * move, delete, delete versions, and delete of a multi-arch tag with all its
- * architectures (admins only, container API). Which actions show depends on
- * the repository class (see `itemActions`); the server still checks the
+ * Download link and the Actions menu of a file, folder or repository root:
+ * details, open the folder, the folder index, copy the path or URL,
+ * download, copy, move, delete, delete versions, delete of a multi-arch tag
+ * with all its architectures (admins only, container API), and at a
+ * repository root reindex and settings (admins). Which actions show depends
+ * on the repository class (see `itemActions`); the server still checks the
  * user's rights and its refusals show inside the dialogs.
  */
 export function ItemActions({
@@ -426,7 +449,15 @@ export function ItemActions({
   isAdmin,
   dockerTag,
   platforms,
+  dockerPending = false,
   onChanged,
+  onNotice,
+  onDetails,
+  onShowFolder,
+  variant = "toolbar",
+  defaultOpen = false,
+  autoFocus = false,
+  className,
 }: {
   repo: RepositorySummary;
   storageRepo: string;
@@ -438,7 +469,21 @@ export function ItemActions({
   dockerTag?: DockerTag;
   /** Architectures of a multi-arch tag (its manifest list), if it is one. */
   platforms?: string[];
+  /** Whether the selection is a container tag is not known yet: Delete waits. */
+  dockerPending?: boolean;
   onChanged: (change: ItemChange) => void;
+  /** A short status (copied, reindex started); `onChanged` when absent. */
+  onNotice?: (message: string) => void;
+  /** Show the selection in the details pane. */
+  onDetails?: () => void;
+  /** Open the folder holding the selection (search hits). */
+  onShowFolder?: () => void;
+  variant?: ActionsVariant;
+  /** Open the menu on mount (a row's menu, mounted by its first click). */
+  defaultOpen?: boolean;
+  /** Focus the menu button on mount (it took the place of a focused stand-in). */
+  autoFocus?: boolean;
+  className?: string;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState<Open>(null);
@@ -446,6 +491,7 @@ export function ItemActions({
   const children = useQuery({ ...queries.storage(storageRepo, path), enabled: !isFile && !!path });
   const versions = (children.data?.children ?? []).filter((c) => c.folder).map((c) => c.uri.replace(/^\//, ""));
   const multiArch = !!dockerTag && !!platforms;
+  const reindexAt = reindexPath(repo.packageType, repo.key);
   const actions = itemActions({
     cls,
     path,
@@ -454,68 +500,143 @@ export function ItemActions({
     isAdmin,
     multiArch,
     hasSubfolders: versions.length > 0,
+    reindexable: !!reindexAt,
   });
   const source: Source = { repoKey: repo.key, storageRepo, packageType: repo.packageType, path, isFile };
+  const notice = onNotice ?? ((message: string) => onChanged({ message }));
+  const reindex = useMutation({
+    mutationFn: () => artifactory.reindex(reindexAt ?? ""),
+    onSuccess: () => notice(t("artifacts.actions.reindexStarted", { key: repo.key })),
+    onError: (e) => notice(t("artifacts.actions.reindexFailed", { key: repo.key, error: e instanceof Error ? e.message : String(e) })),
+  });
   const done = (change: ItemChange) => {
     setOpen(null);
     onChanged(change);
   };
   const close = () => setOpen(null);
-  const any = actions.copy || actions.move || actions.delete || actions.deleteVersions;
-  if (!actions.download && !any) return null;
-  const name = nameOf(path);
+  const name = path ? nameOf(path) : repo.key;
+  const fullPath = path ? `${repo.key}/${path}` : repo.key;
+  // An absolute URL of this server, for pasting elsewhere.
+  const url = new URL(
+    buildUrl(isFile ? artifactoryPaths.file(repo.key, path) : artifactoryPaths.native(repo.key, path)),
+    window.location.origin,
+  ).toString();
+  const copyText = (text: string) =>
+    void navigator.clipboard?.writeText(text).then(() => notice(t("artifacts.actions.copiedText", { text })));
+  const downloadHref = actions.download
+    ? buildUrl(actions.download === "file" ? artifactoryPaths.file(repo.key, path) : artifactoryPaths.archive(repo.key, path))
+    : undefined;
+  const downloadName = actions.download === "file" ? name : `${name}.zip`;
+  const downloadLabel = t(actions.download === "file" ? "artifacts.actions.download" : "artifacts.actions.downloadZip");
+  const writes = actions.copy || actions.move;
+  const deletes = !!actions.delete || actions.deleteVersions;
+  const inMenu = variant === "menu";
 
-  return (
-    <div role="toolbar" aria-label={t("artifacts.actions.toolbar", { name })} className="flex flex-wrap gap-2 px-3">
-      {actions.download ? (
-        <a
-          href={
-            buildUrl(actions.download === "file" ? artifactoryPaths.file(repo.key, path) : artifactoryPaths.archive(repo.key, path))
-          }
-          download={actions.download === "file" ? name : `${name}.zip`}
-          className={buttonVariants({ variant: "outline", size: "sm" })}
-        >
-          <Download aria-hidden="true" />
-          {t(actions.download === "file" ? "artifacts.actions.download" : "artifacts.actions.downloadZip")}
-        </a>
-      ) : null}
-      {any ? (
-        <DropdownMenu modal={false}>
-          <DropdownMenuTrigger asChild>
-            <Button type="button" variant="outline" size="sm">
-              {t("artifacts.actions.menu")}
-              <ChevronDown aria-hidden="true" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
-            {actions.copy ? (
-              <DropdownMenuItem onSelect={() => setOpen("copy")}>
-                <Copy aria-hidden="true" />
-                {t("artifacts.actions.copyItem")}
-              </DropdownMenuItem>
-            ) : null}
-            {actions.move ? (
-              <DropdownMenuItem onSelect={() => setOpen("move")}>
-                <FolderInput aria-hidden="true" />
-                {t("artifacts.actions.moveItem")}
-              </DropdownMenuItem>
-            ) : null}
-            {(actions.copy || actions.move) && (actions.delete || actions.deleteVersions) ? <DropdownMenuSeparator /> : null}
-            {actions.deleteVersions ? (
-              <DropdownMenuItem variant="destructive" onSelect={() => setOpen("versions")}>
-                <Layers aria-hidden="true" />
-                {t("artifacts.actions.deleteVersionsItem")}
-              </DropdownMenuItem>
-            ) : null}
-            {actions.delete ? (
-              <DropdownMenuItem variant="destructive" onSelect={() => setOpen("delete")}>
-                <Trash2 aria-hidden="true" />
-                {t(actions.delete === "docker" ? "artifacts.actions.deleteTagItem" : "artifacts.actions.deleteItem")}
-              </DropdownMenuItem>
-            ) : null}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      ) : null}
+  const menu = (
+    <DropdownMenu modal={false} defaultOpen={defaultOpen}>
+      <DropdownMenuTrigger asChild>
+        {inMenu ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={t("artifacts.actions.menuFor", { name })}
+            title={t("artifacts.actions.menu")}
+            autoFocus={autoFocus}
+          >
+            <MoreHorizontal aria-hidden="true" />
+          </Button>
+        ) : (
+          <Button type="button" variant="outline" size="sm">
+            {t("artifacts.actions.menu")}
+            <ChevronDown aria-hidden="true" />
+          </Button>
+        )}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align={inMenu ? "end" : "start"} onClick={(e) => e.stopPropagation()}>
+        {onDetails ? (
+          <DropdownMenuItem onSelect={onDetails}>
+            <PanelRightOpen aria-hidden="true" />
+            {t("artifacts.actions.details")}
+          </DropdownMenuItem>
+        ) : null}
+        {onShowFolder ? (
+          <DropdownMenuItem onSelect={onShowFolder}>
+            <FolderOpen aria-hidden="true" />
+            {t("artifacts.actions.showFolder")}
+          </DropdownMenuItem>
+        ) : null}
+        {actions.nativeListing ? (
+          <DropdownMenuItem asChild>
+            <a href={buildUrl(artifactoryPaths.native(repo.key, path))} target="_blank" rel="noreferrer">
+              <ExternalLink aria-hidden="true" />
+              {t("artifacts.actions.nativeListing")}
+            </a>
+          </DropdownMenuItem>
+        ) : null}
+        <DropdownMenuItem onSelect={() => copyText(fullPath)}>
+          <ClipboardCopy aria-hidden="true" />
+          {t("artifacts.actions.copyPath")}
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => copyText(url)}>
+          <Link2 aria-hidden="true" />
+          {t("artifacts.actions.copyUrl")}
+        </DropdownMenuItem>
+        {inMenu && downloadHref ? (
+          <DropdownMenuItem asChild>
+            <a href={downloadHref} download={downloadName}>
+              <Download aria-hidden="true" />
+              {downloadLabel}
+            </a>
+          </DropdownMenuItem>
+        ) : null}
+        {actions.reindex || actions.editRepository ? <DropdownMenuSeparator /> : null}
+        {actions.reindex ? (
+          <DropdownMenuItem disabled={reindex.isPending} onSelect={() => reindex.mutate()}>
+            <RefreshCw aria-hidden="true" />
+            {t("artifacts.actions.reindex")}
+          </DropdownMenuItem>
+        ) : null}
+        {actions.editRepository ? (
+          <DropdownMenuItem asChild>
+            <Link to={editUrl({ key: repo.key, rclass: cls })}>
+              <Settings aria-hidden="true" />
+              {t("artifacts.actions.editRepository")}
+            </Link>
+          </DropdownMenuItem>
+        ) : null}
+        {writes ? <DropdownMenuSeparator /> : null}
+        {actions.copy ? (
+          <DropdownMenuItem onSelect={() => setOpen("copy")}>
+            <Copy aria-hidden="true" />
+            {t("artifacts.actions.copyItem")}
+          </DropdownMenuItem>
+        ) : null}
+        {actions.move ? (
+          <DropdownMenuItem onSelect={() => setOpen("move")}>
+            <FolderInput aria-hidden="true" />
+            {t("artifacts.actions.moveItem")}
+          </DropdownMenuItem>
+        ) : null}
+        {deletes ? <DropdownMenuSeparator /> : null}
+        {actions.deleteVersions ? (
+          <DropdownMenuItem variant="destructive" onSelect={() => setOpen("versions")}>
+            <Layers aria-hidden="true" />
+            {t("artifacts.actions.deleteVersionsItem")}
+          </DropdownMenuItem>
+        ) : null}
+        {actions.delete ? (
+          <DropdownMenuItem variant="destructive" disabled={dockerPending} onSelect={() => setOpen("delete")}>
+            <Trash2 aria-hidden="true" />
+            {t(actions.delete === "docker" ? "artifacts.actions.deleteTagItem" : "artifacts.actions.deleteItem")}
+          </DropdownMenuItem>
+        ) : null}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
+  const dialogs = (
+    <>
       {open === "copy" || open === "move" ? <TransferDialog op={open} source={source} onClose={close} onDone={done} /> : null}
       {open === "delete" ? (
         <DeleteDialog
@@ -525,9 +646,29 @@ export function ItemActions({
           onDone={done}
         />
       ) : null}
-      {open === "versions" ? (
-        <DeleteVersionsDialog source={source} versions={versions} onClose={close} onDone={done} />
+      {open === "versions" ? <DeleteVersionsDialog source={source} versions={versions} onClose={close} onDone={done} /> : null}
+    </>
+  );
+
+  if (inMenu) {
+    return (
+      <span className="inline-flex" onClick={(e) => e.stopPropagation()}>
+        {menu}
+        {dialogs}
+      </span>
+    );
+  }
+  return (
+    <div role="toolbar" aria-label={t("artifacts.actions.toolbar", { name })} className={`flex flex-wrap gap-2 ${className ?? ""}`}>
+      {downloadHref ? (
+        <a href={downloadHref} download={downloadName} className={buttonVariants({ variant: "outline", size: "sm" })}>
+          <Download aria-hidden="true" />
+          {downloadLabel}
+        </a>
       ) : null}
+      {menu}
+      {dialogs}
     </div>
   );
 }
+

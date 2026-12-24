@@ -106,6 +106,8 @@ The `instance` variable selects one or more servers.
 | Storage nearly full | `ak_storage_used_bytes / ak_storage_quota_bytes > 0.85 and ak_storage_quota_bytes > 0` | 30m |
 | Sign-in attack | `sum(increase(ak_auth_failures_total[10m])) > 100` | 0m |
 | Database pool exhausted | `ak_db_pool_connections_active / ak_db_pool_connections_max > 0.9` | 10m |
+| Replication falling behind | `max by (peer) (ak_peer_sync_tasks{status="pending"}) > 500` | 1h |
+| Replication gave up | `max by (peer) (ak_peer_sync_tasks{status="failed"}) > 0` | 15m |
 | Scan backlog | `max(ak_scan_queue_oldest_pending_seconds) > 1800` | 15m |
 
 ## Conventions

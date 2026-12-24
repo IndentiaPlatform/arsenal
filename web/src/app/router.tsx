@@ -68,6 +68,7 @@ const FederationDashboardPage = lazy(() =>
 const ServiceStatusPage = lazy(() =>
   import("../monitoring/ServiceStatusPage").then((m) => ({ default: m.ServiceStatusPage })),
 );
+const TransfersPage = lazy(() => import("../monitoring/TransfersPage").then((m) => ({ default: m.TransfersPage })));
 const MetricsDashboardPage = lazy(() =>
   import("../monitoring/MetricsDashboardPage").then((m) => ({ default: m.MetricsDashboardPage })),
 );
@@ -342,6 +343,7 @@ export const routes: RouteObject[] = [
       ...(
         [
           ["admin/monitoring/dashboard", needs(["GET /api/v1/admin/metrics/summary"], <MetricsDashboardPage />)],
+          ["admin/monitoring/transfers", needs(["GET /api/v1/peers/transfers", "GET /api/v1/peers/transfers/tasks"], <TransfersPage />)],
           ["admin/monitoring/services", <ServiceStatusPage />],
           ["admin/monitoring/storage", <StorageMonitorPage />],
           [

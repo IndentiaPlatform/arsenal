@@ -9,7 +9,10 @@ import type { MessageKey } from "../i18n/messages";
 
 export const SEARCH_TYPES = ["artifacts", "packages", "builds", "releaseBundles"] as const;
 export type SearchType = (typeof SEARCH_TYPES)[number];
-export const DEFAULT_SEARCH_TYPE: SearchType = "artifacts";
+/** What a search covers: one object type, or every type at once (the default). */
+export const SEARCH_SCOPES = ["all", ...SEARCH_TYPES] as const;
+export type SearchScope = (typeof SEARCH_SCOPES)[number];
+export const DEFAULT_SEARCH_SCOPE: SearchScope = "all";
 
 export const TYPE_LABEL: Record<SearchType, MessageKey> = {
   artifacts: "search.type.artifacts",
@@ -18,8 +21,11 @@ export const TYPE_LABEL: Record<SearchType, MessageKey> = {
   releaseBundles: "search.type.releaseBundles",
 };
 
-export function parseSearchType(value: string | null | undefined): SearchType {
-  return (SEARCH_TYPES as readonly string[]).includes(value ?? "") ? (value as SearchType) : DEFAULT_SEARCH_TYPE;
+export const SCOPE_LABEL: Record<SearchScope, MessageKey> = { all: "search.type.all", ...TYPE_LABEL };
+
+/** `?type=` of the result page; a missing or unknown type searches everything. */
+export function parseSearchScope(value: string | null | undefined): SearchScope {
+  return (SEARCH_SCOPES as readonly string[]).includes(value ?? "") ? (value as SearchScope) : DEFAULT_SEARCH_SCOPE;
 }
 
 /** One search result, already resolved to the in-app page that shows it. */
@@ -152,9 +158,9 @@ export async function runSearch(
   }
 }
 
-/** `/search?type=&q=` for a query, keeping the project scope. */
-export function searchHref(type: SearchType, query: string, project?: string): string {
-  const p = new URLSearchParams({ type, q: query.trim() });
+/** `/search?type=&q=` for a query, keeping the project scope; everything is the default, so it has no `type`. */
+export function searchHref(type: SearchScope, query: string, project?: string): string {
+  const p = new URLSearchParams(type === DEFAULT_SEARCH_SCOPE ? { q: query.trim() } : { type, q: query.trim() });
   if (project) p.set("project", project);
   return `/search?${p.toString()}`;
 }

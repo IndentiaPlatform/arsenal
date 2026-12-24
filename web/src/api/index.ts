@@ -36,6 +36,17 @@ export {
   type SeriesPoint,
   type ServiceHealth,
 } from "./monitoring";
+export {
+  transfers,
+  type LiveTransfer,
+  type TransferCounts,
+  type TransferPeer,
+  type Transfers,
+  type TransferStep,
+  type TransferTask,
+  type TransferTasks,
+  type TransferTaskState,
+} from "./transfers";
 export { evidence, contentEvidence, evidenceList, type EvidenceEntity } from "./evidence";
 export * from "./types";
 export * as queries from "./queries";

@@ -107,8 +107,8 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         let Some(pattern) = ctx.get::<Option<String>>(0)? else {
             return Ok(None);
         };
-        crate::registry_pattern(&pattern)
-            .map(|p| Some(p.is_match(&s)))
+        crate::pattern::pattern_matches(&pattern, &s)
+            .map(Some)
             .map_err(|e| Error::Protocol(e.to_string()))
     })?;
     c.add("registry_event", 2, move |ctx| {
@@ -199,8 +199,9 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
     })?;
     c.add("registry_match", 2, |c| {
         let v: String = c.get(0)?;
-        let re = Regex::new(&c.get::<String>(1)?).map_err(|e| Error::Protocol(e.to_string()))?;
-        Ok(re.find(&v).map(|m| m.as_str().to_string()))
+        with_regex(&c.get::<String>(1)?, false, |re| {
+            re.find(&v).map(|m| m.as_str().to_string())
+        })
     })?;
     c.add("starts_with", 2, |c| {
         Ok(c.get::<Option<String>>(0)?
@@ -277,19 +278,17 @@ pub fn register(c: &mut Functions, events: Events) -> Result<()> {
         } else {
             String::new()
         };
-        let re = regex::RegexBuilder::new(&pattern)
-            .case_insensitive(flags.contains('i'))
-            .build()
-            .map_err(|e| Error::Protocol(e.to_string()))?;
         let repl = repl.replace('\\', "$");
-        Ok(Some(
-            re.replacen(
-                &input,
-                if flags.contains('g') { 0 } else { 1 },
-                repl.as_str(),
+        with_regex(&pattern, flags.contains('i'), |re| {
+            Some(
+                re.replacen(
+                    &input,
+                    if flags.contains('g') { 0 } else { 1 },
+                    repl.as_str(),
+                )
+                .into_owned(),
             )
-            .into_owned(),
-        ))
+        })
     })?;
     c.add("registry_matches", 4, |c| {
         let Some(terms) = c.get::<Option<String>>(3)? else {
@@ -458,6 +457,33 @@ pub fn lock_key(query: &str, args: Vec<Cell>) -> Result<String> {
         .ok_or_else(|| Error::invalid("lock"))?
         .1;
     Ok(format!("{body}:{args:?}"))
+}
+/// Run `f` with the compiled `pattern`. A constant pattern is compiled once
+/// per thread, not once per row: `regexp_replace(path, '/[^/]*$', '')` over
+/// every artifact spent seconds compiling.
+fn with_regex<T>(pattern: &str, case_insensitive: bool, f: impl FnOnce(&Regex) -> T) -> Result<T> {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        static CACHE: RefCell<HashMap<(String, bool), Regex>> = RefCell::new(HashMap::new());
+    }
+    let key = (pattern.to_owned(), case_insensitive);
+    CACHE.with(|cache| {
+        // Matched in place: a cloned `Regex` would start with a cold cache.
+        if let Some(re) = cache.borrow().get(&key) {
+            return Ok(f(re));
+        }
+        let re = regex::RegexBuilder::new(pattern)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        let out = f(&re);
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, re);
+        Ok(out)
+    })
 }
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/"#).unwrap()

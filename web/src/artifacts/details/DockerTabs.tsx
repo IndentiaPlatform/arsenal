@@ -17,6 +17,8 @@ import {
   imageLabels,
   imageSize,
   isManifestList,
+  LIST_MANIFEST,
+  MANIFEST,
   layerRows,
   platformLabel,
   shortDigest,
@@ -30,35 +32,42 @@ export type TagRef = DockerTag & { manifest?: string };
 
 /**
  * The container tag of the selection, if it is one: a stored `manifest.json`
- * or `list.manifest.json`, or a folder that the image's tag list names.
- * Loads the tag's manifest.
+ * or `list.manifest.json`, or a folder whose own listing holds one. The
+ * listing settles it rather than the registry's tag list: that endpoint
+ * speaks the registry protocol, which does not take the browser's session
+ * (it answered 401), and a namespaced image (`team/app/1.0`) is not found
+ * there under the name the folders give. Loads the tag's manifest.
  */
 export function useDockerTag({
   packageType,
-  repoKey,
   storageRepo,
   path,
   isFile,
   fileStored,
 }: {
   packageType: string;
-  repoKey: string;
   storageRepo: string;
   path: string;
   isFile: boolean;
   fileStored: boolean;
-}): { tag?: TagRef; manifest: ManifestQuery } {
+}): { tag?: TagRef; manifest: ManifestQuery; pending: boolean } {
   const candidate = path ? dockerTagOf(packageType, path, isFile) : undefined;
-  const tags = useQuery({
-    ...queries.dockerTags(repoKey, candidate?.image ?? ""),
+  const listing = useQuery({
+    ...queries.storage(storageRepo, candidate?.folder ?? ""),
     enabled: !!candidate && !candidate.confirmed,
   });
-  const isTag = candidate ? (candidate.confirmed ? fileStored : !!tags.data?.tags?.includes(candidate.tag)) : false;
+  const files = new Set((listing.data?.children ?? []).filter((c) => !c.folder).map((c) => c.uri.replace(/^\//, "")));
+  // The manifest the folder holds: a single image's, else a multi-arch tag's list.
+  const found = files.has(MANIFEST) ? MANIFEST : files.has(LIST_MANIFEST) ? LIST_MANIFEST : undefined;
+  const isTag = candidate ? (candidate.confirmed ? fileStored : !!found) : false;
+  const tag: TagRef | undefined = isTag && candidate ? { ...candidate, manifest: candidate.manifest ?? found } : undefined;
   const manifest = useQuery({
-    ...queries.dockerManifest(storageRepo, candidate?.folder ?? "", candidate?.manifest),
+    ...queries.dockerManifest(storageRepo, tag?.folder ?? "", tag?.manifest),
     enabled: isTag,
   });
-  return { tag: isTag ? candidate : undefined, manifest };
+  // Still finding out whether the path is a tag, or what its manifest holds.
+  const pending = !!candidate && ((!candidate.confirmed && listing.isPending) || (isTag && manifest.isPending));
+  return { tag, manifest, pending };
 }
 
 const mono = (v: string, title = v) => (

@@ -68,6 +68,13 @@ pub fn image_of(path: &str) -> Option<&str> {
     (!image.is_empty()).then_some(image)
 }
 
+/// `Bearer <token>` for a caller whose only credential is the web-UI session
+/// cookie (see [`crate::api::middleware::auth::session_cookie_bearer`]).
+fn session_bearer(parts: &Parts) -> Option<String> {
+    crate::api::middleware::auth::session_cookie_bearer(&parts.headers)
+        .map(|t| format!("Bearer {t}"))
+}
+
 /// A `GET`/`HEAD` of a synthetic file of container repository `key`, or
 /// `None` when `repo` is not a container repository or `path` is not such a
 /// file (the native route answers).
@@ -105,14 +112,20 @@ pub async fn serve(
         .await
         .remove(path)?;
     let digest = format!("sha256:{}", item.sha256);
-    let (kind, accept) = if manifest_key(&item).is_some() {
+    let (kind, mut extra) = if manifest_key(&item).is_some() {
         ("manifests", vec![(header::ACCEPT, item.mime_type.as_str())])
     } else {
         ("blobs", Vec::new())
     };
+    // The /v2 route reads header credentials only; a web-UI session reads
+    // as itself (the cookie's access token as Bearer), never anonymously.
+    let bearer = session_bearer(parts);
+    if let Some(b) = &bearer {
+        extra.push((header::AUTHORIZATION, b.as_str()));
+    }
     let url = super::oci_admin::v2_url(key, image, kind, &digest);
     let native_resp =
-        super::oci_admin::call(native, parts, method.clone(), &url, &accept, Body::empty()).await;
+        super::oci_admin::call(native, parts, method.clone(), &url, &extra, Body::empty()).await;
     if native_resp.status() != StatusCode::OK {
         return Some(super::translate(method, native_resp).await);
     }
@@ -144,6 +157,26 @@ mod tests {
             created: chrono::Utc::now(),
             created_by: None,
         }
+    }
+
+    #[test]
+    fn a_web_session_reads_the_registry_as_itself() {
+        let req = |cookie: &str, auth: Option<&str>| {
+            let mut b = axum::http::Request::builder().header(header::COOKIE, cookie);
+            if let Some(a) = auth {
+                b = b.header(header::AUTHORIZATION, a);
+            }
+            b.body(()).unwrap().into_parts().0
+        };
+        assert_eq!(
+            session_bearer(&req("ak_access_token=jwt1", None)).as_deref(),
+            Some("Bearer jwt1")
+        );
+        assert_eq!(
+            session_bearer(&req("ak_access_token=jwt1", Some("Basic dTpw"))),
+            None
+        );
+        assert_eq!(session_bearer(&req("theme=dark", None)), None);
     }
 
     #[test]

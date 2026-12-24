@@ -205,14 +205,14 @@ describe("container tag tabs", () => {
   });
 
   it("recognises a tag folder through the image's tag list", async () => {
-    renderApp("/artifacts/docker-local/app/1.0/");
+    renderApp("/artifacts/docker-local/app/1.0/?details=1");
     const panel = await openTab("Tag info");
     expect(await within(panel).findByText(DOCKER.manifestDigest)).toBeInTheDocument();
     expect(await tab("Layers")).toBeInTheDocument();
   });
 
   it("does not treat other folders as tags", async () => {
-    renderApp("/artifacts/docker-local/app/");
+    renderApp("/artifacts/docker-local/app/?details=1");
     await tab("General");
     // The tag list of the parent does not name "app".
     await new Promise((r) => setTimeout(r, 50));
@@ -220,7 +220,7 @@ describe("container tag tabs", () => {
   });
 
   it("lists the platforms of a multi-arch tag and greys out the ones not stored", async () => {
-    renderApp("/artifacts/docker-local/app/multi/");
+    renderApp("/artifacts/docker-local/app/multi/?details=1");
     const info = await openTab("Tag info");
     expect(await within(info).findByText(DOCKER.listDigest)).toBeInTheDocument();
     expect(within(info).getByText("2")).toBeInTheDocument();
@@ -245,7 +245,7 @@ describe("container tag tabs", () => {
         return HttpResponse.json({ errors: [{ status: 403, message: "Storage offline" }] }, { status: 403 });
       }),
     );
-    renderApp("/artifacts/docker-local/app/1.0/");
+    renderApp("/artifacts/docker-local/app/1.0/?details=1");
     const panel = await openTab("Tag info");
     expect(await within(panel).findByText("Storage offline")).toBeInTheDocument();
     const before = calls;

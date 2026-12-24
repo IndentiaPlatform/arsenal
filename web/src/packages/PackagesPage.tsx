@@ -1,8 +1,8 @@
 /**
  * `/packages`: every package across the (project-scoped) repositories, by
- * name, with type, latest version, version count and last change. Filters
- * (`q`, `type`, `repo`) live in the URL; the header package search links here
- * with `?q=`.
+ * name, with type, latest version, version count and last change, a page
+ * of the server's package index at a time. Filters (`q`, `type`, `repo`) and
+ * the page live in the URL; the header package search links here with `?q=`.
  */
 import { useQuery } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -13,12 +13,12 @@ import { PageHeading } from "@indentia/ui/ops/shell";
 import { Badge } from "@indentia/ui/primitives/badge";
 import { Button } from "@indentia/ui/primitives/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@indentia/ui/primitives/empty";
-import { queries } from "../api";
+import { queries, type PackageIndexRow } from "../api";
 import { useProjectScope, withScope } from "../app/scope";
-import { packageIcon } from "../artifacts/adapter";
+import { packageIcon, repoClass } from "../artifacts/adapter";
 import { ErrorState, Loading } from "../components/State";
 import { useI18n } from "../i18n/i18n";
-import { wildcardMatcher } from "../search/model";
+import { useDebounced } from "../repositories/RepositoryEditorPage";
 import { packageUrl, type PackageSummary } from "./model";
 import * as pq from "./queries";
 
@@ -28,19 +28,27 @@ export function formatDate(iso: string | undefined, locale: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString(locale);
 }
 
-/** Repositories of the header project scope and their packages. */
-export function usePackages() {
+/** Rows of the package list per page. */
+export const PAGE_SIZE = 100;
+
+/**
+ * The repository keys of the header project scope (virtual ones left out),
+ * or `undefined` without a project: the server then lists every repository
+ * the caller reads. `ready` once the keys are known.
+ */
+export function useScopeRepos() {
   const [project] = useProjectScope();
-  const repos = useQuery(queries.repositories(project ? { project } : {}));
-  const pkgs = useQuery(pq.packages(repos.data?.items, project));
-  const error = repos.error ?? pkgs.error;
+  const repos = useQuery({ ...queries.repositories(project ? { project } : {}), enabled: Boolean(project) });
+  const keys = useMemo(
+    () => (project ? repos.data?.items.filter((r) => repoClass(r) !== "virtual").map((r) => r.key) : undefined),
+    [project, repos.data],
+  );
   return {
     project,
-    repos,
-    pkgs,
-    isPending: repos.isPending || pkgs.isPending,
-    error,
-    retry: () => void (repos.isError ? repos.refetch() : pkgs.refetch()),
+    keys,
+    ready: !project || keys !== undefined,
+    error: project ? repos.error : null,
+    retry: () => void repos.refetch(),
   };
 }
 
@@ -49,7 +57,7 @@ export function TypeIcon({ type, className = "size-4 shrink-0 text-muted-foregro
   return createElement(packageIcon(type), { "aria-hidden": true, className });
 }
 
-export function PackageName({ pkg, project }: { pkg: PackageSummary; project?: string }) {
+export function PackageName({ pkg, project }: { pkg: Pick<PackageSummary, "type" | "name"> & { skill?: boolean }; project?: string }) {
   const { t } = useI18n();
   return (
     <span className="flex items-center gap-2">
@@ -65,17 +73,27 @@ export function PackageName({ pkg, project }: { pkg: PackageSummary; project?: s
 export function PackagesPage() {
   const { t, locale } = useI18n();
   const [params, setParams] = useSearchParams();
-  const { project, pkgs, isPending, error, retry } = usePackages();
+  const scope = useScopeRepos();
+  const project = scope.project;
   const q = params.get("q") ?? "";
   const type = params.get("type") || undefined;
   const repo = params.get("repo") || undefined;
+  const page = Math.max(1, Math.floor(Number(params.get("page"))) || 1);
+  const search = useDebounced(q.trim(), 300);
+  const emptyScope = scope.keys?.length === 0;
+  const index = useQuery({
+    ...pq.packageIndex({ repos: scope.keys, q: search || undefined, type, repo, offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE }),
+    enabled: scope.ready && !emptyScope,
+  });
 
+  /** Set one URL parameter; any filter change starts again at page 1. */
   const setParam = (key: string, value: string | undefined) =>
     setParams(
       (prev) => {
         const p = new URLSearchParams(prev);
         if (value) p.set(key, value);
         else p.delete(key);
+        if (key !== "page") p.delete("page");
         return p;
       },
       { replace: true },
@@ -84,42 +102,38 @@ export function PackagesPage() {
     setParams(
       (prev) => {
         const p = new URLSearchParams(prev);
-        for (const k of ["q", "type", "repo"]) p.delete(k);
+        for (const k of ["q", "type", "repo", "page"]) p.delete(k);
         return p;
       },
       { replace: true },
     );
 
-  const all = useMemo(() => pkgs.data ?? [], [pkgs.data]);
-  const shown = useMemo(() => {
-    const match = q.trim() ? wildcardMatcher(q) : () => true;
-    return all.filter((p) => match(p.name) && (!type || p.type === type) && (!repo || p.repos.includes(repo)));
-  }, [all, q, type, repo]);
-
-  const types = useMemo(() => {
-    const m = new Map(all.map((p) => [p.type, p.typeLabel]));
-    return [...m.entries()].sort(([, a], [, b]) => a.localeCompare(b));
-  }, [all]);
-  const repoKeys = useMemo(() => [...new Set(all.flatMap((p) => p.repos))].sort(), [all]);
+  const data = index.data;
+  const rows = data?.packages ?? [];
+  const all = emptyScope ? 0 : (data?.all ?? 0);
+  const total = data?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const filters: FilterDef[] = [
-    { id: "type", label: t("packages.filter.type"), value: type, options: types.map(([value, label]) => ({ value, label })) },
-    { id: "repo", label: t("packages.filter.repo"), value: repo, options: repoKeys.map((k) => ({ value: k, label: k })) },
+    { id: "type", label: t("packages.filter.type"), value: type, options: (data?.types ?? []).map(({ type, label }) => ({ value: type, label })) },
+    { id: "repo", label: t("packages.filter.repo"), value: repo, options: (data?.repositories ?? []).map((k) => ({ value: k, label: k })) },
   ];
   const filtered = Boolean(q.trim() || type || repo);
+  const error = scope.error ?? index.error;
+  const retry = () => (scope.error ? scope.retry() : void index.refetch());
 
-  const columns: ColumnDef<PackageSummary, unknown>[] = [
+  const columns: ColumnDef<PackageIndexRow, unknown>[] = [
     { id: "name", accessorKey: "name", header: t("packages.col.name"), cell: ({ row }) => <PackageName pkg={row.original} project={project} /> },
     { id: "type", accessorKey: "typeLabel", header: t("packages.col.type") },
     { id: "latest", accessorKey: "latest", header: t("packages.col.latest"), cell: ({ row }) => <span className="font-mono text-xs">{row.original.latest}</span> },
-    { id: "versions", accessorFn: (p) => p.versions.length, header: t("packages.col.versions") },
+    { id: "versions", accessorKey: "versionCount", header: t("packages.col.versions") },
     { id: "repos", accessorFn: (p) => p.repos.join(", "), header: t("packages.col.repos") },
     { id: "modified", accessorFn: (p) => p.modified ?? "", header: t("packages.col.modified"), cell: ({ row }) => formatDate(row.original.modified, locale) },
   ];
 
   let body;
-  if (isPending && !error) body = <Loading />;
+  if (!error && !emptyScope && (!scope.ready || index.isPending)) body = <Loading />;
   else if (error) body = <ErrorState error={error} onRetry={retry} />;
-  else if (all.length === 0) {
+  else if (all === 0) {
     body = (
       <Empty className="border">
         <EmptyHeader>
@@ -128,7 +142,7 @@ export function PackagesPage() {
         </EmptyHeader>
       </Empty>
     );
-  } else if (shown.length === 0) {
+  } else if (total === 0) {
     body = (
       <Empty className="border">
         <EmptyHeader>
@@ -145,7 +159,18 @@ export function PackagesPage() {
   } else {
     body = (
       <section aria-label={t("packages.list")}>
-        <DataTable columns={columns} data={shown} getRowId={(p) => `${p.type}:${p.name}`} emptyLabel={t("packages.noMatch.title")} />
+        <DataTable columns={columns} data={rows} getRowId={(p) => `${p.type}:${p.name}`} emptyLabel={t("packages.noMatch.title")} />
+        {pages > 1 ? (
+          <nav aria-label={t("packages.pages")} className="mt-3 flex items-center justify-end gap-2 text-xs text-muted-foreground">
+            <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setParam("page", String(page - 1))}>
+              {t("packages.page.previous")}
+            </Button>
+            <span aria-live="polite">{t("packages.page", { page: Math.min(page, pages), pages })}</span>
+            <Button variant="outline" size="sm" disabled={page >= pages} onClick={() => setParam("page", String(page + 1))}>
+              {t("packages.page.next")}
+            </Button>
+          </nav>
+        ) : null}
       </section>
     );
   }
@@ -161,9 +186,9 @@ export function PackagesPage() {
         onFilterChange={setParam}
         onClearAll={clearFilters}
         viewToggle={
-          all.length > 0 ? (
+          all > 0 ? (
             <span className="text-xs text-muted-foreground" aria-live="polite">
-              {filtered ? t("packages.count.filtered", { shown: shown.length, total: all.length }) : t("packages.count", { total: all.length })}
+              {filtered ? t("packages.count.filtered", { shown: total, total: all }) : t("packages.count", { total: all })}
             </span>
           ) : null
         }

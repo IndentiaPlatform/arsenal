@@ -133,92 +133,262 @@ pub fn live_package_version_predicate() -> String {
 // The stored columns stay (a 1.11 pod in a rolling upgrade still selects
 // them) but are no longer read.
 
-/// SQL expression for one `package_versions` row's download count (#5346).
-/// Expects `pv`, `p` and `r` in scope.
+/// One live catalog version whose download count (#5346) is wanted
+/// ([`version_download_counts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountedVersion {
+    pub package_id: Uuid,
+    pub repository_id: Uuid,
+    pub name: String,
+    pub version: String,
+    pub checksum_sha256: Option<String>,
+    pub remote: bool,
+}
+
+impl CountedVersion {
+    /// The version's representative digest; an empty one is no digest.
+    fn digest(&self) -> Option<&str> {
+        self.checksum_sha256.as_deref().filter(|c| !c.is_empty())
+    }
+}
+
+/// The live versions (#3660) of `package_ids`, only those named in `versions`
+/// when it is given, ready for [`version_download_counts`].
+pub async fn live_counted_versions(
+    db: &StorePool,
+    package_ids: &[Uuid],
+    versions: Option<&[String]>,
+) -> arsenal_store::Result<Vec<CountedVersion>> {
+    if package_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        r#"
+        SELECT pv.package_id, p.repository_id, p.name, pv.version, pv.checksum_sha256,
+               r.repo_type::text = 'remote'
+        FROM package_versions pv
+        JOIN packages p ON p.id = pv.package_id
+        JOIN repositories r ON r.id = p.repository_id
+        WHERE pv.package_id = ANY($1)
+          AND {live}
+        "#,
+        live = live_package_version_predicate(),
+    );
+    let rows: Vec<(Uuid, Uuid, String, String, Option<String>, bool)> =
+        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
+            .bind(package_ids)
+            .fetch_all(db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| versions.is_none_or(|wanted| wanted.contains(&row.3)))
+        .map(
+            |(package_id, repository_id, name, version, checksum_sha256, remote)| CountedVersion {
+                package_id,
+                repository_id,
+                name,
+                version,
+                checksum_sha256,
+                remote,
+            },
+        )
+        .collect())
+}
+
+/// Download counts of `versions` (#5346), in the same order.
 ///
 /// Hosted serves: the `download_statistics` rows of the version's artifacts in
 /// the package's repository, i.e. the artifact carrying the version's
 /// representative checksum (the catalog's liveness join, #3660) plus every
 /// artifact recorded under the package's name and the version (the other
 /// files of a multi-file version, such as a Hugging Face model revision). It is
-/// the sum of the download counts the artifact pages show for those files.
+/// the sum of the download counts the artifact pages show for those files; a
+/// file matched both ways counts once.
 ///
 /// Remote serves: the `proxy_download_statistics` rows of the repository that
 /// carry the version's digest (#4542), plus older rows with no digest of their
 /// own that still link to a cached object with it (the same two arms the
 /// blast-radius report reads).
 ///
-/// `NULL` means "not tracked": a Remote version cataloged without a digest
+/// `None` means "not tracked": a Remote version cataloged without a digest
 /// (a streamed Maven pull-through, whose checksum is unknown when the row is
 /// written) cannot be tied to any recorded serve, which is different from a
-/// real 0. Every lookup is indexed: `idx_artifacts_checksum` /
-/// `idx_artifacts_repo_name_version`, `idx_download_stats_artifact`,
-/// `idx_proxy_dl_stats_checksum`, `idx_proxy_cache_repo_checksum` and
-/// `idx_proxy_dl_stats_cache`.
-pub fn version_download_count_sql() -> &'static str {
-    r#"(CASE
-    WHEN r.repo_type = 'remote' AND COALESCE(pv.checksum_sha256, '') = '' THEN NULL
-    ELSE (
-        SELECT COUNT(*)
-        FROM download_statistics ds_pkg
-        WHERE ds_pkg.artifact_id IN (
-            SELECT a_dl.id
-            FROM artifacts a_dl
-            WHERE a_dl.repository_id = p.repository_id
-              AND (
-                    (pv.checksum_sha256 <> '' AND a_dl.checksum_sha256 = pv.checksum_sha256)
-                    OR (a_dl.name = p.name AND a_dl.version = pv.version)
-              )
+/// real 0.
+///
+/// Five set-based reads for any number of versions, joined here. The same
+/// count as one correlated subquery per version, which the store evaluated
+/// against every artifact of the registry: a 50-package page (2,392
+/// versions) ran for more than 8 minutes.
+pub async fn version_download_counts(
+    db: &StorePool,
+    versions: &[CountedVersion],
+) -> arsenal_store::Result<Vec<Option<i64>>> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    if versions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let distinct = |it: &mut dyn Iterator<Item = String>| -> Vec<String> {
+        it.collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    let repos: Vec<Uuid> = versions
+        .iter()
+        .map(|v| v.repository_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let digests = distinct(
+        &mut versions
+            .iter()
+            .filter_map(|v| v.digest().map(str::to_owned)),
+    );
+    let names = distinct(&mut versions.iter().map(|v| v.name.clone()));
+    let version_names = distinct(&mut versions.iter().map(|v| v.version.clone()));
+
+    let with_digest: Vec<(Uuid, Uuid, String)> = if digests.is_empty() {
+        Vec::new()
+    } else {
+        arsenal_store::query_as(
+            "SELECT id, repository_id, checksum_sha256 FROM artifacts \
+             WHERE repository_id = ANY($1) AND checksum_sha256 = ANY($2)",
         )
-    ) + (
-        CASE WHEN r.repo_type = 'remote' THEN (
-            SELECT COUNT(*)
-            FROM proxy_download_statistics pd_pkg
-            WHERE pd_pkg.repository_id = p.repository_id
-              AND pd_pkg.checksum_sha256 = pv.checksum_sha256
-        ) + (
-            SELECT COUNT(*)
-            FROM proxy_download_statistics pd_pkg
-            JOIN proxy_cache_artifacts pc_pkg ON pc_pkg.id = pd_pkg.proxy_cache_id
-            WHERE pc_pkg.repository_id = p.repository_id
-              AND pc_pkg.checksum_sha256 = pv.checksum_sha256
-              AND pd_pkg.checksum_sha256 IS NULL
-        ) ELSE 0 END
+        .bind(&repos)
+        .bind(&digests)
+        .fetch_all(db)
+        .await?
+    };
+    let with_name: Vec<(Uuid, Uuid, String, String)> = arsenal_store::query_as(
+        "SELECT id, repository_id, name, version FROM artifacts \
+         WHERE repository_id = ANY($1) AND name = ANY($2) AND version = ANY($3)",
     )
-END)"#
+    .bind(&repos)
+    .bind(&names)
+    .bind(&version_names)
+    .fetch_all(db)
+    .await?;
+
+    let mut by_digest: HashMap<(Uuid, &str), Vec<Uuid>> = HashMap::new();
+    for (id, repo, digest) in &with_digest {
+        by_digest.entry((*repo, digest)).or_default().push(*id);
+    }
+    let mut by_name: HashMap<(Uuid, &str, &str), Vec<Uuid>> = HashMap::new();
+    for (id, repo, name, version) in &with_name {
+        by_name.entry((*repo, name, version)).or_default().push(*id);
+    }
+    let artifact_ids: Vec<Uuid> = with_digest
+        .iter()
+        .map(|a| a.0)
+        .chain(with_name.iter().map(|a| a.0))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let served: HashMap<Uuid, i64> = if artifact_ids.is_empty() {
+        HashMap::new()
+    } else {
+        arsenal_store::query_as::<_, (Uuid, i64)>(
+            "SELECT artifact_id, COUNT(*)::BIGINT FROM download_statistics \
+             WHERE artifact_id = ANY($1) GROUP BY artifact_id",
+        )
+        .bind(&artifact_ids)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
+    };
+
+    let remote_repos: Vec<Uuid> = versions
+        .iter()
+        .filter(|v| v.remote && v.digest().is_some())
+        .map(|v| v.repository_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut proxied: HashMap<(Uuid, String), i64> = HashMap::new();
+    if !remote_repos.is_empty() {
+        let remote_digests = distinct(
+            &mut versions
+                .iter()
+                .filter(|v| v.remote)
+                .filter_map(|v| v.digest().map(str::to_owned)),
+        );
+        for sql in [
+            "SELECT repository_id, checksum_sha256, COUNT(*)::BIGINT \
+             FROM proxy_download_statistics \
+             WHERE repository_id = ANY($1) AND checksum_sha256 = ANY($2) \
+             GROUP BY repository_id, checksum_sha256",
+            "SELECT pc.repository_id, pc.checksum_sha256, COUNT(*)::BIGINT \
+             FROM proxy_download_statistics pd \
+             JOIN proxy_cache_artifacts pc ON pc.id = pd.proxy_cache_id \
+             WHERE pc.repository_id = ANY($1) AND pc.checksum_sha256 = ANY($2) \
+               AND pd.checksum_sha256 IS NULL \
+             GROUP BY pc.repository_id, pc.checksum_sha256",
+        ] {
+            let rows: Vec<(Uuid, String, i64)> = arsenal_store::query_as(sql)
+                .bind(&remote_repos)
+                .bind(&remote_digests)
+                .fetch_all(db)
+                .await?;
+            for (repo, digest, n) in rows {
+                *proxied.entry((repo, digest)).or_default() += n;
+            }
+        }
+    }
+
+    Ok(versions
+        .iter()
+        .map(|v| {
+            let digest = v.digest();
+            if v.remote && digest.is_none() {
+                return None;
+            }
+            let mut files: HashSet<Uuid> = HashSet::new();
+            if let Some(d) = digest {
+                files.extend(by_digest.get(&(v.repository_id, d)).into_iter().flatten());
+            }
+            files.extend(
+                by_name
+                    .get(&(v.repository_id, v.name.as_str(), v.version.as_str()))
+                    .into_iter()
+                    .flatten(),
+            );
+            let hosted: i64 = files.iter().filter_map(|id| served.get(id)).sum();
+            let remote = match digest {
+                Some(d) if v.remote => proxied
+                    .get(&(v.repository_id, d.to_owned()))
+                    .copied()
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            Some(hosted + remote)
+        })
+        .collect())
+}
+
+/// SQL `SUM` over version counts: `None` only when every term is `None`.
+fn add_counts(total: Option<i64>, count: Option<i64>) -> Option<i64> {
+    match (total, count) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Download counts of the packages in `package_ids` (#5346): the sum of their
-/// live versions' counts ([`version_download_count_sql`]), so a package
-/// reports the total of the versions its version list shows. One statement
-/// for a whole listing page. A package missing from the map, or mapped to
-/// `None`, is not tracked (a Remote package with no version digest).
+/// live versions' counts ([`version_download_counts`]), so a package reports
+/// the total of the versions its version list shows. A fixed number of reads
+/// for a whole listing page. A package missing from the map (no live version),
+/// or mapped to `None`, is not tracked (a Remote package with no version
+/// digest).
 pub async fn package_download_counts(
     db: &StorePool,
     package_ids: &[Uuid],
 ) -> arsenal_store::Result<std::collections::HashMap<Uuid, Option<i64>>> {
-    if package_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
+    let versions = live_counted_versions(db, package_ids, None).await?;
+    let counts = version_download_counts(db, &versions).await?;
+    let mut totals = std::collections::HashMap::new();
+    for (v, count) in versions.iter().zip(counts) {
+        let total = totals.entry(v.package_id).or_insert(None);
+        *total = add_counts(*total, count);
     }
-    let sql = format!(
-        r#"
-        SELECT p.id, SUM({count})::BIGINT
-        FROM packages p
-        JOIN repositories r ON r.id = p.repository_id
-        JOIN package_versions pv ON pv.package_id = p.id
-        WHERE p.id = ANY($1)
-          AND {live}
-        GROUP BY p.id
-        "#,
-        count = version_download_count_sql(),
-        live = live_package_version_predicate(),
-    );
-    let rows: Vec<(Uuid, Option<i64>)> =
-        arsenal_store::query_as(arsenal_store::AssertSqlSafe(&*sql))
-            .bind(package_ids)
-            .fetch_all(db)
-            .await?;
-    Ok(rows.into_iter().collect())
+    Ok(totals)
 }
 
 /// [`package_download_counts`] of one package over only the live versions in
@@ -232,24 +402,20 @@ pub async fn package_download_count_over_versions(
     if versions.is_empty() {
         return Ok(None);
     }
-    let sql = format!(
-        r#"
-        SELECT SUM({count})::BIGINT
-        FROM packages p
-        JOIN repositories r ON r.id = p.repository_id
-        JOIN package_versions pv ON pv.package_id = p.id
-        WHERE p.id = $1
-          AND pv.version = ANY($2)
-          AND {live}
-        "#,
-        count = version_download_count_sql(),
-        live = live_package_version_predicate(),
-    );
-    arsenal_store::query_scalar(arsenal_store::AssertSqlSafe(&*sql))
-        .bind(package_id)
-        .bind(versions)
-        .fetch_one(db)
-        .await
+    let live = live_counted_versions(db, &[package_id], Some(versions)).await?;
+    let counts = version_download_counts(db, &live).await?;
+    Ok(counts.into_iter().fold(None, add_counts))
+}
+
+/// The download count of each live version of one package, by version
+/// ([`version_download_counts`]), for its version list.
+pub async fn package_version_download_counts(
+    db: &StorePool,
+    package_id: Uuid,
+) -> arsenal_store::Result<std::collections::HashMap<String, Option<i64>>> {
+    let live = live_counted_versions(db, &[package_id], None).await?;
+    let counts = version_download_counts(db, &live).await?;
+    Ok(live.into_iter().map(|v| v.version).zip(counts).collect())
 }
 
 /// Rows removed by [`prune_catalog_for_purged_artifact`].
@@ -1290,6 +1456,37 @@ fn should_replace_package_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package's count is the SQL `SUM` of its versions' counts (#5346):
+    /// untracked (`None`) versions are skipped, and only a package with no
+    /// tracked version at all is `None`.
+    #[test]
+    fn add_counts_sums_like_sql_sum() {
+        assert_eq!(add_counts(None, None), None);
+        assert_eq!(add_counts(None, Some(0)), Some(0));
+        assert_eq!(add_counts(Some(3), None), Some(3));
+        assert_eq!(add_counts(Some(3), Some(4)), Some(7));
+        let counts = [None, Some(2), None, Some(5)];
+        assert_eq!(counts.into_iter().fold(None, add_counts), Some(7));
+        assert_eq!([None, None].into_iter().fold(None, add_counts), None);
+    }
+
+    #[test]
+    fn counted_version_digest_ignores_an_empty_checksum() {
+        let mut v = CountedVersion {
+            package_id: Uuid::nil(),
+            repository_id: Uuid::nil(),
+            name: "n".into(),
+            version: "1".into(),
+            checksum_sha256: Some(String::new()),
+            remote: true,
+        };
+        assert_eq!(v.digest(), None);
+        v.checksum_sha256 = None;
+        assert_eq!(v.digest(), None);
+        v.checksum_sha256 = Some("abc".into());
+        assert_eq!(v.digest(), Some("abc"));
+    }
 
     /// #3411: a proxy cache fill is not an upload.
     ///

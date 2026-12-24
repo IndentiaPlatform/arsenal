@@ -2,6 +2,10 @@
 import { ApiError, encodePath, request, requestRaw, upload, type Query } from "./http";
 import type {
   AqlItem,
+  PackageIndexPackage,
+  PackageIndexPage,
+  PackageIndexQuery,
+  PackageIndexStamp,
   ArchiveEntryResult,
   DependencyResult,
   AqlResult,
@@ -44,6 +48,7 @@ import type {
   RepositorySummary,
   StorageInfo,
   StorageItem,
+  StorageTree,
   StorageStats,
   SystemTask,
   SystemVersion,
@@ -173,6 +178,16 @@ export const artifactory = {
   ping: () => request<string>(artifactoryPaths.ping, { text: true }),
   version: () => request<SystemVersion>(`${AF}/system/version`),
   storageInfo: (signal?: AbortSignal) => request<StorageInfo>(`${AF}/storageinfo`, { signal }),
+  /**
+   * Files and bytes per repository and folder (the repositories the caller may read; `repo` +
+   * `path` answer one folder, its children paged by `offset`). The server answers from its cached
+   * rollup at once and recounts in the background; `refresh` waits for a new count.
+   */
+  storageTree: (
+    opts: { depth?: number; limit?: number; repo?: string; path?: string; offset?: number; refresh?: boolean } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<StorageTree>(`${AF}/v1/storage/tree`, { query: { ...opts, refresh: opts.refresh || undefined }, signal }),
   /** System configuration document (XML; admins). Read for its `<urlBase>`. */
   systemConfiguration: (signal?: AbortSignal) => request<string>(`${AF}/system/configuration`, { text: true, signal }),
   /**
@@ -443,6 +458,15 @@ export const artifactory = {
     request<AqlResult<T>>(`${AF}/search/aql`, { method: "POST", body: query, headers: { "Content-Type": "text/plain" }, signal }).then(
       (r) => ({ ...r, results: r?.results ?? [] }),
     ),
+  /** Arsenal's package index: one page of the packages the caller reads, filtered and paged on the server. */
+  packageIndex: ({ repos, ...q }: PackageIndexQuery, signal?: AbortSignal) =>
+    request<PackageIndexPage>(`${AF}/v1/packages/index`, { query: { ...q, repos: repos?.join(",") }, signal }),
+  /** One package of the index with its versions and files; an unknown or unreadable package answers 404. */
+  packageDetail: ({ repos, ...q }: { type: string; name: string; repos?: string[] }, signal?: AbortSignal) =>
+    request<PackageIndexStamp & { package: PackageIndexPackage }>(`${AF}/v1/packages/index/package`, {
+      query: { ...q, repos: repos?.join(",") },
+      signal,
+    }),
   /** Versions of a GAVC coordinate (`g`, `a`, optionally `repos`); no match answers 404, which is `[]` here. */
   searchVersions: (q: VersionQuery, signal?: AbortSignal) =>
     request<VersionsResult>(`${AF}/search/versions`, { query: q, signal })

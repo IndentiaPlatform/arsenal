@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 
 use super::deploy::{self, Declared};
 use super::rewrite::RepoKind;
+use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::compat::error::ArtifactoryError;
 
@@ -86,16 +87,42 @@ fn applies(repo: Option<&RepoKind>, sidecar: bool) -> bool {
     })
 }
 
+/// Whether a request asks for an HTML page: its `Accept` names
+/// `text/html`, as a browser's navigation does and package clients do not.
+pub fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.to_ascii_lowercase().contains("text/html"))
+}
+
+/// Whether the folder index of any other repository (remote, virtual,
+/// federated, container) answers: only a browser asking for HTML gets it,
+/// so a package client's folder request still reaches the native route.
+fn browses(repo: Option<&RepoKind>, html: bool) -> bool {
+    html && repo.is_some() && !applies(repo, false)
+}
+
 /// Whether [`read`] (GET/HEAD) or [`put_sidecar`] (PUT) may answer the
-/// request itself: a folder URL or a sidecar path of a local repository.
-/// The dispatcher authorises such a request before handing it here, since
-/// these answers are given before the native route's permission check.
-pub fn intercepts(method: &Method, repo: Option<&RepoKind>, raw_path: &str, path: &str) -> bool {
+/// request itself: a folder URL or a sidecar path of a local repository,
+/// or a folder URL of any repository that a browser asks for as HTML
+/// (`html`, see [`wants_html`]). The dispatcher authorises such a request
+/// before handing it here, since these answers are given before the native
+/// route's permission check.
+pub fn intercepts(
+    method: &Method,
+    repo: Option<&RepoKind>,
+    raw_path: &str,
+    path: &str,
+    html: bool,
+) -> bool {
     let sidecar = Sidecar::split(path).is_some();
     match *method {
         Method::GET | Method::HEAD => {
             let folder = raw_path.is_empty() || raw_path.ends_with('/');
-            (folder && applies(repo, false)) || (!folder && sidecar && applies(repo, true))
+            (folder && (applies(repo, false) || browses(repo, html)))
+                || (!folder && sidecar && applies(repo, true))
         }
         Method::PUT => sidecar && applies(repo, true),
         _ => false,
@@ -103,7 +130,10 @@ pub fn intercepts(method: &Method, repo: Option<&RepoKind>, raw_path: &str, path
 }
 
 /// GET/HEAD: the folder index for a URL ending in `/`, or a checksum
-/// sidecar. `None` leaves the read to the native route.
+/// sidecar. `None` leaves the read to the native route. `user` is the
+/// authorised caller; the index of a repository other than a plain local
+/// one is built through the storage API's listing, which needs one.
+#[allow(clippy::too_many_arguments)]
 pub async fn read(
     state: &SharedState,
     method: &Method,
@@ -111,15 +141,20 @@ pub async fn read(
     key: &str,
     raw_path: &str,
     path: &str,
+    html: bool,
+    user: Option<&AuthExtension>,
 ) -> Option<Response> {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return None;
     }
     let response = if raw_path.is_empty() || raw_path.ends_with('/') {
-        if !applies(repo, false) {
+        if applies(repo, false) {
+            folder_index(state, key, path.trim_matches('/')).await?
+        } else if browses(repo, html) {
+            browse_index(state, user?, key, path.trim_matches('/')).await?
+        } else {
             return None;
         }
-        folder_index(state, key, path.trim_matches('/')).await?
     } else {
         let (base, kind) = Sidecar::split(path)?;
         if !applies(repo, true) || deploy::find_item(state, key, path).await.is_some() {
@@ -331,6 +366,41 @@ async fn folder_index(state: &SharedState, key: &str, folder: &str) -> Option<Re
     ))
 }
 
+/// The folder index of a remote, virtual, federated or container
+/// repository: the storage API's one-level listing as an "Index of" page.
+/// A remote lists what it has cached and names its upstream.
+async fn browse_index(
+    state: &SharedState,
+    user: &AuthExtension,
+    key: &str,
+    folder: &str,
+) -> Option<Response> {
+    let listing = crate::compat::storage::folder_listing(state, user, key, folder)
+        .await
+        .ok()??;
+    let mut entries: Vec<Entry> = listing
+        .entries
+        .iter()
+        .map(|e| Entry {
+            name: e.rel.clone(),
+            folder: e.folder,
+            modified: e.item.as_ref().map(|i| i.created),
+            size: e.item.as_ref().map(|i| i.size),
+        })
+        .collect();
+    // Folders first, then files, each by name (as the local index).
+    entries.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.cmp(&b.name)));
+    let note = listing
+        .upstream
+        .as_deref()
+        .map(|u| format!("Remote repository: only cached items are listed. Upstream: {u}"));
+    Some(text(
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        render_with_note(key, folder, &entries, note.as_deref()),
+    ))
+}
+
 /// The immediate children below `prefix` (`""` or `"<folder>/"`), folders
 /// first by name then files, a folder winning over a file of its name.
 pub fn entries(prefix: &str, rows: &[(String, i64, DateTime<Utc>)]) -> Vec<Entry> {
@@ -381,6 +451,14 @@ fn escape(s: &str) -> String {
 
 /// The Artifactory-style "Index of" page.
 pub fn render(key: &str, folder: &str, entries: &[Entry]) -> String {
+    render_with_note(key, folder, entries, None)
+}
+
+/// [`render`] with an optional line of explanation above the listing.
+pub fn render_with_note(key: &str, folder: &str, entries: &[Entry], note: Option<&str>) -> String {
+    let note = note
+        .map(|n| format!("<p>{}</p>\n", escape(n)))
+        .unwrap_or_default();
     let title = escape(&format!("{key}/{folder}"));
     let mut rows = String::from("<a href=\"../\">../</a>\n");
     for e in entries {
@@ -410,7 +488,7 @@ pub fn render(key: &str, folder: &str, entries: &[Entry]) -> String {
     format!(
         "<!DOCTYPE html>\n<html>\n<head><meta name=\"robots\" content=\"noindex\" />\n\
          <title>Index of {title}</title>\n</head>\n<body>\n<h1>Index of {title}</h1>\n\
-         <pre>Name    Last modified      Size</pre><hr/>\n<pre>{rows}</pre>\n<hr/>\
+         {note}<pre>Name    Last modified      Size</pre><hr/>\n<pre>{rows}</pre>\n<hr/>\
          <address style=\"font-size:small;\">Artifactory Server</address></body></html>\n"
     )
 }
@@ -439,22 +517,102 @@ mod tests {
         let remote = kind("generic", "remote");
         let maven = kind("maven", "local");
         let l = Some(&local);
-        assert!(intercepts(&Method::GET, l, "", ""));
-        assert!(intercepts(&Method::GET, l, "dir/", "dir/"));
-        assert!(intercepts(&Method::HEAD, l, "f.bin.sha256", "f.bin.sha256"));
-        assert!(intercepts(&Method::PUT, l, "f.bin.sha1", "f.bin.sha1"));
-        assert!(!intercepts(&Method::GET, l, "f.bin", "f.bin"));
-        assert!(!intercepts(&Method::PUT, l, "f.bin", "f.bin"));
-        assert!(!intercepts(&Method::DELETE, l, "f.bin.md5", "f.bin.md5"));
-        assert!(!intercepts(&Method::GET, Some(&remote), "dir/", "dir/"));
+        assert!(intercepts(&Method::GET, l, "", "", false));
+        assert!(intercepts(&Method::GET, l, "dir/", "dir/", false));
+        assert!(intercepts(
+            &Method::HEAD,
+            l,
+            "f.bin.sha256",
+            "f.bin.sha256",
+            false
+        ));
+        assert!(intercepts(
+            &Method::PUT,
+            l,
+            "f.bin.sha1",
+            "f.bin.sha1",
+            false
+        ));
+        assert!(!intercepts(&Method::GET, l, "f.bin", "f.bin", false));
+        assert!(!intercepts(&Method::PUT, l, "f.bin", "f.bin", false));
+        assert!(!intercepts(
+            &Method::DELETE,
+            l,
+            "f.bin.md5",
+            "f.bin.md5",
+            false
+        ));
+        assert!(!intercepts(
+            &Method::GET,
+            Some(&remote),
+            "dir/",
+            "dir/",
+            false
+        ));
         assert!(!intercepts(
             &Method::GET,
             Some(&maven),
             "a.jar.sha1",
-            "a.jar.sha1"
+            "a.jar.sha1",
+            false
         ));
-        assert!(intercepts(&Method::GET, Some(&maven), "dir/", "dir/"));
-        assert!(!intercepts(&Method::GET, None, "", ""));
+        assert!(intercepts(
+            &Method::GET,
+            Some(&maven),
+            "dir/",
+            "dir/",
+            false
+        ));
+        assert!(!intercepts(&Method::GET, None, "", "", false));
+    }
+
+    #[test]
+    fn a_browser_gets_the_folder_index_of_every_repository() {
+        let remote = kind("cargo", "remote");
+        let docker = kind("docker", "local");
+        let virt = kind("pypi", "virtual");
+        for r in [&remote, &docker, &virt] {
+            assert!(intercepts(&Method::GET, Some(r), "", "", true));
+            assert!(intercepts(&Method::HEAD, Some(r), "dir/", "dir/", true));
+            // A package client's folder request still reaches the native route.
+            assert!(!intercepts(&Method::GET, Some(r), "dir/", "dir/", false));
+            // Files are never the index's.
+            assert!(!intercepts(
+                &Method::GET,
+                Some(r),
+                "f.crate",
+                "f.crate",
+                true
+            ));
+        }
+        assert!(!intercepts(&Method::GET, None, "", "", true));
+        assert!(!intercepts(
+            &Method::PUT,
+            Some(&remote),
+            "dir/",
+            "dir/",
+            true
+        ));
+    }
+
+    #[test]
+    fn wants_html_reads_the_accept_header() {
+        let mut h = HeaderMap::new();
+        assert!(!wants_html(&h));
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        assert!(!wants_html(&h));
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("Text/HTML,application/xhtml+xml;q=0.9,*/*;q=0.8"),
+        );
+        assert!(wants_html(&h));
+    }
+
+    #[test]
+    fn a_note_is_rendered_escaped_above_the_listing() {
+        let html = render_with_note("c", "", &[], Some("Upstream: <x>"));
+        assert!(html.contains("<p>Upstream: &lt;x&gt;</p>"));
+        assert!(!render("c", "", &[]).contains("<p>"));
     }
 
     #[test]

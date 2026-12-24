@@ -116,6 +116,7 @@ pub const CATALOG: &[MetricDef] = &[
     c("ak_oci_manifests_reconcile_rows_added_total", false, "Missing oci_manifests rows added by the reconcile."),
     c("ak_oci_manifests_reconcile_rows_removed_total", false, "Stale oci_manifests rows removed by the reconcile."),
     c("ak_outbound_url_blocked_total", true, "Outbound URLs refused by policy, by label and reason."),
+    g("ak_peer_sync_tasks", true, "Replication tasks waiting for a peer, by peer and status (pending, in_progress, failed; failed counts the ones out of retries)."),
     c("ak_proxy_cache_cap_evicted_bytes_total", true, "Bytes evicted from a proxy cache to stay under its size cap, by repository."),
     c("ak_proxy_cache_cap_evicted_entries_total", true, "Entries evicted from a proxy cache to stay under its size cap, by repository."),
     c("ak_proxy_cache_cap_refusing_total", true, "Proxy cache writes refused because the cache is at its cap, by repository."),

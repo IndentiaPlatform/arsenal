@@ -18,6 +18,7 @@ import {
   recordRecentRepo,
   rowsForView,
 } from "./model";
+import { storageTreeRows, storageTreeTotals } from "./storageTree";
 
 const list = async () => within(await screen.findByRole("region", { name: "Repositories" })).findByRole("table");
 const keysShown = async () =>
@@ -35,6 +36,37 @@ async function openRowMenu(key: string) {
   await user.keyboard("{Enter}");
   return user;
 }
+
+describe("storage tree model", () => {
+  const row = (key: string, packageType: string) => ({ key, packageType, rclass: "local" as const, inactive: [] });
+  const node = (name: string, files: number, bytes: number, extra = {}) => ({ name, files, bytes, stored: bytes, ...extra });
+
+  it("groups repositories by package type, largest first, with their folders", () => {
+    const rows = storageTreeRows(
+      [row("small", "maven"), row("big", "maven"), row("img", "docker"), row("new", "npm")],
+      [
+        node("small", 1, 10),
+        node("big", 3, 500, { children: [node("org", 3, 500, { children: [node("a", 2, 400)], more: 4 })] }),
+        node("img", 2, 300),
+      ],
+    );
+    expect(rows.map((r) => [r.name, r.files, r.bytes])).toEqual([
+      ["maven", 4, 510],
+      ["docker", 2, 300],
+      ["npm", undefined, undefined],
+    ]);
+    expect(rows[0].children?.map((r) => r.name)).toEqual(["big", "small"]);
+    const org = rows[0].children?.[0].children?.[0];
+    expect(org?.id).toBe("repo:big/org");
+    expect(org?.children?.map((r) => [r.kind, r.name, r.more])).toEqual([
+      ["folder", "a", undefined],
+      ["more", "", 4],
+    ]);
+    // A repository the rollup does not know yet has no figures and no folders.
+    expect(rows[2].children?.[0]).toEqual({ id: "repo:new", kind: "repo", name: "new" });
+    expect(storageTreeTotals(rows)).toEqual({ repos: 3, files: 6, bytes: 810, stored: 810 });
+  });
+});
 
 describe("repository list model", () => {
   it("derives multi-site and inactive state from the config document", () => {
@@ -76,6 +108,22 @@ describe("repository list model", () => {
     expect(editUrl({ key: "a b", rclass: "remote" }, "multi-site")).toBe("/admin/repositories/remote/a%20b/edit?tab=multi-site");
   });
 
+  it("adds each repository's files and size from the storage summary, and leaves them unknown without one", () => {
+    const list = [
+      { key: "docker-hosted", type: "LOCAL", packageType: "Docker" },
+      { key: "docker-group", type: "VIRTUAL", packageType: "Docker" },
+    ];
+    const usage = [{ key: "docker-hosted", type: "local", packageType: "docker", files: 56512, bytes: 12_701_965_806_581 }];
+    expect(buildRows(list, new Map(), undefined, usage).map((r) => [r.key, r.files, r.bytes])).toEqual([
+      ["docker-hosted", 56512, 12_701_965_806_581],
+      ["docker-group", undefined, undefined],
+    ]);
+    expect(buildRows(list, new Map(), undefined).map((r) => [r.files, r.bytes])).toEqual([
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+  });
+
   it("keeps the 20 most recently viewed repositories, newest first, without duplicates", () => {
     expect(readRecentRepos()).toEqual([]);
     for (let i = 0; i < 25; i++) recordRecentRepo(`r${i}`);
@@ -105,6 +153,57 @@ describe("/admin/repositories", () => {
     expect(within(await rowOf("cran-local")).getByText("Resolution off")).toBeInTheDocument();
     expect(within(await rowOf("helm-local")).getByText("Active")).toBeInTheDocument();
     expect(screen.getByText(`${mockRepos.length} repositories`)).toBeInTheDocument();
+  });
+
+  it("shows each repository's files and size from the storage summary, without holding the table for it", async () => {
+    renderApp("/admin/repositories");
+    const release = await rowOf("libs-release-local");
+    expect(screen.getByRole("columnheader", { name: /Files/ })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /Size/ })).toBeInTheDocument();
+    await waitFor(() => expect(within(release).getByText("2,5 GB")).toBeInTheDocument());
+    expect(within(release).getByText("12")).toBeInTheDocument();
+    expect(screen.getByTitle(/counts once per image/)).toBeInTheDocument();
+  });
+
+  it("keeps the list when the storage rollup fails, with no files or size", async () => {
+    server.use(http.get("*/artifactory/api/v1/storage/tree", () => HttpResponse.json({ errors: [{ status: 403, message: "Forbidden" }] }, { status: 403 })));
+    renderApp("/admin/repositories");
+    const release = await rowOf("libs-release-local");
+    await waitFor(() => expect(within(release).getAllByText("—").length).toBeGreaterThanOrEqual(2));
+    expect(within(release).queryByText("2,5 GB")).not.toBeInTheDocument();
+    expect(await keysShown()).toHaveLength(mockRepos.length);
+  });
+
+  it("shows files and sizes as a tree by package type, repository and folder", async () => {
+    const asked: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      if (request.url.includes("/api/v1/storage/tree")) asked.push(new URL(request.url).search);
+    });
+    const { router } = renderApp("/admin/repositories");
+    await list();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("radio", { name: "Tree" }));
+    await waitFor(() => expect(router.state.location.search).toContain("layout=tree"));
+    const tree = await screen.findByRole("region", { name: "Storage per package type, repository and folder" });
+    const release = (await within(tree).findByRole("link", { name: "libs-release-local" })).closest("tr") as HTMLElement;
+    expect(within(release).getByText("12")).toBeInTheDocument();
+    expect(within(release).getByText("2,5 GB")).toBeInTheDocument();
+    expect(within(tree).getByText("Repositories")).toBeInTheDocument();
+    expect(within(tree).getByText(/Counted at .*: 56 files in 1\.2 s\./)).toBeInTheDocument();
+    // Folders open below their repository, with the ones the limit left out.
+    expect(within(tree).queryByText("org")).not.toBeInTheDocument();
+    await user.click(within(release).getByRole("button", { name: "Expand" }));
+    const org = within(tree).getByText("org").closest("tr") as HTMLElement;
+    await user.click(within(org).getByRole("button", { name: "Expand" }));
+    expect(within(tree).getByText("acme")).toBeInTheDocument();
+    expect(within(tree).getByText("… 2 more")).toBeInTheDocument();
+    await user.click(within(tree).getByRole("button", { name: "Count again" }));
+    expect(await within(tree).findByText(/in 2\.4 s\./)).toBeInTheDocument();
+    expect(asked.some((q) => q.includes("refresh=true"))).toBe(true);
+    // Back to the list.
+    await user.click(screen.getByRole("radio", { name: "List" }));
+    await waitFor(() => expect(router.state.location.search).not.toContain("layout"));
+    expect(await list()).toBeInTheDocument();
   });
 
   it("shows one class per tab, kept in the URL", async () => {

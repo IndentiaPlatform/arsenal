@@ -5,7 +5,7 @@ use sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak, atomic::AtomicBool},
 };
 mod catalog;
 mod eval;
@@ -13,11 +13,72 @@ mod read;
 mod scalar;
 mod write;
 use catalog::*;
+#[cfg(test)]
+pub(crate) use write::DIRECT_REFERENCE_CHECKS;
+
+thread_local! {
+    /// The interrupt of the statement this thread runs ([`interruptible`]).
+    static INTERRUPT: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `flag` as this thread's interrupt: a statement it runs stops
+/// with SQLSTATE 57014 at its next (sub)query or filtered row once `flag` is
+/// set. A snapshot read runs on a blocking thread that outlives the request
+/// that started it; without this an abandoned read kept its read engine and a
+/// core until it finished, minutes later for a heavy correlated subquery.
+pub(crate) fn interruptible<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            INTERRUPT.with(|i| *i.borrow_mut() = None);
+        }
+    }
+    INTERRUPT.with(|i| *i.borrow_mut() = Some(flag));
+    let _clear = Clear;
+    f()
+}
+
+/// `Err` (SQLSTATE 57014) once this thread's statement was interrupted.
+fn check_interrupt() -> Result<()> {
+    let set = INTERRUPT.with(|i| {
+        i.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+    });
+    if set {
+        Err(Error::fault(
+            "57014",
+            "canceling statement: the read was abandoned",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 type Data = Arc<Vec<Cell>>;
-type KeyMaps = Vec<HashMap<Vec<u8>, i64>>;
+/// Row id per unique-key value, per key of one table, with the rows it
+/// describes (see [`current`]).
+type KeyMaps = (Weak<Rows>, Vec<HashMap<Vec<u8>, i64>>);
+/// Row ids per equality-bound text column values, per (table, columns), with
+/// the rows they describe (see [`current`]). `None` marks a column set holding
+/// a non-text value, which a scan serves.
+type EqIndex = HashMap<(String, Vec<usize>), (Weak<Rows>, Option<HashMap<Vec<u8>, Vec<i64>>>)>;
 type Names = Arc<Vec<String>>;
 type Rows = BTreeMap<i64, Data>;
 type Events = Arc<Mutex<Vec<(String, String)>>>;
+/// Whether an index built from `seen` still describes `rows`.
+///
+/// The indexes outlive statements and transactions, so they must notice every
+/// change to a table: engine writes, replayed revisions, imports, rollbacks
+/// and savepoint restores. Each index holds a weak reference to the rows it
+/// was built from. While a weak reference exists, `Arc::make_mut` moves the
+/// rows to a new allocation on every write, and the old allocation cannot be
+/// reused for other rows. Equal pointers therefore mean the rows are unchanged
+/// since the index was built or last maintained.
+fn current(seen: &Weak<Rows>, rows: &Arc<Rows>) -> bool {
+    std::ptr::eq(seen.as_ptr(), Arc::as_ptr(rows))
+}
 fn invalid(detail: impl std::fmt::Display) -> Error {
     Error::fault("HY000", &format!("{detail}"))
 }
@@ -218,8 +279,11 @@ pub(crate) struct Engine {
     functions: plan::Functions,
     events: Events,
     args: Vec<Cell>,
+    /// `= ANY($n)` member sets of the running statement, by placeholder.
+    members: HashMap<String, Arc<eval::MemberSet>>,
     ctes: HashMap<String, Relation>,
     keys: HashMap<String, KeyMaps>,
+    eq_index: EqIndex,
     active: Vec<String>,
     inserted: bool,
     /// `now()` for the running statement. PostgreSQL fixes it, so rows written
@@ -252,8 +316,10 @@ impl Engine {
             stack: vec![],
             named: vec![],
             args: vec![],
+            members: HashMap::new(),
             ctes: HashMap::new(),
             keys: HashMap::new(),
+            eq_index: HashMap::new(),
             active: vec![],
             inserted: false,
             now: None,
@@ -271,6 +337,7 @@ impl Engine {
         }
         db.replay = false;
         db.keys.clear();
+        db.eq_index.clear();
         db.state.dirty.clear();
         Ok(db)
     }
@@ -404,14 +471,14 @@ impl Engine {
         self.now = Some(chrono::Utc::now().encode());
         let result = self.statement(&stmt, &Context::default()).and_then(|r| {
             if self.state.deferred {
-                self.verify(false)?;
+                self.verify_statement(&before)?;
                 self.state.deferred = false;
             }
             Ok(r)
         });
         self.args.clear();
+        self.members.clear();
         self.now = None;
-        self.keys.clear();
         self.ctes.clear();
         self.active.clear();
         match result {
@@ -456,5 +523,34 @@ impl Engine {
             Statement::Delete(d) => self.delete(d, ctx),
             _ => Err(invalid("unsupported registry operation")),
         }
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::*;
+
+    fn code(e: &Error) -> Option<String> {
+        e.as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string())
+    }
+
+    /// A statement run under a set interrupt stops with 57014 instead of
+    /// running to the end, and the interrupt covers only that closure.
+    #[test]
+    fn an_interrupted_statement_stops_with_57014() {
+        let mut engine = Engine::new(Events::default()).expect("engine");
+        let flag = Arc::new(AtomicBool::new(true));
+        let Err(err) = interruptible(flag, || engine.run("SELECT 1", vec![])) else {
+            panic!("an interrupted statement ran to the end");
+        };
+        assert_eq!(code(&err).as_deref(), Some("57014"));
+        assert!(
+            engine.run("SELECT 1", vec![]).is_ok(),
+            "the next statement runs"
+        );
+        let unset = Arc::new(AtomicBool::new(false));
+        assert!(interruptible(unset, || engine.run("SELECT 1", vec![])).is_ok());
     }
 }

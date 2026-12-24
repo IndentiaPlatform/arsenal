@@ -9420,6 +9420,17 @@ pub struct StagedUpload {
 }
 
 impl StagedUpload {
+    /// Take ownership of a scratch file that is complete.
+    pub(super) fn at(path: PathBuf, size_bytes: i64) -> Self {
+        Self { path, size_bytes }
+    }
+
+    /// Give up ownership: the scratch file stays, for its caller or the
+    /// staging sweep to deal with.
+    pub(super) fn keep(mut self) {
+        self.path.clear();
+    }
+
     /// On-disk path of the staged scratch file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -9754,7 +9765,7 @@ pub async fn open_staged_upload_stream(
 /// cap was hit, 400 for a malformed multipart envelope, 408 `incomplete_body`
 /// when the body was cut short, and 503 + `Retry-After` for a read failure
 /// that is not the client's. Never a partial body handed on to a parser.
-fn upload_body_error_response<E: std::error::Error + 'static>(
+pub(super) fn upload_body_error_response<E: std::error::Error + 'static>(
     e: &E,
     received: u64,
     max: u64,
@@ -9775,7 +9786,7 @@ pub(crate) fn spool_error(label: &str, e: &std::io::Error) -> Response {
     super::upload_body::spool_write_error(label, e).into_response()
 }
 
-fn upload_too_large_response(max: u64) -> Response {
+pub(super) fn upload_too_large_response(max: u64) -> Response {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
         payload_too_large_message(max),

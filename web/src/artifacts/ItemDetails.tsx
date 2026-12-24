@@ -1,12 +1,10 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ExternalLink } from "lucide-react";
 import { MetadataPanel, type MetadataField, type MetadataSection } from "@indentia/ui/ops/data";
 import { Badge } from "@indentia/ui/primitives/badge";
-import { buttonVariants } from "@indentia/ui/primitives/button";
 import { ScrollArea } from "@indentia/ui/primitives/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@indentia/ui/primitives/tabs";
-import { ApiError, artifactoryPaths, buildUrl, queries, type RepositorySummary } from "../api";
+import { ApiError, queries, type RepositorySummary } from "../api";
 import { useProjectScope } from "../app/scope";
 import { CopyButton } from "../components/CopyButton";
 import { ErrorState, Loading } from "../components/State";
@@ -80,7 +78,9 @@ function useDockerSection(key: string, enabled: boolean): MetadataSection | unde
  * Helm, Conda files) or the container tag tabs (Tag info, Layers, Labels,
  * Manifest list), Effective permissions (admins), Builds (files) and Evidence
  * (stored files outside remote caches, task 8.7). Local and
- * federated repositories get a Deploy button for the folder being browsed.
+ * federated repositories get a Deploy button for the file's folder. The
+ * actions (download, copy, move, delete…) show here for a file; a folder's
+ * are in the browser's toolbar and on its row.
  */
 export function ItemDetails({
   repo,
@@ -146,7 +146,6 @@ export function ItemDetails({
   const format = isFile && item.data ? infoFormat(repo.packageType, path) : undefined;
   const docker = useDockerTag({
     packageType: repo.packageType,
-    repoKey: repo.key,
     storageRepo,
     path,
     isFile,
@@ -163,13 +162,15 @@ export function ItemDetails({
         {isFile && item.isPending ? <Loading /> : null}
         {ready && !isFolder ? (
           <div className="flex flex-wrap gap-2 px-3">
-            {(cls === "local" || cls === "federated") && !isDocker ? (
-              <DeployButton repo={repo} folder={isFile ? parentOf(path) : path} onChanged={onChanged} />
+            {/* A folder's Deploy is in the browser's toolbar. */}
+            {isFile && (cls === "local" || cls === "federated") && !isDocker ? (
+              <DeployButton repo={repo} folder={parentOf(path)} onChanged={onChanged} />
             ) : null}
             <SetMeUpButton repo={repo.key} />
           </div>
         ) : null}
-        {path && ready && !isFolder ? (
+        {/* A folder's actions are in the browser's toolbar and on its row. */}
+        {path && isFile && ready && !isFolder ? (
           <ItemActions
             key={`actions:${repo.key}/${path}`}
             repo={repo}
@@ -181,6 +182,7 @@ export function ItemDetails({
             dockerTag={docker.tag}
             platforms={platforms}
             onChanged={onChanged}
+            className="px-3"
           />
         ) : null}
         {path && ready ? (
@@ -268,18 +270,6 @@ export function ItemDetails({
             <ErrorState error={item.error} onRetry={() => item.refetch()} />
           </div>
         ) : null}
-        <div className="px-3">
-          <a
-            href={buildUrl(artifactoryPaths.native(repo.key, isFile ? path.split("/").slice(0, -1).join("/") : path))}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            <ExternalLink aria-hidden="true" />
-            {t("artifacts.native")}
-            <span className="sr-only"> ({t("artifacts.native.hint")})</span>
-          </a>
-        </div>
       </section>
     </ScrollArea>
   );

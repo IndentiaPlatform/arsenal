@@ -100,8 +100,9 @@ async function openTab(dialog: HTMLElement, name: string) {
 async function openFromRepo(url: string) {
   const user = userEvent.setup();
   const view = renderApp(url);
-  const details = await screen.findByRole("region", { name: "Details" });
-  await user.click(await within(details).findByRole("button", { name: "Set me up" }));
+  // At a repository root the button is in the browser's toolbar, in a folder in the details pane.
+  const browser = await screen.findByRole("region", { name: "Repository browser" });
+  await user.click((await within(browser).findAllByRole("button", { name: "Set me up" }))[0]);
   const dialog = await screen.findByRole("dialog", { name: "Set me up" });
   return { user, dialog, ...view };
 }

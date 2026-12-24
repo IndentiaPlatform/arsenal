@@ -8,6 +8,11 @@ use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 
+/// Priority of a push queued by a whole-repository pass, against 0 for one an
+/// upload queues. The worker takes the highest first, so a backlog of
+/// thousands never holds up what is published while it drains.
+pub(crate) const BACKFILL_PRIORITY: i32 = -10;
+
 /// Select all peer subscriptions (with their optional artifact filter) that are
 /// eligible to receive a push of a newly uploaded artifact in the repository.
 const PUSH_MIRROR_SUBSCRIPTIONS_SQL: &str = r#"
@@ -129,23 +134,57 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
       )
     "#;
 
-/// Queue one pending sync task per artifact of repository `$2` for peer `$1`,
-/// skipping every artifact that already has a push task for that peer (the
-/// unique `(peer_instance_id, artifact_id, task_type)`), and return how many
-/// were queued. The work of a whole-repository pass: the run-now route and the
-/// scheduled `mirror` job (#5342) share it.
-const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = r#"
-    WITH inserted AS (
+/// Queue the pushes peer `$1` is missing for repository `$2` at priority `$3`
+/// and return how many. The work of a whole-repository pass: the run-now route
+/// and the scheduled `mirror` job (#5342) share it.
+///
+/// An artifact with a push task for the peer keeps it, except where that task
+/// left the peer behind: it ran out of retries, or it delivered a container
+/// tag that has moved since. `$only` narrows the pass to some artifacts.
+macro_rules! queue_repository_sync_tasks_sql {
+    ($only:literal) => {
+        concat!(
+            r#"
+    WITH queued AS (
         INSERT INTO sync_tasks (peer_instance_id, artifact_id, priority)
-        SELECT $1, a.id, 100
+        SELECT $1, a.id, $3
         FROM artifacts a
         WHERE a.repository_id = $2
           AND a.is_deleted = false
-        ON CONFLICT (peer_instance_id, artifact_id, task_type) DO NOTHING
+          "#,
+            $only,
+            r#"
+        ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
+            status = 'pending',
+            retry_count = 0,
+            error_message = NULL,
+            started_at = NULL,
+            completed_at = NULL,
+            claimed_by = NULL,
+            claim_token = NULL,
+            claim_expires_at = NULL
+        WHERE sync_tasks.status = 'failed'
+           OR (
+               sync_tasks.status = 'completed'
+               AND EXISTS (
+                   SELECT 1 FROM artifacts moved
+                   WHERE moved.id = sync_tasks.artifact_id
+                     AND moved.storage_key LIKE 'oci-manifests/%'
+                     AND moved.updated_at > sync_tasks.completed_at
+               )
+           )
         RETURNING id
     )
-    SELECT COUNT(*)::bigint FROM inserted
-    "#;
+    SELECT COUNT(*)::bigint FROM queued
+    "#
+        )
+    };
+}
+const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = queue_repository_sync_tasks_sql!("");
+const QUEUE_SELECTED_SYNC_TASKS_SQL: &str = queue_repository_sync_tasks_sql!("AND a.id = ANY($4)");
+
+/// Artifacts one [`QUEUE_SELECTED_SYNC_TASKS_SQL`] statement names at most.
+const QUEUE_SELECTED_BATCH: usize = 1000;
 
 /// Where a `mirror` subscription's `replication_schedule` stands at a given
 /// instant (#5342).
@@ -281,6 +320,8 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
                     -- upgrade can still hold `files` in the document itself.
                     -- Comparing one stripped side with one unstripped side
                     -- would re-arm that package after every push, forever.
+                    -- `$4` is `$3` without `files`, stripped by the caller:
+                    -- the store cannot drop a key from a bound document.
                     (
                         $3::jsonb IS NOT NULL
                         AND (
@@ -290,7 +331,7 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
                             END
                         ) IS DISTINCT FROM (
                             CASE WHEN r.format::text = 'pacman' AND jsonb_typeof($3::jsonb) = 'object'
-                                 THEN $3::jsonb - 'files'
+                                 THEN $4::jsonb
                                  ELSE $3::jsonb
                             END
                         )
@@ -314,6 +355,23 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
               r.format::text = 'protobuf'
               AND a.path ~ '/_labels$'
               AND a.updated_at > COALESCE(st.completed_at, st.created_at)
+          )
+          -- A container tag is a mutable pointer too: pushing `:latest` again
+          -- rewrites this row in place, and without this the peer keeps the
+          -- image the tag named first. A finished push compares the digest it
+          -- carried; a re-queue does not know it and goes by time.
+          OR (
+              a.storage_key LIKE 'oci-manifests/%'
+              AND (
+                  (
+                      $2::bpchar IS NOT NULL
+                      AND a.checksum_sha256 IS DISTINCT FROM $2::bpchar
+                  )
+                  OR (
+                      $2::bpchar IS NULL
+                      AND a.updated_at > COALESCE(st.completed_at, st.created_at)
+                  )
+              )
           )
       )
 "#;
@@ -977,10 +1035,22 @@ impl PeerInstanceService {
             .get_subscription(peer_instance_id, repository_id)
             .await?;
 
-        let inserted: i64 = arsenal_store::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
-            .bind(peer_instance_id)
-            .bind(repository_id)
-            .fetch_one(&self.db)
+        let selected = self
+            .policy_selection(peer_instance_id, repository_id)
+            .await?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let inserted = Self::queue_repository(
+            &mut tx,
+            peer_instance_id,
+            repository_id,
+            selected.as_deref(),
+        )
+        .await?;
+        tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -999,8 +1069,108 @@ impl PeerInstanceService {
         Ok(inserted)
     }
 
+    /// The artifacts a whole-repository pass may send when the subscription's
+    /// policy has an artifact filter; `None` when it has none and the whole
+    /// repository goes. A policy that selects part of a repository selects the
+    /// same part here as it does for an upload.
+    async fn policy_selection(
+        &self,
+        peer_instance_id: Uuid,
+        repository_id: Uuid,
+    ) -> Result<Option<Vec<Uuid>>> {
+        use crate::services::sync_policy_service::ArtifactFilter;
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
+        let filter: Option<serde_json::Value> = arsenal_store::query_scalar(
+            "SELECT sp.artifact_filter \
+             FROM peer_repo_subscriptions prs \
+             JOIN sync_policies sp ON sp.id = prs.policy_id \
+             WHERE prs.peer_instance_id = $1 AND prs.repository_id = $2",
+        )
+        .bind(peer_instance_id)
+        .bind(repository_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(db_err)?;
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        let filter: ArtifactFilter = serde_json::from_value(filter).map_err(|e| {
+            // Sending everything is not a safe reading of a filter that says
+            // to send less.
+            AppError::Validation(format!("The sync policy's artifact_filter is invalid: {e}"))
+        })?;
+        if filter.is_unrestricted() {
+            return Ok(None);
+        }
+
+        let artifacts: Vec<(Uuid, String, i64, DateTime<Utc>)> = arsenal_store::query_as(
+            "SELECT id, path, size_bytes, created_at FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repository_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(db_err)?;
+        let mut selected: Vec<Uuid> = artifacts
+            .into_iter()
+            .filter(|(_, path, size, created_at)| filter.matches(path, *size, *created_at))
+            .map(|(id, ..)| id)
+            .collect();
+        if !filter.match_tags.is_empty() {
+            let labels =
+                crate::services::artifact_label_service::ArtifactLabelService::new(self.db.clone());
+            let mut tagged = Vec::new();
+            for batch in selected.chunks(QUEUE_SELECTED_BATCH) {
+                let labels = labels.get_labels_batch(batch).await?;
+                tagged.extend(batch.iter().copied().filter(|id| {
+                    filter.matches_tags(
+                        labels
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .map(|l| (l.label_key.as_str(), l.label_value.as_str())),
+                    )
+                }));
+            }
+            selected = tagged;
+        }
+        Ok(Some(selected))
+    }
+
+    /// Queue what the peer is missing of a repository, or of the `selected`
+    /// part of it. Returns the number of tasks queued.
+    async fn queue_repository(
+        conn: &mut arsenal_store::StoreConnection,
+        peer_instance_id: Uuid,
+        repository_id: Uuid,
+        selected: Option<&[Uuid]>,
+    ) -> Result<i64> {
+        let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
+        let Some(selected) = selected else {
+            return arsenal_store::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
+                .bind(peer_instance_id)
+                .bind(repository_id)
+                .bind(BACKFILL_PRIORITY)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err);
+        };
+        let mut queued = 0;
+        for batch in selected.chunks(QUEUE_SELECTED_BATCH) {
+            queued += arsenal_store::query_scalar::<_, i64>(QUEUE_SELECTED_SYNC_TASKS_SQL)
+                .bind(peer_instance_id)
+                .bind(repository_id)
+                .bind(BACKFILL_PRIORITY)
+                .bind(batch)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(queued)
+    }
+
     /// One scheduled pass of a `mirror` subscription (#5342): queue the
-    /// repository's artifacts the peer has no task for (the work of
+    /// repository's artifacts the peer is missing (the work of
     /// [`Self::run_subscription_now`]) and stamp `last_replicated_at = now`.
     ///
     /// Both happen in one transaction, so `last_replicated_at` advances only
@@ -1019,6 +1189,9 @@ impl PeerInstanceService {
         now: DateTime<Utc>,
     ) -> Result<Option<i64>> {
         let db_err = |e: arsenal_store::Error| AppError::Database(e.to_string());
+        let selected = self
+            .policy_selection(peer_instance_id, repository_id)
+            .await?;
         let mut tx = self.db.begin().await.map_err(db_err)?;
         let claimed = arsenal_store::query(
             r#"
@@ -1042,12 +1215,13 @@ impl PeerInstanceService {
         if claimed == 0 {
             return Ok(None);
         }
-        let queued: i64 = arsenal_store::query_scalar(QUEUE_REPOSITORY_SYNC_TASKS_SQL)
-            .bind(peer_instance_id)
-            .bind(repository_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let queued = Self::queue_repository(
+            &mut tx,
+            peer_instance_id,
+            repository_id,
+            selected.as_deref(),
+        )
+        .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(Some(queued))
     }
@@ -1219,13 +1393,10 @@ impl PeerInstanceService {
 
     /// The peers an upload-time push of `artifact` should go to: every enabled
     /// push/mirror subscription whose policy filter still accepts it.
-    async fn push_sync_peers<'e, E>(
-        executor: E,
+    async fn push_sync_peers(
+        conn: &mut arsenal_store::StoreConnection,
         artifact: &PublishedArtifact<'_>,
-    ) -> std::result::Result<Vec<Uuid>, arsenal_store::Error>
-    where
-        E: arsenal_store::Executor<'e, Database = arsenal_store::Graph>,
-    {
+    ) -> std::result::Result<Vec<Uuid>, arsenal_store::Error> {
         #[derive(arsenal_store::FromRow)]
         struct SubWithFilter {
             peer_instance_id: Uuid,
@@ -1235,8 +1406,17 @@ impl PeerInstanceService {
         let subscriptions: Vec<SubWithFilter> =
             arsenal_store::query_as(PUSH_MIRROR_SUBSCRIPTIONS_SQL)
                 .bind(artifact.repository_id)
-                .fetch_all(executor)
+                .fetch_all(&mut *conn)
                 .await?;
+        if subscriptions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let labels: Vec<(String, String)> = arsenal_store::query_as(
+            "SELECT label_key, label_value FROM artifact_labels WHERE artifact_id = $1",
+        )
+        .bind(artifact.id)
+        .fetch_all(&mut *conn)
+        .await?;
 
         Ok(subscriptions
             .into_iter()
@@ -1247,7 +1427,12 @@ impl PeerInstanceService {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
 
-                if !filter.matches(artifact.path, artifact.size_bytes, artifact.created_at) {
+                if !filter.matches_with_tags(
+                    artifact.path,
+                    artifact.size_bytes,
+                    artifact.created_at,
+                    &labels,
+                ) {
                     tracing::debug!(
                         "Artifact {} filtered out for peer {} by policy artifact_filter",
                         artifact.id,
@@ -1261,7 +1446,11 @@ impl PeerInstanceService {
     }
 
     pub async fn queue_push_sync_tasks(&self, artifact: &PublishedArtifact<'_>) -> usize {
-        let peers = match Self::push_sync_peers(&self.db, artifact).await {
+        let peers = async {
+            let mut conn = self.db.acquire().await?;
+            Self::push_sync_peers(&mut conn, artifact).await
+        };
+        let peers = match peers.await {
             Ok(peers) => peers,
             Err(e) => {
                 tracing::warn!(
@@ -1386,10 +1575,15 @@ impl PeerInstanceService {
         sent_checksum: Option<&str>,
         sent_metadata: Option<&serde_json::Value>,
     ) -> Result<bool> {
+        let mut without_files = sent_metadata.cloned();
+        if let Some(serde_json::Value::Object(document)) = without_files.as_mut() {
+            document.remove("files");
+        }
         let result = arsenal_store::query(REARM_SUPERSEDED_PUSH_SQL)
             .bind(task_id)
             .bind(sent_checksum)
             .bind(sent_metadata)
+            .bind(without_files)
             .execute(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2020,6 +2214,65 @@ mod tests {
         );
         assert!(queued_push_peers(&pool, excluded).await.is_empty());
         assert_eq!(queued_push_peers(&pool, included).await, vec![peer_id]);
+
+        // A whole-repository pass selects what an upload would: a policy that
+        // replicates part of a repository must not turn into all of it.
+        let backlog = insert_test_artifact(&pool, repo_id, "pkg/2.0.0/pkg-2.0.0.mod").await;
+        let by_hand = svc.run_subscription_now(peer_id, repo_id).await.unwrap();
+        let backlog_priority: i32 =
+            arsenal_store::query_scalar("SELECT priority FROM sync_tasks WHERE artifact_id = $1")
+                .bind(backlog)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let scheduled_only = insert_test_artifact(&pool, repo_id, "pkg/3.0.0/pkg-3.0.0.mod").await;
+        arsenal_store::query(
+            "UPDATE peer_repo_subscriptions SET replication_mode = 'mirror', \
+             last_replicated_at = NULL WHERE peer_instance_id = $1",
+        )
+        .bind(peer_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let by_schedule = svc
+            .run_mirror_pass(peer_id, repo_id, None, Utc::now())
+            .await
+            .unwrap();
+        // Tag selectors too, for a pass and for an upload.
+        arsenal_store::query("UPDATE sync_policies SET artifact_filter = $2 WHERE id = $1")
+            .bind(policy_id)
+            .bind(serde_json::json!({ "match_tags": { "site": "homelab" } }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (tagged_path, untagged_path) = ("pkg/4/tagged", "pkg/4/untagged");
+        let tagged = insert_test_artifact(&pool, repo_id, tagged_path).await;
+        let untagged = insert_test_artifact(&pool, repo_id, untagged_path).await;
+        arsenal_store::query(
+            "INSERT INTO artifact_labels (artifact_id, label_key, label_value) \
+             VALUES ($1, 'site', 'homelab')",
+        )
+        .bind(tagged)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let untagged_upload = svc
+            .queue_push_sync_tasks(&published(untagged, repo_id, untagged_path))
+            .await;
+        let by_tag = svc.run_subscription_now(peer_id, repo_id).await.unwrap();
+
+        assert_eq!(by_hand, 1);
+        assert_eq!(backlog_priority, BACKFILL_PRIORITY);
+        assert_eq!(by_schedule, Some(1));
+        assert_eq!(
+            queued_push_peers(&pool, scheduled_only).await,
+            vec![peer_id]
+        );
+        assert_eq!(untagged_upload, 0);
+        assert_eq!(by_tag, 1);
+        assert_eq!(queued_push_peers(&pool, tagged).await, vec![peer_id]);
+        assert!(queued_push_peers(&pool, untagged).await.is_empty());
+        assert!(queued_push_peers(&pool, excluded).await.is_empty());
 
         cleanup_assign(&pool, peer_id, repo_id).await;
         arsenal_store::query("DELETE FROM sync_policies WHERE id = $1")
@@ -3391,6 +3644,111 @@ mod tests {
             ("completed".to_string(), 2, None)
         );
         cleanup_assign(&pool, peer_id, repo_id).await;
+    }
+
+    /// Turn the fixture's artifact into the row of a container tag that was
+    /// pushed again after its push task finished an hour ago.
+    async fn move_fixture_tag(pool: &arsenal_store::StorePool, artifact_id: Uuid) {
+        arsenal_store::query(
+            "UPDATE artifacts SET storage_key = 'oci-manifests/sha256:' || $2, \
+             checksum_sha256 = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .bind(format!("{:064x}", 2))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A tag such as `:latest` keeps its artifact row when it moves. Its
+    /// finished push has to go out again, or the peer serves the first image
+    /// the tag ever named.
+    #[tokio::test]
+    async fn a_moved_container_tag_is_pushed_again() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let svc = PeerInstanceService::new(pool.clone());
+        let (repo_id, peer_id, artifact_id, task_id) =
+            completed_push_fixture(&pool, &svc, false).await;
+        move_fixture_tag(&pool, artifact_id).await;
+
+        svc.queue_sync_task(peer_id, artifact_id, 0).await.unwrap();
+        let requeued = push_task_state(&pool, task_id).await;
+
+        // A push that finished carrying the current digest is done; one that
+        // carried the old digest was overtaken while in flight.
+        let finish = "UPDATE sync_tasks SET status = 'completed', completed_at = NOW() \
+                      WHERE id = $1";
+        arsenal_store::query(finish)
+            .bind(task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let current = svc
+            .rearm_superseded_push(task_id, Some(&format!("{:064x}", 2)), None)
+            .await
+            .unwrap();
+        let overtaken = svc
+            .rearm_superseded_push(task_id, Some(&format!("{:064x}", 1)), None)
+            .await
+            .unwrap();
+        cleanup_assign(&pool, peer_id, repo_id).await;
+
+        assert_eq!(requeued, ("pending".to_string(), 0, None));
+        assert!(!current, "the delivered digest is still the tag's");
+        assert!(overtaken, "the tag moved while its push was in flight");
+    }
+
+    /// A whole-repository pass picks up what an earlier push left behind (out
+    /// of retries, or a tag that moved since) and leaves the rest alone.
+    #[tokio::test]
+    async fn a_repository_pass_repairs_failed_and_outdated_pushes_only() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let svc = PeerInstanceService::new(pool.clone());
+        let (repo_id, peer_id, artifact_id, task_id) =
+            completed_push_fixture(&pool, &svc, false).await;
+        svc.assign_repository(
+            peer_id,
+            repo_id,
+            true,
+            Some(ReplicationMode::Mirror),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let delivered = svc.run_subscription_now(peer_id, repo_id).await.unwrap();
+        arsenal_store::query(
+            "UPDATE sync_tasks SET status = 'failed', retry_count = 3 WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let failed = svc.run_subscription_now(peer_id, repo_id).await.unwrap();
+        let after_failed = push_task_state(&pool, task_id).await;
+        let pending = svc.run_subscription_now(peer_id, repo_id).await.unwrap();
+        arsenal_store::query(
+            "UPDATE sync_tasks SET status = 'completed', \
+             completed_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        move_fixture_tag(&pool, artifact_id).await;
+        let moved = svc.run_subscription_now(peer_id, repo_id).await.unwrap();
+        cleanup_assign(&pool, peer_id, repo_id).await;
+
+        assert_eq!(delivered, 0, "a delivered artifact is not sent again");
+        assert_eq!(failed, 1, "a push out of retries gets a new budget");
+        assert_eq!(after_failed, ("pending".to_string(), 0, None));
+        assert_eq!(pending, 0, "a queued push is not counted twice");
+        assert_eq!(moved, 1, "a tag that moved since is sent again");
     }
 
     #[tokio::test]

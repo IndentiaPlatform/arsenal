@@ -252,6 +252,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // Initialize peer identity for mesh networking
     let peer_id = init_peer_identity(&db_pool, &config).await?;
     tracing::info!("Peer identity: {} ({})", config.peer_instance_name, peer_id);
+    arsenal_backend::services::transfer_board::name_this_instance(&config.peer_instance_name);
 
     // Note: a startup warning claiming "permission rules are stored but not
     // consulted during request authorization (#794)" used to live here. That

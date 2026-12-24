@@ -13,4 +13,5 @@ pub mod request_span;
 pub mod security_headers;
 pub mod setup;
 pub mod tracing;
+pub mod transfer_watch;
 pub mod upload_guard;

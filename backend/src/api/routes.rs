@@ -313,6 +313,11 @@ pub fn create_router(state: SharedState) -> Router {
     // set their own limits where appropriate (e.g. 512 MB for most formats).
     router = router.layer(DefaultBodyLimit::disable());
 
+    // What peers send to this instance, for the transfers page.
+    router = router.layer(middleware::from_fn(
+        crate::api::middleware::transfer_watch::watch_peer_uploads,
+    ));
+
     // Quota refusals in the route's native envelope (OCI on `/v2`, npm's
     // `error` on `/npm`), and a body limit's plain-text 413 as the JSON
     // upload-size refusal.

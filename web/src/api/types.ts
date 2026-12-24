@@ -463,6 +463,37 @@ export type StorageInfo = {
   [extra: string]: unknown;
 };
 
+/** One folder (or repository root) of `GET /artifactory/api/v1/storage/tree`. */
+export type StorageTreeNode = {
+  name: string;
+  files: number;
+  /** Sum of the sizes of the files below this folder. */
+  bytes: number;
+  /** Bytes of the distinct objects stored below this folder: a file stored under several paths counts once. */
+  stored: number;
+  /** Latest change of a file below this folder. */
+  modified?: string;
+  children?: StorageTreeNode[];
+  /** Children the limit left out. */
+  more?: number;
+};
+
+/** `GET /artifactory/api/v1/storage/tree`: the server's cached rollup, one root node per repository. */
+export type StorageTree = {
+  computedAt: string;
+  /** Seconds since the rollup was built. */
+  ageSeconds: number;
+  /** A newer rollup is being built; ask again shortly. */
+  refreshing: boolean;
+  elapsedMs: number;
+  /** Stored files read for the rollup (admins only). */
+  rows?: number;
+  /** The repositories the caller may read (absent when one folder was asked for). */
+  repositories?: StorageTreeNode[];
+  /** The folder asked for with `repo` + `path`; `null` when it holds no file. */
+  node?: StorageTreeNode | null;
+};
+
 /** `GET /artifactory/api/search/artifact` (quick search by name). */
 export type ArtifactSearchResult = { results: { uri: string }[] };
 
@@ -1139,3 +1170,44 @@ export type EvidenceSearchQuery = {
 
 /** A GraphQL answer of `POST /onemodel/api/v1/graphql`. */
 export type GraphqlAnswer<T> = { data?: T | null; errors?: { message?: string }[] };
+
+/** Header of an answer of the package index: when it was built and whether a rebuild runs. */
+export type PackageIndexStamp = { computedAt: string; ageSeconds: number; refreshing: boolean };
+
+/** One row of the package index (`GET api/v1/packages/index`, Arsenal). */
+export type PackageIndexRow = {
+  /** Package type, lowercase: the route segment. */
+  type: string;
+  typeLabel: string;
+  name: string;
+  latest: string;
+  versionCount: number;
+  repos: string[];
+  modified?: string;
+  skill?: boolean;
+};
+
+/** Filters and page of the package index; `repos` is a project scope (all readable repositories when absent). */
+export type PackageIndexQuery = { repos?: string[]; q?: string; type?: string; repo?: string; offset: number; limit: number };
+
+export type PackageIndexPage = PackageIndexStamp & {
+  /** Visible packages before `q`, `type` and `repo`. */
+  all: number;
+  /** Of those, the ones that pass the filters. */
+  total: number;
+  offset: number;
+  limit: number;
+  types: { type: string; label: string }[];
+  repositories: string[];
+  packages: PackageIndexRow[];
+};
+
+/** A file of a package version in the package index. */
+export type PackageIndexFile = { repo: string; path: string; name: string; size: number; modified?: string; props: ItemProperties };
+
+/** One package of the index with every visible version, newest first (`GET api/v1/packages/index/package`). */
+export type PackageIndexPackage = Omit<PackageIndexRow, "versionCount" | "skill"> & {
+  skill: boolean;
+  versions: { version: string; repos: string[]; size: number; modified?: string; skill: boolean; files: PackageIndexFile[] }[];
+};
+

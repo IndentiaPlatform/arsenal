@@ -868,12 +868,18 @@ pub(crate) async fn content(
     let local = repo.as_ref().is_some_and(|r| r.repo_type == "local");
     let internal = request.extensions().get::<InternalCopy>().is_some();
     let matrix_check = is_read && local && !props.is_empty();
-    let extras = listing::intercepts(&method, repo.as_ref(), raw_path, &path);
+    let html = listing::wants_html(request.headers());
+    let extras = listing::intercepts(&method, repo.as_ref(), raw_path, &path, html);
     let mut authorised = false;
+    // The caller an index of a non-local repository is listed for.
+    let mut viewer = None;
     if matrix_check || extras {
         let (parts, body) = request.into_parts();
         let action = if is_put { "write" } else { "read" };
         authorised = access::may_content(state, auth, &grant, &parts, &target, action, &path).await;
+        if authorised && extras && !is_put {
+            viewer = access::caller(auth, &grant, &parts).await.ok().flatten();
+        }
         request = Request::from_parts(parts, body);
     }
     if matrix_check && authorised {
@@ -884,8 +890,17 @@ pub(crate) async fn content(
     }
     // Plan 3.5 (REQ-AF-STORAGE-006/008): folder index and checksum sidecars.
     if extras && authorised && !internal {
-        if let Some(done) =
-            listing::read(state, &method, repo.as_ref(), &target, raw_path, &path).await
+        if let Some(done) = listing::read(
+            state,
+            &method,
+            repo.as_ref(),
+            &target,
+            raw_path,
+            &path,
+            html,
+            viewer.as_ref(),
+        )
+        .await
         {
             return done;
         }
