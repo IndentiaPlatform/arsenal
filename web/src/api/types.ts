@@ -274,7 +274,14 @@ export type CreateTokenResponse = {
 };
 
 /** `GET /artifactory/api/system/version`. */
-export type SystemVersion = { version: string; revision?: string; addons?: string[]; license?: string };
+export type SystemVersion = {
+  version: string;
+  revision?: string;
+  addons?: string[];
+  license?: string;
+  /** Server that answered (`ARSENAL_INSTANCE_NAME`, else its host name). */
+  instanceName?: string;
+};
 
 /** `/lifecycle/api/v2/promotion/records/{name}` entries. */
 export type PromotionRecord = {

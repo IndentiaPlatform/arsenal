@@ -1286,7 +1286,7 @@ export const handlers = [
   // --- /artifactory/api ---
   http.get("*/artifactory/api/system/ping", () => HttpResponse.text("OK")),
   http.get("*/artifactory/api/system/version", () =>
-    HttpResponse.json({ version: "0.0.0-mock", revision: "mock", addons: [] }),
+    HttpResponse.json({ version: "0.0.0-mock", revision: "mock", addons: [], instanceName: "arsenal-mock" }),
   ),
   // backend pending: GET /artifactory/api/system/configuration
   http.get("*/artifactory/api/system/configuration", () =>

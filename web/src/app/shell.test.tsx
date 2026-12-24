@@ -45,6 +45,23 @@ describe("nav model", () => {
 });
 
 describe("shell", () => {
+  it("names the server that answered in the header, the footer and the tab title", async () => {
+    renderApp("/");
+    expect(await screen.findByTitle("Server: arsenal-mock")).toHaveTextContent("arsenal-mock");
+    expect(screen.getByRole("contentinfo")).toHaveTextContent("arsenal-mock");
+    await waitFor(() => expect(document.title).toMatch(/· Arsenal \(arsenal-mock\)$/));
+  });
+
+  it("shows no server name when the version endpoint does not give one", async () => {
+    server.use(
+      http.get("*/artifactory/api/system/version", () => HttpResponse.json({ version: "0.0.0-mock", revision: "mock" })),
+    );
+    renderApp("/");
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    expect(screen.queryByTitle(/^Server: /)).not.toBeInTheDocument();
+    expect(document.title).not.toMatch(/\(/);
+  });
+
   it("shows Platform and Administration to admins, with the sidebar of the active section", async () => {
     renderApp("/");
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
