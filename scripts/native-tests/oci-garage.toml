@@ -1,0 +1,13 @@
+metadata_dir = "/tmp/garage-meta"
+data_dir = "/tmp/garage-data"
+db_engine = "sqlite"
+replication_factor = 1
+
+# Local RPC on the disposable test container only.
+rpc_bind_addr = "127.0.0.1:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[s3_api]
+api_bind_addr = "0.0.0.0:3900"
+s3_region = "garage"
