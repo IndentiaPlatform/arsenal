@@ -10,4 +10,4 @@ Arsenal is a registry for artifacts, container images and machine-learning model
 
 This documentation covers both sides: using Arsenal day to day, and administering and operating an installation. New here? Start with [Getting started](/docs/getting-started/index).
 
-> **Tip:** Use the search box on the left to find a page by its title, description or headings. The language switch in the header changes both the documentation and the app.
+> **Tip:** Use the search box on the left to find a page by its title, description or headings. Use the language switch in the header to open the corresponding page in Dutch.
