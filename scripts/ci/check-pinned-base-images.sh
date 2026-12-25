@@ -1,44 +1,11 @@
 #!/usr/bin/env bash
 #
-# Watch the digest-pinned external base images, off the release path (#3755).
+# Check digest-pinned external images or the locally built Trivy stage.
 #
-# WHY THIS EXISTS
-# ---------------
-# docker/Dockerfile.scanner-adapter pins its trivy stage by DIGEST, not by tag,
-# and the comment above that `FROM` says why: `artifact-keeper/trivy` rebuilds
-# weekly to pick up RPM errata, so its tags are moving targets by design. That
-# same comment ends with "the digest below will need moving again".
-#
-# Nothing in this repository noticed when it did. The sibling publishes a new
-# `0.74.0-rN` tag whenever a CVE forces a dependency override; the digest here
-# ages silently; and the first signal is the Docker Publish security gate going
-# red on the scanner-adapter arm -- at release time, on the critical path of a
-# cut. That is how CVE-2026-84304 (grpc-go, HIGH, fixed) blocked this week's
-# cut until artifact-keeper/trivy#12 was merged, tagged `v0.74.0-r2`, and the
-# digest repointed by #3753. The whole loop was manual and none of it started
-# until a release was already blocked.
-#
-# So this asks, on a schedule, the two questions the publish gate only asks at
-# the worst possible moment:
-#
-#   FRESHNESS      does the pinned digest still name the newest published tag
-#                  of that repository?
-#   VULNERABILITY  does the pinned digest still scan clean under the SAME
-#                  configuration the publish gate applies?
-#
-# WHY THE TWO ANSWERS ARE WEIGHTED DIFFERENTLY
-# --------------------------------------------
-# A vulnerable pin is a fact about the image we are shipping: it will block the
-# next publish, so it FAILS here (exit 1) while there is still time to open the
-# override PR upstream. A merely stale pin is not: the sibling rebuilds weekly
-# for errata that often change nothing we ship, and chasing every rebuild would
-# mean a scanner-adapter VERSION bump a week for no security gain. Worth
-# remembering that freshness is not even a proxy for safety here -- v0.73.0-r1
-# scanned clean when it was published on 2026-08-07 and went red on 2026-08-13
-# (#3307) without a byte changing, and 0.73.0-r2 then went red the same way. So
-# "newer tag exists, pin still clean" is a WARNING and moving the pin is
-# optional.
-#
+# The scheduled watch builds Trivy from source before running this check.
+# For an external digest, a newer tag is a warning. A fixed CRITICAL/HIGH
+# finding on the measured image fails either check.
+
 # THE SCAN CONFIGURATION IS NOT A CHOICE
 # --------------------------------------
 # The gate this check is trying to pre-empt is `Trivy gate - Scanner Adapter`
@@ -121,10 +88,7 @@ note_infra() { # <message>
 # ---------------------------------------------------------------------------
 # Where a pinned image's tags come from.
 #
-# Table-driven on purpose. The trivy stage is the only digest-pinned external
-# base image today, and a check written around that single fact would have to
-# be rewritten the first time a second one appears. Adding a row is the whole
-# cost of a new pin.
+# Map each external registry image to the repository that publishes its tags.
 #
 # An image with no row is INFRA, not a pass: we cannot answer "is this the
 # newest tag" for an upstream we do not know how to enumerate, and saying
@@ -133,8 +97,7 @@ note_infra() { # <message>
 source_repo_for_image() { # <image> -> <owner/repo> on stdout
   case "$1" in
     ghcr.io/artifact-keeper/*)
-      # Our own rebuild-of-upstream repos: ghcr.io/artifact-keeper/<name> is
-      # published by the GitHub repo artifact-keeper/<name>.
+      # These legacy rebuilds publish from artifact-keeper/<name>.
       echo "artifact-keeper/${1##*/}"
       ;;
     *) return 1 ;;
@@ -266,9 +229,7 @@ if [ -z "$pins" ]; then
   # Not a pass. Either every pin was un-pinned (a real regression in the
   # supply-chain posture this check protects) or the discovery pattern rotted.
   echo "${YELLOW}INFRA${RST}: found no digest-pinned FROM in ${ROOT}/docker."
-  echo "  Either the pins were replaced by floating tags -- which is the drift"
-  echo "  docker/Dockerfile.scanner-adapter's comment exists to prevent -- or this"
-  echo "  script's discovery pattern no longer matches. Both need a human."
+  echo "  Use --local-image to scan a locally built image."
   exit 2
 fi
 
