@@ -6,6 +6,8 @@
 
 An enterprise-grade, open-source artifact registry supporting **45+ package formats**. Built with Rust.
 
+Visit [www.arsenal.tech](https://www.arsenal.tech/) for an overview of Arsenal and its documentation.
+
 One product for what JFrog, Nexus, Harbor, Quay and MatrixHub each do in part. See
 [how Arsenal compares](#how-arsenal-compares).
 
