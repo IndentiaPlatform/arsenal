@@ -263,10 +263,19 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            assert_eq!(
-                proxy.fetch_artifact(&origin, &key).await.unwrap().0.len(),
-                body.len()
-            );
+            let download = proxy.fetch_artifact_streaming(&origin, &key).await.unwrap();
+            let received = axum::body::to_bytes(Body::from_stream(download.body), body.len())
+                .await
+                .unwrap();
+            assert_eq!(received, body);
+            // The streaming cache writer can publish the sidecar after EOF.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while proxy.fresh_cached_size(&remote, &key).await != Some(body.len() as u64) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
             let mut denied = auth.clone();
             denied.allowed_repo_ids =
                 crate::models::access_scope::AccessScope::Restricted(vec![dst.repo_id]);
