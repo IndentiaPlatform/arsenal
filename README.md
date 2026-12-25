@@ -54,7 +54,7 @@ for details and the production checklist.
 - **Security Scanning** - Automated vulnerability detection with Trivy and Grype, policy engine, quarantine workflow
 - **[Registry operations](docs/registry-operations.md)** - Dragonfly image preheat, Xray-compatible reports, governance and runtime inventory. See [third-party data notices](THIRD_PARTY_NOTICES).
 - **Hardened Containers** - All images built on [DISA STIG](https://www.cyber.mil/stigs/)-approved Red Hat UBI 9 base images, non-root execution, no shell or package manager in runtime
-- **Borg Replication** - Peer-to-peer replication between full Arsenal instances, so a site keeps serving when the origin is unreachable. Tiered per repository, from immediate to on-demand
+- **[Borg Replication](#borg-replication)** - Pull images and packages locally while replication catches up. Arsenal can reuse verified downloads instead of sending the same bytes across sites twice.
 - **Full-Text Search** - Access-controlled quick search with an optional IndentiaDB index
 - **Multi-Auth** - JWT, OpenID Connect, LDAP, SAML 2.0, and API token support
 - **Artifactory Migration** - Built-in tooling to migrate repositories, artifacts, and permissions from JFrog Artifactory
@@ -140,7 +140,7 @@ requirements. API compatibility covers the operations documented for each API.
 | Audit log | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | **Operations** | | | | | | |
 | [Scheduled or event-driven replication between registry instances](docs/registry-reliability.md) [8] | ✅ | 💲 | 💲 | ✅ | ✅ | ✅ (models) |
-| [Hosted OCI pull on local miss through a configured peer](docs/registry-reliability.md) [8] | ✅ | ? | ? | ? | 🟡 (geo-replication) | ? |
+| [Hosted OCI pull on local miss through a configured peer](#docker-and-oci-images) [8] | ✅ | ? | ? | ? | 🟡 (geo-replication) | ? |
 | Scheduled pull mirroring of selected OCI images from external registries [9] | 🟡 | ? | ? | ✅ | ✅ | — |
 | [Push replication to other OCI registries](docs/registry-distribution.md) | ✅ | — | — | ✅ | — | — |
 | [External OCI replication that includes associated Cosign signatures](docs/registry-distribution.md) [9] | — | ? | ? | ✅ | ? | ? |
@@ -238,7 +238,7 @@ and a pull by digest on the consuming site. A passing job can hide a retried
 HTTP 503. Check the registry logs and the digest the container actually ran.
 
 A [shared registry](docs/registry-ha.md) needs shared storage and IndentiaDB.
-Independent sites use asynchronous replication. The [Harbor API guide](docs/harbor-api.md)
+Independent sites use [asynchronous replication](#borg-replication). The [Harbor API guide](docs/harbor-api.md)
 lists the supported resources and the [distribution guide](docs/registry-distribution.md)
 explains what can move between registries. Verify any required vendor-specific
 workflow separately before retiring its original service.
@@ -798,107 +798,168 @@ flowchart LR
 
 ## Borg Replication
 
-Replication between Arsenal instances, where **every peer is a complete Arsenal
-installation** — its own backend, database and storage. There is no thin cache
-tier.
+**With fallback configured, clients can pull a new release from their local
+Arsenal before replication finishes.** If the pull leaves a usable copy in
+the local proxy cache, Arsenal can verify and store those bytes locally when
+the replication job arrives.
+The same image layer or package file can cross the site link just once.
 
-### The problem it solves
+Each site runs a full Arsenal instance with its own IndentiaDB and artifact
+storage. You choose which repositories to replicate and in which direction.
+A successful publish means the source accepted the upload. Delivery to other
+sites happens asynchronously.
 
-A single-origin registry makes every consumer pay for the distance. Builds in
-another region pull across the WAN, the origin is a single point of failure, and
-when the link drops the far side has nothing. An edge *cache* fixes the
-bandwidth half and none of the availability half: a cache cannot serve what it
-never fetched, so an unreachable origin is still an outage.
+### When a deployment beats replication
 
-Borg Replication inverts that. A peer holds its own copy and can serve it with
-no connection to anyone, and it can itself act as the origin for another peer —
-so regions can chain without funnelling everything through one host.
-
-### When it is worth running
-
-| Situation | Why it fits |
-|---|---|
-| **Multi-region fleets** | Builds pull from a peer in their own region instead of across the WAN. |
-| **Air-gapped and low-side/high-side** | A connected instance pushes into a sealed enclave over the peer mesh; the enclave is self-sufficient afterwards. See [Air-gapped deployments](docs/air-gapped.md). |
-| **Unstable or metered links** | Chunked transfers survive a dropped connection, and on-demand replication keeps the volume down. |
-| **Disaster resilience** | There is no origin to lose. Any peer can serve any other. |
-| **CI far from the origin** | A build farm stops waiting on cross-region pulls for every dependency. |
-
-If you run a single site, or you only want to cache an upstream, you do not want
-this — a [Remote repository](#supported-package-formats) is simpler and cheaper. Borg
-Replication costs you a full stack per peer.
-
-### Steering it: four replication tiers
-
-Replication is set per repository, per peer subscription. The tier is the main
-lever on how much traffic the mesh carries:
-
-| Tier | Behaviour | Reach for it when |
-|---|---|---|
-| `immediate` (P0) | Pushed to every assigned peer as soon as it is uploaded. | The artifact must exist everywhere the moment it is published — release tags, base images. |
-| `scheduled` (P1) | Replicated on a cron schedule. | You want the far side current, but not at upload-time cost. |
-| `on_demand` (P2) | Replicated only when a peer first asks for it. | The usual case: a peer needs a fraction of the catalogue, not all of it. |
-| `local_only` (P3) | Never replicated. | Internal-only artifacts, or ones too large to ship. |
-
-A subscription can also carry **include/exclude patterns**, so a peer can take
-release tags and skip snapshots rather than the whole repository:
-
-```json
-{"include_patterns": ["^v\\d+\\."], "exclude_patterns": [".*-SNAPSHOT$"]}
-```
-
-### What the mesh looks like
+A CI job at site A publishes `docker-hosted/team/api:git-7c19a2f`. Seconds
+later, Argo CD starts a rollout at site B. The Kubernetes node pulls from B,
+even though B does not yet have the image in its hosted repository.
 
 ```mermaid
-graph TD
-    P1["Peer<br/>US-West"]
-    P2["Peer<br/>EU-Central"]
-    P3["Peer<br/>AP-Southeast"]
-    P4["Peer<br/>US-East"]
-
-    P1 <-->|"Chunked Transfer"| P2
-    P1 <-->|"Chunked Transfer"| P4
-    P2 <-->|"Chunked Transfer"| P3
-    P3 <-->|"Chunked Transfer"| P4
-    P1 <-->|"P2P Mesh"| P3
-    P2 <-->|"P2P Mesh"| P4
+sequenceDiagram
+    participant CI as CI at A
+    participant A as Arsenal A
+    participant B as Arsenal B
+    participant K as Kubernetes at B
+    CI->>A: Publish image
+    A->>A: Queue replication to B
+    K->>B: Pull from the local registry
+    B->>A: Fetch missing manifest and blobs via the configured proxy
+    A-->>B: Return image data
+    B-->>K: Serve the pull and cache eligible content
+    A->>B: Check each blob by digest
+    B->>B: Verify cached bytes and save a hosted copy
+    B-->>A: Confirm the verified digest
+    A->>B: Send remaining blobs, then the manifest
+    K->>B: Pull the same digest again
+    B-->>K: Serve from hosted storage
 ```
 
-Links are recorded per direction with measured network metrics, and each peer
-carries a status (`active`, `probing`, `unreachable`, `disabled`) so routing can
-avoid a link that is down. Large artifacts are split into chunks for delivery
-over links that drop.
+Suppose the image has a **600 MiB base layer** and a **20 MiB application
+layer**. If only the base layer is still in B's proxy cache, B can verify
+and reuse it. A sends just **20 MiB of layer data** during replication, plus
+the manifest, any missing configuration and control messages. If both layers
+qualify, A sends **zero layer bytes**. Once B has committed the image,
+it can serve that digest even if the proxy cache is cleared or A goes offline.
 
-### Setting one up
+### Configure the two directions of traffic
 
-Register the peer, subscribe a repository to it, then let the first sync run:
+**A pushes to B in the background. B reads from A on a local miss.** Configure
+these separately. A client pull uses the normal registry or package URL at B.
+It does not create a replication subscription.
+
+1. **Prepare both sites.** Use the full Arsenal runtime on both sites. Create
+   a hosted repository with the same key and format on each. Use a distinct
+   `PEER_INSTANCE_NAME` and a reachable `PEER_PUBLIC_ENDPOINT` per site.
+   Configure a stable `PEER_API_KEY` through your secret manager.
+2. **At A, subscribe B.** Open **Administration → Monitoring → Transfers →
+   Servers and replication subscriptions**. Register B with its HTTPS endpoint
+   and a credential accepted by B. Select A's hosted repository, choose a mode
+   below and click **Save subscription**. Use **Queue missing files** for
+   existing content. Review filters and available storage before a large sync.
+3. **At B, configure the read path.** Create a remote repository backed by A
+   with read-only upstream access. Choose the routing below for each format.
+   Replication always writes to B's hosted repository.
+4. **Grant access at B.** The trusted replication identity needs write access
+   to the hosted destination and read access to the remote for cache reuse,
+   including `write:artifacts` and `read:artifacts`. Propagating deletions
+   also requires `delete:artifacts` and repository delete permission. A
+   successful upload alone does not prove that deletions will propagate.
+   For package reuse, B must recognize the replication identity as an admin.
+   Scope its token to the required repositories and actions.
+
+| Subscription at A | API mode | What happens |
+| --- | --- | --- |
+| New uploads | `push` | Queue matching new uploads as they arrive. This is the default. |
+| Uploads and scheduled catch-up | `mirror` | Queue new uploads and check for missed content on a UTC cron schedule. |
+| Off | `none` | Keep the assignment with replication disabled. |
+
+The subscription API rejects `pull`. The read path below works independently
+of these modes. To publish from multiple sites, choose an authoritative writer
+for each repository and configure each required direction explicitly.
+
+<details>
+<summary>Configure a subscription through the API</summary>
+
+On A, register B with `POST /api/v1/peers` using `name`, `endpoint_url`
+and `api_key`. Use the returned peer ID and the UUID of A's hosted repository.
+This example uses an admin token for A and schedules catch-up every six hours
+in UTC. The first pass can run immediately. Review the repository size first.
 
 ```bash
-curl -X POST "$LOW/api/v1/peers" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{"name": "high-side", "endpoint_url": "https://arsenal.internal", "api_key": "<peer-key>"}'
-
-curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{"repository_id": "<repo-uuid>", "replication_mode": "push"}'
-
-curl -X POST "$LOW/api/v1/peers/<peer-id>/repositories/<repo-uuid>/sync" \
-  -H "Authorization: Bearer $TOKEN"
+curl --fail-with-body -X POST "$SITE_A/api/v1/peers/$PEER_ID/repositories" \
+  -H "Authorization: Bearer $TOKEN_A" \
+  -H "Content-Type: application/json" \
+  -d "{\"repository_id\":\"$REPO_ID\",\"replication_mode\":\"mirror\",\"replication_schedule\":\"0 */6 * * *\"}"
 ```
 
-Each instance is identified by `PEER_INSTANCE_NAME`, `PEER_PUBLIC_ENDPOINT` and
-`PEER_API_KEY`.
+An optional `replication_filter` accepts `include_patterns` and
+`exclude_patterns`. The worker matches these against `name:version` or
+the name alone when there is no version. Exclusions take precedence.
+To queue a pass manually, call
+`POST /api/v1/peers/{peer_id}/repositories/{repository_id}/sync` on A.
 
-### What it does not do
+</details>
 
-- **Replication is push-only.** `pull` is not implemented: it was the column
-  default, so a subscription written without a mode silently replicated nothing
-  (#5293). The default is now `push` and the API refuses `pull`.
-- **A peer is a full installation**, not a lightweight agent. Budget a database
-  and storage per peer.
-- **Exporting a bundle across a physical gap** (no network path at all) is
-  planned, not built (#2464). Today you need *some* reachable path between the
-  two sides.
+#### Docker and OCI images
+
+At B, point a remote Docker repository named `site-a-proxy` at A's registry
+origin. Set the fallback on B's `docker-hosted` repository. For example, with
+path-based routing and no separate connector host, use
+`PUT /artifactory/api/repositories/docker-hosted/docker-routing` with this body.
+
+```json
+{"usePath":true,"connectorHost":null,"fallback":"site-a-proxy/docker-hosted"}
+```
+
+Clients keep pulling `registry-b.example.org/docker-hosted/team/api:git-7c19a2f`.
+They must authenticate and have read access to both repositories at B. Keep
+fallback one-way and preserve `X-Arsenal-Registry-Hop` through reverse proxies.
+**Deploy by digest or unique tag.** An existing local `latest` can still point
+to an older image during replication. A local deletion takes precedence over
+fallback. Keep required signatures available at B.
+
+#### Ordinary package files
+
+At B, create a virtual repository such as `releases-all`. Put the local
+`releases` repository first and a remote proxy for A's `releases` second.
+Point package clients at `releases-all`. For example, a request for
+`tools/agent-2.4.zip` can reach A through the proxy while the local file is
+pending. The replication job later writes to `releases`.
+
+Arsenal looks for a fresh file of the same format at the exact same path in
+the remote cache. A verified hit can supply a small upload or fill a large
+upload in chunks. Arsenal still finalizes the upload and its package metadata.
+A complete cache hit can reduce the file payload sent by replication to **zero
+bytes**. Formats that cache a download under a different path use the normal
+transfer.
+
+### What happens if a check fails?
+
+Both peers must support reuse. B checks permissions and applicable origin,
+quarantine and scan policies, then verifies the actual bytes against the
+expected size and SHA-256. A matching filename or cache record alone is
+insufficient. Allow space for staging and a separate hosted copy.
+
+| Situation | Result |
+| --- | --- |
+| B already holds the OCI blob at the expected size | A skips that blob. |
+| A cached copy has expired, is missing or fails verification | A sends the required bytes normally. An interrupted OCI transfer can resume from its saved offset. |
+| B cannot read the remote cache with the replication credential | Replication uses the ordinary upload path, subject to the destination's write policy. |
+| The link fails before B has the requested content | A local miss may fail. Completed hosted copies remain available. |
+
+### Verify delivery
+
+Use a test repository and a new digest or version. Pull through B before
+delivery, then inspect **Transfers** at A for the peer, path, status and
+bytes sent. After completion, disable fallback on the test repository or
+read directly from B's hosted package repository. Pull from a clean client
+and compare the image digest or file SHA-256 with A. This distinguishes a
+successful early download from a durable replica.
+
+See [routing, cache eligibility and recovery](docs/registry-reliability.md)
+for detailed checks. For multiple servers sharing a single database and
+storage backend, see [active nodes](docs/registry-ha.md).
 
 ## WASM Plugin System
 
@@ -958,6 +1019,7 @@ it describes:
 
 - **[Compatibility surfaces and vendor identifiers](docs/compatibility.md)** — Why Artifactory/Xray/Nexus/Harbor-shaped endpoints and headers exist, and how the trademark and attribution notices relate to them
 - **[Metrics](docs/operations/metrics.md)** — The built-in dashboard, scraping `/metrics` with Prometheus, OTLP push, the Grafana dashboard and suggested alerts
+- **[Cross-site replication](#borg-replication)** — Configure early pulls, reuse cached layers and package files, and verify independent hosted copies
 - **[Air-gapped deployments](docs/air-gapped.md)** — Seed-then-disconnect, low-side/high-side peer replication, offline Remote and scanner settings, the background jobs that reach out, and a verification checklist
 - **[Proxy cache freshness](docs/proxy-cache-freshness.md)** — How mutable metadata and immutable artifacts expire on different schedules, and why an upstream yank surfaces as a resolution failure while the artifact still serves
 - **[Chunked uploads](docs/chunked-uploads.md)** — Resumable upload sessions for large artifacts
