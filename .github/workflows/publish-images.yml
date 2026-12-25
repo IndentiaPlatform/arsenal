@@ -1,7 +1,7 @@
 name: Publish Images
 
 # Builds the Compose images (backend, openscap and web) and the native Helm
-# worker on GitHub-hosted runners and publishes them as multi-arch manifests:
+# worker and publishes them as multi-arch manifests:
 #   ghcr.io/indentiaplatform/arsenal-{backend,openscap,web,registry-worker}
 #
 # Tags: `latest` and `sha-<short>` for main, `X.Y.Z` and `X.Y` for a vX.Y.Z
@@ -31,6 +31,9 @@ name: Publish Images
 # only. GitLab CI (.gitlab-ci.yml) then builds arm64 from the same commit, and
 # whichever finishes last publishes the multi-arch tags
 # (scripts/ci/join-arch-images.sh).
+#
+# On a manual run, supplying both backend runner labels builds only the
+# backend, with both architectures built by this workflow.
 
 on:
   push:
@@ -49,8 +52,16 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - '.github/workflows/publish-images.yml'
   workflow_dispatch:
+    inputs:
+      backend_runner_amd64:
+        description: Registered Linux amd64 runner label with at least 32 GiB RAM
+        type: string
+        required: false
+      backend_runner_arm64:
+        description: Registered Linux arm64 runner label with at least 32 GiB RAM
+        type: string
+        required: false
 
 # Publishing must never be cut short half-way (#2099): a cancelled run can
 # leave per-arch digests pushed without the manifest list that names them.
@@ -66,12 +77,33 @@ env:
   NAMESPACE: indentiaplatform
 
 jobs:
+  validate-runners:
+    if: inputs.backend_runner_amd64 != '' || inputs.backend_runner_arm64 != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require two distinct runner labels
+        env:
+          AMD64_RUNNER: ${{ inputs.backend_runner_amd64 }}
+          ARM64_RUNNER: ${{ inputs.backend_runner_arm64 }}
+        run: |
+          pattern='^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$'
+          if [[ ! "$AMD64_RUNNER" =~ $pattern || ! "$ARM64_RUNNER" =~ $pattern ]]; then
+            echo "::error::Provide both runner labels using letters, numbers, dots, underscores or hyphens."
+            exit 1
+          fi
+          if [[ "${AMD64_RUNNER,,}" == "${ARM64_RUNNER,,}" ]]; then
+            echo "::error::The amd64 and arm64 runner labels must be distinct."
+            exit 1
+          fi
+
   build:
     name: ${{ matrix.image }} (${{ matrix.arch }})
+    needs: validate-runners
+    if: ${{ !cancelled() && (needs.validate-runners.result == 'success' || needs.validate-runners.result == 'skipped') }}
     runs-on: >-
       ${{ matrix.arch == 'arm64'
-          && (matrix.image == 'backend' && vars.ARSENAL_BACKEND_RUNNER_ARM64 || vars.ARM64_RUNNER || 'ubuntu-24.04-arm')
-          || (matrix.image == 'backend' && vars.ARSENAL_BACKEND_RUNNER_AMD64 || vars.LINUX_RUNNER || 'ubuntu-24.04') }}
+          && (matrix.image == 'backend' && (inputs.backend_runner_arm64 || vars.ARSENAL_BACKEND_RUNNER_ARM64) || vars.ARM64_RUNNER || 'ubuntu-24.04-arm')
+          || (matrix.image == 'backend' && (inputs.backend_runner_amd64 || vars.ARSENAL_BACKEND_RUNNER_AMD64) || vars.LINUX_RUNNER || 'ubuntu-24.04') }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -79,16 +111,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [backend, openscap, web, registry-worker]
+        image: ${{ fromJSON(inputs.backend_runner_amd64 != '' && '["backend"]' || '["backend","openscap","web","registry-worker"]') }}
         # No `include` per architecture: an entry that matches no combination
         # would add a job of its own.
-        arch: ${{ fromJSON(vars.ARM64_BUILDER == 'gitlab' && '["amd64"]' || '["amd64","arm64"]') }}
+        arch: ${{ fromJSON(inputs.backend_runner_amd64 == '' && vars.ARM64_BUILDER == 'gitlab' && '["amd64"]' || '["amd64","arm64"]') }}
     steps:
       - name: Runner gate
         id: gate
         env:
           IMAGE: ${{ matrix.image }}
-          BACKEND_RUNNER: ${{ matrix.arch == 'arm64' && vars.ARSENAL_BACKEND_RUNNER_ARM64 || matrix.arch == 'amd64' && vars.ARSENAL_BACKEND_RUNNER_AMD64 || '' }}
+          BACKEND_RUNNER: ${{ matrix.arch == 'arm64' && (inputs.backend_runner_arm64 || vars.ARSENAL_BACKEND_RUNNER_ARM64) || matrix.arch == 'amd64' && (inputs.backend_runner_amd64 || vars.ARSENAL_BACKEND_RUNNER_AMD64) || '' }}
           RUNNER_VAR: ${{ matrix.arch == 'arm64' && 'ARSENAL_BACKEND_RUNNER_ARM64' || 'ARSENAL_BACKEND_RUNNER_AMD64' }}
         run: |
           if [ "$IMAGE" = backend ] && [ -z "$BACKEND_RUNNER" ]; then
@@ -96,6 +128,22 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the selected backend runner
+        if: steps.gate.outputs.run == 'true' && inputs.backend_runner_amd64 != ''
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch == 'amd64' && 'x86_64' || 'aarch64' }}
+        run: |
+          if [[ "$(uname -s)" != Linux || "$(uname -m)" != "$EXPECTED_ARCH" ]]; then
+            echo "::error::The selected backend runner must run Linux on $EXPECTED_ARCH."
+            exit 1
+          fi
+          # A machine with 32 GiB installed can report less after hardware
+          # reservations. Check available physical RAM before adding swap.
+          if ! awk '/^MemTotal:/ { ok = $2 >= 30 * 1024 * 1024 } END { exit !ok }' /proc/meminfo; then
+            echo "::error::Select a runner with at least 32 GiB of installed RAM."
+            exit 1
           fi
 
       - name: Checkout
@@ -179,7 +227,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [backend, openscap, web, registry-worker]
+        image: ${{ fromJSON(inputs.backend_runner_amd64 != '' && '["backend"]' || '["backend","openscap","web","registry-worker"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,7 +264,7 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/arsenal-${{ matrix.image }}
           TAGS: ${{ steps.meta.outputs.tags }}
-          ARM64_BUILDER: ${{ vars.ARM64_BUILDER }}
+          ARM64_BUILDER: ${{ inputs.backend_runner_amd64 != '' && 'github' || vars.ARM64_BUILDER }}
         run: |
           set -euo pipefail
           sources=()
